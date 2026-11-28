@@ -93,16 +93,18 @@ def compact_glsl(body: str) -> str:
     return re.sub(r"\s+", "", body)
 
 
-def extract_shaders() -> tuple[str, str, str, str]:
+def extract_shaders() -> tuple[str, str, str, str, str]:
     text = SOURCE.read_text(encoding="utf-8")
     raw = {name: body for name, body in re.findall(r'static const char\* (\w+) = R"\((.*?)\)";', text, re.S)}
-    for name in ("kBlitVs", "kFoveateFs", "kGsrFs", "kExternalMovedFs"):
+    for name in ("kBlitVs", "kFoveateFs", "kSgsrMathFs", "kGsrFs", "kBlitExtGsrFs", "kExternalMovedFs"):
         if name not in raw:
             raise RuntimeError(f"missing shader {name}")
+    foveate = raw.get("kColorGradeFs", "") + raw.get("kCasExtFs", "") + raw["kFoveateFs"]
     return (
         raw["kBlitVs"],
-        raw.get("kColorGradeFs", "") + raw.get("kCasExtFs", "") + raw["kFoveateFs"],
-        raw.get("kColorGradeFs", "") + raw["kGsrFs"],
+        foveate,
+        raw.get("kColorGradeFs", "") + raw["kSgsrMathFs"] + raw["kGsrFs"],
+        raw.get("kColorGradeFs", "") + raw["kFoveateFs"] + raw["kSgsrMathFs"] + raw["kBlitExtGsrFs"],
         raw["kExternalMovedFs"],
     )
 
@@ -414,14 +416,14 @@ def sample_bilinear(texture: np.ndarray, u: float, v: float) -> np.ndarray:
     height, width = texture.shape[:2]
     x = u * width - 0.5
     y = v * height - 0.5
-    x0 = math.floor(x)
-    y0 = math.floor(y)
-    fx = x - x0
-    fy = y - y0
-    x0 = int(clamp(x0, 0, width - 1))
-    y0 = int(clamp(y0, 0, height - 1))
-    x1 = int(clamp(x0 + 1, 0, width - 1))
-    y1 = int(clamp(y0 + 1, 0, height - 1))
+    raw_x0 = math.floor(x)
+    raw_y0 = math.floor(y)
+    fx = x - raw_x0
+    fy = y - raw_y0
+    x0 = int(clamp(raw_x0, 0, width - 1))
+    y0 = int(clamp(raw_y0, 0, height - 1))
+    x1 = int(clamp(raw_x0 + 1, 0, width - 1))
+    y1 = int(clamp(raw_y0 + 1, 0, height - 1))
     return ((1 - fx) * (1 - fy) * texture[y0, x0] + fx * (1 - fy) * texture[y0, x1] +
             (1 - fx) * fy * texture[y1, x0] + fx * fy * texture[y1, x1]).astype(np.float32)
 
@@ -575,6 +577,131 @@ def reference_gsr(texture: np.ndarray) -> np.ndarray:
     return output
 
 
+def fovea_axis(u: float, a: float, F: float, s: float) -> float:
+    e = u * s if u < a else (a * s + (u - a) if u < a + F else a * s + F + (u - a - F) * s)
+    return e / (F + (1.0 - F) * s)
+
+
+def foveate_uv(full_uv: tuple[float, float], eye: int, starts: tuple[float, float, float, float],
+               layout: tuple[float, float, float]) -> tuple[float, float]:
+    ax, ay = starts[0:2] if eye == 0 else starts[2:4]
+    F, sx, sy = layout
+    x = fovea_axis(full_uv[0] * 2.0 - eye, ax, F, sx)
+    return ((x + eye) * 0.5, fovea_axis(full_uv[1], ay, F, sy))
+
+
+def reference_blit_ext_gsr(texture: np.ndarray, crop: tuple[float, float, float, float],
+                           out_width: int, out_height: int, foveated: bool = False,
+                           starts: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0),
+                           layout: tuple[float, float, float] = (0.45, 0.5, 0.5)) -> np.ndarray:
+    """Reference for single-pass kBlitExtGsrFs: Y-flipped OES blit + eye crop isolation + 12-tap Lanczos2."""
+    height, width = texture.shape[:2]
+    inv_w, inv_h = 1.0 / width, 1.0 / height
+    half_x = 0.5 / width
+    output = np.empty((out_height, out_width, 4), dtype=np.float32)
+
+    def tap(ix: int, iy: int, i_min: int, i_max: int, j_min: int, j_max: int) -> float:
+        tx = int(clamp(ix, i_min, i_max))
+        ty = int(clamp(iy, j_min, j_max))
+        return float(texture[ty, tx, 1])
+
+    for y in range(out_height):
+        for x in range(out_width):
+            v_uv = ((x + 0.5) / out_width, (y + 0.5) / out_height)
+            full_uv = (v_uv[0], 1.0 - v_uv[1])
+            eye = 1 if full_uv[0] >= 0.5 else 0
+            uv = foveate_uv(full_uv, eye, starts, layout) if foveated else full_uv
+            crop_min_x = crop[0] + eye * 0.5 * crop[2]
+            crop_max_x = crop[0] + (eye * 0.5 + 0.5) * crop[2]
+            eye_min = crop_min_x + eye * 1.5 * half_x
+            eye_max = crop_max_x - (1.0 - eye) * 1.5 * half_x
+            eye_mid = 0.5 * (crop_min_x + crop_max_x)
+            eye_lo = (min(eye_min, eye_mid), crop[1])
+            eye_hi = (max(eye_max, eye_mid), crop[1] + crop[3])
+            sample_uv = (clamp(crop[0] + uv[0] * crop[2], eye_lo[0], eye_hi[0]),
+                         clamp(crop[1] + uv[1] * crop[3], eye_lo[1], eye_hi[1]))
+            col = sample_bilinear(texture, *sample_uv).copy()
+            fovea_weight = 1.0
+            f_lo, f_hi = eye_lo, eye_hi
+            if foveated:
+                ax, ay = starts[0:2] if eye == 0 else starts[2:4]
+                F = layout[0]
+                px_norm = full_uv[0] * 2.0 - eye
+                py_norm = full_uv[1]
+                d_in = min(px_norm - ax, (ax + F) - px_norm, py_norm - ay, (ay + F) - py_norm)
+                t = clamp(d_in / 0.015, 0.0, 1.0)
+                fovea_weight = t * t * (3.0 - 2.0 * t)
+                e_lo = foveate_uv(((ax + eye) * 0.5, ay), eye, starts, layout)
+                e_hi = foveate_uv(((ax + F + eye) * 0.5, ay + F), eye, starts, layout)
+                f_lo = (clamp(crop[0] + e_lo[0] * crop[2], eye_lo[0], eye_hi[0]),
+                        clamp(crop[1] + e_lo[1] * crop[3], eye_lo[1], eye_hi[1]))
+                f_hi = (clamp(crop[0] + e_hi[0] * crop[2], eye_lo[0], eye_hi[0]),
+                        clamp(crop[1] + e_hi[1] * crop[3], eye_lo[1], eye_hi[1]))
+            if fovea_weight > 0.001:
+                seam_x = crop[0] + 0.5 * crop[2]
+                i_crop0 = max(0, math.floor(crop[0] * width + 0.01))
+                i_crop1 = max(i_crop0, math.ceil((crop[0] + crop[2]) * width - 0.01) - 1)
+                i_mid_left = int(clamp(math.floor(seam_x * width - 0.25), i_crop0, i_crop1))
+                i_min = i_crop0 if eye == 0 else min(i_crop1, i_mid_left + 1)
+                i_max = i_mid_left if eye == 0 else i_crop1
+                j_min = max(0, math.floor(crop[1] * height + 0.01))
+                j_max = max(j_min, math.ceil((crop[1] + crop[3]) * height - 0.01) - 1)
+                if foveated:
+                    i_min = max(i_min, math.floor(f_lo[0] * width + 0.01))
+                    i_max = max(i_min, min(i_max, math.ceil(f_hi[0] * width - 0.01) - 1))
+                    j_min = max(j_min, math.floor(f_lo[1] * height + 0.01))
+                    j_max = max(j_min, min(j_max, math.ceil(f_hi[1] * height - 0.01) - 1))
+                img_x = sample_uv[0] * width - 0.5
+                img_y = sample_uv[1] * height + 0.5
+                px = math.floor(img_x)
+                py = math.floor(img_y)
+                pl = (img_x - px, img_y - py)
+                c = float(col[1])
+                ly = tap(px, py, i_min, i_max, j_min, j_max)
+                lz = tap(px, py - 1, i_min, i_max, j_min, j_max)
+                edge_vote = abs(lz - ly) + abs(c - ly) + abs(c - lz)
+                if edge_vote > 8.0 / 255.0:
+                    lx = tap(px - 1, py, i_min, i_max, j_min, j_max)
+                    lw = tap(px - 1, py - 1, i_min, i_max, j_min, j_max)
+                    rx = tap(px + 1, py, i_min, i_max, j_min, j_max)
+                    ry = tap(px + 2, py, i_min, i_max, j_min, j_max)
+                    rz = tap(px + 2, py - 1, i_min, i_max, j_min, j_max)
+                    rw = tap(px + 1, py - 1, i_min, i_max, j_min, j_max)
+                    ux = tap(px, py - 2, i_min, i_max, j_min, j_max)
+                    uy = tap(px + 1, py - 2, i_min, i_max, j_min, j_max)
+                    uz = tap(px + 1, py + 1, i_min, i_max, j_min, j_max)
+                    uw = tap(px, py + 1, i_min, i_max, j_min, j_max)
+                    mean = (ly + lz + rx + rw) * 0.25
+                    c -= mean
+                    lx -= mean; ly -= mean; lz -= mean; lw -= mean
+                    rx -= mean; ry -= mean; rz -= mean; rw -= mean
+                    ux -= mean; uy -= mean; uz -= mean; uw -= mean
+                    total = (abs(lx) + abs(ly) + abs(lz) + abs(lw) + abs(rx) + abs(ry) + abs(rz) +
+                             abs(rw) + abs(ux) + abs(uy) + abs(uz) + abs(uw))
+                    std = 2.181818 / max(total, 1e-5)
+                    weights = np.zeros(2, dtype=np.float32)
+                    weights += weight_y(pl[0], pl[1] + 1.0, ux, std)
+                    weights += weight_y(pl[0] - 1.0, pl[1] + 1.0, uy, std)
+                    weights += weight_y(pl[0] - 1.0, pl[1] - 2.0, uz, std)
+                    weights += weight_y(pl[0], pl[1] - 2.0, uw, std)
+                    weights += weight_y(pl[0] + 1.0, pl[1] - 1.0, lx, std)
+                    weights += weight_y(pl[0], pl[1] - 1.0, ly, std)
+                    weights += weight_y(pl[0], pl[1], lz, std)
+                    weights += weight_y(pl[0] + 1.0, pl[1], lw, std)
+                    weights += weight_y(pl[0] - 1.0, pl[1] - 1.0, rx, std)
+                    weights += weight_y(pl[0] - 2.0, pl[1] - 1.0, ry, std)
+                    weights += weight_y(pl[0] - 2.0, pl[1], rz, std)
+                    weights += weight_y(pl[0] - 1.0, pl[1], rw, std)
+                    final_y = weights[1] / weights[0]
+                    max_y = max(ly, lz, rx, rw)
+                    min_y = min(ly, lz, rx, rw)
+                    final_y = clamp(2.0 * final_y, min_y, max_y)
+                    delta = clamp(final_y - c, -23.0 / 255.0, 23.0 / 255.0) * fovea_weight
+                    col[:3] = np.clip(col[:3] + delta, 0.0, 1.0)
+            output[y, x] = [col[0], col[1], col[2], 1.0]
+    return output
+
+
 def reference_external(texture: np.ndarray, crop: tuple[float, float, float, float],
                        out_width: int, out_height: int, motion: np.ndarray) -> np.ndarray:
     height, width = texture.shape[:2]
@@ -718,16 +845,18 @@ def main() -> int:
     args = parser.parse_args()
     out_dir = args.out.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
-    vertex_raw, foveate_raw, gsr_raw, external_raw = extract_shaders()
+    vertex_raw, foveate_raw, gsr_raw, blit_ext_gsr_raw, external_raw = extract_shaders()
     gsr_raw, external_raw = apply_mutations(gsr_raw, external_raw, args.mutate)
     vertex = desktop_vertex(vertex_raw)
     gsr_fragment = desktop_fragment(gsr_raw, False)
+    blit_ext_gsr_fragment = desktop_fragment(blit_ext_gsr_raw, True)
     external_fragment = desktop_fragment(foveate_raw + external_raw, True)
     context = WglContext()
     runner = GlRunner(context)
     results = []
     try:
         gsr_program = runner.compile(vertex, gsr_fragment)
+        blit_ext_gsr_program = runner.compile(vertex, blit_ext_gsr_fragment)
         external_program = runner.compile(vertex, external_fragment)
         runner.set4f(gsr_program, "uRect", (0.0, 0.0, 1.0, 1.0))
         # w16 (power of two) is the pixel-exact fixture: uViewport=1/16 is exact, so the
@@ -790,6 +919,71 @@ def main() -> int:
         actual = runner.render(external_program, 512, 8, [(0, gpu_texture), (1, motion_texture)])
         expected = reference_external(texture, crop, 512, 8, motion)
         results.append(compare(name, actual, expected, 0.005, True, out_dir))
+
+        # kBlitExtGsrFs: single-pass OES 12-tap Lanczos2 + eye-seam isolation + foveated-only sharpening
+        runner.set4f(blit_ext_gsr_program, "uRect", (0.0, 0.0, 1.0, 1.0))
+        runner.set1i(blit_ext_gsr_program, "uFoveated", 0)
+        runner.set1i(blit_ext_gsr_program, "uFoveaDebug", 0)
+        runner.set1i(blit_ext_gsr_program, "uTex", 0)
+        runner.set1f(blit_ext_gsr_program, "uVibrance", 0.0)
+        runner.set1f(blit_ext_gsr_program, "uDarkGamma", 0.0)
+        for width, gradient in ((16, False), (16, True), (52, False)):
+            texture = gsr_texture(gradient, width)
+            crop_full = (0.0, 0.0, 1.0, 1.0)
+            gpu_texture = runner.texture(texture.shape[1], texture.shape[0], texture)
+            runner.set4f(blit_ext_gsr_program, "uCrop", crop_full)
+            runner.set2f(blit_ext_gsr_program, "uInvTexSize", 1.0 / texture.shape[1], 1.0 / texture.shape[0])
+            actual = runner.render(blit_ext_gsr_program, texture.shape[1], texture.shape[0], [(0, gpu_texture)])
+            expected = reference_blit_ext_gsr(texture, crop_full, texture.shape[1], texture.shape[0])
+            results.append(compare(f"{args.label}-blitextgsr-w{width}-{'gradient' if gradient else 'solid'}",
+                                   actual, expected, 0.01, not gradient, out_dir))
+        texture, crop = external_single_sided_texture()
+        gpu_texture = runner.texture(texture.shape[1], texture.shape[0], texture)
+        runner.set4f(blit_ext_gsr_program, "uCrop", crop)
+        runner.set2f(blit_ext_gsr_program, "uInvTexSize", 1.0 / texture.shape[1], 1.0 / texture.shape[0])
+        actual = runner.render(blit_ext_gsr_program, 512, 8, [(0, gpu_texture)])
+        expected = reference_blit_ext_gsr(texture, crop, 512, 8)
+        results.append(compare(f"{args.label}-blitextgsr-one-sided-pad", actual, expected, 0.01, True, out_dir))
+
+        fov_tex = gsr_texture(True, 32)
+        gpu_fov = runner.texture(fov_tex.shape[1], fov_tex.shape[0], fov_tex)
+        fov_starts = (0.15, 0.2, 0.35, 0.1)
+        fov_layout = (0.45, 0.5, 0.5)
+        runner.set1i(blit_ext_gsr_program, "uFoveated", 1)
+        runner.set4f(blit_ext_gsr_program, "uFoveaStart", fov_starts)
+        runner.set2f(blit_ext_gsr_program, "uInvTexSize", 1.0 / fov_tex.shape[1], 1.0 / fov_tex.shape[0])
+        loc_layout = runner.uniform_location(blit_ext_gsr_program, "uFoveaLayout")
+        if loc_layout >= 0:
+            runner.gl("glUniform3f", None, ctypes.c_int, ctypes.c_float, ctypes.c_float, ctypes.c_float)(
+                loc_layout, *fov_layout)
+        runner.set4f(blit_ext_gsr_program, "uCrop", (0.0, 0.0, 1.0, 1.0))
+        actual = runner.render(blit_ext_gsr_program, 64, 16, [(0, gpu_fov)])
+        expected = reference_blit_ext_gsr(fov_tex, (0.0, 0.0, 1.0, 1.0), 64, 16, True, fov_starts, fov_layout)
+        results.append(compare(f"{args.label}-blitextgsr-foveated", actual, expected, 0.015, False, out_dir))
+
+        # kGsrFs with uFoveated=1: verify periphery skips sharpening and fovea stays aligned with 1 - vUv.y
+        runner.set4f(gsr_program, "uViewport", (1.0 / fov_tex.shape[1], 1.0 / fov_tex.shape[0],
+                                                float(fov_tex.shape[1]), float(fov_tex.shape[0])))
+        runner.set1i(gsr_program, "uFoveated", 1)
+        runner.set4f(gsr_program, "uFoveaStart", fov_starts)
+        runner.set1f(gsr_program, "uFoveaSize", fov_layout[0])
+        actual_gsr_fov = runner.render(gsr_program, fov_tex.shape[1], fov_tex.shape[0], [(0, gpu_fov)])
+        # Build masked reference by blending plain bilinear (periphery) with full 12-tap SGSR (fovea)
+        expected_base = np.empty_like(actual_gsr_fov)
+        expected_gsr_full = reference_gsr(fov_tex)
+        for yy in range(fov_tex.shape[0]):
+            for xx in range(fov_tex.shape[1]):
+                vu = ((xx + 0.5) / fov_tex.shape[1], (yy + 0.5) / fov_tex.shape[0])
+                eye_f = 1 if vu[0] >= 0.5 else 0
+                ax, ay = fov_starts[0:2] if eye_f == 0 else fov_starts[2:4]
+                px_f, py_f = vu[0] * 2.0 - eye_f, 1.0 - vu[1]
+                d_in = min(px_f - ax, (ax + fov_layout[0]) - px_f, py_f - ay, (ay + fov_layout[0]) - py_f)
+                tt = clamp(d_in / 0.015, 0.0, 1.0)
+                fw = tt * tt * (3.0 - 2.0 * tt)
+                base_px = sample_bilinear(fov_tex, *vu)
+                expected_base[yy, xx, :3] = base_px[:3] * (1.0 - fw) + expected_gsr_full[yy, xx, :3] * fw
+                expected_base[yy, xx, 3] = 1.0
+        results.append(compare(f"{args.label}-gsr-foveated", actual_gsr_fov, expected_base, 0.015, False, out_dir))
         report = {
             "verified_at_utc": datetime.now(timezone.utc).isoformat(),
             "status": "VERIFIED(host GL)" if all(item["passed"] for item in results) else "FAILED",

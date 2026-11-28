@@ -274,24 +274,53 @@ void main() {
     oColor = vec4(ToLayer(g), 1.0);
 }
 )";
-// Single-pass fused Fovea Unwarp + Fovea-only edge-adaptive upscaling directly on OES.
-// Avoids the intermediate KeepVideo FBO write/read and never sharpens stretched periphery.
+// Snapdragon Game Super Resolution 1, shared Lanczos2 weighting kernel (used by both
+// two-pass KeepVideo->kGsrFs and single-pass OES kBlitExtGsrFs).
+static const char* kSgsrMathFs = R"(
+float fastLanczos2(float x) {
+    float wA = x - 4.0;
+    float wB = x * wA - wA;
+    wA *= wA;
+    return wB * wA;
+}
+vec2 weightY(float dx, float dy, float c, float std) {
+    float x = ((dx * dx) + (dy * dy)) * 0.55 + clamp(abs(c) * std, 0.0, 1.0);
+    float w = fastLanczos2(x);
+    return vec2(w, w * c);
+}
+)";
+// Single-pass fused Fovea Unwarp + 12-tap SGSR1 Lanczos2 directly on OES.
+// Runs only inside the full-density fovea box (foveaWeight > 0), skipping stretched periphery
+// and avoiding the intermediate KeepVideo FBO write/read when frame generation is off.
 static const char* kBlitExtGsrFs = R"(
 uniform samplerExternalOES uTex;
 uniform vec4 uCrop;
 uniform vec2 uInvTexSize;
 in vec2 vUv;
 out vec4 oColor;
-float gsrLuma(vec3 c) { return c.g; }
+float gsrTap(int ix, int iy, int iMin, int iMax, int jMin, int jMax) {
+    vec2 uv = (vec2(float(clamp(ix, iMin, iMax)), float(clamp(iy, jMin, jMax))) + 0.5) * uInvTexSize;
+    return texture(uTex, uv).g;
+}
 void main() {
+    const float edgeThreshold = 8.0 / 255.0;
+    const float edgeSharpness = 2.0;
     vec2 fullUv = vec2(vUv.x, 1.0 - vUv.y);
     float eye = step(0.5, fullUv.x);
     vec2 uv = Foveate(fullUv, eye);
-    vec2 sampleUv = uCrop.xy + uv * uCrop.zw;
+    vec2 cropMin = uCrop.xy + vec2(eye * 0.5, 0.0) * uCrop.zw;
+    vec2 cropMax = uCrop.xy + vec2(eye * 0.5 + 0.5, 1.0) * uCrop.zw;
+    vec2 halfTexel = 0.5 * uInvTexSize;
+    float eyeMin = cropMin.x + eye * 1.5 * halfTexel.x;
+    float eyeMax = cropMax.x - (1.0 - eye) * 1.5 * halfTexel.x;
+    float eyeMid = 0.5 * (cropMin.x + cropMax.x);
+    vec2 eyeLo = vec2(min(eyeMin, eyeMid), uCrop.y);
+    vec2 eyeHi = vec2(max(eyeMax, eyeMid), uCrop.y + uCrop.w);
+    highp vec2 sampleUv = clamp(uCrop.xy + uv * uCrop.zw, eyeLo, eyeHi);
     vec3 col = texture(uTex, sampleUv).rgb;
     float foveaWeight = 1.0;
-    vec2 clampLo = uCrop.xy + vec2(eye * 0.5, 0.0) * uCrop.zw;
-    vec2 clampHi = uCrop.xy + vec2(eye * 0.5 + 0.5, 1.0) * uCrop.zw;
+    vec2 fLo = eyeLo;
+    vec2 fHi = eyeHi;
     if (uFoveated != 0) {
         vec2 a = eye < 0.5 ? uFoveaStart.xy : uFoveaStart.zw;
         float F = uFoveaLayout.x;
@@ -300,24 +329,70 @@ void main() {
         foveaWeight = smoothstep(0.0, 0.015, min(dIn.x, dIn.y));
         vec2 eLo = Foveate(vec2((a.x + eye) * 0.5, a.y), eye);
         vec2 eHi = Foveate(vec2((a.x + F + eye) * 0.5, a.y + F), eye);
-        clampLo = uCrop.xy + eLo * uCrop.zw;
-        clampHi = uCrop.xy + eHi * uCrop.zw;
+        fLo = clamp(uCrop.xy + eLo * uCrop.zw, eyeLo, eyeHi);
+        fHi = clamp(uCrop.xy + eHi * uCrop.zw, eyeLo, eyeHi);
     }
     if (foveaWeight > 0.001 && uInvTexSize.x > 0.0 && uInvTexSize.y > 0.0) {
-        vec2 stepUv = uInvTexSize * uCrop.zw;
-        float c = gsrLuma(col);
-        float n = gsrLuma(texture(uTex, clamp(sampleUv + vec2(0.0, -stepUv.y), clampLo, clampHi)).rgb);
-        float s = gsrLuma(texture(uTex, clamp(sampleUv + vec2(0.0,  stepUv.y), clampLo, clampHi)).rgb);
-        float w = gsrLuma(texture(uTex, clamp(sampleUv + vec2(-stepUv.x, 0.0), clampLo, clampHi)).rgb);
-        float e = gsrLuma(texture(uTex, clamp(sampleUv + vec2( stepUv.x, 0.0), clampLo, clampHi)).rgb);
-        float edge = abs(n - s) + abs(w - e);
-        if (edge > 8.0 / 255.0) {
-            float mn = min(c, min(min(n, s), min(w, e)));
-            float mx = max(c, max(max(n, s), max(w, e)));
-            float avg = (n + s + w + e) * 0.25;
-            float detail = (c - avg) * 1.15;
-            float boosted = clamp(c + detail, mn, mx);
-            float deltaY = clamp(boosted - c, -23.0 / 255.0, 23.0 / 255.0) * foveaWeight;
+        highp vec2 bufSize = 1.0 / uInvTexSize;
+        highp float seamX = uCrop.x + 0.5 * uCrop.z;
+        int iCrop0 = max(0, int(floor(uCrop.x * bufSize.x + 0.01)));
+        int iCrop1 = max(iCrop0, int(ceil((uCrop.x + uCrop.z) * bufSize.x - 0.01)) - 1);
+        int iMidLeft = clamp(int(floor(seamX * bufSize.x - 0.25)), iCrop0, iCrop1);
+        int iMin = eye < 0.5 ? iCrop0 : min(iCrop1, iMidLeft + 1);
+        int iMax = eye < 0.5 ? iMidLeft : iCrop1;
+        int jMin = max(0, int(floor(uCrop.y * bufSize.y + 0.01)));
+        int jMax = max(jMin, int(ceil((uCrop.y + uCrop.w) * bufSize.y - 0.01)) - 1);
+        if (uFoveated != 0) {
+            iMin = max(iMin, int(floor(fLo.x * bufSize.x + 0.01)));
+            iMax = max(iMin, min(iMax, int(ceil(fHi.x * bufSize.x - 0.01)) - 1));
+            jMin = max(jMin, int(floor(fLo.y * bufSize.y + 0.01)));
+            jMax = max(jMin, min(jMax, int(ceil(fHi.y * bufSize.y - 0.01)) - 1));
+        }
+        highp vec2 imgCoord = (sampleUv * bufSize) + vec2(-0.5, 0.5);
+        highp vec2 imgCoordPixel = floor(imgCoord);
+        vec2 pl = imgCoord - imgCoordPixel;
+        int px = int(imgCoordPixel.x);
+        int py = int(imgCoordPixel.y);
+        float c = col.g;
+        float ly = gsrTap(px, py, iMin, iMax, jMin, jMax);
+        float lz = gsrTap(px, py - 1, iMin, iMax, jMin, jMax);
+        float edgeVote = abs(lz - ly) + abs(c - ly) + abs(c - lz);
+        if (edgeVote > edgeThreshold) {
+            float lx = gsrTap(px - 1, py, iMin, iMax, jMin, jMax);
+            float lw = gsrTap(px - 1, py - 1, iMin, iMax, jMin, jMax);
+            float rx = gsrTap(px + 1, py, iMin, iMax, jMin, jMax);
+            float ry = gsrTap(px + 2, py, iMin, iMax, jMin, jMax);
+            float rz = gsrTap(px + 2, py - 1, iMin, iMax, jMin, jMax);
+            float rw = gsrTap(px + 1, py - 1, iMin, iMax, jMin, jMax);
+            float ux = gsrTap(px, py - 2, iMin, iMax, jMin, jMax);
+            float uy = gsrTap(px + 1, py - 2, iMin, iMax, jMin, jMax);
+            float uz = gsrTap(px + 1, py + 1, iMin, iMax, jMin, jMax);
+            float uw = gsrTap(px, py + 1, iMin, iMax, jMin, jMax);
+            float mean = (ly + lz + rx + rw) * 0.25;
+            c -= mean;
+            lx -= mean; ly -= mean; lz -= mean; lw -= mean;
+            rx -= mean; ry -= mean; rz -= mean; rw -= mean;
+            ux -= mean; uy -= mean; uz -= mean; uw -= mean;
+            float sum = abs(lx) + abs(ly) + abs(lz) + abs(lw) + abs(rx) + abs(ry) + abs(rz) + abs(rw) +
+                        abs(ux) + abs(uy) + abs(uz) + abs(uw);
+            float std = 2.181818 / max(sum, 1e-5);
+            vec2 aWY = weightY(pl.x, pl.y + 1.0, ux, std);
+            aWY += weightY(pl.x - 1.0, pl.y + 1.0, uy, std);
+            aWY += weightY(pl.x - 1.0, pl.y - 2.0, uz, std);
+            aWY += weightY(pl.x, pl.y - 2.0, uw, std);
+            aWY += weightY(pl.x + 1.0, pl.y - 1.0, lx, std);
+            aWY += weightY(pl.x, pl.y - 1.0, ly, std);
+            aWY += weightY(pl.x, pl.y, lz, std);
+            aWY += weightY(pl.x + 1.0, pl.y, lw, std);
+            aWY += weightY(pl.x - 1.0, pl.y - 1.0, rx, std);
+            aWY += weightY(pl.x - 2.0, pl.y - 1.0, ry, std);
+            aWY += weightY(pl.x - 2.0, pl.y, rz, std);
+            aWY += weightY(pl.x - 1.0, pl.y, rw, std);
+            float finalY = aWY.y / aWY.x;
+            float maxY = max(max(ly, lz), max(rx, rw));
+            float minY = min(min(ly, lz), min(rx, rw));
+            finalY = clamp(edgeSharpness * finalY, minY, maxY);
+            float deltaY = clamp(finalY - c, -23.0 / 255.0, 23.0 / 255.0) * foveaWeight;
             col = clamp(col + deltaY, 0.0, 1.0);
         }
     }
@@ -355,17 +430,6 @@ uniform float uFoveaSize;
 uniform mediump sampler2D uTex;
 in highp vec2 vUv;
 out vec4 oColor;
-float fastLanczos2(float x) {
-    float wA = x - 4.0;
-    float wB = x * wA - wA;
-    wA *= wA;
-    return wB * wA;
-}
-vec2 weightY(float dx, float dy, float c, float std) {
-    float x = ((dx * dx) + (dy * dy)) * 0.55 + clamp(abs(c) * std, 0.0, 1.0);
-    float w = fastLanczos2(x);
-    return vec2(w, w * c);
-}
 highp vec4 GatherEye(highp vec2 uv, float eye) {
     highp float width = uViewport.z;
     highp float lo = eye * 0.5 * width;
@@ -594,8 +658,8 @@ bool SceneRenderer::Init(bool srgbSwapchain) {
     const std::string blitExtGamma = ext + kFoveateFs + kBlitExtGammaFs;
     // Optional: without it, upscaling just stays off.
     m_upscalerReady = m_blitExtGamma.Build(kBlitVs, blitExtGamma.c_str(), "blitExtGamma");
-    m_upscalerReady = m_gsr.Build(kBlitVs, (toLayer + kColorGradeFs + kGsrFs).c_str(), "gsr") && m_upscalerReady;
-    m_blitExtGsrReady = m_blitExtGsr.Build(kBlitVs, (ext + toLayer + kColorGradeFs + kFoveateFs + kBlitExtGsrFs).c_str(), "blitExtGsr");
+    m_upscalerReady = m_gsr.Build(kBlitVs, (toLayer + kColorGradeFs + kSgsrMathFs + kGsrFs).c_str(), "gsr") && m_upscalerReady;
+    m_blitExtGsrReady = m_blitExtGsr.Build(kBlitVs, (ext + toLayer + kColorGradeFs + kFoveateFs + kSgsrMathFs + kBlitExtGsrFs).c_str(), "blitExtGsr");
     m_upscalerReady = m_kept.Build(kBlitVs, (toLayer + kColorGradeFs + kCas2DFs + kKeptFs).c_str(), "kept") && m_upscalerReady;
     m_upscalerReady = m_keptMoved.Build(kBlitVs, (toLayer + kColorGradeFs + kCas2DFs + kKeptMovedFs).c_str(), "keptMoved") && m_upscalerReady;
     m_externalMovedReady = m_externalMoved.Build(kBlitVs, (ext + toLayer + kColorGradeFs + kCasExtFs + kFoveateFs + kExternalMovedFs).c_str(), "externalMoved");
