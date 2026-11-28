@@ -24,7 +24,7 @@ CONTRACT = {
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--json", "--out", dest="out", type=Path, required=True)
     args = parser.parse_args()
 
     header = (REPO / "shared/include/rc/settings_bounds.h").read_text(encoding="utf-8")
