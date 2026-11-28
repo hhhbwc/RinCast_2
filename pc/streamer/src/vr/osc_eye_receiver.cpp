@@ -22,6 +22,7 @@ namespace {
 
 constexpr int kMaxBundleDepth = 4;
 constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+constexpr float kRadToDeg = 180.0f / 3.14159265358979323846f;
 constexpr float kBlinkHoldThreshold = 0.85f;
 constexpr int64_t kActiveTimeoutNs = 500'000'000LL;
 constexpr int64_t kSubscribeRenewNs = 1'000'000'000LL;
@@ -111,6 +112,31 @@ bool NormalizeGazeVec(float x, float y, float z, bool invertX, bool invertY, flo
     out[0] = x;
     out[1] = y;
     out[2] = z;
+    return true;
+}
+
+bool CalibrateGazeVec(float x, float y, float z, bool invertX, bool invertY,
+                      float offsetX, float offsetY, float gainX, float gainY, float out[3]) {
+    if (offsetX == 0.0f && offsetY == 0.0f && gainX == 1.0f && gainY == 1.0f) {
+        return NormalizeGazeVec(x, y, z, invertX, invertY, out);
+    }
+    float base[3] = {};
+    if (!NormalizeGazeVec(x, y, z, false, false, base)) return false;
+    const float yawDeg = std::atan2(base[0], -base[2]) * kRadToDeg;
+    const float pitchDeg = std::asin(std::clamp(base[1], -1.0f, 1.0f)) * kRadToDeg;
+    float adjYaw = std::clamp((yawDeg + offsetX) * gainX, -55.0f, 55.0f);
+    float adjPitch = std::clamp((pitchDeg + offsetY) * gainY, -45.0f, 45.0f);
+    if (invertX) adjYaw = -adjYaw;
+    if (invertY) adjPitch = -adjPitch;
+    const float yr = adjYaw * kDegToRad;
+    const float pr = adjPitch * kDegToRad;
+    const float cx = std::cos(pr) * std::sin(yr);
+    const float cy = std::sin(pr);
+    const float cz = -std::cos(pr) * std::cos(yr);
+    if (!std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(cz) || cz >= -0.2f) return false;
+    out[0] = cx;
+    out[1] = cy;
+    out[2] = cz;
     return true;
 }
 
@@ -262,15 +288,18 @@ bool HandleOscMessage(const uint8_t* data, size_t len, bool invertX, bool invert
 
     if (address == "/tracking/eye/LeftRightVec" && argCount >= 6) {
         rc::GazePayload g{};
-        if (!NormalizeGazeVec(args[0], args[1], args[2], invertX, invertY, g.gaze[0])) return false;
-        if (!NormalizeGazeVec(args[3], args[4], args[5], invertX, invertY, g.gaze[1])) return false;
+        if (!CalibrateGazeVec(args[0], args[1], args[2], invertX, invertY, offsetX, offsetY, gainX, gainY, g.gaze[0]))
+            return false;
+        if (!CalibrateGazeVec(args[3], args[4], args[5], invertX, invertY, offsetX, offsetY, gainX, gainY, g.gaze[1]))
+            return false;
         g.flags = rc::kGazeLeftValid | rc::kGazeRightValid;
         return emitGaze(g);
     }
 
     if ((address == "/tracking/eye/CenterVec" || address == "/tracking/eye/CenterVecFull") && argCount >= 3) {
         rc::GazePayload g{};
-        if (!NormalizeGazeVec(args[0], args[1], args[2], invertX, invertY, g.gaze[0])) return false;
+        if (!CalibrateGazeVec(args[0], args[1], args[2], invertX, invertY, offsetX, offsetY, gainX, gainY, g.gaze[0]))
+            return false;
         std::memcpy(g.gaze[1], g.gaze[0], sizeof(g.gaze[0]));
         g.flags = rc::kGazeLeftValid | rc::kGazeRightValid;
         return emitGaze(g);

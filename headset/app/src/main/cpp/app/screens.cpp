@@ -689,9 +689,10 @@ bool PageVrQuality(Ui& ui, const Rect& body) {
         s.vrBitrateMbps = followPc ? 0 : pcLimit > 0 ? pcLimit : 150;
         changed = true;
     }
-    float bitrate = usePc ? float(std::max(20, pcLimit)) : float(s.vrBitrateMbps);
+    float bitrate = usePc ? float(std::max(rc::bounds::kVrBitrateMin, pcLimit)) : float(s.vrBitrateMbps);
     const std::string bitrateText = !usePc ? std::to_string(int(bitrate)) + " Mbps" : pcLimit > 0 ? std::to_string(pcLimit) + " Mbps" : Tr("vr.setOnPc");
-    if (BarRow(ui, c, "bitrate", Tr("vr.bitrateLabel"), bitrate, 20, 500, 20, bitrateText, !usePc)) {
+    if (BarRow(ui, c, "bitrate", Tr("vr.bitrateLabel"), bitrate, float(rc::bounds::kVrBitrateMin),
+               float(rc::bounds::kVrBitrateMax), 10, bitrateText, !usePc)) {
         s.vrBitrateMbps = int(bitrate);
         changed = true;
     }

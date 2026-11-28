@@ -108,10 +108,9 @@ inline VrStreamBuild BuildVrStreamConfig(const Settings& pc, const ClientStreamS
     if (st.debugEncodeScalePct > 0)
         cfg.encodeScale = rc::ClampEncodeScale(st.debugEncodeScalePct / 100.0f);
     if (slowPath) cfg.startBitrateKbps = std::min<uint32_t>(cfg.bitrateKbps, 12000);
-    // QP map is the user's own switch, just like two-pass. A profile no longer
-    // turns it on behind their back. The encoder runs it only when the headset's
-    // geometric squeeze is off (vr_stream.cpp gates it on !job.foveated) - the two
-    // cannot share a frame - so the page says so when that squeeze is on.
+    // QP map is the user's own switch, just like two-pass. When geometric foveation squeeze
+    // (job.foveated) is also active, vr_stream.cpp maps the squeezed CTU grid dynamically
+    // via SetDynamicFoveation so both tracks stack coherently on the same frame.
     cfg.foveated = pc.foveatedEncoding;
     cfg.adaptiveQuant = pc.adaptiveQuantization;
     // Two-pass is the user's own switch, never forced by a profile. The Best-picture

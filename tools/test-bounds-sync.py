@@ -71,6 +71,15 @@ def main():
             if abs(got_min - lo) > 1e-6:
                 problems.append(f"{setting}: min {got_min} != {lo}")
 
+    screens = (REPO / "headset/app/src/main/cpp/app/screens.cpp").read_text(encoding="utf-8")
+    if 'BarRow(ui, c, "bitrate", Tr("vr.bitrateLabel"), bitrate, float(rc::bounds::kVrBitrateMin),' not in screens or \
+       'float(rc::bounds::kVrBitrateMax)' not in screens:
+        problems.append("screens.cpp: VR bitrate BarRow must bind directly to rc::bounds::kVrBitrateMin/Max")
+
+    app_js = (REPO / "pc/streamer/ui/app.js").read_text(encoding="utf-8")
+    if "headsetBitrateMbps - 20" in app_js:
+        problems.append("app.js: headsetBitrateMbps --fill hardcodes min=20 instead of reading input.min/max")
+
     result = {"status": "PASS" if not problems else "FAIL", "problems": problems,
               "checked": sorted(CONTRACT)}
     args.out.parent.mkdir(parents=True, exist_ok=True)

@@ -86,7 +86,8 @@ bool AsyncMotionReadback() {
 // The full-density square follows the eyes, but only moves once they look clearly elsewhere:
 // while it stays put, the encoder can keep referring to the frames before. Without a recent
 // gaze, it sits where each eye's lens is sharpest.
-void VrStream::PlaceFovea(const float fovTan[2][4], float start[2][2]) {
+void VrStream::PlaceFovea(const float fovTan[2][4], uint32_t srcEyeW, uint32_t srcEyeH, uint32_t encEyeW,
+                          uint32_t encEyeH, float start[2][2]) {
     rc::GazePayload g;
     int64_t at = 0;
     {
@@ -103,18 +104,20 @@ void VrStream::PlaceFovea(const float fovTan[2][4], float start[2][2]) {
     const bool holdGrace = m_foveaPlaced && (ageNs < 2'000'000'000LL);
     const bool tracking = fresh && (g.flags != 0);
 
-    const float eyeW = m_config.eyeWidth > 0 ? float(m_config.eyeWidth) : 2048.0f;
-    const float eyeH = m_config.eyeHeight > 0 ? float(m_config.eyeHeight) : 2048.0f;
-    const float encEyeW = m_config.foveatedEyeWidth > 0 ? float(m_config.foveatedEyeWidth) : eyeW;
-    const float encEyeH = m_config.foveatedEyeHeight > 0 ? float(m_config.foveatedEyeHeight) : eyeH;
+    const float eyeW = srcEyeW > 0 ? float(srcEyeW) : (m_config.eyeWidth > 0 ? float(m_config.eyeWidth) : 2048.0f);
+    const float eyeH = srcEyeH > 0 ? float(srcEyeH) : (m_config.eyeHeight > 0 ? float(m_config.eyeHeight) : 2048.0f);
+    const float outEyeW =
+        encEyeW > 0 ? float(encEyeW) : (m_config.foveatedEyeWidth > 0 ? float(m_config.foveatedEyeWidth) : eyeW);
+    const float outEyeH =
+        encEyeH > 0 ? float(encEyeH) : (m_config.foveatedEyeHeight > 0 ? float(m_config.foveatedEyeHeight) : eyeH);
     const float fSize = m_config.foveaSize;
     const float oneMinusF = std::max(1e-4f, 1.0f - fSize);
-    const float densityX = std::clamp((encEyeW / eyeW - fSize) / oneMinusF, 1e-3f, 1.0f);
-    const float densityY = std::clamp((encEyeH / eyeH - fSize) / oneMinusF, 1e-3f, 1.0f);
-    // Ratio converting full-eye UV start `a` into encoded-frame pixel coordinate `e * encEye`:
-    // e = (a * s) / (F + (1 - F) * s), so encPx = a * (s / (F + (1 - F) * s)) * encEye.
-    const float uvToEncPxX = (densityX / (fSize + oneMinusF * densityX)) * encEyeW;
-    const float uvToEncPxY = (densityY / (fSize + oneMinusF * densityY)) * encEyeH;
+    const float densityX = std::clamp((outEyeW / eyeW - fSize) / oneMinusF, 1e-3f, 1.0f);
+    const float densityY = std::clamp((outEyeH / eyeH - fSize) / oneMinusF, 1e-3f, 1.0f);
+    // Ratio converting full-eye UV start `a` into encoded-frame pixel coordinate `e * outEye`:
+    // e = (a * s) / (F + (1 - F) * s), so encPx = a * (s / (F + (1 - F) * s)) * outEye.
+    const float uvToEncPxX = (densityX / (fSize + oneMinusF * densityX)) * outEyeW;
+    const float uvToEncPxY = (densityY / (fSize + oneMinusF * densityY)) * outEyeH;
 
     if (tracking) {
         m_recenterStartNs = 0;
@@ -894,7 +897,7 @@ void VrStream::Run() {
             }
         }
         float foveaStart[2][2] = {};
-        if (foveated) PlaceFovea(fs.fovTan, foveaStart);
+        if (foveated) PlaceFovea(fs.fovTan, srcWidth / 2, srcHeight, encWidth / 2, encHeight, foveaStart);
         const bool converted =
             converter && (foveated ? foveator.Squeeze(ctx.Get(), tex, foveaStart) && converter->Convert(ctx.Get(), foveator.Output())
                                    : converter->Convert(ctx.Get(), tex));
@@ -1135,11 +1138,13 @@ void VrStream::RunEncoder() {
         if (job.foveated) {
             const float F = m_config.foveaSize;
             const float oneMinusF = std::max(1e-4f, 1.0f - F);
-            const float densityX = m_config.eyeWidth > 0
-                                       ? std::clamp((float(job.width / 2) / m_config.eyeWidth - F) / oneMinusF, 1e-3f, 1.0f)
+            const uint32_t refEyeW = job.srcWidth > 0 ? job.srcWidth / 2 : m_config.eyeWidth;
+            const uint32_t refEyeH = job.srcHeight > 0 ? job.srcHeight : m_config.eyeHeight;
+            const float densityX = refEyeW > 0
+                                       ? std::clamp((float(job.width / 2) / refEyeW - F) / oneMinusF, 1e-3f, 1.0f)
                                        : 1.0f;
-            const float densityY = m_config.eyeHeight > 0
-                                       ? std::clamp((float(job.height) / m_config.eyeHeight - F) / oneMinusF, 1e-3f, 1.0f)
+            const float densityY = refEyeH > 0
+                                       ? std::clamp((float(job.height) / refEyeH - F) / oneMinusF, 1e-3f, 1.0f)
                                        : 1.0f;
             encoder->SetDynamicFoveation(job.foveaStart, F, densityX, densityY, appliedKbps);
         } else if (m_config.foveated) {
