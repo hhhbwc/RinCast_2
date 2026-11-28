@@ -45,3 +45,28 @@
 - 日常开发从今只需一条命令：`python tools/run-offline-gates.py --fast`；发版前跑 `--full`。
 - 真机测试排障：`python tools/triage.py <logs目录>`；新机器部署检查：`python tools/preflight.py`。
 - preflight 首跑的三个 WARN（端口占用 / 驱动未注册 / 虚拟显示器过多）值得在下次真机测试前人工确认。
+
+---
+
+## 7. 工具接口与执行纪律约定（评审意见落地，2026-11-28 深夜补充）
+
+### 7.1 统一 CLI 与退出码
+
+所有新增 Python/Node 工具必须遵守：
+
+- **参数**：`--json <path>`（机器可读报告，供 run-offline-gates 与未来诊断包复用）+ `--selftest`（自带合成样本自测，不依赖真实数据）。
+- **退出码**：`0` = PASS，`1` = FAIL，`2` = SKIP/BLOCKED（工具自 declaring 无法运行，如可选 SDK 缺失）。
+- `run-offline-gates.py` 已同步支持：退出码 2 一律记 SKIP 且不挂门禁；advisory 项（如 preflight）的 FAIL 记 WARN。
+- **现状与迁移**：现有工具尚未完全对齐（`preflight.py` 有 `--json` 无 `--selftest`；`triage.py` 有 `--selftest` 但报告参数叫 `--out`；`test-bounds-sync.py` 只有 `--out`）。编排器通过 `GATE_ARGS` 按脚本传参兼容现状；下次触碰这些工具时统一迁移到 `--json`/`--selftest`，迁移前不破坏现有调用。
+
+### 7.2 零侵入边界与单工具单 commit
+
+- **纯工具项（工具 1-16、20）只允许改**：`tools/`、测试目标（`tools/streamer-tests/` 等）、`docs/`。**禁止触碰** `pc/streamer/src/` 与 `headset/` 的主热路径——工具要测产品，不能反过来改产品迁就工具。
+- **例外**：明确绑定产品特性的工具——工具 17（噪声门/防削波）、工具 18（桌面交互打磨）、工具 19（`server/` 加固）——允许动产品源码，且必须与工具代码拆成独立 commit。
+- **防滚雪球节奏**：每完成 1 个工具 → 立刻 `python tools/run-offline-gates.py --fast` → 单独 commit。禁止连写多个工具后才跑门禁（否则回归无法归因）。本轮工具 1-4 即按此节奏执行（`ce85270` / `0a85dc5` / `8f2b7b1` 各自独立成笔）。
+
+### 7.3 缺失工具链降级策略（防卡死）
+
+- **Go 工具链**：本机无 `go.exe`（历次会话已确认）。工具 19（server/ 压测与 `-race`）执行顺序：检测 `go` → 有则真跑；无则检测 Docker → 有则走 `server/Dockerfile.test` 容器化跑；都没有 → **只写代码与测试，诚实标记 BLOCKED**。严禁擅自安装工具链或修改系统环境。
+- **glslangValidator**：工具 11（Shader 离线编译）执行顺序：PATH 检测到 → 真编译并校验；缺失 → **降级为静态语法/精度检查并打印 `SKIP (no glslangValidator)`**，不得卡在寻找 SDK 上。
+- **通用原则**：任何依赖可选外部二进制的工具都必须先探测能力、缺失时带明确原因降级为 SKIP（退出码 2），绝不允许因 SDK 缺失让整个门禁链失败或让 AI 无限寻找安装包。
