@@ -21,6 +21,7 @@ json Settings::ToJson(bool forUi) const {
         {"preventSleep", preventSleep},
         {"requireApproval", requireApproval},
         {"desktopInput", desktopInput},
+        {"recordLogs", recordLogs},
         {"trustedDevices", devices},
         {"codec", codec},
         {"tenBit", tenBit},
@@ -99,6 +100,7 @@ void Settings::FromJson(const json& j) {
     get("preventSleep", preventSleep);
     get("requireApproval", requireApproval);
     get("desktopInput", desktopInput);
+    get("recordLogs", recordLogs);
     get("codec", codec);
     get("tenBit", tenBit);
     get("vrSlicedEncoding", vrSlicedEncoding);

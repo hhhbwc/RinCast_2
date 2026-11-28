@@ -5,9 +5,12 @@
 #include <shellapi.h>
 #include <timeapi.h>
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <ctime>
 #include <fstream>
+#include <vector>
 
 #include "audio/audio.h"
 #include "input/input_injector.h"
@@ -27,17 +30,37 @@ namespace {
 
 std::mutex g_logFileMutex;
 std::ofstream g_logFile;
+std::atomic<bool> g_recordLogs{true};
+
+void PruneOldHmdLogs(const std::filesystem::path& logsDir, size_t keep = 20) {
+    std::error_code ec;
+    std::vector<std::pair<std::filesystem::file_time_type, std::filesystem::path>> files;
+    for (const auto& entry : std::filesystem::directory_iterator(logsDir, ec)) {
+        if (ec) break;
+        if (!entry.is_regular_file(ec)) continue;
+        const std::string name = entry.path().filename().string();
+        if (name.rfind("hmd-", 0) == 0 && name.size() > 8 && name.ends_with(".log")) {
+            auto mtime = entry.last_write_time(ec);
+            if (!ec) files.emplace_back(mtime, entry.path());
+        }
+    }
+    if (files.size() <= keep) return;
+    std::sort(files.begin(), files.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    for (size_t i = keep; i < files.size(); ++i) std::filesystem::remove(files[i].second, ec);
+}
 
 void FileLogSink(rc::LogLevel level, const char* message) {
     static const char* names[] = {"DEBUG", "INFO ", "WARN ", "ERROR"};
-    const auto now = std::chrono::system_clock::now();
-    const std::time_t t = std::chrono::system_clock::to_time_t(now);
-    std::tm tm{};
-    localtime_s(&tm, &t);
-    char ts[32];
-    std::strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tm);
-    std::lock_guard lock(g_logFileMutex);
-    if (g_logFile) g_logFile << ts << " " << names[int(level)] << " " << message << "\n" << std::flush;
+    if (g_recordLogs.load(std::memory_order_relaxed)) {
+        const auto now = std::chrono::system_clock::now();
+        const std::time_t t = std::chrono::system_clock::to_time_t(now);
+        std::tm tm{};
+        localtime_s(&tm, &t);
+        char ts[32];
+        std::strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tm);
+        std::lock_guard lock(g_logFileMutex);
+        if (g_logFile) g_logFile << ts << " " << names[int(level)] << " " << message << "\n" << std::flush;
+    }
     OutputDebugStringA(message);
     OutputDebugStringA("\n");
 }
@@ -65,6 +88,7 @@ std::string App::Version() const { return RINCAST_VERSION_STRING; }
 bool App::Init() {
     std::error_code ec;
     std::filesystem::create_directories(DataDir() / L"logs", ec);
+    PruneOldHmdLogs(DataDir() / L"logs", 20);
     const auto logPath = DataDir() / L"logs" / L"streamer.log";
     // Keep one previous log.
     std::filesystem::rename(logPath, DataDir() / L"logs" / L"streamer.previous.log", ec);
@@ -75,6 +99,8 @@ bool App::Init() {
     timeBeginPeriod(1);
     SettingsStore::Get().Load();
     const Settings settings = SettingsStore::Get().Snapshot();
+    if (!settings.recordLogs) RC_LOGI("Diagnostic log recording is disabled in settings");
+    g_recordLogs.store(settings.recordLogs, std::memory_order_relaxed);
     SetStartWithWindows(settings.startWithWindows);
     // Default devices a killed streamer left switched to the headset's.
     RunAsync([] { audio::RestoreDefaults(); });
@@ -467,8 +493,11 @@ void App::HandleUiMessage(const std::string& text) {
                 s.FromJson(merged);
             });
         };
+        if (changes.contains("recordLogs") && changes["recordLogs"].is_boolean() && changes["recordLogs"].get<bool>())
+            g_recordLogs.store(true, std::memory_order_relaxed);
         if (auto session = m_server.ActiveSession()) session->OwnSyncedSettings(changes, save);
         else save();
+        g_recordLogs.store(SettingsStore::Get().Snapshot().recordLogs, std::memory_order_relaxed);
         const std::string error = ApplySettingSideEffects(changes);
         // Same overlay as StateJson: headset-owned keys must not snap back to the
         // PC's saved values just because the user toggled an unrelated setting.
