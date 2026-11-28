@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""One-shot offline gate orchestrator for RinCast.
+
+Runs every offline check (C++ test binaries, Python/Node contract gates, WebUI
+checks, Android build + APK integrity) from a single command, prints a uniform
+table (seconds, PASS/FAIL/SKIP) and writes a JSON summary. Never launches the
+product EXE and never touches a device.
+
+  python tools/run-offline-gates.py --fast   # contracts + PC tests (~1-2 min)
+  python tools/run-offline-gates.py --full   # + Android build, APK integrity, WebUI browser
+"""
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+BUILD = REPO / "build/pc"
+BIN = BUILD / "bin/Release"
+OUT = REPO / "build/gate-out"
+JAVA_HOME = os.environ.get("JAVA_HOME", r"C:/Program Files/Eclipse Adoptium/jdk-17.0.20.8-hotspot")
+ANDROID_HOME = os.environ.get("ANDROID_HOME", r"C:/Android/Sdk")
+
+PY_GATES = [
+    "test-bounds-sync",
+    "test-setting-sync",
+    "test-pc-video-settings",
+    "test-decoder-contracts",
+    "test-generation-contracts",
+    "test-i18n-integrity",
+    "test-thumbstick-contracts",
+    "test-shader-coordinate-pixels",
+]
+NODE_CHECKS = ["app.js", "i18n.js"]
+PC_EXES = ["rincast-streamer-tests", "rincast-core-tests", "rincast-headset-tests",
+           "json-field-test", "hello-trust-test", "portmap-test"]
+
+
+def run_item(name, cmd, cwd, results, log_dir, timeout=1200):
+    start = time.time()
+    log_path = log_dir / f"{name.replace(':', '_')}.log"
+    try:
+        proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True,
+                              errors="replace", timeout=timeout)
+        ok = proc.returncode == 0
+        log_path.write_text(f"cmd: {' '.join(str(c) for c in cmd)}\nexit: {proc.returncode}\n\n"
+                            f"{proc.stdout}\n{proc.stderr}", encoding="utf-8", errors="replace")
+        results.append({"name": name, "status": "PASS" if ok else "FAIL",
+                        "seconds": round(time.time() - start, 1), "log": str(log_path)})
+        return ok
+    except FileNotFoundError as e:
+        results.append({"name": name, "status": "SKIP", "seconds": 0,
+                        "log": f"not available: {e}"})
+        return True
+    except subprocess.TimeoutExpired:
+        results.append({"name": name, "status": "FAIL", "seconds": timeout, "log": "TIMEOUT"})
+        return False
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--fast", action="store_true", help="contracts + PC tests, no Android/browser")
+    parser.add_argument("--full", action="store_true", help="everything (default when neither flag given)")
+    parser.add_argument("--out", type=Path, default=OUT / "offline-gates-summary.json")
+    args = parser.parse_args()
+    full = args.full or not args.fast
+
+    log_dir = OUT / "offline-gates"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    results = []
+
+    # Build the PC test binaries once; missing build tree turns the exe items into SKIPs.
+    if BUILD.exists():
+        targets = [t for t in PC_EXES]
+        run_item("build-pc-tests",
+                 ["cmake", "--build", str(BUILD), "--config", "Release", "--parallel", "--target", *targets],
+                 REPO, results, log_dir, timeout=1800)
+
+    for gate in PY_GATES:
+        gate_cmd = [sys.executable, "-I", f"tools/{gate}.py"]
+        gate_script = (REPO / f"tools/{gate}.py").read_text(encoding="utf-8", errors="replace")
+        if '"--out"' in gate_script or "'--out'" in gate_script:
+            gate_cmd += ["--out", str(OUT / f"{gate}.json")]
+        run_item(f"py:{gate}", gate_cmd, REPO, results, log_dir)
+
+    for js in NODE_CHECKS:
+        run_item(f"node:check:{js}", ["node", "--check", f"pc/streamer/ui/{js}"], REPO, results, log_dir)
+
+    run_item("node:setting-intents", ["node", "tools/test-setting-intents.mjs"], REPO, results, log_dir)
+
+    for exe in PC_EXES:
+        bin_path = BIN / f"{exe}.exe"
+        if bin_path.exists():
+            run_item(f"exe:{exe}", [str(bin_path)], BIN, results, log_dir, timeout=900)
+        else:
+            results.append({"name": f"exe:{exe}", "status": "SKIP", "seconds": 0,
+                            "log": f"{bin_path} not built"})
+
+    if full:
+        run_item("node:setting-browser", ["node", "tools/test-setting-browser.mjs", str(OUT)],
+                 REPO, results, log_dir, timeout=900)
+        env = dict(os.environ, JAVA_HOME=JAVA_HOME, ANDROID_HOME=ANDROID_HOME)
+        gradle = run_item("android:assembleStandardDebug",
+                          ["cmd", "/c", "gradlew.bat", "--no-daemon", ":app:assembleStandardDebug",
+                           "--offline", "--console=plain"],
+                          REPO / "headset", results, log_dir, timeout=1800)
+        results[-1]["cmd_env"] = f"JAVA_HOME={JAVA_HOME}"
+        if gradle:
+            run_item("apk:integrity",
+                     [sys.executable, "-I", "tools/test-apk-integrity.py",
+                      "--out", str(OUT / "apk-integrity.json")], REPO, results, log_dir)
+        else:
+            results.append({"name": "apk:integrity", "status": "SKIP", "seconds": 0,
+                            "log": "skipped: Android build failed"})
+
+    failed = [r for r in results if r["status"] == "FAIL"]
+    skipped = [r for r in results if r["status"] == "SKIP"]
+    width = max(len(r["name"]) for r in results)
+    for r in results:
+        print(f"{r['status']:4} {r['seconds']:7.1f}s  {r['name']:{width}}  {r['log'] if r['status'] != 'PASS' else ''}")
+    print(f"\n{len(results) - len(failed) - len(skipped)} passed, {len(failed)} failed, {len(skipped)} skipped"
+          f"  ({'--full' if full else '--fast'})")
+    summary = {"status": "FAIL" if failed else "PASS", "results": results}
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
