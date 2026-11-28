@@ -13,6 +13,7 @@
 #include "../platform/jni_bridge.h"
 #include "app.h"
 #include "rc/project.h"
+#include "rc/settings_bounds.h"
 #include "strings.h"
 
 namespace rv::screens {
@@ -655,10 +656,10 @@ bool PageVrQuality(Ui& ui, const Rect& body) {
         app.SaveSettings();
     }
     static bool vibranceDirty = false;
-    float vibrancePct = std::round((s.vrVibrance / 0.45f) * 100.0f);
+    float vibrancePct = std::round((s.vrVibrance / rc::bounds::kVibranceMax) * 100.0f);
     const std::string vibranceText = vibrancePct <= 0.5f ? Tr("stat.frameGen.off") : std::to_string(int(vibrancePct)) + "%";
     if (BarRow(ui, l, "vr-vibrance", Tr("vr.vibrance"), vibrancePct, 0, 100, 5, vibranceText)) {
-        s.vrVibrance = std::clamp((vibrancePct / 100.0f) * 0.45f, 0.0f, 0.5f);
+        s.vrVibrance = std::clamp((vibrancePct / 100.0f) * rc::bounds::kVibranceMax, 0.0f, rc::bounds::kVibranceMax);
         vibranceDirty = true;
     }
     if (vibranceDirty && !ui.IsHeld("vr-vibrance")) {
@@ -666,10 +667,10 @@ bool PageVrQuality(Ui& ui, const Rect& body) {
         app.SaveSettings();
     }
     static bool darkDirty = false;
-    float darkPct = std::round((s.vrDarkGamma / 0.30f) * 100.0f);
+    float darkPct = std::round((s.vrDarkGamma / rc::bounds::kDarkGammaMax) * 100.0f);
     const std::string darkText = darkPct <= 0.5f ? Tr("stat.frameGen.off") : std::to_string(int(darkPct)) + "%";
     if (BarRow(ui, l, "vr-dark-gamma", Tr("vr.darkGamma"), darkPct, 0, 100, 5, darkText)) {
-        s.vrDarkGamma = std::clamp((darkPct / 100.0f) * 0.30f, 0.0f, 0.35f);
+        s.vrDarkGamma = std::clamp((darkPct / 100.0f) * rc::bounds::kDarkGammaMax, 0.0f, rc::bounds::kDarkGammaMax);
         darkDirty = true;
     }
     if (darkDirty && !ui.IsHeld("vr-dark-gamma")) {

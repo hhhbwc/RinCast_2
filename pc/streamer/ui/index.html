@@ -85,7 +85,7 @@
 
             <div class="row">
               <h3><span data-i18n="video.bitrateGames">Games</span> <span class="badge" id="vrBitrateHeadsetControl" hidden data-i18n="video.controlledByHeadset">Controlled by headset</span></h3>
-              <label class="bar" id="vrBitrateBar"><input type="range" min="20" max="500" step="10" data-setting="vrBitrateMbps" aria-label="Bitrate limit for games" data-i18n-aria="video.bitrateGamesAria"><output></output></label>
+              <label class="bar" id="vrBitrateBar"><input type="range" min="10" max="500" step="10" data-setting="vrBitrateMbps" aria-label="Bitrate limit for games" data-i18n-aria="video.bitrateGamesAria"><output></output></label>
               <p class="note" id="streamNote" hidden></p>
               <label class="check" id="adaptiveBitrateRow"><input type="checkbox" data-setting="adaptiveBitrate"><span data-i18n="video.adaptive">Automatic bitrate</span></label>
             </div>
@@ -117,7 +117,7 @@
             </div>
             <div class="row">
               <h3 data-i18n="video.bitrate">Bitrate limit</h3>
-              <label class="bar"><input type="range" min="10" max="150" step="5" data-setting="desktopBitrateMbps" aria-label="Bitrate limit for the desktop" data-i18n-aria="video.bitrateDesktopAria"><output></output></label>
+              <label class="bar"><input type="range" min="5" max="200" step="5" data-setting="desktopBitrateMbps" aria-label="Bitrate limit for the desktop" data-i18n-aria="video.bitrateDesktopAria"><output></output></label>
             </div>
             <div id="elevateRow" hidden>
               <button class="btn" id="elevateBtn" data-i18n="video.elevate">Restart as administrator</button>
@@ -157,11 +157,11 @@
             <div class="sub-sliders">
               <div class="sub-slider" data-i18n-title="video.foveaSizeHint">
                 <h3 id="l-fovea-size" data-i18n="video.foveaSize">Fovea size</h3>
-                <label class="bar" id="foveaSizeBar"><input type="range" aria-labelledby="l-fovea-size" data-setting="foveaSize" data-unit="pct-auto" data-auto-floor="0.15" min="0.15" max="0.80" step="0.05"><output></output></label>
+                <label class="bar" id="foveaSizeBar"><input type="range" aria-labelledby="l-fovea-size" data-setting="foveaSize" data-unit="pct-auto" data-auto-floor="0.20" min="0.20" max="0.80" step="0.05"><output></output></label>
               </div>
               <div class="sub-slider" data-i18n-title="video.foveaPeripheryHint">
                 <h3 id="l-fovea-periph" data-i18n="video.foveaPeriphery">Periphery density</h3>
-                <label class="bar" id="foveaPeripheryBar"><input type="range" aria-labelledby="l-fovea-periph" data-setting="foveaPeriphery" data-unit="pct-auto" data-auto-floor="0.20" min="0.20" max="0.80" step="0.05"><output></output></label>
+                <label class="bar" id="foveaPeripheryBar"><input type="range" aria-labelledby="l-fovea-periph" data-setting="foveaPeriphery" data-unit="pct-auto" data-auto-floor="0.25" min="0.25" max="0.80" step="0.05"><output></output></label>
               </div>
             </div>
             <p class="note" data-i18n="video.foveaRangeNote">You can also tune these live inside the headset menu; headset values override PC when set.</p>

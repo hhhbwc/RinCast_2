@@ -4,6 +4,7 @@
 #include <functional>
 
 #include "rc/platform.h"
+#include "rc/settings_bounds.h"
 
 namespace rcs {
 
@@ -177,9 +178,9 @@ void Settings::FromJson(const json& j) {
             if (!td.id.empty()) trustedDevices.push_back(std::move(td));
         }
     }
-    // Clamp to sane ranges.
-    vrBitrateMbps = std::clamp(vrBitrateMbps, 10, 500);
-    desktopBitrateMbps = std::clamp(desktopBitrateMbps, 5, 200);
+    // Clamp to sane ranges (rc::bounds; the headset enforces the same window).
+    vrBitrateMbps = std::clamp(vrBitrateMbps, rc::bounds::kVrBitrateMin, rc::bounds::kVrBitrateMax);
+    desktopBitrateMbps = std::clamp(desktopBitrateMbps, rc::bounds::kDesktopBitrateMin, rc::bounds::kDesktopBitrateMax);
     fecPercent = std::clamp(fecPercent, 0, 25);
     externalEyeOscPort = std::clamp(externalEyeOscPort, 1024, 65535);
     externalEyeOffsetX = std::clamp(externalEyeOffsetX, -20.0f, 20.0f);
@@ -188,8 +189,10 @@ void Settings::FromJson(const json& j) {
     externalEyeGainY = std::clamp(externalEyeGainY, 0.2f, 3.0f);
     if (foveaSize > 1.0f) foveaSize /= 100.0f;
     if (foveaPeriphery > 1.0f) foveaPeriphery /= 100.0f;
-    if (foveaSize > 0.01f) foveaSize = std::clamp(foveaSize, 0.10f, 0.80f);
-    if (foveaPeriphery > 0.01f) foveaPeriphery = std::clamp(foveaPeriphery, 0.25f, 0.80f);
+    if (foveaSize > 0.01f)
+        foveaSize = std::clamp(foveaSize, rc::bounds::kFoveaSizeMin, rc::bounds::kFoveaSizeMax);
+    if (foveaPeriphery > 0.01f)
+        foveaPeriphery = std::clamp(foveaPeriphery, rc::bounds::kFoveaPeripheryMin, rc::bounds::kFoveaPeripheryMax);
     streamProfile = std::clamp(streamProfile, 0, 2);
     // 0 = follow the profile; otherwise clamp to the supported range.
     encodeScalePct = encodeScalePct > 0 ? std::clamp(encodeScalePct, 50, 100) : 0;

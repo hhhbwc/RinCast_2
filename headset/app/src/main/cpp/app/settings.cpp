@@ -9,6 +9,7 @@
 #include <system_error>
 
 #include "rc/platform.h"
+#include "rc/settings_bounds.h"
 
 namespace rv {
 
@@ -105,9 +106,13 @@ void HeadsetSettings::FromJson(const json& j) {
     get("gazeFoveation", gazeFoveation);
     get("foveaDebug", foveaDebug);
     get("foveaSize", foveaSize);
-    foveaSize = foveaSize > 0.01f ? std::clamp(foveaSize, 0.20f, 0.80f) : 0.0f;
+    foveaSize = foveaSize > 0.01f
+                    ? std::clamp(foveaSize, rc::bounds::kFoveaSizeMin, rc::bounds::kFoveaSizeMax)
+                    : 0.0f;
     get("foveaPeriphery", foveaPeriphery);
-    foveaPeriphery = foveaPeriphery > 0.01f ? std::clamp(foveaPeriphery, 0.25f, 0.80f) : 0.0f;
+    foveaPeriphery = foveaPeriphery > 0.01f
+                         ? std::clamp(foveaPeriphery, rc::bounds::kFoveaPeripheryMin, rc::bounds::kFoveaPeripheryMax)
+                         : 0.0f;
     get("autoConnect", autoConnect);
     get("autoLaunchSteamVr", autoLaunchSteamVr);
     get("usbCable", usbCable);
@@ -126,9 +131,9 @@ void HeadsetSettings::FromJson(const json& j) {
     get("vrSharpen", vrSharpen);
     vrSharpen = std::clamp(vrSharpen, 0.f, 1.f);
     get("vrVibrance", vrVibrance);
-    vrVibrance = std::clamp(vrVibrance, 0.f, 0.5f);
+    vrVibrance = std::clamp(vrVibrance, 0.f, rc::bounds::kVibranceMax);
     get("vrDarkGamma", vrDarkGamma);
-    vrDarkGamma = std::clamp(vrDarkGamma, 0.f, 0.35f);
+    vrDarkGamma = std::clamp(vrDarkGamma, 0.f, rc::bounds::kDarkGammaMax);
     get("frameGeneration", frameGeneration);
     get("bodyTracking", bodyTracking);
     get("faceTracking", faceTracking);
