@@ -11,6 +11,7 @@
 #include <d3d11_4.h>
 
 #include "../util.h"
+#include "rc/settings_bounds.h"
 
 namespace rcs {
 
@@ -25,6 +26,22 @@ class Foveator {
     static uint32_t EncodedSize(uint32_t full, float fovea, float periphery = 0.50f) {
         const double size = full * (fovea + (1.0 - fovea) * periphery);
         return std::max<uint32_t>(64, uint32_t(std::lround(size / 16)) * 16);
+    }
+
+    // Task 4.2: When periphery density is Auto (0), keep 0.50 if maxFpsAtMaxRes meets
+    // requestedFps. When maxFpsAtMaxRes reveals a decode ceiling below requestedFps
+    // (e.g., PICO 4 reporting 45 fps at 72/90 Hz), tighten only peripheral density down
+    // toward kFoveaPeripheryMin so coded pixel rate targets 0.80 * maxFpsAtMaxRes while
+    // keeping strict 1:1 fovea center density.
+    static float AutoPeriphery(float fovea, float requestedFps, uint32_t maxFpsAtMaxRes) {
+        constexpr float kDefaultPeriphery = 0.50f;
+        if (maxFpsAtMaxRes == 0 || requestedFps <= 0.0f || requestedFps <= float(maxFpsAtMaxRes) * 1.03f)
+            return kDefaultPeriphery;
+        const float areaRatio = std::clamp((0.80f * float(maxFpsAtMaxRes)) / requestedFps, 0.05f, 1.0f);
+        const float targetScale = std::sqrt(areaRatio);
+        const float oneMinusF = std::max(1e-3f, 1.0f - fovea);
+        const float solved = (targetScale - fovea) / oneMinusF;
+        return std::clamp(solved, rc::bounds::kFoveaPeripheryMin, kDefaultPeriphery);
     }
 
     // eyeWidth x eyeHeight per eye in, encodedEyeWidth x encodedEyeHeight per eye out.
