@@ -21,6 +21,7 @@
 #include "../vr/vr_bridge_host.h"
 #include "rc/link_policy.h"
 #include "rc/platform.h"
+#include "rc/settings_bounds.h"
 #include "rc/stream_profile.h"
 
 namespace rcs {
@@ -941,9 +942,13 @@ void ClientSession::ApplyClientInfo(const json& m) {
         m_settings.matchSteamVr = BoolField(s, "matchSteamVr", m_settings.matchSteamVr);
         m_settings.gazeFoveation = BoolField(s, "gazeFoveation", m_settings.gazeFoveation);
         const float hFovea = FloatField(s, "foveaSize", m_settings.foveaSize);
-        m_settings.foveaSize = hFovea > 0.01f ? std::clamp(hFovea, 0.10f, 0.80f) : 0.0f;
+        m_settings.foveaSize = hFovea > 0.01f
+                                   ? std::clamp(hFovea, rc::bounds::kFoveaSizeMin, rc::bounds::kFoveaSizeMax)
+                                   : 0.0f;
         const float hPeriph = FloatField(s, "foveaPeriphery", m_settings.foveaPeriphery);
-        m_settings.foveaPeriphery = hPeriph > 0.01f ? std::clamp(hPeriph, 0.25f, 0.80f) : 0.0f;
+        m_settings.foveaPeriphery = hPeriph > 0.01f
+                                        ? std::clamp(hPeriph, rc::bounds::kFoveaPeripheryMin, rc::bounds::kFoveaPeripheryMax)
+                                        : 0.0f;
         // headsets before 1.2.1 only foveate tracked
         m_settings.eyesTracked = BoolField(s, "eyesTracked", m_settings.eyesTracked);
         m_settings.frameGeneration = BoolField(s, "frameGeneration", m_settings.frameGeneration);

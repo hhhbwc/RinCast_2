@@ -8,6 +8,9 @@ namespace rc::bounds {
 
 // Foveation (0.0 = Auto on every end). The headset is the enforcement point - it
 // clamps whatever arrives to this window - so the PC side offers exactly the same.
+// WebUI note: a pct-auto slider's leftmost cell IS the Auto slot (app.js maps
+// <= auto-floor + 0.005 to 0), so the HTML min/data-auto-floor sit one 0.05 step
+// BELOW these minimums (0.15 / 0.20) - same convention as the headset's VR bars.
 inline constexpr float kFoveaSizeMin = 0.20f;
 inline constexpr float kFoveaSizeMax = 0.80f;
 inline constexpr float kFoveaPeripheryMin = 0.25f;

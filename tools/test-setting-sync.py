@@ -33,6 +33,7 @@ PRELUDE = r'''
 #include <nlohmann/json.hpp>
 #include "json_field.h"
 #include "rc/auto_tune.h"
+#include "rc/settings_bounds.h"
 #include "rc/stream_profile.h"
 #include <algorithm>
 #include <atomic>
