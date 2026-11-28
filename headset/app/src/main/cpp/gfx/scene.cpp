@@ -231,9 +231,15 @@ vec3 ApplyCasExtAt(vec2 tc, vec2 lo, vec2 hi, vec2 stepUv, float strength) {
 }
 vec3 ApplyCasExt(vec2 uv, vec4 crop, vec2 invSize, float strength) {
     float eye = step(0.5, uv.x);
-    vec2 lo = crop.xy + vec2(eye * 0.5 + 0.5 * invSize.x, 0.5 * invSize.y) * crop.zw;
-    vec2 hi = crop.xy + vec2(eye * 0.5 + 0.5 - 0.5 * invSize.x, 1.0 - 0.5 * invSize.y) * crop.zw;
-    return ApplyCasExtAt(crop.xy + uv * crop.zw, lo, hi, invSize * crop.zw, strength);
+    vec2 cropMin = crop.xy + eye * 0.5 * crop.zw;
+    vec2 cropMax = cropMin + 0.5 * crop.zw;
+    vec2 halfTexel = 0.5 * invSize;
+    float eyeMin = cropMin.x + eye * 1.5 * halfTexel.x;
+    float eyeMax = cropMax.x - (1.0 - eye) * 1.5 * halfTexel.x;
+    float eyeMid = 0.5 * (cropMin.x + cropMax.x);
+    vec2 lo = vec2(min(eyeMin, eyeMid), crop.y);
+    vec2 hi = vec2(max(eyeMax, eyeMid), crop.y + crop.w);
+    return ApplyCasExtAt(clamp(crop.xy + uv * crop.zw, lo, hi), lo, hi, invSize * crop.zw, strength);
 }
 )";
 static const char* kCas2DFs = R"(
@@ -425,8 +431,8 @@ static const char* kGsrFs = R"(
 precision mediump float;
 uniform highp vec4 uViewport;  // 1/width, 1/height, width, height
 uniform int uFoveated;
-uniform vec4 uFoveaStart;
-uniform float uFoveaSize;
+uniform highp vec4 uFoveaStart;
+uniform highp float uFoveaSize;
 uniform mediump sampler2D uTex;
 in highp vec2 vUv;
 out vec4 oColor;
@@ -455,11 +461,11 @@ void main() {
     float eye = step(0.5, vUv.x);
     // Skip GSR sharpening outside the full-density fovea to prevent amplifying peripheral
     // bilinear stretch artifacts and save ~60% fragment ALU.
-    float foveaWeight = 1.0;
+    highp float foveaWeight = 1.0;
     if (uFoveated != 0) {
-        vec2 a = eye < 0.5 ? uFoveaStart.xy : uFoveaStart.zw;
-        vec2 p = vec2(vUv.x * 2.0 - eye, 1.0 - vUv.y);
-        vec2 dIn = min(p - a, (a + vec2(uFoveaSize)) - p);
+        highp vec2 a = eye < 0.5 ? uFoveaStart.xy : uFoveaStart.zw;
+        highp vec2 p = vec2(vUv.x * 2.0 - eye, 1.0 - vUv.y);
+        highp vec2 dIn = min(p - a, (a + vec2(uFoveaSize)) - p);
         foveaWeight = smoothstep(0.0, 0.015, min(dIn.x, dIn.y));
     }
     vec4 left = foveaWeight > 0.001 ? GatherEye(coord, eye) : vec4(color[mode]);

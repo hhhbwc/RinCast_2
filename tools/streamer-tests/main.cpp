@@ -43,6 +43,7 @@
 #include "nlohmann/json.hpp"
 #include "rc/connection.h"
 #include "rc/crypto.h"
+#include "rc/fovea_placement.h"
 #include "rc/log_text.h"
 #include "rc/platform.h"
 #include "rc/protocol.h"
@@ -834,7 +835,91 @@ void TestRealGpuFoveatorAndColorConverter() {
 
     verifyColorConvert(false);  // NV12
     verifyColorConvert(true);   // P010
-    std::printf("streamer D3D11 Foveator + ColorConverter (NV12 & P010): ok\n");
+
+    // Task 4.2: D3D11 proof that asymmetric-FOV unsnapped fovea introduces subpixel bilinear blur on 1px checkerboard,
+    // while SnapFoveaOriginToEvenPixels eliminates bilinear softening and preserves exact 2x2 chroma phase parity.
+    {
+        constexpr uint32_t kEyeW = 256, kEyeH = 256, kFullW = kEyeW * 2;
+        constexpr float kF = 0.50f, kPeriphery = 0.35f;
+        const uint32_t encEyeW = rcs::Foveator::EncodedSize(kEyeW, kF, kPeriphery);
+        const uint32_t encEyeH = rcs::Foveator::EncodedSize(kEyeH, kF, kPeriphery);
+        const float sX = (float(encEyeW) / kEyeW - kF) / (1.0f - kF);
+        const float sY = (float(encEyeH) / kEyeH - kF) / (1.0f - kF);
+
+        std::vector<uint8_t> gridPx(size_t(kFullW) * kEyeH * 4);
+        for (uint32_t y = 0; y < kEyeH; y++) {
+            for (uint32_t x = 0; x < kFullW; x++) {
+                uint8_t* p = &gridPx[(size_t(y) * kFullW + x) * 4];
+                const uint32_t ex = x < kEyeW ? x : (x - kEyeW);
+                const uint8_t v = ((ex ^ y) & 1u) ? 255 : 0;
+                p[0] = p[1] = p[2] = v;
+                p[3] = 255;
+            }
+        }
+        D3D11_TEXTURE2D_DESC gridTd = td;
+        gridTd.Width = kFullW;
+        gridTd.Height = kEyeH;
+        D3D11_SUBRESOURCE_DATA gridInit{gridPx.data(), kFullW * 4, 0};
+        ComPtr<ID3D11Texture2D> gridTex;
+        CHECK(SUCCEEDED(dev->CreateTexture2D(&gridTd, &gridInit, &gridTex)));
+
+        rcs::Foveator gridFov;
+        CHECK(gridFov.Init(dev.Get(), kEyeW, kEyeH, encEyeW, encEyeH, kF));
+
+        const float asymFov[4] = {1.0f, 0.9f, 0.95f, 1.1f};
+        float rawStart[2] = {};
+        rc::FoveaSquare(asymFov, nullptr, kF, false, rawStart);
+
+        auto measureInterior = [&](const float st[2][2], bool checkExact, int shiftX, int shiftY) {
+            CHECK(gridFov.Squeeze(ctx.Get(), gridTex.Get(), st));
+            D3D11_TEXTURE2D_DESC sd{};
+            gridFov.Output()->GetDesc(&sd);
+            sd.Usage = D3D11_USAGE_STAGING;
+            sd.BindFlags = 0;
+            sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            ComPtr<ID3D11Texture2D> stg;
+            CHECK(SUCCEEDED(dev->CreateTexture2D(&sd, nullptr, &stg)));
+            ctx->CopyResource(stg.Get(), gridFov.Output());
+            ctx->Flush();
+            D3D11_MAPPED_SUBRESOURCE mp{};
+            CHECK(SUCCEEDED(ctx->Map(stg.Get(), 0, D3D11_MAP_READ, 0, &mp)));
+            const float denomX = kF + (1.0f - kF) * sX;
+            const float denomY = kF + (1.0f - kF) * sY;
+            const int xLo = int(std::ceil((st[0][0] * sX / denomX) * encEyeW)) + 4;
+            const int xHi = int(std::floor(((st[0][0] * sX + kF) / denomX) * encEyeW)) - 4;
+            const int yLo = int(std::ceil((st[0][1] * sY / denomY) * encEyeH)) + 4;
+            const int yHi = int(std::floor(((st[0][1] * sY + kF) / denomY) * encEyeH)) - 4;
+            int mixed = 0, exactMismatch = 0;
+            for (int y = yLo; y <= yHi; y++) {
+                const uint8_t* row = static_cast<const uint8_t*>(mp.pData) + size_t(y) * mp.RowPitch;
+                for (int x = xLo; x <= xHi; x++) {
+                    const uint8_t got = row[size_t(x) * 4];
+                    if (got > 8 && got < 247) mixed++;
+                    if (checkExact) {
+                        const uint8_t want = (((x + shiftX) ^ (y + shiftY)) & 1) ? 255 : 0;
+                        if (got != want) exactMismatch++;
+                    }
+                }
+            }
+            ctx->Unmap(stg.Get(), 0);
+            return std::pair<int, int>{mixed, exactMismatch};
+        };
+
+        const float rawStarts[2][2] = {{rawStart[0], rawStart[1]}, {rawStart[0], rawStart[1]}};
+        const auto [unsnappedMixed, unusedMismatch] = measureInterior(rawStarts, false, 0, 0);
+        (void)unusedMismatch;
+        CHECK(unsnappedMixed > 100);  // proves raw asymmetric fovea blurs 1px detail without grid snap
+
+        const float snapX = rc::SnapFoveaOriginToEvenPixels(rawStart[0], kF, sX, kEyeW);
+        const float snapY = rc::SnapFoveaOriginToEvenPixels(rawStart[1], kF, sY, kEyeH);
+        const int shiftX = int(std::lround(double(snapX) * (1.0 - sX) * kEyeW));
+        const int shiftY = int(std::lround(double(snapY) * (1.0 - sY) * kEyeH));
+        CHECK((shiftX & 1) == 0 && (shiftY & 1) == 0);
+        const float snappedStarts[2][2] = {{snapX, snapY}, {snapX, snapY}};
+        const auto [snappedMixed, snappedMismatch] = measureInterior(snappedStarts, true, shiftX, shiftY);
+        CHECK(snappedMixed == 0 && snappedMismatch == 0);
+    }
+    std::printf("streamer D3D11 Foveator + ColorConverter (NV12 & P010) + 1px fovea grid: ok\n");
 }
 
 void TestRealGpuSharedTypelessVrTexture() {

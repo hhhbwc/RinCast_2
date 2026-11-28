@@ -22,6 +22,7 @@
 #include "../xr/thumbstick_deadzone.h"
 
 #include <net/if.h>
+#include "rc/fovea_placement.h"
 #include "rc/frame_queue_bound.h"  // A23 (TASK-QUEUE-BOUND-2026-11-22): the decode queue bound
 #include "rc/hand_skeleton.h"
 #include "rc/log_text.h"
@@ -1475,7 +1476,12 @@ void App::ConfigureVrStream(const json& s) {
             m_vrFoveation.size = size;
             m_vrFoveation.density[0] = std::clamp((float(fw) / eyeW - size) / (1.f - size), 1e-3f, 1.f);
             m_vrFoveation.density[1] = std::clamp((float(fh) / eyeH - size) / (1.f - size), 1e-3f, 1.f);
-            for (int eye = 0; eye < 2; eye++) m_vrFoveation.start[eye][0] = m_vrFoveation.start[eye][1] = (1 - size) / 2;
+            const float initX = rc::SnapFoveaOriginToEvenPixels((1.f - size) * 0.5f, size, m_vrFoveation.density[0], uint32_t(eyeW));
+            const float initY = rc::SnapFoveaOriginToEvenPixels((1.f - size) * 0.5f, size, m_vrFoveation.density[1], uint32_t(eyeH));
+            for (int eye = 0; eye < 2; eye++) {
+                m_vrFoveation.start[eye][0] = initX;
+                m_vrFoveation.start[eye][1] = initY;
+            }
             RC_LOGI("VR stream: foveated, %dx%d per eye shown at %dx%d", fw, fh, eyeW, eyeH);
         }
     }
