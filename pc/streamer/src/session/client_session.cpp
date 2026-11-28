@@ -955,9 +955,10 @@ void ClientSession::ApplyClientInfo(const json& m) {
         const float hz = FloatField(s, "refreshRate", m_settings.refreshRate);
         if (rc::PlausibleRefreshRate(hz)) m_settings.refreshRate = hz;
         const int vrMbps = IntField(s, "vrBitrateMbps", m_settings.vrBitrateMbps);
-        m_settings.vrBitrateMbps = vrMbps ? std::clamp(vrMbps, 10, 500) : 0;
+        m_settings.vrBitrateMbps = vrMbps ? std::clamp(vrMbps, rc::bounds::kVrBitrateMin, rc::bounds::kVrBitrateMax) : 0;
         const int desktopMbps = IntField(s, "desktopBitrateMbps", m_settings.desktopBitrateMbps);
-        m_settings.desktopBitrateMbps = desktopMbps ? std::clamp(desktopMbps, 5, 200) : 0;
+        m_settings.desktopBitrateMbps =
+            desktopMbps ? std::clamp(desktopMbps, rc::bounds::kDesktopBitrateMin, rc::bounds::kDesktopBitrateMax) : 0;
         m_settings.desktopFps = IntField(s, "desktopFps", m_settings.desktopFps);
         m_settings.adaptiveBitrate = BoolField(s, "adaptiveBitrate", m_settings.adaptiveBitrate);
         m_settings.debugEncodeScalePct =
