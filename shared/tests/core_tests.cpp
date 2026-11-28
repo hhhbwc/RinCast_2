@@ -6658,9 +6658,14 @@ static void TestFoveaGridAndBudget() {
     const auto capped = rcs::BuildVrStreamConfig(pc, st, rc::VideoCodec::HEVC, false, false, 100, 2368, 2368, 72.f, 45);
     CHECK(capped.codedEyeWidth < uncapped.codedEyeWidth);
     CHECK(float(capped.codedEyeWidth) >= 2368.f * capped.cfg.foveaSize);
-    pc.foveaPeriphery = 0.45f;  // explicit user override must NOT be overridden by decode hint
+    pc.foveaPeriphery = 0.45f;  // Task 4.2b (user decision): an explicit slider is CAPPED by
+    // the decode budget (min(0.45, 0.268)) - the wall is physics; a value already under the
+    // budget (a denser choice the decoder sustains) is respected as-is.
     const auto manual = rcs::BuildVrStreamConfig(pc, st, rc::VideoCodec::HEVC, false, false, 100, 2368, 2368, 72.f, 45);
-    CHECK(manual.codedEyeWidth == rcs::Foveator::EncodedSize(2368, 0.60f, 0.45f));
+    CHECK(manual.codedEyeWidth == rcs::Foveator::EncodedSize(2368, 0.60f, rcs::Foveator::AutoPeriphery(0.60f, 72.0f, 45)));
+    pc.foveaPeriphery = rc::bounds::kFoveaPeripheryMin;  // at the floor, denser than the budget: respected
+    const auto floorManual = rcs::BuildVrStreamConfig(pc, st, rc::VideoCodec::HEVC, false, false, 100, 2368, 2368, 72.f, 45);
+    CHECK(floorManual.cfg.foveaPeriphery == rc::bounds::kFoveaPeripheryMin);
     std::printf("ok\n");
 }
 
@@ -7017,7 +7022,9 @@ static void TestSessionDisconnectReconnect() {
 // no device, no sockets. Every combination must yield a legal config:
 //   §1.1 no crash / no NaN-Inf; bitrate in [floor, ceiling]; sizes in domain
 //   §1.2 tenBit x codec: H264 never carries tenBit (the UI hint's config layer)
-//   §1.3 encodeScalePct x foveatedEncoding: a scaled frame never carries a fovea
+//   §1.3 encodeScalePct x foveatedEncoding: with foveation active the encode scale is
+//        pinned to 1.0 and L7 relief lands as periphery-density tightening (the decoder
+//        budget caps the band whoever asked); a scaled frame never carries a fovea
 //        layout, and the lens QP map never runs on a squeezed frame
 //   §1.4 qualityProfileCbr x fillMode: CBR only on quality+takeover; the fill
 //        rung stays >= the VBV-percentage floor (per-frame budget <= bucket)
@@ -7429,7 +7436,10 @@ static void TestQualityGenerationProduct() {
                                 const bool squeeze = cfg.foveatedEyeWidth > 0 && cfg.foveatedEyeHeight > 0;
                                 CHECK(cfg.motionField == frameGeneration);
                                 CHECK(cfg.tenBit == (tenBit && codec != rc::VideoCodec::H264));
-                                CHECK(squeeze == (gaze && cfg.encodeScale >= 1.f));
+                                // Task 4.2b: foveation survives autoscale dips - the scale is
+                                // pinned to 1.0 and the decode budget tightens the periphery.
+                                CHECK(squeeze == gaze);
+                                CHECK(!squeeze || cfg.encodeScale >= 1.f);
                                 CHECK(cfg.bitrateKbps == uint32_t((pc.pcBitrateWins ? bitrate : st.vrBitrateMbps) * 1000) ||
                                       (slowPath && cfg.bitrateKbps == 60000));
                                 CHECK(!slowPath || (cfg.fecPercent >= 12 && cfg.pacingMode == 2 && cfg.adaptive &&
@@ -7574,14 +7584,16 @@ static void TestVrConfigComboSweep() {
                               "tenBit lost on a codec that supports it");
 
                 // ---- §1.3: encodeScale x foveation ----
+                // Task 4.2b: a foveated frame pins the scale to 1.0 (L7 relief lands in the
+                // periphery density), so a scaled frame still never carries a fovea layout.
                 const bool squeeze = cfg.foveatedEyeWidth > 0 && cfg.foveatedEyeHeight > 0;
                 if (cfg.encodeScale < 1.0f)
                     A12_CHECK(!squeeze, "A3-scale-fovea", b, n, gazeFovea, slowPath,
                               "scaled frame carries a fovea layout");
                 if (squeeze)
                     A12_CHECK(gazeFovea && cfg.encodeScale >= 1.0f &&
-                                  cfg.foveatedEyeWidth == rcs::Foveator::EncodedSize(cfg.eyeWidth, cfg.foveaSize) &&
-                                  cfg.foveatedEyeHeight == rcs::Foveator::EncodedSize(cfg.eyeHeight, cfg.foveaSize),
+                                  cfg.foveatedEyeWidth == rcs::Foveator::EncodedSize(cfg.eyeWidth, cfg.foveaSize, cfg.foveaPeriphery) &&
+                                  cfg.foveatedEyeHeight == rcs::Foveator::EncodedSize(cfg.eyeHeight, cfg.foveaSize, cfg.foveaPeriphery),
                               "A3-scale-fovea", b, n, gazeFovea, slowPath,
                               "fovea layout inconsistent with Foveator::EncodedSize");
                 // The RunEncoder mapping (vr_stream.cpp): the lens bit budget assumes a
@@ -7904,23 +7916,25 @@ static void TestConfigCouplingCases() {
         std::printf("A12 case 1: tenBit + H264 -> H264 chosen, tenBit dropped at the config layer (degraded, legal)\n");
     }
 
-    // 2. encodeScale 85 + foveated on: the scaled frame pauses the fovea layout
-    //    (vr_stream.cpp L2-FIX3), keeps the plain scaled coded size, and the lens
-    //    bit budget applies to the unsqueezed frame.
+    // 2. encodeScale 85 + foveated on: Task 4.2b - the L7 relief lands in the periphery
+    //    density instead of pausing the fovea layout. The scale pins to 1.0 (a scaled
+    //    frame never carries a fovea layout), the center stays 1:1, and the periphery
+    //    tightens toward the floor so the decode budget still gets its relief.
     {
         rcs::Settings pc;
         pc.encodeScalePct = 85;
         pc.foveatedEncoding = true;
         st.gazeFoveation = true;
         const auto build = rcs::BuildVrStreamConfig(pc, st, rc::VideoCodec::HEVC, false, false, 100, kEyeW, kEyeH, 72.f);
-        CHECK(build.cfg.encodeScale == 0.85f);
-        CHECK(build.cfg.foveatedEyeWidth == 0 && build.cfg.foveatedEyeHeight == 0);
-        CHECK(build.codedEyeWidth == rc::ScaledEncodeSize(kEyeW * 2, 0.85f) / 2);
-        CHECK(build.codedEyeHeight == rc::ScaledEncodeSize(kEyeH, 0.85f));
-        CHECK(build.cfg.foveated);  // the lens QP map still runs - on the UNSQUEEZED frame
+        CHECK(build.cfg.encodeScale == 1.0f);
+        CHECK(build.cfg.foveatedEyeWidth > 0 && build.cfg.foveatedEyeHeight > 0);
+        CHECK(build.cfg.foveatedEyeWidth == rcs::Foveator::EncodedSize(kEyeW, build.cfg.foveaSize, build.cfg.foveaPeriphery));
+        CHECK(build.cfg.foveatedEyeHeight == rcs::Foveator::EncodedSize(kEyeH, build.cfg.foveaSize, build.cfg.foveaPeriphery));
+        CHECK(build.cfg.foveaPeriphery < 0.50f);  // the 85% rung tightened the band below the default
+        CHECK(build.cfg.foveated);                // the lens QP map runs on the squeezed frame
         st.gazeFoveation = false;
-        std::printf("A12 case 2: scale 85%% + foveated -> fovea paused, plain scaled %ux%u, lens budget on the full frame\n",
-                    build.codedEyeWidth, build.codedEyeHeight);
+        std::printf("A12 case 2: scale 85%% + foveated -> periphery tightened to %.2f, center 1:1 kept, lens budget on the squeezed frame\n",
+                    build.cfg.foveaPeriphery);
     }
 
     // 3. CBR on + fillMode on + halfRate: three budget layers stack. CBR (quality +
