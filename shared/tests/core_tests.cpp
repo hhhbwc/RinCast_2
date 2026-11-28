@@ -3800,7 +3800,13 @@ static void TestFpsLadder() {
     CHECK(rc::QuantizeFps(25.0, 30) == 24);
     CHECK(rc::QuantizeFps(15.0, 45) == 24);   // a stall must not inflate the budget
     CHECK(rc::QuantizeFps(60.0, 45) == 60);   // measured above current: follow it up
-    std::printf("fps ladder: 24/30/40/45/48/54/60/72/80/90/120, +-15%% hold, stalls floor at 24");
+    // 96/144 rungs (60-144 Hz tiers): hold window, rung-down and top-rung snap.
+    CHECK(rc::QuantizeFps(95.5, 96) == 96);   // within 15% of 96: no reconfigure
+    CHECK(rc::QuantizeFps(80.0, 96) == 80);   // outside the hold window: follow the rung down
+    CHECK(rc::QuantizeFps(94.0, 72) == 90);   // measured 94 on a 72 setting: largest rung <= 94
+    CHECK(rc::QuantizeFps(143.0, 120) == 144);  // 144*0.98 = 141.12 -> 143 snaps to the top
+    CHECK(rc::QuantizeFps(141.0, 120) == 120);  // three frames short: outside the snap window
+    std::printf("fps ladder: 24/30/40/45/48/54/60/72/80/90/96/120/144, +-15%% hold, stalls floor at 24");
 }
 
 // D: the fill floor is derived from the refresh tier and the VBV percentage, never a
@@ -3810,6 +3816,7 @@ static void TestFillFloorByTier() {
     const Case cases[] = {
         {90, 200, 45}, {72, 200, 40}, {120, 200, 60}, {60, 200, 30}, {24, 200, 24},
         {90, 150, 60}, {72, 150, 48}, {120, 150, 80},
+        {144, 200, 72}, {144, 150, 96}, {96, 200, 48}, {80, 200, 40},
     };
     for (const auto& c : cases) {
         const int f = rc::FillFloorRung(c.nominal, c.pct);
@@ -3825,9 +3832,14 @@ static void TestFillFloorByTier() {
     }
     // S1b: 118 fps on a 120 Hz panel snaps to the top rung instead of sticking at 90.
     CHECK(rc::QuantizeFps(118.0, 90) == 120);
-    CHECK(rc::QuantizeFps(117.0, 90) == 90);    // 120*0.98 = 117.6 -> 117 is below the snap window
-    CHECK(rc::QuantizeFps(116.0, 90) == 90);    // same, one frame further out
-    std::printf("fill floor by tier: 90/200->45, 72/150->48, 120/200->60, 120Hz snap 117.6+\n");
+    // 117/116 are below the 120 Hz snap window (120*0.98 = 117.6), but the 96 rung
+    // inserted for 144 Hz panels is nearer to them than 90 (117/96 = 1.22x wire vs 1.30x).
+    CHECK(rc::QuantizeFps(117.0, 90) == 96);
+    CHECK(rc::QuantizeFps(116.0, 90) == 96);
+    // S1b on a 144 Hz panel: the snap window starts at 144*0.98 = 141.12.
+    CHECK(rc::QuantizeFps(143.0, 90) == 144);
+    CHECK(rc::QuantizeFps(140.0, 90) == 120);   // still outside the window
+    std::printf("fill floor by tier: 90/200->45, 72/150->48, 120/200->60, 144/150->96, 120Hz snap 117.6+, 144Hz snap 141.12+\n");
 }
 
 // TASK-DEC-PERCENTILE-2026-11-20 §1.2: the DecodeMsSamples ring behind the diag line's
