@@ -64,6 +64,59 @@ void AddTrayIcon(HWND hwnd) {
     Shell_NotifyIconW(NIM_SETVERSION, &nid);
 }
 
+// Shell strings follow the Windows UI language (en / zh-CN / zh-TW / ja); the WebUI
+// keeps its own per-user language. Shells localize to the machine, like installers.
+namespace {
+enum class ShellLang { En, ZhCn, ZhTw, Ja };
+ShellLang ShellUiLang() {
+    const LANGID lang = GetUserDefaultUILanguage();
+    const auto primary = PRIMARYLANGID(lang);
+    const auto sub = SUBLANGID(lang);
+    if (primary == LANG_CHINESE)
+        return (sub == SUBLANG_CHINESE_TRADITIONAL || sub == SUBLANG_CHINESE_HONGKONG ||
+                sub == 0x05 /* SUBLANG_CHINESE_MACAO, missing in older SDKs */)
+                   ? ShellLang::ZhTw
+                   : ShellLang::ZhCn;
+    if (primary == LANG_JAPANESE) return ShellLang::Ja;
+    return ShellLang::En;
+}
+struct ShellText {
+    const wchar_t* open;
+    const wchar_t* disconnect;
+    const wchar_t* elevate;
+    const wchar_t* quit;
+    const wchar_t* balloonTitle;
+    const wchar_t* balloonBody;
+    const wchar_t* webview2Body;
+    const wchar_t* netFail;
+};
+ShellText ShellStrings() {
+    switch (ShellUiLang()) {
+        case ShellLang::ZhCn:
+            return {L"打开 RinCast", L"断开头显连接", L"以管理员身份重启", L"退出",
+                    L"RinCast 仍在运行", L"头显可随时连接；从托盘图标退出。",
+                    L"RinCast 需要 Microsoft Edge WebView2 运行时。\n请从 https://go.microsoft.com/fwlink/p/?LinkId=2124703 安装。",
+                    L"RinCast 无法启动网络服务。是否有另一个实例正在运行？"};
+        case ShellLang::ZhTw:
+            return {L"開啟 RinCast", L"中斷頭顯連線", L"以系統管理員身分重新啟動", L"結束",
+                    L"RinCast 仍在執行", L"頭顯可隨時連線；從系統匣圖示結束。",
+                    L"RinCast 需要 Microsoft Edge WebView2 執行階段。\n請從 https://go.microsoft.com/fwlink/p/?LinkId=2124703 安裝。",
+                    L"RinCast 無法啟動網路服務。是否有另一個執行個體正在執行？"};
+        case ShellLang::Ja:
+            return {L"RinCast を開く", L"ヘッドセットを切断", L"管理者として再起動", L"終了",
+                    L"RinCast は実行中です", L"ヘッドセットはいつでも接続できます。終了はタスクトレイのアイコンから。",
+                    L"RinCast には Microsoft Edge WebView2 Runtime が必要です。\nhttps://go.microsoft.com/fwlink/p/?LinkId=2124703 からインストールしてください。",
+                    L"RinCast はネットワーク サービスを開始できませんでした。別のコピーが実行されていませんか？"};
+        default:
+            return {L"Open RinCast", L"Disconnect headset", L"Restart as administrator", L"Quit",
+                    L"RinCast is still running", L"Your headset can connect at any time. Quit from the tray icon.",
+                    L"RinCast needs the Microsoft Edge WebView2 Runtime.\n"
+                    L"Install it from https://go.microsoft.com/fwlink/p/?LinkId=2124703",
+                    L"RinCast Streamer could not start its network service. Is another copy running?"};
+    }
+}
+}  // namespace
+
 void TrayBalloon(const wchar_t* title, const wchar_t* text) {
     NOTIFYICONDATAW nid{sizeof(nid)};
     nid.hWnd = g_hwnd;
@@ -96,10 +149,7 @@ void InitWebView(HWND hwnd) {
         Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
             [hwnd](HRESULT hr, ICoreWebView2Environment* env) -> HRESULT {
                 if (FAILED(hr) || !env) {
-                    MessageBoxW(hwnd,
-                                L"RinCast needs the Microsoft Edge WebView2 Runtime.\n"
-                                L"Install it from https://go.microsoft.com/fwlink/p/?LinkId=2124703",
-                                L"RinCast Streamer", MB_ICONERROR);
+                    MessageBoxW(hwnd, ShellStrings().webview2Body, L"RinCast Streamer", MB_ICONERROR);
                     return S_OK;
                 }
                 env->CreateCoreWebView2Controller(
@@ -220,11 +270,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 case WM_CONTEXTMENU:
                 case WM_RBUTTONUP: {
                     HMENU menu = CreatePopupMenu();
-                    AppendMenuW(menu, MF_STRING, kCmdOpen, L"Open RinCast");
-                    if (App::Get().Server().ActiveSession()) AppendMenuW(menu, MF_STRING, kCmdDisconnect, L"Disconnect headset");
-                    if (!IsElevated()) AppendMenuW(menu, MF_STRING, kCmdElevate, L"Restart as administrator");
+                    const ShellText sh = ShellStrings();
+                    AppendMenuW(menu, MF_STRING, kCmdOpen, sh.open);
+                    if (App::Get().Server().ActiveSession()) AppendMenuW(menu, MF_STRING, kCmdDisconnect, sh.disconnect);
+                    if (!IsElevated()) AppendMenuW(menu, MF_STRING, kCmdElevate, sh.elevate);
                     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-                    AppendMenuW(menu, MF_STRING, kCmdQuit, L"Quit");
+                    AppendMenuW(menu, MF_STRING, kCmdQuit, sh.quit);
                     POINT pt;
                     GetCursorPos(&pt);
                     SetForegroundWindow(hwnd);
@@ -252,7 +303,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (g_controller) g_controller->put_IsVisible(FALSE);
                 if (!g_trayHintShown) {
                     g_trayHintShown = true;
-                    TrayBalloon(L"RinCast is still running", L"Your headset can connect at any time. Quit from the tray icon.");
+                    const ShellText sh = ShellStrings();
+                    TrayBalloon(sh.balloonTitle, sh.balloonBody);
                 }
                 return 0;
             }
@@ -374,8 +426,7 @@ static int RunStreamer(HINSTANCE instance, PWSTR cmdLine) {
     SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
 
     if (!App::Get().Init()) {
-        MessageBoxW(nullptr, L"RinCast Streamer could not start its network service. Is another copy running?",
-                    L"RinCast Streamer", MB_ICONERROR);
+        MessageBoxW(nullptr, ShellStrings().netFail, L"RinCast Streamer", MB_ICONERROR);
         return 1;
     }
 
