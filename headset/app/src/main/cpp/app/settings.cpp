@@ -24,6 +24,8 @@ json HeadsetSettings::ToJson() const {
             {"matchSteamVr", matchSteamVr},
             {"gazeFoveation", gazeFoveation},
             {"foveaDebug", foveaDebug},
+            {"foveaSize", foveaSize},
+            {"foveaPeriphery", foveaPeriphery},
             {"autoConnect", autoConnect},
             {"autoLaunchSteamVr", autoLaunchSteamVr},
             {"usbCable", usbCable},
@@ -102,6 +104,10 @@ void HeadsetSettings::FromJson(const json& j) {
     get("matchSteamVr", matchSteamVr);
     get("gazeFoveation", gazeFoveation);
     get("foveaDebug", foveaDebug);
+    get("foveaSize", foveaSize);
+    foveaSize = foveaSize > 0.01f ? std::clamp(foveaSize, 0.10f, 0.80f) : 0.0f;
+    get("foveaPeriphery", foveaPeriphery);
+    foveaPeriphery = foveaPeriphery > 0.01f ? std::clamp(foveaPeriphery, 0.25f, 0.80f) : 0.0f;
     get("autoConnect", autoConnect);
     get("autoLaunchSteamVr", autoLaunchSteamVr);
     get("usbCable", usbCable);
@@ -170,6 +176,8 @@ json HeadsetSettings::StreamSettingsJson() const {
             {"vrScale", vrScale},
             {"matchSteamVr", matchSteamVr},
             {"gazeFoveation", gazeFoveation},
+            {"foveaSize", foveaSize},
+            {"foveaPeriphery", foveaPeriphery},
             {"autoConnect", autoConnect},
             {"frameGeneration", frameGeneration},
             {"refreshRate", refreshRate},

@@ -141,29 +141,6 @@
           <div class="row">
             <label class="check" id="foveatedRow" data-i18n-title="video.foveatedHint"><input type="checkbox" data-setting="foveatedEncoding"><span data-i18n="video.foveated">Foveated encoding</span></label>
           </div>
-          <div class="row" id="foveatedParams" hidden style="margin-top:-4px;margin-bottom:6px">
-            <div class="options" style="gap:12px;align-items:center;flex-wrap:wrap">
-              <label style="display:inline-flex;align-items:center;gap:6px" data-i18n-title="video.foveaSizeHint"><span data-i18n="video.foveaSize">Fovea size</span><input type="number" data-setting="foveaSize" min="0" max="0.80" step="0.05" placeholder="auto" style="width:72px"></label>
-              <label style="display:inline-flex;align-items:center;gap:6px" data-i18n-title="video.foveaPeripheryHint"><span data-i18n="video.foveaPeriphery">Periphery density</span><input type="number" data-setting="foveaPeriphery" min="0.25" max="0.80" step="0.05" placeholder="auto" style="width:72px"></label>
-            </div>
-          </div>
-          <div class="row">
-            <label class="check" id="externalEyeRow" data-i18n-title="video.externalEyeHint"><input type="checkbox" data-setting="externalEyeTracking"><span data-i18n="video.externalEye">External eye tracking (OSC / PaperTracker)</span></label>
-          </div>
-          <div class="row" id="externalEyeOpts" hidden>
-            <div class="options" style="gap:10px;align-items:center;flex-wrap:wrap">
-              <label style="display:inline-flex;align-items:center;gap:6px"><span data-i18n="video.externalEyePort">OSC port</span><input type="number" id="externalEyePortInput" data-setting="externalEyeOscPort" min="1024" max="65535" step="1" style="width:84px"></label>
-              <label class="check"><input type="checkbox" data-setting="externalEyeInvertX"><span data-i18n="video.externalEyeInvertX">Invert horizontal (X)</span></label>
-              <label class="check"><input type="checkbox" data-setting="externalEyeInvertY"><span data-i18n="video.externalEyeInvertY">Invert vertical (Y)</span></label>
-            </div>
-            <div class="options" style="gap:10px;align-items:center;flex-wrap:wrap;margin-top:6px">
-              <label style="display:inline-flex;align-items:center;gap:6px"><span data-i18n="video.externalEyeOffsetX">Offset X (°)</span><input type="number" data-setting="externalEyeOffsetX" min="-20" max="20" step="0.5" style="width:72px"></label>
-              <label style="display:inline-flex;align-items:center;gap:6px"><span data-i18n="video.externalEyeOffsetY">Offset Y (°)</span><input type="number" data-setting="externalEyeOffsetY" min="-20" max="20" step="0.5" style="width:72px"></label>
-              <label style="display:inline-flex;align-items:center;gap:6px"><span data-i18n="video.externalEyeGainX">Gain X</span><input type="number" data-setting="externalEyeGainX" min="0.2" max="3" step="0.05" style="width:72px"></label>
-              <label style="display:inline-flex;align-items:center;gap:6px"><span data-i18n="video.externalEyeGainY">Gain Y</span><input type="number" data-setting="externalEyeGainY" min="0.2" max="3" step="0.05" style="width:72px"></label>
-            </div>
-            <small id="externalEyeStatus" class="note" style="display:block;margin-top:4px"></small>
-          </div>
           <div class="row">
             <label class="check" id="aqRow" data-i18n-title="video.aqHint"><input type="checkbox" data-setting="adaptiveQuantization"><span data-i18n="video.aq">Adaptive quantization (AQ)</span></label>
           </div>
@@ -172,6 +149,52 @@
           </div>
           <div class="row">
             <label class="check" id="slicedRow" data-i18n-title="video.slicedEncodingHint"><input type="checkbox" data-setting="vrSlicedEncoding"><span data-i18n="video.slicedEncoding">Sliced encoding (low decode latency)</span></label>
+          </div>
+
+          <!-- 分组 2: 注视点渲染与外置眼动 -->
+          <div class="group-title"><span data-i18n="video.groupFoveation">Foveated rendering &amp; eye tracking</span> <span class="badge" id="foveaHeadsetControl" hidden data-i18n="video.controlledByHeadset">Controlled by headset</span></div>
+          <div class="row" id="foveatedParams">
+            <div class="sub-sliders">
+              <div class="sub-slider" data-i18n-title="video.foveaSizeHint">
+                <h3 data-i18n="video.foveaSize">Fovea size</h3>
+                <label class="bar" id="foveaSizeBar"><input type="range" data-setting="foveaSize" data-unit="pct-auto" data-auto-floor="0.15" min="0.15" max="0.80" step="0.05"><output></output></label>
+              </div>
+              <div class="sub-slider" data-i18n-title="video.foveaPeripheryHint">
+                <h3 data-i18n="video.foveaPeriphery">Periphery density</h3>
+                <label class="bar" id="foveaPeripheryBar"><input type="range" data-setting="foveaPeriphery" data-unit="pct-auto" data-auto-floor="0.20" min="0.20" max="0.80" step="0.05"><output></output></label>
+              </div>
+            </div>
+            <p class="note" data-i18n="video.foveaRangeNote">You can also tune these live inside the headset menu; headset values override PC when set.</p>
+          </div>
+          <div class="row">
+            <label class="check" id="externalEyeRow" data-i18n-title="video.externalEyeHint"><input type="checkbox" data-setting="externalEyeTracking"><span data-i18n="video.externalEye">External eye tracking (OSC / PaperTracker)</span></label>
+          </div>
+          <div class="sub-panel" id="externalEyeOpts" hidden>
+            <div class="port-row">
+              <label class="port-field"><span data-i18n="video.externalEyePort">OSC port</span><input type="number" id="externalEyePortInput" class="port-input" data-setting="externalEyeOscPort" min="1024" max="65535" step="1"></label>
+              <label class="check"><input type="checkbox" data-setting="externalEyeInvertX"><span data-i18n="video.externalEyeInvertX">Invert horizontal (X)</span></label>
+              <label class="check"><input type="checkbox" data-setting="externalEyeInvertY"><span data-i18n="video.externalEyeInvertY">Invert vertical (Y)</span></label>
+              <button type="button" class="btn small" id="externalEyeResetBtn" data-i18n="video.externalEyeReset">Reset calibration</button>
+            </div>
+            <div class="sub-sliders">
+              <div class="sub-slider">
+                <h3 data-i18n="video.externalEyeOffsetX">Offset X (°)</h3>
+                <label class="bar"><input type="range" data-setting="externalEyeOffsetX" data-unit="deg" min="-20" max="20" step="0.5"><output></output></label>
+              </div>
+              <div class="sub-slider">
+                <h3 data-i18n="video.externalEyeOffsetY">Offset Y (°)</h3>
+                <label class="bar"><input type="range" data-setting="externalEyeOffsetY" data-unit="deg" min="-20" max="20" step="0.5"><output></output></label>
+              </div>
+              <div class="sub-slider">
+                <h3 data-i18n="video.externalEyeGainX">Gain X</h3>
+                <label class="bar"><input type="range" data-setting="externalEyeGainX" data-unit="gain" min="0.2" max="3" step="0.05"><output></output></label>
+              </div>
+              <div class="sub-slider">
+                <h3 data-i18n="video.externalEyeGainY">Gain Y</h3>
+                <label class="bar"><input type="range" data-setting="externalEyeGainY" data-unit="gain" min="0.2" max="3" step="0.05"><output></output></label>
+              </div>
+            </div>
+            <small id="externalEyeStatus" class="note"></small>
           </div>
 
           <!-- 分组 2: 缩放与码率策略 -->

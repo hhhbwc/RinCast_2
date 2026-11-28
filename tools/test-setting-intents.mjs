@@ -225,8 +225,8 @@ results.push({ test: 'a86b_cbr_link_gates', cases: 5 });
 for (const [codec, encWidth, headsetCodec, gaze, tenBitOff, foveatedOff, codecHintHidden] of [
   ['auto', 4800, 'auto', false, false, false, true],
   ['h264', 4800, 'auto', false, true, false, false],
-  ['h264', 3840, 'auto', true, true, true, true],
-  ['auto', 4800, 'h264', true, false, true, false],
+  ['h264', 3840, 'auto', true, true, false, true],
+  ['auto', 4800, 'h264', true, false, false, false],
 ]) {
   regression.api.testRenderDependents(
     { ...initial, codec },

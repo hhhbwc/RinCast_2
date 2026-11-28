@@ -190,7 +190,6 @@ void Settings::FromJson(const json& j) {
     if (foveaPeriphery > 1.0f) foveaPeriphery /= 100.0f;
     if (foveaSize > 0.01f) foveaSize = std::clamp(foveaSize, 0.10f, 0.80f);
     if (foveaPeriphery > 0.01f) foveaPeriphery = std::clamp(foveaPeriphery, 0.25f, 0.80f);
-    if (externalEyeTracking && foveatedEncoding) foveatedEncoding = false;
     streamProfile = std::clamp(streamProfile, 0, 2);
     // 0 = follow the profile; otherwise clamp to the supported range.
     encodeScalePct = encodeScalePct > 0 ? std::clamp(encodeScalePct, 50, 100) : 0;

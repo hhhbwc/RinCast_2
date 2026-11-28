@@ -655,6 +655,8 @@ void ClientSession::HandleMessage(const json& m) {
         const bool videoChanged = before.codec != after.codec || before.tenBit != after.tenBit ||
                                   before.vrQuality != after.vrQuality || before.vrScale != after.vrScale ||
                                   before.matchSteamVr != after.matchSteamVr || before.gazeFoveation != after.gazeFoveation ||
+                                  std::fabs(before.foveaSize - after.foveaSize) > 0.001f ||
+                                  std::fabs(before.foveaPeriphery - after.foveaPeriphery) > 0.001f ||
                                   before.eyesTracked != after.eyesTracked ||
                                   before.frameGeneration != after.frameGeneration ||
                                   hzBefore != hzAfter /* A94: effective, not the raw chase value */ ||
@@ -850,6 +852,10 @@ void ClientSession::ApplyClientInfo(const json& m) {
         m_settings.vrScale = FloatField(s, "vrScale", m_settings.vrScale);
         m_settings.matchSteamVr = BoolField(s, "matchSteamVr", m_settings.matchSteamVr);
         m_settings.gazeFoveation = BoolField(s, "gazeFoveation", m_settings.gazeFoveation);
+        const float hFovea = FloatField(s, "foveaSize", m_settings.foveaSize);
+        m_settings.foveaSize = hFovea > 0.01f ? std::clamp(hFovea, 0.10f, 0.80f) : 0.0f;
+        const float hPeriph = FloatField(s, "foveaPeriphery", m_settings.foveaPeriphery);
+        m_settings.foveaPeriphery = hPeriph > 0.01f ? std::clamp(hPeriph, 0.25f, 0.80f) : 0.0f;
         // headsets before 1.2.1 only foveate tracked
         m_settings.eyesTracked = BoolField(s, "eyesTracked", m_settings.eyesTracked);
         m_settings.frameGeneration = BoolField(s, "frameGeneration", m_settings.frameGeneration);
@@ -956,6 +962,7 @@ void ClientSession::SendServerInfo() {
         {"os", WindowsVersion()},
         {"gpu", App::Get().Gpu().name},
         {"vrBitrateMbps", s.vrBitrateMbps},
+        {"externalEyeTracking", s.externalEyeTracking},
         {"vrPhaseSlip", true},  // "slipNs" in vr.phase is understood
         {"encoder",
          {{"backend", caps.backend}, {"h264", caps.h264}, {"hevc", caps.hevc}, {"av1", caps.av1},
@@ -1747,9 +1754,11 @@ json ClientSession::StatusJson() {
     // What the headset chose itself, which goes before this PC's settings.
     j["headsetBitrateMbps"] = m_settings.vrBitrateMbps;
     j["headsetCodec"] = m_settings.codec;
-    // The headset's geometric squeeze and the PC's QP map cannot share a frame,
-    // so the page greys the QP map switch out when this is on.
+    // The headset's foveation settings are read-only here; manual values override
+    // the PC defaults and disable the corresponding PC sliders.
     j["headsetGazeFoveation"] = m_settings.gazeFoveation;
+    j["headsetFoveaSize"] = m_settings.foveaSize;
+    j["headsetFoveaPeriphery"] = m_settings.foveaPeriphery;
     // A19 audit #14 (the read-only tier, no control): frame generation is owned by
     // the headset - the page shows its state next to the other headset-owned picks.
     j["headsetFrameGeneration"] = m_settings.frameGeneration;

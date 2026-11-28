@@ -182,7 +182,10 @@ function bindSettings() {
     const v = state.settings[el.dataset.setting];
     if (el.type === "checkbox") el.checked = !!v;
     else if (el.type === "radio") el.checked = String(v) === el.value;
-    else if (document.activeElement !== el) el.value = v ?? "";
+    else if (el.type === "range" && el.dataset.autoFloor) {
+      const floor = Number(el.dataset.autoFloor);
+      if (document.activeElement !== el) el.value = Number(v) > 0.01 ? v : floor;
+    } else if (document.activeElement !== el) el.value = v ?? "";
     if (el.type === "range") updateRangeLabel(el);
   });
 }
@@ -193,6 +196,14 @@ function bindSettings() {
 // A86: the picture-priority slider (data-unit="profile") is gone, so no control on the
 // page names a tier any more and this is the bitrate formatter only.
 function rangeText(el) {
+  const unit = el.dataset.unit || "mbps";
+  const num = Number(el.value);
+  if (unit === "pct-auto") {
+    const floor = Number(el.dataset.autoFloor || 0);
+    return num <= floor + 0.005 ? t("video.encScaleAuto") : `${Math.round(num * 100)}%`;
+  }
+  if (unit === "deg") return `${num > 0 ? "+" : ""}${num.toFixed(1)}°`;
+  if (unit === "gain") return `${num.toFixed(2)}×`;
   return `${el.value} Mbps`;
 }
 function updateRangeLabel(el) {
@@ -233,17 +244,14 @@ function commitSetting(el) {
     value = Math.max(0.2, Math.min(3, value));
     el.value = value;
   }
+  if (el.dataset.autoFloor) {
+    const floor = Number(el.dataset.autoFloor);
+    value = value <= floor + 0.005 ? 0 : Math.round(value * 100) / 100;
+  }
   if (key === "pcName" && !String(value).trim()) {
     settingError(el, t("err.pcName"));
     el.value = state.settings.pcName;
     return;
-  }
-  if (key === "externalEyeTracking" && value && confirmedSettings) {
-    confirmedSettings.foveatedEncoding = false;
-    settingIntents.delete("foveatedEncoding");
-  } else if (key === "foveatedEncoding" && value && confirmedSettings) {
-    confirmedSettings.externalEyeTracking = false;
-    settingIntents.delete("externalEyeTracking");
   }
   settingError(el, "");
   const intent = settingIntents.get(key);
@@ -292,6 +300,16 @@ function wireSetting(el) {
   });
 }
 $$("[data-setting]").forEach(wireSetting);
+$("#externalEyeResetBtn")?.addEventListener("click", () => {
+  const defaults = { externalEyeOffsetX: 0, externalEyeOffsetY: 0, externalEyeGainX: 1, externalEyeGainY: 1 };
+  for (const [k, v] of Object.entries(defaults)) {
+    const el = $(`[data-setting="${k}"]`);
+    if (!el) continue;
+    el.value = v;
+    updateRangeLabel(el);
+    commitSetting(el);
+  }
+});
 
 // ROUND19 T3: the autoscale ladder's read-only level line, hidden while the switch
 // is off, and the manual reset - the only way the ladder climbs back to 100 %.
@@ -809,16 +827,17 @@ function renderDependents() {
   // clickable on every profile.
   const tunable = ["nvenc", "amf"].includes(state.system.encoder.backend);
   setOff($("#aqRow"), !tunable);
-  // The QP map is the user's own NVENC switch, no longer forced by a profile. It
-  // cannot share a frame with the headset's geometric squeeze, so grey it out (and
-  // say why) whenever that squeeze is on or the encoder doesn't support it.
+  // Dynamic QP Map remains available whenever NVENC is present, including alongside
+  // headset geometric foveation and external eye tracking.
   const nvenc = state.system.encoder.backend === "nvenc";
-  const squeeze = !!state.session?.headsetGazeFoveation;
   $("#foveatedRow input").checked = !!state.settings.foveatedEncoding;
-  setOff($("#foveatedRow"), !nvenc || squeeze);
-  const foveaActive = !!state.settings.externalEyeTracking || !!state.settings.foveatedEncoding || !!state.session?.headsetGazeFoveation;
-  const fovOpts = $("#foveatedParams");
-  if (fovOpts) fovOpts.hidden = !foveaActive;
+  setOff($("#foveatedRow"), !nvenc);
+  const hFoveaSize = Number(state.session?.headsetFoveaSize || 0);
+  const hFoveaPeriph = Number(state.session?.headsetFoveaPeriphery || 0);
+  const hFoveaBadge = $("#foveaHeadsetControl");
+  if (hFoveaBadge) hFoveaBadge.hidden = !(hFoveaSize > 0.01 || hFoveaPeriph > 0.01);
+  setOff($("#foveaSizeBar"), hFoveaSize > 0.01);
+  setOff($("#foveaPeripheryBar"), hFoveaPeriph > 0.01);
   renderOscEyeStatus();
   // Two-pass is the user's own switch. A profile no longer forces it on (the old
   // Best-picture behaviour surprised users who had left it off), so the checkbox

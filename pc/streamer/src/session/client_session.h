@@ -47,6 +47,8 @@ struct ClientStreamSettings {
     float vrScale = 0;                // pixels per eye against the headset's own; 0 = from vrQuality
     bool matchSteamVr = false;        // stream at the size SteamVR renders at
     bool gazeFoveation = false;       // foveated encoding around where the eyes look
+    float foveaSize = 0.0f;           // 0 = follow PC / auto, or [0.10, 0.80]
+    float foveaPeriphery = 0.0f;      // 0 = follow PC / auto, or [0.25, 0.80]
     int debugEncodeScalePct = 0;      // ROUND20 L17: the headset's force_encode_scale debug switch (0 off)
     bool eyesTracked = true;          // false: the headset can't track them; fixed at the lens centre
     float refreshRate = 72;  // ROUND18 L4 default (was 90); 90 stays available

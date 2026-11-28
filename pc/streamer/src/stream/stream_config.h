@@ -137,15 +137,12 @@ inline VrStreamBuild BuildVrStreamConfig(const Settings& pc, const ClientStreamS
     const bool effectiveEyesTracked = st.eyesTracked || externalEyes;
     if (effectiveFoveate && cfg.encodeScale >= 1.0f) {
         const float defaultFovea = effectiveEyesTracked ? Foveator::kFoveaSize : Foveator::kFixedFoveaSize;
-        cfg.foveaSize = pc.foveaSize > 0.05f ? pc.foveaSize : defaultFovea;
-        // When the user lets the profiles drive video settings, each one floors the
-        // full-density centre at its own share (latency 0.6, balanced 0.7, quality 0.8)
-        // and only ever raises; matched-SteamVR sizes and the slow internet path pick
-        // their own. This runs BEFORE the EncodedSize calls, so the sizes encoded - and
-        // the share sent to the headset - come from the same value.
-        // A86b: foveation no longer follows a (now invisible) rung.
-        cfg.foveaSize = QualityProfileFoveaFor(cfg.foveaSize);
-        const float periphery = pc.foveaPeriphery > 0.05f ? pc.foveaPeriphery : 0.50f;
+        const float reqFovea = st.foveaSize > 0.01f ? st.foveaSize : pc.foveaSize;
+        cfg.foveaSize = reqFovea > 0.05f ? reqFovea : defaultFovea;
+        // A86b: foveation no longer follows a (now invisible) rung; apply profile floor only on Auto.
+        if (reqFovea <= 0.05f) cfg.foveaSize = QualityProfileFoveaFor(cfg.foveaSize);
+        const float reqPeriphery = st.foveaPeriphery > 0.01f ? st.foveaPeriphery : pc.foveaPeriphery;
+        const float periphery = reqPeriphery > 0.05f ? reqPeriphery : 0.50f;
         cfg.foveatedEyeWidth = Foveator::EncodedSize(cfg.eyeWidth, cfg.foveaSize, periphery);
         cfg.foveatedEyeHeight = Foveator::EncodedSize(cfg.eyeHeight, cfg.foveaSize, periphery);
         codedEyeW = rc::ScaledEncodeSize(cfg.foveatedEyeWidth * 2, cfg.encodeScale) / 2;
