@@ -30,7 +30,24 @@ namespace {
 
 std::mutex g_logFileMutex;
 std::ofstream g_logFile;
+std::filesystem::path g_logPath;
 std::atomic<bool> g_recordLogs{true};
+
+void OpenStreamerLogLocked(bool rotate) {
+    if (g_logPath.empty()) return;
+    std::error_code ec;
+    std::filesystem::create_directories(g_logPath.parent_path(), ec);
+    if (rotate) std::filesystem::rename(g_logPath, g_logPath.parent_path() / L"streamer.previous.log", ec);
+    g_logFile.open(g_logPath, std::ios::out | (rotate ? std::ios::trunc : std::ios::app));
+}
+
+void CloseStreamerLog() {
+    std::lock_guard lock(g_logFileMutex);
+    if (g_logFile.is_open()) {
+        g_logFile.flush();
+        g_logFile.close();
+    }
+}
 
 void PruneOldHmdLogs(const std::filesystem::path& logsDir, size_t keep = 20) {
     std::error_code ec;
@@ -59,6 +76,7 @@ void FileLogSink(rc::LogLevel level, const char* message) {
         char ts[32];
         std::strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tm);
         std::lock_guard lock(g_logFileMutex);
+        if (!g_logFile.is_open()) OpenStreamerLogLocked(false);
         if (g_logFile) g_logFile << ts << " " << names[int(level)] << " " << message << "\n" << std::flush;
     }
     OutputDebugStringA(message);
@@ -86,21 +104,20 @@ App& App::Get() {
 std::string App::Version() const { return RINCAST_VERSION_STRING; }
 
 bool App::Init() {
-    std::error_code ec;
-    std::filesystem::create_directories(DataDir() / L"logs", ec);
-    PruneOldHmdLogs(DataDir() / L"logs", 20);
-    const auto logPath = DataDir() / L"logs" / L"streamer.log";
-    // Keep one previous log.
-    std::filesystem::rename(logPath, DataDir() / L"logs" / L"streamer.previous.log", ec);
-    g_logFile.open(logPath, std::ios::out | std::ios::trunc);
+    timeBeginPeriod(1);
+    SettingsStore::Get().Load(false);
+    const Settings settings = SettingsStore::Get().Snapshot();
+    g_recordLogs.store(settings.recordLogs, std::memory_order_relaxed);
+    g_logPath = DataDir() / L"logs" / L"streamer.log";
+    if (settings.recordLogs) {
+        PruneOldHmdLogs(g_logPath.parent_path(), 20);
+        std::lock_guard lock(g_logFileMutex);
+        OpenStreamerLogLocked(true);
+    }
     rc::SetLogSink(FileLogSink);
     RC_LOGI("RinCast Streamer %s starting on %s", Version().c_str(), WindowsVersion().c_str());
-
-    timeBeginPeriod(1);
-    SettingsStore::Get().Load();
-    const Settings settings = SettingsStore::Get().Snapshot();
+    RC_LOGI("PC settings loaded: %s", PcSettingsForLog(settings).dump().c_str());
     if (!settings.recordLogs) RC_LOGI("Diagnostic log recording is disabled in settings");
-    g_recordLogs.store(settings.recordLogs, std::memory_order_relaxed);
     SetStartWithWindows(settings.startWithWindows);
     // Default devices a killed streamer left switched to the headset's.
     RunAsync([] { audio::RestoreDefaults(); });
@@ -497,7 +514,9 @@ void App::HandleUiMessage(const std::string& text) {
             g_recordLogs.store(true, std::memory_order_relaxed);
         if (auto session = m_server.ActiveSession()) session->OwnSyncedSettings(changes, save);
         else save();
-        g_recordLogs.store(SettingsStore::Get().Snapshot().recordLogs, std::memory_order_relaxed);
+        const bool rec = SettingsStore::Get().Snapshot().recordLogs;
+        g_recordLogs.store(rec, std::memory_order_relaxed);
+        if (!rec) CloseStreamerLog();
         const std::string error = ApplySettingSideEffects(changes);
         // Same overlay as StateJson: headset-owned keys must not snap back to the
         // PC's saved values just because the user toggled an unrelated setting.

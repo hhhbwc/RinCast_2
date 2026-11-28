@@ -243,7 +243,7 @@ void LogPcSettingsDiff(const json& before, const json& after) {
 
 }  // namespace
 
-void SettingsStore::Load() {
+void SettingsStore::Load(bool emitLog) {
     std::lock_guard lock(m_mutex);
     std::vector<uint8_t> bytes;
     if (ReadFileBytes(DataDir() / L"settings.json", bytes)) {
@@ -265,7 +265,7 @@ void SettingsStore::Load() {
         dirty = true;
     }
     if (dirty) SaveLocked();
-    RC_LOGI("PC settings loaded: %s", PcSettingsForLog(m_settings).dump().c_str());
+    if (emitLog) RC_LOGI("PC settings loaded: %s", PcSettingsForLog(m_settings).dump().c_str());
 }
 
 Settings SettingsStore::Snapshot() const {

@@ -358,7 +358,23 @@ void TestPcSettingsLogPrivacyAndDiff() {
     }
     CHECK(sawCodec && sawTenBit && sawVr && sawFovea);
     CHECK(rcs::SettingChanges(before, before).empty());
-    std::printf("pc settings log: privacy omissions, audioDevices kept, field diff ok\n");
+
+    // Silent load (emitLog=false) must not emit "PC settings loaded", allowing App::Init to gate log rotation on recordLogs.
+    {
+        rcs::SettingsStore::Get().Update([](rcs::Settings& cfg) { cfg.recordLogs = true; });
+        static std::vector<std::string> captured;
+        captured.clear();
+        rc::SetLogSink([](rc::LogLevel, const char* msg) { captured.emplace_back(msg ? msg : ""); });
+        rcs::SettingsStore::Get().Load(false);
+        const bool silentClean = captured.empty();
+        rcs::SettingsStore::Get().Load(true);
+        bool sawLoaded = false;
+        for (const auto& line : captured) sawLoaded |= line.find("PC settings loaded:") != std::string::npos;
+        rc::SetLogSink(nullptr);
+        CHECK(silentClean);
+        CHECK(sawLoaded);
+    }
+    std::printf("pc settings log: privacy omissions, audioDevices kept, field diff, silent load ok\n");
 }
 
 void TestVrBridgeHostAndClient() {
@@ -2098,6 +2114,25 @@ void TestOscEyeReceiverAndSettings() {
         auto vecMsg = BuildOscMsg("/tracking/eye/LeftRightVec", ",ffffff", {0.0f, 0.0f, 1.0f, 0.1f, 0.0f, 0.99f});
         CHECK(rcs::OscEyeReceiver::ParsePacket(vecMsg.data(), vecMsg.size(), false, false, state, g, lastAddr, nx, ny, updated));
         CHECK(updated && g.gaze[0][2] < -0.9f && g.gaze[1][2] < -0.9f);
+
+        // Vec modes must apply offsetX/Y (degrees) & gainX/Y symmetrically to angles, while (0,0,1,1) stays identity
+        {
+            rcs::OscEyeParserState calState;
+            rc::GazePayload cg{};
+            std::string cAddr;
+            float cnx = 0.0f, cny = 0.0f;
+            bool cUpd = false;
+            auto centerZero = BuildOscMsg("/tracking/eye/CenterVec", ",fff", {0.0f, 0.0f, -1.0f});
+            CHECK(rcs::OscEyeReceiver::ParsePacket(centerZero.data(), centerZero.size(), false, false, calState, cg,
+                                                   cAddr, cnx, cny, cUpd, 6.0f, -4.0f, 1.5f, 1.0f));
+            CHECK(cUpd && cg.gaze[0][0] > 0.14f && cg.gaze[0][1] < -0.06f && cg.gaze[0][2] < -0.9f);
+            CHECK(std::fabs(cg.gaze[0][0] - cg.gaze[1][0]) < 1e-5f);
+
+            auto lrZero = BuildOscMsg("/tracking/eye/LeftRightVec", ",ffffff", {0.0f, 0.0f, -1.0f, 0.0f, 0.0f, -1.0f});
+            CHECK(rcs::OscEyeReceiver::ParsePacket(lrZero.data(), lrZero.size(), true, false, calState, cg,
+                                                   cAddr, cnx, cny, cUpd, 5.0f, 3.0f, 1.0f, 2.0f));
+            CHECK(cUpd && cg.gaze[0][0] < -0.08f && cg.gaze[0][1] > 0.09f && cg.gaze[1][0] < -0.08f);
+        }
 
         auto blinkOn = BuildOscMsg("/tracking/eye/EyesClosedAmount", ",f", {0.95f});
         CHECK(rcs::OscEyeReceiver::ParsePacket(blinkOn.data(), blinkOn.size(), false, false, state, g, lastAddr, nx, ny, updated));

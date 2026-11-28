@@ -115,7 +115,7 @@ struct Settings {
     // dead switch a reader would wonder about.
     int fecPercent = 5;
     bool foveatedEncoding = false;  // VR: fewer bits towards the lens edges
-    float foveaSize = 0.0f;         // 0 = auto (0.45 tracked / 0.60 fixed), or [0.10, 0.80]
+    float foveaSize = 0.0f;         // 0 = auto (0.45 tracked / 0.60 fixed), or [0.20, 0.80]
     float foveaPeriphery = 0.0f;    // 0 = auto (0.50 half density), or [0.25, 0.80]
     bool externalEyeTracking = false;  // External PC-side eye tracking (OSC / PaperTracker)
     bool adaptiveQuantization = true;
@@ -205,7 +205,7 @@ class SettingsStore {
 
     Settings Snapshot() const;
     void Update(const std::function<void(Settings&)>& mutate);  // mutates + saves
-    void Load();
+    void Load(bool emitLog = true);
 
    private:
     void SaveLocked();
