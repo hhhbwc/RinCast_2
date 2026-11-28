@@ -399,6 +399,10 @@ inline constexpr const char* kPcKeyboard = "input.pcKeyboard";
 inline constexpr const char* kGamepad = "input.gamepad";
 inline constexpr const char* kRecenter = "vr.recenter";
 inline constexpr const char* kStats = "stats.client";
+// A chunk of the headset's own log (file_log.h), pushed over the control channel so a
+// session leaves evidence next to streamer.log without adb. "run" names the headset app
+// session it belongs to, "text" carries the lines, "final" closes that run's file.
+inline constexpr const char* kHmdLog = "hmd.log";
 // "shiftNs": move the VR frame timing, + = later. Or "slipNs": move it later by that much,
 // spread over time (kVrPhaseSlipRate), for a PC whose server.info says "vrPhaseSlip".
 inline constexpr const char* kVrPhase = "vr.phase";

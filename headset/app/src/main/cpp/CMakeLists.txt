@@ -15,6 +15,7 @@ target_include_directories(native_app_glue PUBLIC ${ANDROID_NDK}/sources/android
 
 add_library(rincast SHARED
   app/app.cpp
+  app/file_log.cpp
   app/screens.cpp
   app/settings.cpp
   app/strings.cpp

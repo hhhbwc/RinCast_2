@@ -302,7 +302,7 @@ def main():
     effects = block(app, "std::string App::ApplySettingSideEffects(")
     expression = re.search(r'if \((changed\.contains\("streamProfile"\).*?)\)\s*session->OnStreamProfileChanged\(\);', effects, re.S)[1]
     declared = settings.split("// Video", 1)[1].split("// Audio", 1)[0]
-    keys = set(re.findall(r'^\s*(?:bool|int|std::string)\s+(\w+)\s*=', declared, re.M))
+    keys = set(re.findall(r'^\s*(?:bool|int|float|std::string)\s+(\w+)\s*=', declared, re.M))
     assert set(re.findall(r'changed\.contains\("(\w+)"\)', expression)) == keys
     assert effects.count("session->OnStreamProfileChanged();") == 1
     assert not re.search(r'\b(?:StartVr|StartDesktop|RestartVr|RunAsync)\s*\(', effects)
