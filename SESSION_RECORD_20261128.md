@@ -122,3 +122,24 @@ rincast-hmd.log（逐行 flush + 8MB 轮换）  DataDir()/logs/hmd-<pk8>-<run>.l
 3. 用户连上 PICO 4 后：确认装 APK → 真机串流 → 验证 `logs/hmd-*.log` 端到端链路（这是本会话功能的首个真机证据，当前只有编译与离线测试证据）。
 4. 验证通过后，按用户指示 commit（建议拆两笔：v5 合并、日志采集功能）。
 5. 所有结果按 PASS / FAIL / BLOCKED 记录，不得把未执行项写成通过。
+
+---
+
+## 12. 状态更新（2026-11-28 晚：工作树已分层提交）
+
+经用户授权（"按你的想法来"），`v5-merge-test` 上的累积改动已按功能边界拆成 6 笔本地 commit——利用当日早间的 worktree 备份补丁实现了 UI 基线与 v5 的**字节级分层**（备份补丁先 stage 提交为基线，v5 补丁在其上 stage 提交，与审查记录的补丁规模 646+/159- 完全吻合）。**`main` 未动，未 push。**
+
+| Commit | 内容 |
+|---|---|
+| `6ba45ae` | UI/foveation WIP 基线（用户既有未提交工作，来自备份补丁） |
+| `82d0c2b` | v5 安全/稳定性补丁（32 文件，byte-exact） |
+| `b4c81d2` | 头显日志链路 + 全开关审计日志 + 评审加固 + float 夹具修复 |
+| `2be3f82` | 发版前修复：THROW STACK 诊断改 `RINCAST_DIAG_THROW_STACK=1` 门控、去重 `g_instance`、index.html 回退文案中性化 |
+| `dc8a83e` | 文档入库 + v1-v4 评审归档至 `docs/archive/` |
+| `31c35c1` | 参数口径统一：新增 `rc::bounds`（`shared/include/rc/settings_bounds.h`）单一事实源，三端对齐 |
+
+参数统一明细：`foveaSize` 全端统一 `[0.20, 0.80]`（原 PC 钳制 0.10 / PC UI 0.15 / 头显 0.20）；`foveaPeriphery` UI min 0.20→0.25；VR 码率滑块 min 20→10；桌面码率滑块 10-150→5-200；色彩增强滑块 100% 改映射到真实钳制上限 0.50/0.35（原映射 0.45/0.30 导致区间顶部经 UI 不可达）。
+
+同步整理：`dist/`（243 个历史测试包）改名保留为 `dist-old-20261128/`，下次打包输出全新 `dist/`。
+
+提交后全部门禁复跑 PASS：PC streamer 构建+测试、Android Standard 构建、generation contracts、setting-sync、pc-video-settings、setting-intents。工作树已无未提交的跟踪文件改动；剩余待办不变（真机端到端验证、外壳/安装器 i18n、开发者开关收纳、签名构建），未 push。
