@@ -10,9 +10,12 @@
 
 namespace rc {
 
-// 90 -> 120 for 120 Hz panels; 40/48/80 so the fill floor can land on a rung that
-// keeps ratio = vbvPct/100 * rung / nominal >= 1 at every supported refresh tier.
-constexpr int kFpsLadder[] = {24, 30, 40, 45, 48, 54, 60, 72, 80, 90, 120};
+// 90 -> 120 for 120 Hz panels; 96 -> 144 for 144 Hz panels (144 Hz + 150% VBV has its
+// exact fill floor at 96: 96 * 1.50 / 144 = 1.00, where the old ladder jumped to 120 at
+// a 1.25x overshoot); 40/48/80 so the fill floor can land on a rung that keeps
+// ratio = vbvPct/100 * rung / nominal >= 1 at every supported refresh tier
+// (24-144 Hz nominal, panels above 144 clamp to the 144 top rung via the S1b snap).
+constexpr int kFpsLadder[] = {24, 30, 40, 45, 48, 54, 60, 72, 80, 90, 96, 120, 144};
 constexpr int kLadderLast = int(sizeof(kFpsLadder) / sizeof(kFpsLadder[0])) - 1;
 
 // Picks the reconfigure target for a measured frame rate:
@@ -30,11 +33,17 @@ constexpr int QuantizeFps(double measured, int current) {
     int rung = kFpsLadder[0];
     for (int step : kFpsLadder)
         if (step <= measured + 1e-6) rung = step;
-    // S1b: a panel measures a couple of frames short of its top rate (117-119 on a
-    // 120 Hz panel). Without this the ladder tops out one rung lower after a dip and
-    // cannot climb back (|118-90| > 90*15%), leaving the fill rung at 90 and the wire
-    // at 118/90 = 1.31x the ceiling. 2% is inside panel clock tolerance.
-    if (measured >= double(kFpsLadder[kLadderLast]) * 0.98) rung = kFpsLadder[kLadderLast];
+    // S1b (generalized for the 24-144 ladder): a panel measures a couple of frames short
+    // of its true refresh rate (117-119 on 120 Hz, 141-143 on 144 Hz). Measured fps can
+    // never exceed the panel's refresh, so landing within 2% below a rung means the panel
+    // is that rung's tier - snap up, or a temporary dip strands it one rung lower with
+    // the wire at up to 1.31x the ceiling (the original 120 Hz-only form of this fix
+    // stopped working for 120 Hz panels once 144 became the top rung).
+    for (int step : kFpsLadder)
+        if (measured < double(step) && measured >= double(step) * 0.98) {
+            rung = step;
+            break;
+        }
     if (current > 0 && std::fabs(measured - double(current)) <= double(current) * 0.15) return current;
     return rung;
 }
@@ -55,8 +64,9 @@ constexpr double kCadenceVbvHeadroom = 0.95;
 // L17 fill mode floor: the smallest ladder rung whose per-frame budget still fits the
 // VBV bucket. ratio = (vbvPct/100) * rung / nominal >= 1  <=>  rung >= nominal*100/vbvPct.
 // Derived, never hard-coded: 90 Hz + 200% -> 45 (ratio 1.00), 72 Hz + 150% -> 48 (1.00),
-// 120 Hz + 200% -> 60 (1.00), 72 Hz + 200% -> 40 (1.11). A rung below this overflows the
-// bucket (every frame larger than the bucket) - the D-034 QP-breathing root.
+// 120 Hz + 200% -> 60 (1.00), 72 Hz + 200% -> 40 (1.11), 144 Hz + 150% -> 96 (1.00),
+// 144 Hz + 200% -> 72 (1.00). A rung below this overflows the bucket (every frame larger
+// than the bucket) - the D-034 QP-breathing root.
 constexpr int FillFloorRung(int nominal, int vbvPct) {
     if (nominal <= 0 || vbvPct <= 0) return kFpsLadder[0];
     const double need = double(nominal) * 100.0 / double(vbvPct);
