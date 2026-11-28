@@ -77,3 +77,17 @@
 - 提交分层方法（备份补丁 + `git apply --cached` 两段式）在 §1.1，下次遇到多层叠加工作树可复用。
 - `dist-old-20261128/` 是历史包存档，不要把它当作当前构建输出。
 - 未 push；合入 `main` / 打 tag 必须等真机验证通过且用户明确指示。
+
+---
+
+## 7. 更正记录（2026-11-28 晚，提交 `40fee1e`）
+
+外部评审在核对 `31c35c1` 时发现一处**本记录第 2 节引入的真实 UI 回归**和一处漏改，均已核实属实并修复：
+
+1. **`pct-auto` 滑块语义误读（回归，已修复）**：`app.js` 的 `rangeText`/提交路径都会把 `<= data-auto-floor + 0.005` 的最左格映射为 0（Auto），因此 HTML 的 `min`/`data-auto-floor` 必须比最小合法手工值**低一个步长（0.05）**——与头显 VR 条（0.15 格作为 0.20..0.80 的 Auto 档）同一机制。第 2 节把 HTML floor 直接抬到 bounds 本身（0.20/0.25），导致 20%/25% 两档被吞成 Auto、合法的 0.20/0.25 配置回显为"自动"。已回退为 `0.15`/`0.20`，并在 `settings_bounds.h` 注释中固化该约定。
+2. **`client_session.cpp` 漏改（已补）**：`ApplyClientInfo` 接收头显注视点参数处仍硬编码 `0.10f/0.25f`，已替换为 `rc::bounds::` 常量——单一事实源至此完整。
+3. **连带发现**：`test-setting-sync.py` 的 CPU harness 会把 `ApplyClientInfo` 代码块重新发射进编译环境，`rc::bounds` 引入后 harness 缺 include 而失败——已给 harness 加上 `rc/settings_bounds.h`。此失败恰是门禁体系在正确工作：harness 现在编译的是真实产品代码块。
+
+**教训**：改 UI 数值属性前必须先读消费端语义（`app.js` 对 `data-unit`/`data-auto-floor` 的处理），不能只看属性名望文生义；三端统一时"范围"与"滑块刻度"是两个概念，后者要为 Auto 档留位。
+
+修复后复跑：PC streamer 构建+测试、setting-sync（含修复后的 harness）、gen-contracts、pc-video-settings、intents 全部 PASS。当前分支共 8 笔 commit。
