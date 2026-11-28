@@ -70,3 +70,33 @@
 - **Go 工具链**：本机无 `go.exe`（历次会话已确认）。工具 19（server/ 压测与 `-race`）执行顺序：检测 `go` → 有则真跑；无则检测 Docker → 有则走 `server/Dockerfile.test` 容器化跑；都没有 → **只写代码与测试，诚实标记 BLOCKED**。严禁擅自安装工具链或修改系统环境。
 - **glslangValidator**：工具 11（Shader 离线编译）执行顺序：PATH 检测到 → 真编译并校验；缺失 → **降级为静态语法/精度检查并打印 `SKIP (no glslangValidator)`**，不得卡在寻找 SDK 上。
 - **通用原则**：任何依赖可选外部二进制的工具都必须先探测能力、缺失时带明确原因降级为 SKIP（退出码 2），绝不允许因 SDK 缺失让整个门禁链失败或让 AI 无限寻找安装包。
+
+---
+
+## 8. 审查反馈执行记录（第二轮，2026-11-28 深夜）
+
+对 `NEXT_FIXES_AND_SUPPLEMENTS_20261128.md` 的执行结果：
+
+### 8.1 三项优先修补 ✅
+
+| 项 | 修复 | 提交 |
+|---|---|---|
+| SKIP 分支漏写日志 | exit-2 分支现在写入 cmd/exit/stdout/stderr 再返回 | `6a09345` |
+| CLI 对齐（§7.1） | `triage.py`、`test-bounds-sync.py` 增加 `--json`（`--out` 保留为兼容别名）；`preflight.py` 增加 `--selftest`（抽出纯函数 `settings_problems`/`summarize` 做合成样本自测） | `6a09345` |
+| 工具 6 浏览器断言 | 见 §8.2 | `0d67620` |
+
+### 8.2 工具 6 完整达成 ✅ `0d67620`
+
+- **滑块 pct-auto 边界断言（12 用例）**：真实鼠标拖动 `foveaSize`/`foveaPeriphery`/双码率滑块，断言 **output 标签文案、发给 native 的数值、重渲染后的输入值** 三通道一致——覆盖 Auto 槽位（拖到最左格 → native 收 0、渲染回 floor 位置、文案显示 Automatic/自动）与两档端点。
+- **7 语言 × 3 尺寸布局体检（21 组合）**：`en/zh-CN/zh-TW/ja/de/es/fr × 760×560/900×690/1280×800`，断言无横向溢出（`scrollWidth <= clientWidth`）、无控件越出视口、高级折叠区开合不移动上方锚点（锚点做滚动补偿，滚动高度变化按设计排除）。**21 组合全部干净，未发现真实布局缺陷。**
+- 调试过程中确认的三个 harness 事实（已写进注释）：① 30 秒超时节会 `fresh()` 重载并重置 bridge（连接态需重建、auto 需重开）；② 滑块已在目标位置时点击不触发 change（Auto 用例先拖到中间值）；③ 点击轨道边缘像素可能漏掉末档（拖动点内缩 1/4 步长）；④ 无头 Chrome 在中文 Windows 上 `language=auto` 会选 zh-CN（英文断言前强制 `language=en`）。
+
+### 8.3 第二批工具（§二）其余项
+
+- 工具 8（log-viewer.html）/ 工具 11（shader 编译门禁）/ 工具 13（i18n 占位符深度校验）/ 工具 20（check-notices + 安全回归）/ 工具 7（Fuzz）：**本轮 NOT RUN**，按 §7 纪律留待下轮逐个执行（每个：只动 tools/ + `--fast` + 独立 commit）。
+- 第三批（§三）：NOT RUN。
+
+### 8.4 当前状态
+
+- 门禁：`--fast` 20/20，`--full` **23/23**（新增 pct_auto_slider_boundaries、layout_7lang_3size 两个 check）。
+- 分支本轮新增 3 笔：`6a09345` / `0d67620` / 本文档；累计 23 笔，`main` 未动，未 push，工作树干净。
