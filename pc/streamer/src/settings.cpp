@@ -204,6 +204,32 @@ SettingsStore& SettingsStore::Get() {
     return store;
 }
 
+namespace {
+
+// Feature switches & streaming parameters safe to log (no tokens, emails, or device lists).
+// Note: audioDevices is the audio *routing* switch (auto|rincast|steam|system), not a device
+// list - it stays in the log on purpose, it is the key hint when audio routing misbehaves.
+json PcSettingsForLog(const Settings& s) {
+    json j = s.ToJson(true);
+    for (const char* omit :
+         {"trustedDevices", "serverId", "pcName", "cloudUserName", "cloudEmail", "cloudUrl", "settingsSchema"})
+        j.erase(omit);
+    return j;
+}
+
+void LogPcSettingsDiff(const json& before, const json& after) {
+    for (auto it = after.begin(); it != after.end(); ++it) {
+        const auto prev = before.find(it.key());
+        if (prev == before.end() || *prev != it.value()) {
+            const std::string oldStr = prev == before.end() ? "<unset>" : prev->dump();
+            const std::string newStr = it.value().dump();
+            RC_LOGI("PC setting changed: %s = %s -> %s", it.key().c_str(), oldStr.c_str(), newStr.c_str());
+        }
+    }
+}
+
+}  // namespace
+
 void SettingsStore::Load() {
     std::lock_guard lock(m_mutex);
     std::vector<uint8_t> bytes;
@@ -226,6 +252,7 @@ void SettingsStore::Load() {
         dirty = true;
     }
     if (dirty) SaveLocked();
+    RC_LOGI("PC settings loaded: %s", PcSettingsForLog(m_settings).dump().c_str());
 }
 
 Settings SettingsStore::Snapshot() const {
@@ -235,8 +262,11 @@ Settings SettingsStore::Snapshot() const {
 
 void SettingsStore::Update(const std::function<void(Settings&)>& mutate) {
     std::lock_guard lock(m_mutex);
+    const json before = PcSettingsForLog(m_settings);
     mutate(m_settings);
+    const json after = PcSettingsForLog(m_settings);
     SaveLocked();
+    LogPcSettingsDiff(before, after);
 }
 
 void SettingsStore::SaveLocked() {

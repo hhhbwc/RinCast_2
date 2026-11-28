@@ -619,6 +619,16 @@ void ClientSession::HandleMessage(const json& m) {
     if (type == "_serverInfo") return SendServerInfo();
     if (type == rc::msg::kClientInfo) {
         ApplyClientInfo(m);
+        {
+            const ClientStreamSettings hs = StreamSettings();
+            RC_LOGI("Headset initial settings: codec=%s tenBit=%d frameGen=%d scale=%.2f matchSteamVr=%d "
+                    "foveation=%d(size=%.2f periph=%.2f tracked=%d) hz=%.0f vrMbps=%d abr=%d audio=%d mic=%d "
+                    "debugScale=%d",
+                    hs.codec.c_str(), int(hs.tenBit), int(hs.frameGeneration), hs.vrScale, int(hs.matchSteamVr),
+                    int(hs.gazeFoveation), hs.foveaSize, hs.foveaPeriphery, int(hs.eyesTracked), hs.refreshRate,
+                    hs.vrBitrateMbps, int(hs.adaptiveBitrate), int(hs.streamAudio), int(hs.micPassthrough),
+                    hs.debugEncodeScalePct);
+        }
         AdoptHeadsetOwnedSettings();
         LogAutoCapability();
         SendServerInfo();
@@ -631,6 +641,36 @@ void ClientSession::HandleMessage(const json& m) {
         ClientStreamSettings before = StreamSettings();
         ApplyClientInfo(m);
         ClientStreamSettings after = StreamSettings();
+        {
+            auto logBool = [](const char* k, bool a, bool b) {
+                if (a != b) RC_LOGI("Headset setting changed: %s = %s -> %s", k, a ? "true" : "false", b ? "true" : "false");
+            };
+            auto logInt = [](const char* k, int a, int b) {
+                if (a != b) RC_LOGI("Headset setting changed: %s = %d -> %d", k, a, b);
+            };
+            auto logFloat = [](const char* k, float a, float b) {
+                if (std::fabs(a - b) > 0.001f) RC_LOGI("Headset setting changed: %s = %.3f -> %.3f", k, a, b);
+            };
+            if (before.codec != after.codec)
+                RC_LOGI("Headset setting changed: codec = %s -> %s", before.codec.c_str(), after.codec.c_str());
+            logBool("tenBit", before.tenBit, after.tenBit);
+            logBool("frameGeneration", before.frameGeneration, after.frameGeneration);
+            if (before.vrQuality != after.vrQuality)
+                RC_LOGI("Headset setting changed: vrQuality = %s -> %s", before.vrQuality.c_str(), after.vrQuality.c_str());
+            logFloat("vrScale", before.vrScale, after.vrScale);
+            logBool("matchSteamVr", before.matchSteamVr, after.matchSteamVr);
+            logBool("gazeFoveation", before.gazeFoveation, after.gazeFoveation);
+            logFloat("foveaSize", before.foveaSize, after.foveaSize);
+            logFloat("foveaPeriphery", before.foveaPeriphery, after.foveaPeriphery);
+            logInt("debugEncodeScalePct", before.debugEncodeScalePct, after.debugEncodeScalePct);
+            logBool("eyesTracked", before.eyesTracked, after.eyesTracked);
+            logInt("vrBitrateMbps", before.vrBitrateMbps, after.vrBitrateMbps);
+            logInt("desktopBitrateMbps", before.desktopBitrateMbps, after.desktopBitrateMbps);
+            logInt("desktopFps", before.desktopFps, after.desktopFps);
+            logBool("adaptiveBitrate", before.adaptiveBitrate, after.adaptiveBitrate);
+            logBool("streamAudio", before.streamAudio, after.streamAudio);
+            logBool("micPassthrough", before.micPassthrough, after.micPassthrough);
+        }
         // A82-M3: the PC-visible half of the headset's rate chase. FollowDisplayRate
         // (headset/app/src/main/cpp/app/app.cpp:292-309) pushes the panel's ACTUAL rate
         // through settings.refreshRate after 6 s of divergence; KeepRefreshRate's 2 s retry
@@ -676,6 +716,7 @@ void ClientSession::HandleMessage(const json& m) {
         if (syncedChanged) App::Get().PushUi(App::Get().StateJson());
         return;
     }
+    if (type == rc::msg::kHmdLog) return HandleHmdLog(m);
     if (type == rc::msg::kStartDesktop) return StartDesktop(m);
     if (type == rc::msg::kStopDesktop) return StopDesktop();
     if (type == "desktop.active") {
@@ -779,6 +820,53 @@ void ClientSession::HandleMessage(const json& m) {
         // (which scale is allowed to step - DECISION-TABLE §3.1), not this one.
         RunAutoTune();
         return;
+    }
+}
+
+// Receives chunks of a headset run's log (rc::msg::kHmdLog) and appends them to
+// logs/hmd-<pk>-<run>.log next to streamer.log - evidence without adb. The control
+// channel is reliable and ordered, so chunks are appended in send order.
+void ClientSession::HandleHmdLog(const json& m) {
+    std::string run = StrField(m, "run");
+    if (run.empty() || run.size() > 64) return;
+    // The run id becomes part of a file name; keep it to a safe alphabet.
+    for (char& c : run)
+        if (!(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') && c != '-' && c != '_')
+            c = '_';
+    constexpr size_t kMaxHmdLogBytes = 16u * 1024u * 1024u;
+    HmdLogSink& sink = m_hmdLogs[run];
+    if (sink.done) return;
+    const std::string text = StrField(m, "text");
+    if (sink.bytes + text.size() > kMaxHmdLogBytes) {
+        if (!sink.warned) {
+            sink.warned = true;
+            sink.done = true;
+            RC_LOGW("Headset log run %s exceeded %zu MB; ignoring the rest", run.c_str(),
+                    kMaxHmdLogBytes / (1024 * 1024));
+        }
+        return;
+    }
+    const std::string name =
+        "hmd-" + m_clientPk.substr(0, std::min<size_t>(8, m_clientPk.size())) + "-" + run + ".log";
+    if (!sink.file.is_open()) {
+        std::error_code ec;
+        std::filesystem::create_directories(DataDir() / L"logs", ec);
+        sink.file.open(DataDir() / L"logs" / name, std::ios::out | std::ios::app | std::ios::binary);
+        if (!sink.file.is_open()) {
+            RC_LOGW("Could not open %s for the headset log", name.c_str());
+            sink.done = true;
+            return;
+        }
+    }
+    if (!text.empty()) {
+        sink.file << text;
+        sink.bytes += text.size();
+        sink.file.flush();  // keep live tailing & crash evidence on disk (pumped every ~5 s)
+    }
+    if (BoolField(m, "final", false)) {
+        sink.done = true;
+        sink.file.flush();
+        RC_LOGI("Headset log %s complete (%zu bytes)", name.c_str(), sink.bytes);
     }
 }
 

@@ -28,6 +28,7 @@
 #include "rc/protocol.h"
 #include "rc/vr_queue_policy.h"
 #include "stb/stb_image.h"
+#include "file_log.h"
 #include "strings.h"
 
 namespace rv {
@@ -134,12 +135,18 @@ void App::Run() {
 }
 #endif
 
+static json HeadsetSettingsForLog(const HeadsetSettings& s);
+
 void App::Init() {
     Platform::Init(m_android);
+    StartFileLog(Platform::FilesDir());
+    RC_LOGI("File log: %s", FileLogPath().c_str());
     m_settingsPath = Platform::FilesDir() + "/settings.json";
     std::error_code firstRunEc;
     const bool firstRun = !std::filesystem::exists(m_settingsPath, firstRunEc);
     m_settings = HeadsetSettings::Load(m_settingsPath);
+    m_loggedSettings = HeadsetSettingsForLog(m_settings);
+    RC_LOGI("Headset settings loaded: %s", m_loggedSettings.dump().c_str());
     m_xr.SetCompatPlainOpenXr(m_settings.compatPlainOpenXr);
     VideoDecoder::SetCompatPlain(m_settings.compatPlainOpenXr);
     SetLanguage(m_settings.language, Platform::SystemLocale());
@@ -284,6 +291,7 @@ void App::Shutdown() {
     m_poseCv.notify_all();
     if (m_poseThread.joinable()) m_poseThread.join();
     m_client.Disconnect();
+    StopHmdLogPump();
     m_discovery.Stop();
     m_cloud.Stop();
     m_audio.Stop();
@@ -298,7 +306,29 @@ void App::Shutdown() {
     Platform::SetStreamingLocks(false);
 }
 
-void App::SaveSettings() { m_settings.Save(m_settingsPath); }
+static json HeadsetSettingsForLog(const HeadsetSettings& s) {
+    json j = s.ToJson();
+    for (const char* omit : {"deviceSecret", "cloudRefreshToken", "cloudUserName", "lastPc",
+                             "lastPcAddress", "manualPc", "cloudServer", "vrMenuHints", "keyboard"})
+        j.erase(omit);
+    return j;
+}
+
+void App::SaveSettings() {
+    m_settings.Save(m_settingsPath);
+    const json cur = HeadsetSettingsForLog(m_settings);
+    if (!m_loggedSettings.empty()) {
+        for (auto it = cur.begin(); it != cur.end(); ++it) {
+            const auto prev = m_loggedSettings.find(it.key());
+            if (prev == m_loggedSettings.end() || *prev != it.value()) {
+                const std::string oldStr = prev == m_loggedSettings.end() ? "<unset>" : prev->dump();
+                const std::string newStr = it.value().dump();
+                RC_LOGI("Headset setting changed: %s = %s -> %s", it.key().c_str(), oldStr.c_str(), newStr.c_str());
+            }
+        }
+    }
+    m_loggedSettings = cur;
+}
 
 // PC 端改了共享设置后推到一体机：本地回填并保存，但**不回传**（避免 PC↔一体机互相回显成环）。
 void App::ApplyPcSettings(const json& info) {
@@ -1012,6 +1042,161 @@ void App::ProcessNetwork() {
         queue.swap(m_controlQueue);
     }
     for (const auto& m : queue) HandleControl(m);
+    // Drip the headset log to the PC while a session is up (rc::msg::kHmdLog).
+    const int64_t now = rc::NowNs();
+    if (m_hmdLogNextPumpNs != 0 && now >= m_hmdLogNextPumpNs &&
+        m_client.GetState() == StreamClient::State::Connected) {
+        m_hmdLogNextPumpNs = now + rc::MsToNs(5000);
+        PumpHmdLog();
+    }
+}
+
+// Longest prefix of [buf, buf+n) that ends on a character boundary, so an 8 KB read
+// never cuts a multibyte UTF-8 character in half. Mirrors HmdLogText's notion of a
+// character start: a continuation byte where a lead is expected counts as one
+// replaceable byte, an overlong or out-of-range lead as well.
+static size_t HmdLogBoundary(const char* buf, size_t n) {
+    size_t i = 0;
+    while (i < n) {
+        const unsigned char c = static_cast<unsigned char>(buf[i]);
+        size_t seqLen = 1;
+        if ((c & 0xE0) == 0xC0 && c >= 0xC2) seqLen = 2;
+        else if ((c & 0xF0) == 0xE0) seqLen = 3;
+        else if ((c & 0xF8) == 0xF0 && c <= 0xF4) seqLen = 4;
+        if (i + seqLen > n) break;
+        i += seqLen;
+    }
+    return i;
+}
+
+// Keeps printable ASCII, \n/\r/\t, and valid UTF-8 multibyte sequences so Chinese
+// names/paths survive while nlohmann::json::dump() is guaranteed never to throw.
+static std::string HmdLogText(const char* buf, size_t n) {
+    std::string text;
+    text.reserve(n);
+    size_t i = 0;
+    while (i < n) {
+        const unsigned char c = static_cast<unsigned char>(buf[i]);
+        if ((c >= 0x20 && c < 0x7f) || c == '\n' || c == '\r' || c == '\t') {
+            text.push_back(char(c));
+            ++i;
+            continue;
+        }
+        size_t seqLen = 0;
+        if ((c & 0xE0) == 0xC0 && c >= 0xC2) seqLen = 2;
+        else if ((c & 0xF0) == 0xE0) seqLen = 3;
+        else if ((c & 0xF8) == 0xF0 && c <= 0xF4) seqLen = 4;
+        if (seqLen > 0 && i + seqLen <= n) {
+            bool ok = true;
+            for (size_t k = 1; k < seqLen; ++k) {
+                if ((static_cast<unsigned char>(buf[i + k]) & 0xC0) != 0x80) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok && seqLen == 3) {
+                const unsigned char c1 = static_cast<unsigned char>(buf[i + 1]);
+                if ((c == 0xE0 && c1 < 0xA0) || (c == 0xED && c1 >= 0xA0)) ok = false;
+            } else if (ok && seqLen == 4) {
+                const unsigned char c1 = static_cast<unsigned char>(buf[i + 1]);
+                if ((c == 0xF0 && c1 < 0x90) || (c == 0xF4 && c1 >= 0x90)) ok = false;
+            }
+            if (ok) {
+                text.append(buf + i, seqLen);
+                i += seqLen;
+                continue;
+            }
+        }
+        text.push_back('?');
+        ++i;
+    }
+    return text;
+}
+
+// Drip-feeds the headset's logs to the PC: the previous run's file first (evidence
+// from before this app session, including a crash), then the live file as it grows.
+// Pumped from the frame loop every few seconds while a PC session is up.
+void App::PumpHmdLog() {
+    if (!m_hmdLogPrevDone) {
+        m_hmdLogPrevDone = true;  // one attempt; a missing previous log is a normal first run
+        const std::string prevRun = "prev-" + rv::FileLogRunId();
+        if (std::FILE* prev = std::fopen(rv::FileLogPrevPath().c_str(), "rb")) {
+            std::fseek(prev, 0, SEEK_END);
+            const long size = std::ftell(prev);
+            if (size > 0) {
+                constexpr long kMaxPrevBytes = 512 * 1024;
+                const long skip = size > kMaxPrevBytes ? (size - kMaxPrevBytes) : 0;
+                std::fseek(prev, skip, SEEK_SET);
+                std::vector<char> buf(size_t(size - skip));
+                const size_t n = std::fread(buf.data(), 1, buf.size(), prev);
+                std::fclose(prev);
+                size_t off = 0;
+                if (skip > 0) {
+                    char banner[96];
+                    std::snprintf(banner, sizeof(banner),
+                                  "[... truncated earlier %ld bytes of previous headset log ...]\n", skip);
+                    m_client.SendControl(json{{"type", rc::msg::kHmdLog}, {"run", prevRun},
+                                              {"off", 0}, {"text", std::string(banner)}});
+                }
+                while (off < n) {
+                    size_t chunk = std::min(n - off, size_t(8192));
+                    if (off + chunk < n)  // not the last piece: never cut a multibyte character
+                        chunk = std::max(HmdLogBoundary(buf.data() + off, chunk), size_t(1));
+                    m_client.SendControl(json{{"type", rc::msg::kHmdLog}, {"run", prevRun},
+                                              {"off", size_t(skip) + off}, {"text", HmdLogText(buf.data() + off, chunk)}});
+                    off += chunk;
+                }
+                m_client.SendControl(json{{"type", rc::msg::kHmdLog}, {"run", prevRun},
+                                          {"off", size_t(skip) + off}, {"text", ""}, {"final", true}});
+                if (skip > 0) RC_LOGW("Previous log was %ld bytes; sent the last %ld", size, long(n));
+            } else {
+                std::fclose(prev);
+            }
+        }
+    }
+    const auto drainLive = [this]() {
+        if (!m_hmdLogFile) return;
+        std::clearerr(m_hmdLogFile);
+        char buf[8192];
+        size_t n;
+        while ((n = std::fread(buf, 1, sizeof(buf), m_hmdLogFile)) > 0) {
+            const bool atEof = n < sizeof(buf);
+            // Not at EOF: stop on a character boundary and seek the carried bytes back
+            // for the next pump, so a split multibyte character never becomes "??".
+            const size_t take = atEof ? n : std::max(HmdLogBoundary(buf, n), size_t(1));
+            m_client.SendControl(json{{"type", rc::msg::kHmdLog}, {"run", rv::FileLogRunId()},
+                                      {"off", m_hmdLogOffset}, {"text", HmdLogText(buf, take)}});
+            m_hmdLogOffset += take;
+            if (take < n) {
+                std::fseek(m_hmdLogFile, -long(n - take), SEEK_CUR);
+                break;
+            }
+        }
+        std::clearerr(m_hmdLogFile);
+    };
+    const uint32_t curGen = rv::FileLogGeneration();
+    if (m_hmdLogFile && curGen != m_hmdLogGen) {
+        drainLive();
+        std::fclose(m_hmdLogFile);
+        m_hmdLogFile = nullptr;
+        m_hmdLogOffset = 0;
+    }
+    if (!m_hmdLogFile) {
+        const std::string path = rv::FileLogPath();
+        if (path.empty()) return;
+        if (curGen != m_hmdLogGen) m_hmdLogOffset = 0;  // rotated while we had no handle open
+        m_hmdLogFile = std::fopen(path.c_str(), "rb");
+        if (!m_hmdLogFile) return;
+        m_hmdLogGen = curGen;
+        if (m_hmdLogOffset > 0) std::fseek(m_hmdLogFile, long(m_hmdLogOffset), SEEK_SET);
+    }
+    drainLive();
+}
+
+void App::StopHmdLogPump() {
+    if (m_hmdLogFile) std::fclose(m_hmdLogFile);
+    m_hmdLogFile = nullptr;
+    m_hmdLogNextPumpNs = 0;
 }
 
 static bool DecodeImage(const std::string& b64, Texture& out) {
@@ -1065,6 +1250,7 @@ void App::HandleControl(const json& m) {
         // adds it PC-side; absent on old PCs) is what connect-failure text keys off of.
         m_client.SetDiagnosis(m.value("diagnosis", ""));
         ApplyPcSettings(m);  // 回填 PC 端改过的可同步设置（不回传）
+        m_hmdLogNextPumpNs = rc::NowNs();  // a PC is listening: start shipping the logs
     } else if (type == rc::msg::kMonitors) {
         m_monitors.clear();
         for (const auto& mon : m.value("monitors", json::array()))
@@ -2865,6 +3051,7 @@ void App::LatchVideo(const FrameState& frame, bool late) {
     if (now - m_statsWindowStart > 1'000'000'000LL) {
         const double secs = double(now - m_statsWindowStart) / 1e9;
         m_statsWindowStart = now;
+#ifndef NDEBUG  // probes are dev tools; release builds skip the files/ polling entirely
         // ROUND19 E1 probe: the displayTime delta switch, polled here once a second (no per-frame
         // IO). Missing, empty or unparsable file reads as 0, i.e. the untouched behavior.
         {
@@ -2946,6 +3133,7 @@ void App::LatchVideo(const FrameState& frame, bool late) {
                 }
             }
         }
+#endif  // NDEBUG probes
         const bool vr = m_mode == Mode::Vr || m_mode == Mode::LaunchingVr;
         m_stats.fps = m_genStats.source / secs / std::max<size_t>(1, vr ? 1 : m_desktopStreams.size());
         m_stats.generatedFps = m_genStats.GeneratedFps(secs);

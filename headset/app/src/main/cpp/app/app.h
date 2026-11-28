@@ -187,6 +187,8 @@ class App {
     void GenerateFrame(const FrameState& frame);
     void ProcessNetwork();
     void HandleControl(const json& m);
+    void PumpHmdLog();
+    void StopHmdLogPump();
     void OnVideoFrame(rc::ReceivedFrame&& frame);
     void ConfigureDesktopStreams(const json& streams);
     void ConfigureVrStream(const json& stream);
@@ -242,6 +244,14 @@ class App {
     // Network -> main thread
     std::mutex m_netMutex;
     std::vector<json> m_controlQueue;
+    // HMD log sync (rc::msg::kHmdLog): pushes the previous run's log once, then the
+    // live log's growth, so evidence lands next to streamer.log without adb.
+    bool m_hmdLogPrevDone = false;          // nothing more to send for the previous run
+    std::FILE* m_hmdLogFile = nullptr;      // read cursor into this run's log
+    size_t m_hmdLogOffset = 0;              // bytes of the live log already sent
+    uint32_t m_hmdLogGen = 0;               // FileLogGeneration() currently opened
+    int64_t m_hmdLogNextPumpNs = 0;         // 0 = no PC connected yet
+    json m_loggedSettings = json::object(); // last logged settings snapshot for change-diff logging
 
     json m_serverInfo = json::object();
     json m_serverStats = json::object();
