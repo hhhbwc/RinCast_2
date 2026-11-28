@@ -666,6 +666,106 @@ try {
   check('real_30s_timeout_late_reply_recovers', { elapsedMs:elapsed, requestsBeforeLateReply:1, totalRequests:2 });
   assert.deepEqual(await js('__bridge.pageErrors'),[]);
   assert.deepEqual(errors,[]);
+
+  // Tool 6 (a): pct-auto slider boundaries - UI label, the value sent to native and the
+  // re-rendered input must agree for the Auto slot and both ends of every range.
+  // Force English first: a headless Chrome on a Chinese Windows picks zh-CN under
+  // language=auto, and the label expectations below are English strings.
+  await js(`localStorage.setItem('language', 'en')`);
+  await js('location.reload()');
+  for (let i = 0; i < 60 && await js(`document.querySelector('#pcName')?.value`) !== 'Browser fixture'; i++) await wait(50);
+  await click('#nav [data-page="video"]');
+  await wait(80);
+  // The 30s-timeout section re-ran fresh() (page reloaded, bridge reset to an
+  // unconnected base). Re-establish the connected state the settings flow needs.
+  await js(`__bridge.state({codec:'auto',qualityProfileCbr:false,pcBitrateWins:true},{headsetBitrateMbps:0,headsetGazeFoveation:false,matchSteamVr:false,slowPath:false})`);
+  await js('__bridge.auto = true');
+  await setAdvanced(true);
+  const dragTo = async (key, target) => {
+    const point = await js(`(() => {
+      const el = document.querySelector(${JSON.stringify(selector(key))});
+      el.scrollIntoView({block:'center'});
+      const r = el.getBoundingClientRect();
+      const min = Number(el.min), max = Number(el.max), step = Number(el.step) || 1;
+      // A click exactly on the track's edge pixel can miss the last stop; aim a quarter
+      // step inside instead - it still snaps to the same stop.
+      const inset = 0.2 * step / (max - min);
+      const f = Math.min(1 - inset, Math.max(inset, (${JSON.stringify(target)} - min) / (max - min)));
+      return {x: r.x + r.width * f, y: r.y + r.height / 2};
+    })()`);
+    await page('Input.dispatchMouseEvent', { type:'mousePressed', button:'left', clickCount:1, ...point });
+    await page('Input.dispatchMouseEvent', { type:'mouseReleased', button:'left', clickCount:1, ...point });
+    await wait(200);
+  };
+  const labelText = key => js(`document.querySelector(${JSON.stringify(selector(key))}).closest('label').querySelector('output').textContent`);
+  // [key, dragTarget, expectedRendered, expectedNative, expectedLabel]. A pct-auto slider's
+  // leftmost cell is the Auto slot: dragging there sends 0, and the render maps 0 back to
+  // the floor position (app.js: el.value = floor), so rendered == floor, native == 0.
+  // Auto cases first drag to a mid value, because clicking a slider that already sits on
+  // the target fires no change event at all.
+  const sliderCases = [
+    ['foveaSize', 0.45, 0.45, 0.45, '45%'],
+    ['foveaSize', 0.15, 0.15, 0, 'Automatic'],
+    ['foveaSize', 0.20, 0.2, 0.2, '20%'],
+    ['foveaSize', 0.80, 0.8, 0.8, '80%'],
+    ['foveaPeriphery', 0.45, 0.45, 0.45, '45%'],
+    ['foveaPeriphery', 0.20, 0.2, 0, 'Automatic'],
+    ['foveaPeriphery', 0.25, 0.25, 0.25, '25%'],
+    ['foveaPeriphery', 0.80, 0.8, 0.8, '80%'],
+    ['vrBitrateMbps', 10, 10, 10, '10 Mbps'],
+    ['vrBitrateMbps', 500, 500, 500, '500 Mbps'],
+    ['desktopBitrateMbps', 5, 5, 5, '5 Mbps'],
+    ['desktopBitrateMbps', 200, 200, 200, '200 Mbps'],
+  ];
+  for (const [key, target, rendered, native, label] of sliderCases) {
+    await dragTo(key, target);
+    assert.equal(await value(key), rendered, `${key}@${target}: rendered input value (auto=${await js('__bridge.auto')}, lastSent=${await js(`(() => { const c = [...__bridge.changes()].reverse().find(c => c.settings && c.settings[${JSON.stringify(key)}] !== undefined); return c ? JSON.stringify(c.settings) : 'none'; })()`)})`);
+    assert.equal(await js(`__bridge.base.settings[${JSON.stringify(key)}]`), native, `${key}@${target}: value sent to native`);
+    assert.equal(await labelText(key), label, `${key}@${target}: output label (actual: ${JSON.stringify(await labelText(key))}, input: ${await js(`document.querySelector(${JSON.stringify(selector(key))}).value`)})`);
+  }
+  check('pct_auto_slider_boundaries', { cases: sliderCases.length, autoSlot: 'leftmost cell -> 0', channels: 'label + native + re-render' });
+
+  // Tool 6 (b): 7 languages x 3 window sizes - no horizontal overflow, no control
+  // outside the viewport, and expanding the advanced fold must not move anything above it.
+  const languages = ['en', 'zh-CN', 'zh-TW', 'ja', 'de', 'es', 'fr'];
+  const sizes = [[760, 560], [900, 690], [1280, 800]];
+  let combos = 0;
+  for (const lang of languages) {
+    await js(`localStorage.setItem('language', ${JSON.stringify(lang)})`);
+    for (const [w, h] of sizes) {
+      await page('Emulation.setDeviceMetricsOverride', { width: w, height: h, deviceScaleFactor: 1, mobile: false });
+      await js('location.reload()');
+      for (let i = 0; i < 40 && await js('document.readyState') !== 'complete'; i++) await wait(50);
+      await wait(150);
+      const layout = await js(`(() => {
+        const de = document.documentElement;
+        const clipped = [...document.querySelectorAll('button, output, .rail [data-page], [data-setting]')]
+          .filter(el => { const r = el.getBoundingClientRect(); return r.width > 0 && (r.right > window.innerWidth + 1 || r.left < -1); }).length;
+        return { overflow: de.scrollWidth > de.clientWidth + 1, clipped };
+      })()`);
+      assert.equal(layout.overflow, false, `${lang}@${w}x${h}: horizontal overflow (${JSON.stringify(layout)})`);
+      assert.equal(layout.clipped, 0, `${lang}@${w}x${h}: ${layout.clipped} control(s) outside the viewport`);
+      if (w === 900 && h === 690) {
+        await click('#nav [data-page="video"]');
+        await wait(80);
+        await setAdvanced(true);
+        const before = await anchorTops();
+        await setAdvanced(false);
+        const after = await anchorTops();
+        // Same contract as the u1 check above: anchor positions are scroll-compensated and
+        // must not move; scroll heights themselves change by design when the fold collapses.
+        const moved = Object.keys(before)
+          .filter(k => !['mainScroll', 'bodyScroll', 'scrollTop'].includes(k) && before[k] !== after[k]);
+        assert.deepEqual(moved, [], `${lang}: expanding/collapsing the advanced fold moved: ${moved.map(k => `${k} ${before[k]}->${after[k]}`).join(', ')}`);
+        await setAdvanced(true);
+      }
+      combos++;
+    }
+  }
+  check('layout_7lang_3size', { combos, languages: languages.length, sizes: sizes.length });
+  await page('Emulation.clearDeviceMetricsOverride');
+  await js(`localStorage.setItem('language', 'auto')`);
+
   report.status='PASS';
   await send('Browser.close');
 } catch (e) {
