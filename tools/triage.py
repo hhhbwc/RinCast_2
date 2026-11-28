@@ -37,6 +37,17 @@ SUBSYSTEMS = [
 SEVERE_RE = re.compile(r"disconnect|reconnect|storm|rebuild|restart|failed|failure|timeout|crash|deadlock|leak", re.I)
 
 
+# The PC runs two encoder streams with independent aims/ceilings (0 = VR, 1 = desktop);
+# their log lines interleave, and reading a desktop aim as a VR cut caused two misreads
+# during the first device test - so every rate-related line gets an explicit tag.
+def stream_tag(msg):
+    if re.search(r"stream vr|Stream 0\b", msg, re.I):
+        return "[VR] "
+    if re.search(r"stream desktop|Stream 1\b", msg, re.I):
+        return "[Desktop] "
+    return ""
+
+
 def parse_ts(raw):
     return datetime.strptime(raw[:19], "%Y-%m-%d %H:%M:%S")
 
@@ -57,13 +68,14 @@ def collect_entries(paths):
         for lineno, line in enumerate(f.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
             m = PC_RE.match(line)
             if m:
+                msg = m[3].lstrip()
                 entries.append({"ts_raw": m[1], "ts": parse_ts(m[1]), "source": source, "file": str(f),
-                                "line": lineno, "level": m[2].strip(), "msg": m[3].lstrip()})
+                                "line": lineno, "level": m[2].strip(), "msg": msg, "tag": stream_tag(msg)})
                 continue
             m = HMD_RE.match(line)
             if m:
                 entries.append({"ts_raw": m[1], "ts": parse_ts(m[1]), "source": source, "file": str(f),
-                                "line": lineno, "level": LEVELS[m[2]], "msg": m[3].lstrip()})
+                                "line": lineno, "level": LEVELS[m[2]], "msg": m[3].lstrip(), "tag": ""})
     entries.sort(key=lambda e: e["ts"])
     return entries
 
@@ -96,7 +108,7 @@ def analyze(entries):
         return [t for t in toggles if 0 <= (ts - t["ts"]).total_seconds() <= seconds]
 
     correlations = [{"ts_raw": e["ts_raw"], "source": e["source"], "msg": e["msg"],
-                     "file": e["file"], "line": e["line"],
+                     "file": e["file"], "line": e["line"], "tag": e.get("tag", ""),
                      "recent_toggles": [t["text"] for t in toggles_before(e["ts"])]}
                     for e in severe]
 
@@ -128,14 +140,14 @@ def render(report):
     f = report["first_failure"]
     if f:
         lines += ["", f"FIRST FAILURE [{f['ts_raw']}] {f['level']} {f['source']} ({Path(f['file']).name}:{f['line']})",
-                  f"  {f['msg']}"]
+                  f"  {f.get('tag', '')}{f['msg']}"]
         recent = next((c["recent_toggles"] for c in report["correlations"] if c["ts_raw"] == f["ts_raw"]), [])
         if recent:
             lines.append("  toggles in the 10s before it:")
             lines += [f"    - {t}" for t in recent]
         if report["first_context"]:
             lines.append("  context:")
-            lines += [f"    {e['ts_raw']} {e['level']} {e['msg'][:120]}" for e in report["first_context"]]
+            lines += [f"    {e['ts_raw']} {e['level']} {e.get('tag', '')}{e['msg'][:120]}" for e in report["first_context"]]
     else:
         lines.append("\nno severe fault signals found")
     return "\n".join(lines)
@@ -149,6 +161,8 @@ def selftest():
 2026-11-28 18:10:00 WARN  PC setting changed: encodeScalePct = 0 -> 70
 2026-11-28 18:10:02 ERROR VR stream rebuild after encodeScalePct change: NVENC reconfigure
 2026-11-28 18:10:03 INFO  VR stream running again
+2026-11-28 18:10:05 INFO  Stream 1 latency: clientDec 5.9 ms, queue 0.6 ms, aim 40000 kbps
+2026-11-28 18:10:06 INFO  Stream 0 latency: clientDec 6.1 ms, queue 0.7 ms, aim 100000 kbps
 2026-11-28 18:20:00 WARN  FEC recovered 12 losses, queue delay p95 40ms
 """
     hmd = """[2026-11-28 18:04:59.100] [I] Headset settings loaded: {"foveaSize":0.4}
@@ -166,7 +180,12 @@ def selftest():
         cjk = [e for e in entries if "中文日志" in e["msg"]]
     assert cjk and "注视点已启用 😀" in cjk[0]["msg"], "CJK/emoji survived parsing"
     h = report["health"]
-    assert h["entries"] == 12, f"merged entries: {h['entries']}"
+    assert h["entries"] == 14, f"merged entries: {h['entries']}"
+    # Stream tags: the desktop aim (Stream 1) must never be mistaken for the VR stream.
+    tags = {e["msg"]: e["tag"] for e in entries if e.get("tag")}
+    assert any("[Desktop]" in t for t in tags.values()) and any("[VR]" in t for t in tags.values()), tags
+    desktop_line = next(m for m in tags if "Stream 1" in m)
+    assert tags[desktop_line] == "[Desktop] ", tags[desktop_line]
     assert h["toggles"] == 2, f"toggle count: {h['toggles']}"
     assert h["rebuilds"] == 1, f"rebuild count: {h['rebuilds']}"
     f = report["first_failure"]
