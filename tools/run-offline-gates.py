@@ -57,6 +57,8 @@ def run_item(name, cmd, cwd, results, log_dir, timeout=1200, advisory=False):
         # Tool CLI convention: 0 = PASS, 1 = FAIL, 2 = SKIP/BLOCKED (tool declared
         # itself unable to run, e.g. an optional SDK is missing).
         if proc.returncode == 2:
+            log_path.write_text(f"cmd: {' '.join(str(c) for c in cmd)}\nexit: {proc.returncode} (SKIP)\n\n"
+                                f"{proc.stdout}\n{proc.stderr}", encoding="utf-8", errors="replace")
             results.append({"name": name, "status": "SKIP", "seconds": round(time.time() - start, 1),
                             "log": str(log_path)})
             return True

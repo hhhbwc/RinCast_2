@@ -187,7 +187,8 @@ def main():
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("paths", nargs="*", type=Path, help="PC logs dir / log files")
     parser.add_argument("--selftest", action="store_true")
-    parser.add_argument("--out", type=Path, help="write the report (JSON) here")
+    parser.add_argument("--json", "--out", dest="out", type=Path,
+                        help="write the report (JSON) here")
     args = parser.parse_args()
     if args.selftest:
         return selftest()

@@ -132,6 +132,29 @@ def check_webview2(report):
                        "hint": "Install from https://go.microsoft.com/fwlink/p/?LinkId=2124703"})
 
 
+LEGACY_KEYS = ("streamProfile", "autoTune", "profileControlsVideo")
+
+
+def settings_problems(data):
+    """Pure: problems (list[str]) found in a parsed settings.json dict."""
+    problems = []
+    legacy = [k for k in LEGACY_KEYS if k in data]
+    if legacy:
+        problems.append(f"legacy keys: {legacy}")
+    if isinstance(data.get("vrBitrateMbps"), int) and not 10 <= data["vrBitrateMbps"] <= 500:
+        problems.append("out of range: vrBitrateMbps")
+    if isinstance(data.get("desktopBitrateMbps"), int) and not 5 <= data["desktopBitrateMbps"] <= 200:
+        problems.append("out of range: desktopBitrateMbps")
+    return problems
+
+
+def summarize(report):
+    counts = {"pass": 0, "warn": 0, "fail": 0}
+    for r in report:
+        counts[{"PASS": "pass", "WARN": "warn", "FAIL": "fail"}[r["status"]]] += 1
+    return counts
+
+
 def check_settings(report):
     file = datadir() / "settings.json"
     if not file.exists():
@@ -144,14 +167,7 @@ def check_settings(report):
         report.append({"check": "settings.json", "status": "FAIL", "detail": f"invalid: {e}",
                        "hint": "Delete the file to reset to defaults"})
         return
-    legacy = [k for k in ("streamProfile", "autoTune", "profileControlsVideo") if k in data]
-    out_of_range = []
-    if isinstance(data.get("vrBitrateMbps"), int) and not 10 <= data["vrBitrateMbps"] <= 500:
-        out_of_range.append("vrBitrateMbps")
-    if isinstance(data.get("desktopBitrateMbps"), int) and not 5 <= data["desktopBitrateMbps"] <= 200:
-        out_of_range.append("desktopBitrateMbps")
-    problems = ([f"legacy keys: {legacy}"] if legacy else []) + \
-               ([f"out of range: {out_of_range}"] if out_of_range else [])
+    problems = settings_problems(data)
     if problems:
         report.append({"check": "settings.json", "status": "WARN", "detail": "; ".join(problems),
                        "hint": "Keys are ignored/clamped on load; clean up or delete the file"})
@@ -159,11 +175,28 @@ def check_settings(report):
         report.append({"check": "settings.json", "status": "PASS", "detail": f"{file.name} valid", "hint": ""})
 
 
+def selftest():
+    """Offline self-test of the pure validation/report helpers (no system probes)."""
+    assert settings_problems({"codec": "auto"}) == []
+    assert settings_problems({"streamProfile": 1, "autoTune": False}) == \
+        ["legacy keys: ['streamProfile', 'autoTune']"]
+    assert settings_problems({"vrBitrateMbps": 999}) == ["out of range: vrBitrateMbps"]
+    assert settings_problems({"desktopBitrateMbps": 3}) == ["out of range: desktopBitrateMbps"]
+    assert settings_problems({"vrBitrateMbps": "auto"}) == []  # the Auto sentinel is a string, not range-checked
+    counts = summarize([{"status": "PASS"}, {"status": "WARN"}, {"status": "FAIL"}, {"status": "PASS"}])
+    assert counts == {"pass": 2, "warn": 1, "fail": 1}, counts
+    print("preflight selftest PASS: settings validation, summary accounting")
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--json", type=Path, help="write the report here")
+    parser.add_argument("--selftest", action="store_true")
     args = parser.parse_args()
+    if args.selftest:
+        return selftest()
     report = []
     for check in (check_gpu, check_firewall, check_ports, check_audio,
                   check_steamvr, check_webview2, check_settings):
@@ -176,7 +209,8 @@ def main():
         print(f"{mark} {r['check']:16} {r['detail']}" + (f"\n      hint: {r['hint']}" if r["hint"] else ""))
     bad = sum(1 for r in report if r["status"] == "FAIL")
     warn = sum(1 for r in report if r["status"] == "WARN")
-    print(f"\n{len(report) - bad - warn} pass, {warn} warn, {bad} fail (read-only; nothing was changed)")
+    counts = summarize(report)
+    print(f"\n{counts['pass']} pass, {counts['warn']} warn, {counts['fail']} fail (read-only; nothing was changed)")
     if args.json:
         args.json.write_text(json.dumps(report, indent=2), encoding="utf-8")
     return 1 if bad else 0
