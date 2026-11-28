@@ -100,3 +100,16 @@
 
 - 门禁：`--fast` 20/20，`--full` **23/23**（新增 pct_auto_slider_boundaries、layout_7lang_3size 两个 check）。
 - 分支本轮新增 3 笔：`6a09345` / `0d67620` / 本文档；累计 23 笔，`main` 未动，未 push，工作树干净。
+
+---
+
+## 9. LOG_RETENTION 改动审核与构建交付（2026-11-28 深夜）
+
+- **审核结论**：`LOG_RETENTION_AND_TOGGLE_20261128.md` 描述的 6 文件改动（保留最新 20 份 hmd-*.log + `recordLogs` 开关）代码逐项核对属实且实现正确（Prune 只删 `hmd-*.log`、开关时序 on-先开/off-后关、HandleHmdLog 快照门控）。
+- **审核发现并修复 1 个真实缺陷**：新增的 7 国 `general.recordLogs` 词条中，**zh-CN/zh-TW/ja/es 四条在写入时就是字面问号字节**（编码丢失，非显示问题）；`test-i18n-integrity` 只查键存在性所以 `--fast` 未拦截。已修复为「记录诊断日志 / 記錄診斷日誌 / 診断ログを記録 / diagnóstico」。工具 13（占位符+内容级 i18n 深度校验）的必要性再次得到实证。
+- **门禁**：`--full` **23/23**（浏览器 7 语言×3 尺寸扫过新增勾选框无溢出；`test-i18n-integrity` 亦 PASS）。
+- **提交**：`497c530`（6 文件独立成笔，含 i18n 修复）。
+- **构建交付**（用户授权本次 adb 安装）：
+  - APK：`adb install -r` **Success**，versionName 2.0.0，lastUpdateTime 2026-11-28 21:00:55，设备 `PA8110MGGB070328G`。
+  - Setup：`C:\Users\wzy\.zcode\workspace\draft-f4c11c48-5ad3-4301-ac42-79f775847197\RinCast\dist\RinCast-2.0.0-Setup.exe`（3,553,826 字节，SHA-256 `644d5888...18dd28`，与 `dist/SHA256SUMS.txt` 一致），由用户自行安装。
+- 评审点 2（关闭开关时已打开的 sink 句柄保持至会话结束）评估为低风险，接受现状；评审点 3（Prune 单测）标记为可选未做，均如实记录。
