@@ -113,3 +113,15 @@
   - APK：`adb install -r` **Success**，versionName 2.0.0，lastUpdateTime 2026-11-28 21:00:55，设备 `PA8110MGGB070328G`。
   - Setup：`C:\Users\wzy\.zcode\workspace\draft-f4c11c48-5ad3-4301-ac42-79f775847197\RinCast\dist\RinCast-2.0.0-Setup.exe`（3,553,826 字节，SHA-256 `644d5888...18dd28`，与 `dist/SHA256SUMS.txt` 一致），由用户自行安装。
 - 评审点 2（关闭开关时已打开的 sink 句柄保持至会话结束）评估为低风险，接受现状；评审点 3（Prune 单测）标记为可选未做，均如实记录。
+
+---
+
+## 10. POST_DEVICE_TEST 行动清单执行记录（2026-11-29）
+
+- **任务 1 ✅ `567b6ee`**：`??清晰度` 根因核实为**烘焙产物过期**（charset.txt 07:40 已含 外/围/圍/幅，text.json/text.png 停在 00:51，烘焙字体缺 4 个 glyph）。已用 `tools/assetbaker` 重新烘焙（2196 glyphs），头显 UI 不再显示 `??`。防呆门禁两道已入 `test-i18n-integrity.py`：① strings.cpp 全部非 ASCII 字符必须存在于烘焙 text.json（陈旧烘焙 = FAIL，已用 HEAD 旧产物反向验证门禁必然拦截）；② 非英文词条禁止 U+FFFD 与连续 `??`（i18n.js 乱码类）。注：门禁发现 `test-i18n-integrity` 原有"charset 覆盖 100%"检查只覆盖 charset.txt 不覆盖烘焙产物——这正是漏网原因。
+- **任务 2 ✅ `3e8cfc2`**：triage.py 首因/上下文/关联条目带 `[VR]`/`[Desktop]` 流标注（Stream 0/1 与 stream vr/desktop 双模式识别），selftest 覆盖两流交错样本。
+- **任务 6.5 抽查 ✅**：`headset/linux/CMakeLists.txt` 不编译 Android 侧 app/ 源码，file_log 的 android/log.h 无 Linux 编译断裂风险。
+- **门禁**：`--fast` 20/20 PASS。
+- **任务 3（合入 main + 打 tag `v2.0.0-v5-verified`）**：待用户明确指示。
+- **新 APK 注意**：`??` 修复在头显侧资产（text.png/json），**设备上的 APK 仍是旧资产**——需重新构建并安装（按红线等用户确认）。
+- **任务 4/5/6**：按清单在新分支推进（NOT RUN 本轮）。
