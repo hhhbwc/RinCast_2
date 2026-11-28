@@ -119,6 +119,9 @@ void VrStream::PlaceFovea(const float fovTan[2][4], uint32_t srcEyeW, uint32_t s
     const float uvToEncPxX = (densityX / (fSize + oneMinusF * densityX)) * outEyeW;
     const float uvToEncPxY = (densityY / (fSize + oneMinusF * densityY)) * outEyeH;
 
+    const uint32_t snapEyeW = srcEyeW > 0 ? srcEyeW : m_config.eyeWidth;
+    const uint32_t snapEyeH = srcEyeH > 0 ? srcEyeH : m_config.eyeHeight;
+
     if (tracking) {
         m_recenterStartNs = 0;
         m_wasTracking = true;
@@ -159,14 +162,18 @@ void VrStream::PlaceFovea(const float fovTan[2][4], uint32_t srcEyeW, uint32_t s
                 }
                 return rememberedPx / uvToEncPx;
             };
-            m_foveaStart[eye][0] = std::clamp(alignAxis(filteredX, uvToEncPxX, m_alignedEncPx[eye][0]), 0.0f, 1.0f - fSize);
-            m_foveaStart[eye][1] = std::clamp(alignAxis(filteredY, uvToEncPxY, m_alignedEncPx[eye][1]), 0.0f, 1.0f - fSize);
+            const float ctuX = alignAxis(filteredX, uvToEncPxX, m_alignedEncPx[eye][0]);
+            const float ctuY = alignAxis(filteredY, uvToEncPxY, m_alignedEncPx[eye][1]);
+            m_foveaStart[eye][0] = rc::SnapFoveaOriginToEvenPixels(ctuX, fSize, densityX, snapEyeW);
+            m_foveaStart[eye][1] = rc::SnapFoveaOriginToEvenPixels(ctuY, fSize, densityY, snapEyeH);
         } else if (holdGrace) {
             // Blink or brief tracking loss: hold fovea in place to prevent twitching/flicker.
         } else {
             // Lost tracking (> 2000 ms): smooth 200 ms interpolation back to lens centre
             float center[2] = {};
             rc::FoveaSquare(fovTan[eye], nullptr, fSize, false, center);
+            center[0] = rc::SnapFoveaOriginToEvenPixels(center[0], fSize, densityX, snapEyeW);
+            center[1] = rc::SnapFoveaOriginToEvenPixels(center[1], fSize, densityY, snapEyeH);
             if (m_recenterStartNs > 0 && (now - m_recenterStartNs) < 200'000'000LL) {
                 const float t = std::clamp(float(double(now - m_recenterStartNs) / 200'000'000.0), 0.0f, 1.0f);
                 const float s = t * t * (3.0f - 2.0f * t);  // smoothstep

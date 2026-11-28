@@ -46,4 +46,23 @@ inline void FoveaSquare(const float halves[4], const float* gaze, float f, bool 
     }
 }
 
+// Task 4.2: Snap a normalized fovea origin `a` in [0, 1 - fSize] so that inside
+// [a, a + fSize), PC Foveator::Squeeze and headset kFoveateFs both shift by an exact
+// EVEN integer number of source pixels:
+//     deltaPx = a * (1 - density) * eyeDim = 2 * N
+// An even integer shift preserves 1:1 luma texel centers (eliminating double-bilinear
+// softening) and locks 2x2 NV12/P010 chroma blocks in phase.
+inline float SnapFoveaOriginToEvenPixels(float a, float fSize, float density, uint32_t eyeDim) {
+    const float maxStart = std::max(0.0f, 1.0f - fSize);
+    if (!std::isfinite(a) || !std::isfinite(fSize) || !std::isfinite(density))
+        return std::clamp(0.5f * maxStart, 0.0f, maxStart);
+    const float clampedA = std::clamp(a, 0.0f, maxStart);
+    if (eyeDim < 4u || density >= 1.0f - 1e-4f || maxStart <= 1e-5f) return clampedA;
+    const double spanPx = double(1.0f - std::max(1e-3f, density)) * double(eyeDim);
+    if (spanPx < 2.0) return clampedA;
+    const double maxEvenPx = std::floor(double(maxStart) * spanPx / 2.0) * 2.0;
+    const double targetEvenPx = std::clamp(std::round(double(clampedA) * spanPx / 2.0) * 2.0, 0.0, maxEvenPx);
+    return std::clamp(float(targetEvenPx / spanPx), 0.0f, maxStart);
+}
+
 }  // namespace rc

@@ -93,10 +93,10 @@ def compact_glsl(body: str) -> str:
     return re.sub(r"\s+", "", body)
 
 
-def extract_shaders() -> tuple[str, str, str, str, str]:
+def extract_shaders() -> tuple[str, str, str, str, str, str]:
     text = SOURCE.read_text(encoding="utf-8")
     raw = {name: body for name, body in re.findall(r'static const char\* (\w+) = R"\((.*?)\)";', text, re.S)}
-    for name in ("kBlitVs", "kFoveateFs", "kSgsrMathFs", "kGsrFs", "kBlitExtGsrFs", "kExternalMovedFs"):
+    for name in ("kBlitVs", "kFoveateFs", "kSgsrMathFs", "kGsrFs", "kBlitExtFs", "kBlitExtGsrFs", "kExternalMovedFs"):
         if name not in raw:
             raise RuntimeError(f"missing shader {name}")
     foveate = raw.get("kColorGradeFs", "") + raw.get("kCasExtFs", "") + raw["kFoveateFs"]
@@ -106,6 +106,7 @@ def extract_shaders() -> tuple[str, str, str, str, str]:
         raw.get("kColorGradeFs", "") + raw["kSgsrMathFs"] + raw["kGsrFs"],
         raw.get("kColorGradeFs", "") + raw["kFoveateFs"] + raw["kSgsrMathFs"] + raw["kBlitExtGsrFs"],
         raw["kExternalMovedFs"],
+        raw["kBlitExtFs"],
     )
 
 
@@ -845,12 +846,13 @@ def main() -> int:
     args = parser.parse_args()
     out_dir = args.out.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
-    vertex_raw, foveate_raw, gsr_raw, blit_ext_gsr_raw, external_raw = extract_shaders()
+    vertex_raw, foveate_raw, gsr_raw, blit_ext_gsr_raw, external_raw, blit_ext_raw = extract_shaders()
     gsr_raw, external_raw = apply_mutations(gsr_raw, external_raw, args.mutate)
     vertex = desktop_vertex(vertex_raw)
     gsr_fragment = desktop_fragment(gsr_raw, False)
     blit_ext_gsr_fragment = desktop_fragment(blit_ext_gsr_raw, True)
     external_fragment = desktop_fragment(foveate_raw + external_raw, True)
+    blit_ext_fragment = desktop_fragment(foveate_raw + blit_ext_raw, True)
     context = WglContext()
     runner = GlRunner(context)
     results = []
@@ -858,6 +860,7 @@ def main() -> int:
         gsr_program = runner.compile(vertex, gsr_fragment)
         blit_ext_gsr_program = runner.compile(vertex, blit_ext_gsr_fragment)
         external_program = runner.compile(vertex, external_fragment)
+        blit_ext_program = runner.compile(vertex, blit_ext_fragment)
         runner.set4f(gsr_program, "uRect", (0.0, 0.0, 1.0, 1.0))
         # w16 (power of two) is the pixel-exact fixture: uViewport=1/16 is exact, so the
         # double/float coordinate chains agree and it cleanly distinguishes g.w from g.z.
@@ -984,6 +987,67 @@ def main() -> int:
                 expected_base[yy, xx, :3] = base_px[:3] * (1.0 - fw) + expected_gsr_full[yy, xx, :3] * fw
                 expected_base[yy, xx, 3] = 1.0
         results.append(compare(f"{args.label}-gsr-foveated", actual_gsr_fov, expected_base, 0.015, False, out_dir))
+
+        # kBlitExtFs (ApplyCasExt): verify 1.5*halfTexel inner seam isolation under 2828/2880 one-sided padding
+        texture, crop = external_single_sided_texture()
+        gpu_texture = runner.texture(texture.shape[1], texture.shape[0], texture)
+        runner.set4f(blit_ext_program, "uRect", (0.0, 0.0, 1.0, 1.0))
+        runner.set4f(blit_ext_program, "uCrop", crop)
+        runner.set1i(blit_ext_program, "uFoveated", 0)
+        runner.set1i(blit_ext_program, "uFoveaDebug", 0)
+        runner.set1i(blit_ext_program, "uTex", 0)
+        runner.set2f(blit_ext_program, "uInvTexSize", 1.0 / texture.shape[1], 1.0 / texture.shape[0])
+        runner.set1f(blit_ext_program, "uSharpen", 0.5)
+        runner.set1f(blit_ext_program, "uVibrance", 0.0)
+        runner.set1f(blit_ext_program, "uDarkGamma", 0.0)
+        actual_blit = runner.render(blit_ext_program, 512, 8, [(0, gpu_texture)])
+        expected_blit = reference_external(texture, crop, 512, 8, np.zeros((2, 2, 4), dtype=np.float32))
+        results.append(compare(f"{args.label}-blitext-one-sided-pad", actual_blit, expected_blit, 0.005, True, out_dir))
+
+        # Task 4.2: OpenGL 1:1 fovea round-trip proof with even-pixel snapped origin on non-binary density
+        eye_w, eye_h = 224, 64
+        enc_eye_w, enc_eye_h = 144, 44
+        F_val = 0.50
+        sx_val = (enc_eye_w / eye_w - F_val) / (1.0 - F_val)  # 2/7
+        sy_val = (enc_eye_h / eye_h - F_val) / (1.0 - F_val)  # 3/8
+        shift_x = round((0.2263158 * (1.0 - sx_val) * eye_w) / 2.0) * 2
+        shift_y = round((0.1634146 * (1.0 - sy_val) * eye_h) / 2.0) * 2
+        ax_snap = shift_x / ((1.0 - sx_val) * eye_w)
+        ay_snap = shift_y / ((1.0 - sy_val) * eye_h)
+        squeezed = np.zeros((enc_eye_h, enc_eye_w * 2, 4), dtype=np.float32)
+        squeezed[:, :, 3] = 1.0
+        for ky in range(enc_eye_h):
+            for kx in range(enc_eye_w):
+                val = 1.0 if (((kx + shift_x) ^ (ky + shift_y)) & 1) else 0.0
+                squeezed[ky, kx, :3] = (val, val, val)
+                squeezed[ky, enc_eye_w + kx, :3] = (val, val, val)
+        gpu_sq = runner.texture(squeezed.shape[1], squeezed.shape[0], squeezed)
+        runner.set4f(blit_ext_program, "uCrop", (0.0, 0.0, 1.0, 1.0))
+        runner.set1i(blit_ext_program, "uFoveated", 1)
+        runner.set4f(blit_ext_program, "uFoveaStart", (ax_snap, ay_snap, ax_snap, ay_snap))
+        loc_l = runner.uniform_location(blit_ext_program, "uFoveaLayout")
+        if loc_l >= 0:
+            runner.gl("glUniform3f", None, ctypes.c_int, ctypes.c_float, ctypes.c_float, ctypes.c_float)(
+                loc_l, F_val, sx_val, sy_val)
+        runner.set2f(blit_ext_program, "uInvTexSize", 1.0 / squeezed.shape[1], 1.0 / squeezed.shape[0])
+        runner.set1f(blit_ext_program, "uSharpen", 0.0)
+        actual_rt = runner.render(blit_ext_program, eye_w * 2, eye_h, [(0, gpu_sq)])
+        # Build exact expected 1px pattern inside the center box of left eye and extract just that ROI
+        x0 = math.ceil(ax_snap * eye_w) + 3
+        x1 = math.floor((ax_snap + F_val) * eye_w) - 3
+        my0 = math.ceil(ay_snap * eye_h) + 3
+        my1 = math.floor((ay_snap + F_val) * eye_h) - 3
+        # Render output is GL bottom-up (row ry corresponds to top-down my = eye_h - 1 - ry)
+        y0 = eye_h - 1 - my1
+        y1 = eye_h - my0
+        roi_actual = actual_rt[y0:y1, x0:x1]
+        roi_expected = np.ones_like(roi_actual)
+        for ry in range(y0, y1):
+            my = eye_h - 1 - ry
+            for rx in range(x0, x1):
+                w = 1.0 if ((rx ^ my) & 1) else 0.0
+                roi_expected[ry - y0, rx - x0, :3] = (w, w, w)
+        results.append(compare(f"{args.label}-blitext-fovea-1px-roundtrip", roi_actual, roi_expected, 0.004, False, out_dir))
         report = {
             "verified_at_utc": datetime.now(timezone.utc).isoformat(),
             "status": "VERIFIED(host GL)" if all(item["passed"] for item in results) else "FAILED",
