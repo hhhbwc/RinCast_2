@@ -311,6 +311,17 @@ def main():
     assert '"settings", SettingsForUi()' in block(app, 'if (type == "setSettings")')
     connect = block(block(CPP, "void ClientSession::HandleMessage("), "if (type == rc::msg::kClientInfo)")
     assert connect.index("AdoptHeadsetOwnedSettings();") < connect.index("StartVr();")
+    # Privacy contract: the headset's log view must omit secrets/personal fields, and
+    # every omitted key must really exist in its ToJson (a typo would silently leak).
+    hmd_settings = (REPO / "headset/app/src/main/cpp/app/settings.cpp").read_text(encoding="utf-8")
+    hmd_app = (REPO / "headset/app/src/main/cpp/app/app.cpp").read_text(encoding="utf-8")
+    omit_match = re.search(r"for \(const char\* omit : \{([^}]*)\}\)", hmd_app)
+    assert omit_match, "HeadsetSettingsForLog omit list not found in app.cpp"
+    omitted = set(re.findall(r'"(\w+)"', omit_match[1]))
+    assert {"deviceSecret", "cloudRefreshToken", "cloudUserName", "lastPc", "lastPcAddress",
+            "manualPc", "cloudServer", "vrMenuHints", "keyboard"} <= omitted
+    for key in omitted:
+        assert '{"%s"' % key in hmd_settings, f"omitted key {key} missing from HeadsetSettings::ToJson"
     config_header = (REPO / "pc/streamer/src/stream/stream_config.h").read_text(encoding="utf-8")
     assert config_header.count("cfg.profile = rc::ProfileFromId(pc.streamProfile);") == 2
     for method, builder in (("void ClientSession::StartVr()", "BuildVrStreamConfigGuarded(eff,"),

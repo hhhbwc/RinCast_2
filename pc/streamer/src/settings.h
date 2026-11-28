@@ -191,6 +191,13 @@ constexpr int EffectiveVrBitrate(int pcMbps, int headsetMbps, bool pcWins) {
     return pcWins || headsetMbps <= 0 ? pcMbps : headsetMbps;
 }
 
+// Feature switches & streaming parameters safe to put in logs (no tokens, emails or
+// device lists; audioDevices is the routing switch, not a device list, so it stays).
+json PcSettingsForLog(const Settings& s);
+
+// Field-level diff of two PcSettingsForLog views: [{key, old, new}, ...] per changed key.
+json SettingChanges(const json& before, const json& after);
+
 class SettingsStore {
    public:
     static SettingsStore& Get();

@@ -20,6 +20,7 @@
 #include "../vr/steamvr.h"
 #include "../vr/vr_bridge_host.h"
 #include "rc/link_policy.h"
+#include "rc/log_text.h"
 #include "rc/platform.h"
 #include "rc/settings_bounds.h"
 #include "rc/stream_profile.h"
@@ -829,11 +830,8 @@ void ClientSession::HandleMessage(const json& m) {
 // channel is reliable and ordered, so chunks are appended in send order.
 void ClientSession::HandleHmdLog(const json& m) {
     std::string run = StrField(m, "run");
-    if (run.empty() || run.size() > 64) return;
     // The run id becomes part of a file name; keep it to a safe alphabet.
-    for (char& c : run)
-        if (!(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') && c != '-' && c != '_')
-            c = '_';
+    if (!rc::SanitizeHmdLogRunId(run)) return;
     constexpr size_t kMaxHmdLogBytes = 16u * 1024u * 1024u;
     HmdLogSink& sink = m_hmdLogs[run];
     if (sink.done) return;

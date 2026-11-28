@@ -24,6 +24,7 @@
 #include <net/if.h>
 #include "rc/frame_queue_bound.h"  // A23 (TASK-QUEUE-BOUND-2026-11-22): the decode queue bound
 #include "rc/hand_skeleton.h"
+#include "rc/log_text.h"
 #include "rc/platform.h"
 #include "rc/protocol.h"
 #include "rc/vr_queue_policy.h"
@@ -1051,68 +1052,6 @@ void App::ProcessNetwork() {
     }
 }
 
-// Longest prefix of [buf, buf+n) that ends on a character boundary, so an 8 KB read
-// never cuts a multibyte UTF-8 character in half. Mirrors HmdLogText's notion of a
-// character start: a continuation byte where a lead is expected counts as one
-// replaceable byte, an overlong or out-of-range lead as well.
-static size_t HmdLogBoundary(const char* buf, size_t n) {
-    size_t i = 0;
-    while (i < n) {
-        const unsigned char c = static_cast<unsigned char>(buf[i]);
-        size_t seqLen = 1;
-        if ((c & 0xE0) == 0xC0 && c >= 0xC2) seqLen = 2;
-        else if ((c & 0xF0) == 0xE0) seqLen = 3;
-        else if ((c & 0xF8) == 0xF0 && c <= 0xF4) seqLen = 4;
-        if (i + seqLen > n) break;
-        i += seqLen;
-    }
-    return i;
-}
-
-// Keeps printable ASCII, \n/\r/\t, and valid UTF-8 multibyte sequences so Chinese
-// names/paths survive while nlohmann::json::dump() is guaranteed never to throw.
-static std::string HmdLogText(const char* buf, size_t n) {
-    std::string text;
-    text.reserve(n);
-    size_t i = 0;
-    while (i < n) {
-        const unsigned char c = static_cast<unsigned char>(buf[i]);
-        if ((c >= 0x20 && c < 0x7f) || c == '\n' || c == '\r' || c == '\t') {
-            text.push_back(char(c));
-            ++i;
-            continue;
-        }
-        size_t seqLen = 0;
-        if ((c & 0xE0) == 0xC0 && c >= 0xC2) seqLen = 2;
-        else if ((c & 0xF0) == 0xE0) seqLen = 3;
-        else if ((c & 0xF8) == 0xF0 && c <= 0xF4) seqLen = 4;
-        if (seqLen > 0 && i + seqLen <= n) {
-            bool ok = true;
-            for (size_t k = 1; k < seqLen; ++k) {
-                if ((static_cast<unsigned char>(buf[i + k]) & 0xC0) != 0x80) {
-                    ok = false;
-                    break;
-                }
-            }
-            if (ok && seqLen == 3) {
-                const unsigned char c1 = static_cast<unsigned char>(buf[i + 1]);
-                if ((c == 0xE0 && c1 < 0xA0) || (c == 0xED && c1 >= 0xA0)) ok = false;
-            } else if (ok && seqLen == 4) {
-                const unsigned char c1 = static_cast<unsigned char>(buf[i + 1]);
-                if ((c == 0xF0 && c1 < 0x90) || (c == 0xF4 && c1 >= 0x90)) ok = false;
-            }
-            if (ok) {
-                text.append(buf + i, seqLen);
-                i += seqLen;
-                continue;
-            }
-        }
-        text.push_back('?');
-        ++i;
-    }
-    return text;
-}
-
 // Drip-feeds the headset's logs to the PC: the previous run's file first (evidence
 // from before this app session, including a crash), then the live file as it grows.
 // Pumped from the frame loop every few seconds while a PC session is up.
@@ -1141,9 +1080,9 @@ void App::PumpHmdLog() {
                 while (off < n) {
                     size_t chunk = std::min(n - off, size_t(8192));
                     if (off + chunk < n)  // not the last piece: never cut a multibyte character
-                        chunk = std::max(HmdLogBoundary(buf.data() + off, chunk), size_t(1));
+                        chunk = std::max(rc::HmdLogBoundary(buf.data() + off, chunk), size_t(1));
                     m_client.SendControl(json{{"type", rc::msg::kHmdLog}, {"run", prevRun},
-                                              {"off", size_t(skip) + off}, {"text", HmdLogText(buf.data() + off, chunk)}});
+                                              {"off", size_t(skip) + off}, {"text", rc::HmdLogText(buf.data() + off, chunk)}});
                     off += chunk;
                 }
                 m_client.SendControl(json{{"type", rc::msg::kHmdLog}, {"run", prevRun},
@@ -1163,9 +1102,9 @@ void App::PumpHmdLog() {
             const bool atEof = n < sizeof(buf);
             // Not at EOF: stop on a character boundary and seek the carried bytes back
             // for the next pump, so a split multibyte character never becomes "??".
-            const size_t take = atEof ? n : std::max(HmdLogBoundary(buf, n), size_t(1));
+            const size_t take = atEof ? n : std::max(rc::HmdLogBoundary(buf, n), size_t(1));
             m_client.SendControl(json{{"type", rc::msg::kHmdLog}, {"run", rv::FileLogRunId()},
-                                      {"off", m_hmdLogOffset}, {"text", HmdLogText(buf, take)}});
+                                      {"off", m_hmdLogOffset}, {"text", rc::HmdLogText(buf, take)}});
             m_hmdLogOffset += take;
             if (take < n) {
                 std::fseek(m_hmdLogFile, -long(n - take), SEEK_CUR);

@@ -207,11 +207,10 @@ SettingsStore& SettingsStore::Get() {
     return store;
 }
 
-namespace {
-
-// Feature switches & streaming parameters safe to log (no tokens, emails, or device lists).
-// Note: audioDevices is the audio *routing* switch (auto|rincast|steam|system), not a device
-// list - it stays in the log on purpose, it is the key hint when audio routing misbehaves.
+// Feature switches & streaming parameters safe to log (no tokens, emails, or device
+// lists). Note: audioDevices is the audio *routing* switch (auto|rincast|steam|system),
+// not a device list - it stays in the log on purpose, it is the key hint when audio
+// routing misbehaves.
 json PcSettingsForLog(const Settings& s) {
     json j = s.ToJson(true);
     for (const char* omit :
@@ -220,15 +219,24 @@ json PcSettingsForLog(const Settings& s) {
     return j;
 }
 
-void LogPcSettingsDiff(const json& before, const json& after) {
+json SettingChanges(const json& before, const json& after) {
+    json changes = json::array();
     for (auto it = after.begin(); it != after.end(); ++it) {
         const auto prev = before.find(it.key());
-        if (prev == before.end() || *prev != it.value()) {
-            const std::string oldStr = prev == before.end() ? "<unset>" : prev->dump();
-            const std::string newStr = it.value().dump();
-            RC_LOGI("PC setting changed: %s = %s -> %s", it.key().c_str(), oldStr.c_str(), newStr.c_str());
-        }
+        if (prev == before.end() || *prev != it.value())
+            changes.push_back({{"key", it.key()},
+                               {"old", prev == before.end() ? json("<unset>") : *prev},
+                               {"new", it.value()}});
     }
+    return changes;
+}
+
+namespace {
+
+void LogPcSettingsDiff(const json& before, const json& after) {
+    for (const auto& change : SettingChanges(before, after))
+        RC_LOGI("PC setting changed: %s = %s -> %s", change["key"].get<std::string>().c_str(),
+                change["old"].dump().c_str(), change["new"].dump().c_str());
 }
 
 }  // namespace
