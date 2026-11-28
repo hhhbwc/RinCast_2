@@ -242,6 +242,7 @@ void ClientSession::Close(const std::string& reason) {
     App::Get().Bridge().SetHeadsetConnected(false);
     audio::RestoreDefaults();
     input::ReleaseAll();
+    CloseHmdLogs();
 }
 
 void ClientSession::HandleDatagram(const uint8_t* data, size_t size, const rc::NetAddress& from) {
@@ -825,15 +826,30 @@ void ClientSession::HandleMessage(const json& m) {
     }
 }
 
+void ClientSession::CloseHmdLogs() {
+    std::lock_guard lock(m_hmdLogsMutex);
+    for (auto& [run, sink] : m_hmdLogs) {
+        if (sink.file.is_open()) {
+            sink.file.flush();
+            sink.file.close();
+        }
+    }
+    m_hmdLogs.clear();
+}
+
 // Receives chunks of a headset run's log (rc::msg::kHmdLog) and appends them to
 // logs/hmd-<pk>-<run>.log next to streamer.log - evidence without adb. The control
 // channel is reliable and ordered, so chunks are appended in send order.
 void ClientSession::HandleHmdLog(const json& m) {
-    if (!SettingsStore::Get().Snapshot().recordLogs) return;
+    if (!SettingsStore::Get().Snapshot().recordLogs) {
+        CloseHmdLogs();
+        return;
+    }
     std::string run = StrField(m, "run");
     // The run id becomes part of a file name; keep it to a safe alphabet.
     if (!rc::SanitizeHmdLogRunId(run)) return;
     constexpr size_t kMaxHmdLogBytes = 16u * 1024u * 1024u;
+    std::lock_guard lock(m_hmdLogsMutex);
     HmdLogSink& sink = m_hmdLogs[run];
     if (sink.done) return;
     const std::string text = StrField(m, "text");
@@ -1138,6 +1154,7 @@ void ClientSession::OnSettingsChanged(const json& changed) {
         if (changed.contains("qualityProfileCbr")) m_autoTune.MarkManual(rc::AutoDim::Cbr);
         if (changed.contains("foveatedEncoding")) m_autoTune.MarkManual(rc::AutoDim::Fovea);
     }
+    if (changed.contains("recordLogs") && !SettingsStore::Get().Snapshot().recordLogs) CloseHmdLogs();
     if (changed.contains("desktopInput")) ApplyInputSetting(true);
     if (changed.contains("streamAudio") || changed.contains("micPassthrough") ||
         changed.contains("audioDevices") || changed.contains("playOnPcToo") || changed.contains("switchDefaultAudio"))

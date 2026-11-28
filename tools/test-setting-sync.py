@@ -66,7 +66,7 @@ constexpr const char* kAll[]={kCodec,kTenBit,kAdaptiveBitrate,kDesktopFps,kStrea
 struct ScopedCoInit {};
 struct Settings {
     std::string codec="auto";
-    bool tenBit=false, adaptiveBitrate=true;
+    bool tenBit=false, adaptiveBitrate=true, recordLogs=true;
     int desktopFps=60, streamProfile=1;
     json ToJson(bool) const { return {{"codec",codec},{"tenBit",tenBit},{"adaptiveBitrate",adaptiveBitrate},{"desktopFps",desktopFps},{"streamProfile",streamProfile},{"pcName","fixture"}}; }
 };
@@ -115,12 +115,13 @@ struct ClientSession {
     ClientStreamSettings m_settings;
     bool m_vr=true;
     std::map<int,std::unique_ptr<FakeDesktop>> m_desktop;
-    std::atomic<int> vrRestarts{0}, desktopRestarts{0}, handled{0}, errors{0};
+    std::atomic<int> vrRestarts{0}, desktopRestarts{0}, handled{0}, errors{0}, hmdLogsClosed{0};
     ClientStreamSettings StreamSettings() { std::lock_guard lock(m_mutex); return m_settings; }
     void RestartVr() { ++vrRestarts; }
     void StopDesktop() {}
     void StartDesktop(const json&) { ++desktopRestarts; }
     void ApplyInputSetting(bool) {}
+    void CloseHmdLogs() { ++hmdLogsClosed; }
     void SendServerInfo() {}
     void SendControl(const json&) {}
     void SendMonitors() {}
@@ -171,6 +172,9 @@ try {
     queue.Enqueue({{"type","lifecycle-barrier"}});
     queue.OnStreamProfileChanged();
     check(queue.m_queue.size()==5,"coalescing crossed lifecycle barrier");
+    SettingsStore::Get().Update([](Settings& s){ s.recordLogs=false; });
+    queue.OnSettingsChanged({{"recordLogs",false}});
+    check(queue.hmdLogsClosed==1,"recordLogs=false did not close open hmd log handles");
     ClientSession partial;
     partial.Enqueue(report(partial,{{"codec","hevc"}}));
     partial.OwnSyncedSettings({{"codec","av1"}},[]{SettingsStore::Get().Update([](Settings& s){s.codec="av1";});});

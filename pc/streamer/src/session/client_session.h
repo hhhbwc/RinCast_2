@@ -48,7 +48,7 @@ struct ClientStreamSettings {
     float vrScale = 0;                // pixels per eye against the headset's own; 0 = from vrQuality
     bool matchSteamVr = false;        // stream at the size SteamVR renders at
     bool gazeFoveation = false;       // foveated encoding around where the eyes look
-    float foveaSize = 0.0f;           // 0 = follow PC / auto, or [0.10, 0.80]
+    float foveaSize = 0.0f;           // 0 = follow PC / auto, or [0.20, 0.80]
     float foveaPeriphery = 0.0f;      // 0 = follow PC / auto, or [0.25, 0.80]
     int debugEncodeScalePct = 0;      // ROUND20 L17: the headset's force_encode_scale debug switch (0 off)
     bool eyesTracked = true;          // false: the headset can't track them; fixed at the lens centre
@@ -128,6 +128,7 @@ class ClientSession : public std::enable_shared_from_this<ClientSession> {
     void UpdateAudio();
     void ApplyClientInfo(const json& m);
     void HandleHmdLog(const json& m);
+    void CloseHmdLogs();
     // PLAN-AUTO-TUNE P1: the one-per-session capability summary (read-only) and
     // the decision layer behind Settings::autoTune (A84: default ON - settings.h;
     // an install that turns it off is the pre-A84 branch, in which nothing here
@@ -169,6 +170,7 @@ class ClientSession : public std::enable_shared_from_this<ClientSession> {
         bool warned = false;
         bool done = false;
     };
+    std::mutex m_hmdLogsMutex;
     std::map<std::string, HmdLogSink> m_hmdLogs;
     std::vector<uint8_t> m_welcome;
     bool m_remote;    // through the account, with its proof
