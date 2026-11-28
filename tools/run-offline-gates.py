@@ -33,7 +33,15 @@ PY_GATES = [
     "test-i18n-integrity",
     "test-thumbstick-contracts",
     "test-shader-coordinate-pixels",
+    "triage",
 ]
+# Per-gate extra args; gates not listed run bare. "--out" writes its report into gate-out/.
+GATE_ARGS = {
+    "test-bounds-sync": ["--out"],
+    "test-setting-sync": ["--out"],
+    "test-shader-coordinate-pixels": ["--out"],
+    "triage": ["--selftest"],
+}
 NODE_CHECKS = ["app.js", "i18n.js"]
 PC_EXES = ["rincast-streamer-tests", "rincast-core-tests", "rincast-headset-tests",
            "json-field-test", "hello-trust-test", "portmap-test"]
@@ -81,9 +89,8 @@ def main():
 
     for gate in PY_GATES:
         gate_cmd = [sys.executable, "-I", f"tools/{gate}.py"]
-        gate_script = (REPO / f"tools/{gate}.py").read_text(encoding="utf-8", errors="replace")
-        if '"--out"' in gate_script or "'--out'" in gate_script:
-            gate_cmd += ["--out", str(OUT / f"{gate}.json")]
+        for flag in GATE_ARGS.get(gate, []):
+            gate_cmd += [flag, str(OUT / f"{gate}.json")] if flag == "--out" else [flag]
         run_item(f"py:{gate}", gate_cmd, REPO, results, log_dir)
 
     for js in NODE_CHECKS:
