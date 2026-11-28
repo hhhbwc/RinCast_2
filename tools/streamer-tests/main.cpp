@@ -43,6 +43,7 @@
 #include "nlohmann/json.hpp"
 #include "rc/connection.h"
 #include "rc/crypto.h"
+#include "rc/log_text.h"
 #include "rc/platform.h"
 #include "rc/protocol.h"
 #include "rc/socket.h"
@@ -263,6 +264,101 @@ void TestPcSettingsMalformedAndIsolated() {
         CHECK(store.Snapshot().trustedDevices.size() == 1);
     }
     std::printf("streamer settings: malformed trustedDevices, non-object JSON, extreme Load() ok\n");
+}
+
+void TestHmdLogTextHelpers() {
+    using rc::HmdLogBoundary;
+    using rc::HmdLogText;
+    // Pure ASCII passes through; empty in, empty out.
+    CHECK(HmdLogText("plain text 123", 14) == "plain text 123");
+    CHECK(HmdLogText("", 0).empty());
+    // Newlines/tabs survive; other C0 controls and DEL become '?'.
+    CHECK(HmdLogText("a\nb\tc\rd", 7) == "a\nb\tc\rd");
+    CHECK(HmdLogText("a\1b", 3) == "a?b");
+    CHECK(HmdLogText("a\x7f" "b", 3) == "a?b");
+    // Valid multibyte UTF-8 survives: 2-byte (©), 3-byte (中), 4-byte (U+1F600).
+    CHECK(HmdLogText("\xC2\xA9", 2) == "\xC2\xA9");
+    CHECK(HmdLogText("\xE4\xB8\xAD", 3) == "\xE4\xB8\xAD");
+    CHECK(HmdLogText("\xF0\x9F\x98\x80", 4) == "\xF0\x9F\x98\x80");
+    // Overlong encodings, UTF-16 surrogates and out-of-range code points reject byte-per-byte.
+    CHECK(HmdLogText("\xC0\xAF", 2) == "??");
+    CHECK(HmdLogText("\xE0\x80\xAF", 3) == "???");
+    CHECK(HmdLogText("\xED\xA0\x80", 3) == "???");
+    CHECK(HmdLogText("\xF4\x90\x80\x80", 4) == "????");
+    CHECK(HmdLogText("\xF4\x8F\xBF\xBF", 4) == "\xF4\x8F\xBF\xBF");  // U+10FFFF stays
+    // A truncated lead becomes '?' and does not eat the following byte.
+    CHECK(HmdLogText("\xE4\xB8", 2) == "??");
+    CHECK(HmdLogText("a\xE4\xB8" "b", 4) == "a??b");
+    // Boundary: a character cut by the chunk end shortens the prefix to the last complete
+    // character; the full buffer keeps everything.
+    {
+        const char buf[] = "ab\xE4\xB8\xAD";
+        CHECK(HmdLogBoundary(buf, 2) == 2);
+        CHECK(HmdLogBoundary(buf, 3) == 2);  // the lead byte at [2] needs 2 more bytes
+        CHECK(HmdLogBoundary(buf, 4) == 2);
+        CHECK(HmdLogBoundary(buf, 5) == 5);
+    }
+    // Run-id sanitizing: traversal and odd characters become '_', oversize/empty rejected.
+    {
+        std::string run = "../../evil";
+        CHECK(rc::SanitizeHmdLogRunId(run) && run == std::string(6, '_') + "evil");  // no traversal left
+        run = "20261128-172630";
+        CHECK(rc::SanitizeHmdLogRunId(run) && run == "20261128-172630");
+        run.assign(64, 'a');
+        CHECK(rc::SanitizeHmdLogRunId(run));
+        run.assign(65, 'a');
+        CHECK(!rc::SanitizeHmdLogRunId(run));
+        run.clear();
+        CHECK(!rc::SanitizeHmdLogRunId(run));
+    }
+    std::printf("hmd log text: ASCII/UTF-8 cleaning, boundary, run-id sanitize ok\n");
+}
+
+void TestPcSettingsLogPrivacyAndDiff() {
+    rcs::Settings s;
+    s.serverId = "srv";
+    s.pcName = "PC";
+    s.cloudUserName = "ana";
+    s.cloudEmail = "ana@example.com";
+    s.cloudUrl = "https://example.com";
+    s.cloudRefreshTokenProtected = "refresh-secret";
+    auto& device = s.trustedDevices.emplace_back();
+    device.id = "dev1";
+    device.name = "Quest 3";
+    device.publicKey = "pubkey";
+    s.audioDevices = "rincast";
+    const nlohmann::json view = rcs::PcSettingsForLog(s);
+    CHECK(!view.contains("trustedDevices"));
+    CHECK(!view.contains("serverId"));
+    CHECK(!view.contains("pcName"));
+    CHECK(!view.contains("cloudUserName"));
+    CHECK(!view.contains("cloudEmail"));
+    CHECK(!view.contains("cloudUrl"));
+    CHECK(!view.contains("settingsSchema"));
+    CHECK(!view.contains("cloudRefreshTokenProtected"));
+    CHECK(view.contains("audioDevices") && view["audioDevices"] == "rincast");
+    CHECK(view.contains("codec") && view.contains("adaptiveBitrate"));
+
+    // Diff detection across bool / int / float / string; unchanged keys are not listed.
+    const nlohmann::json before = view;
+    nlohmann::json after = view;
+    after["codec"] = "hevc";
+    after["tenBit"] = !after["tenBit"].get<bool>();
+    after["vrBitrateMbps"] = after["vrBitrateMbps"].get<int>() + 50;
+    after["foveaSize"] = 0.45;
+    const nlohmann::json changes = rcs::SettingChanges(before, after);
+    CHECK(changes.size() == 4);
+    bool sawCodec = false, sawTenBit = false, sawVr = false, sawFovea = false;
+    for (const auto& change : changes) {
+        const std::string key = change["key"];
+        sawCodec |= key == "codec";
+        sawTenBit |= key == "tenBit";
+        sawVr |= key == "vrBitrateMbps";
+        sawFovea |= key == "foveaSize";
+    }
+    CHECK(sawCodec && sawTenBit && sawVr && sawFovea);
+    CHECK(rcs::SettingChanges(before, before).empty());
+    std::printf("pc settings log: privacy omissions, audioDevices kept, field diff ok\n");
 }
 
 void TestVrBridgeHostAndClient() {
@@ -2120,6 +2216,8 @@ int main() {
     InitIsolatedDataDir();
     TestPcSettingsAndPersistence();
     TestPcSettingsMalformedAndIsolated();
+    TestHmdLogTextHelpers();
+    TestPcSettingsLogPrivacyAndDiff();
     TestVrBridgeHostAndClient();
     TestVrBridgeHostHapticsRaceAndBurst();
     TestRealGpuFoveatorAndColorConverter();
