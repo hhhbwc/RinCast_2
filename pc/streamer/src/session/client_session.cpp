@@ -1633,12 +1633,16 @@ void ClientSession::StartVr() {
     const bool externalEyes = SettingsStore::Get().Snapshot().externalEyeTracking;
     const bool effectiveFoveate = st.gazeFoveation || externalEyes;
     if (effectiveFoveate && cfg.encodeScale >= 1.0f) {
+        const float oneMinusF = std::max(1e-4f, 1.0f - cfg.foveaSize);
+        const float effPeripheryX = cfg.eyeWidth > 0
+            ? std::clamp((float(codedEyeW) / cfg.eyeWidth - cfg.foveaSize) / oneMinusF, 0.0f, 1.0f)
+            : 0.50f;
         const char* gazeSource = externalEyes       ? "where the eyes look (external OSC)"
                                  : st.eyesTracked ? "where the eyes look"
                                                   : "at the lens centre";
-        RC_LOGI("VR stream: foveated %s, encoding %ux%u per eye (scaled from %ux%u)",
+        RC_LOGI("VR stream: foveated %s, encoding %ux%u per eye (scaled from %ux%u, fovea %.2f, periphery %.2f)",
                 gazeSource,
-                codedEyeW, codedEyeH, cfg.foveatedEyeWidth, cfg.foveatedEyeHeight);
+                codedEyeW, codedEyeH, cfg.foveatedEyeWidth, cfg.foveatedEyeHeight, cfg.foveaSize, effPeripheryX);
     } else if (effectiveFoveate) {
         // ROUND18 L2-FIX3: the user still has foveation on, but a scaled frame
         // cannot carry it. The full-density centre needs F*eye pixels; below that

@@ -6617,6 +6617,53 @@ static void TestSuggestStartFps() {
     std::printf("ok\n");
 }
 
+static void TestFoveaGridAndBudget() {
+    std::printf("fovea grid & decode budget: ");
+    // 1. Even-pixel snap guarantees 2*N source offset inside [a, a + F) across densities & eye sizes.
+    const float asym[4] = {1.0f, 0.9f, 0.95f, 1.1f};
+    for (uint32_t eyeDim : {1024u, 1832u, 2160u, 2368u, 2560u}) {
+        for (float fSize : {0.25f, 0.45f, 0.60f}) {
+            for (float periph : {0.25f, 0.35f, 0.50f, 0.72f}) {
+                const uint32_t encDim = rcs::Foveator::EncodedSize(eyeDim, fSize, periph);
+                const float d = (float(encDim) / eyeDim - fSize) / (1.0f - fSize);
+                float c[2] = {};
+                FoveaSquare(asym, nullptr, fSize, false, c);
+                for (int axis = 0; axis < 2; axis++) {
+                    const float snapped = SnapFoveaOriginToEvenPixels(c[axis], fSize, d, eyeDim);
+                    CHECK(std::isfinite(snapped) && snapped >= 0.0f && snapped <= 1.0f - fSize + 1e-6f);
+                    const double delta = double(snapped) * (1.0 - d) * double(eyeDim);
+                    const double nearestEven = std::round(delta / 2.0) * 2.0;
+                    CHECK(std::fabs(delta - nearestEven) < 1e-2);
+                }
+            }
+        }
+    }
+    CHECK(std::isfinite(SnapFoveaOriginToEvenPixels(std::numeric_limits<float>::quiet_NaN(), 0.45f, 0.5f, 2160u)));
+    CHECK(std::fabs(SnapFoveaOriginToEvenPixels(0.275f, 0.45f, 1.0f, 2160u) - 0.275f) < 1e-6f);
+
+    // 2. Decode-budget AutoPeriphery: leaves fast/uncapped headsets at 0.50, tightens PICO-4-style decode walls.
+    CHECK(std::fabs(rcs::Foveator::AutoPeriphery(0.60f, 72.0f, 0) - 0.50f) < 1e-5f);
+    CHECK(std::fabs(rcs::Foveator::AutoPeriphery(0.60f, 72.0f, 72) - 0.50f) < 1e-5f);
+    CHECK(std::fabs(rcs::Foveator::AutoPeriphery(0.60f, 72.0f, 70) - 0.50f) < 1e-5f);
+    const float pico72 = rcs::Foveator::AutoPeriphery(0.60f, 72.0f, 45);
+    CHECK(pico72 >= rc::bounds::kFoveaPeripheryMin - 1e-5f && pico72 < 0.35f);
+    CHECK(std::fabs(rcs::Foveator::AutoPeriphery(0.60f, 90.0f, 45) - rc::bounds::kFoveaPeripheryMin) < 1e-5f);
+
+    // 3. BuildVrStreamConfig with maxFpsAtMaxRes tightens auto periphery without breaking headset foveation invariant.
+    rcs::Settings pc;
+    rcs::ClientStreamSettings st;
+    st.gazeFoveation = true;
+    st.eyesTracked = false;  // fixed fovea (F=0.60)
+    const auto uncapped = rcs::BuildVrStreamConfig(pc, st, rc::VideoCodec::HEVC, false, false, 100, 2368, 2368, 72.f, 0);
+    const auto capped = rcs::BuildVrStreamConfig(pc, st, rc::VideoCodec::HEVC, false, false, 100, 2368, 2368, 72.f, 45);
+    CHECK(capped.codedEyeWidth < uncapped.codedEyeWidth);
+    CHECK(float(capped.codedEyeWidth) >= 2368.f * capped.cfg.foveaSize);
+    pc.foveaPeriphery = 0.45f;  // explicit user override must NOT be overridden by decode hint
+    const auto manual = rcs::BuildVrStreamConfig(pc, st, rc::VideoCodec::HEVC, false, false, 100, 2368, 2368, 72.f, 45);
+    CHECK(manual.codedEyeWidth == rcs::Foveator::EncodedSize(2368, 0.60f, 0.45f));
+    std::printf("ok\n");
+}
+
 // Steady cadence (force): keep every hard dependency, drop the "field isn't worth it"
 // veto and the amount edges, so a slow stream still gets a predictable 2x.
 static void TestFrameGenerationForceCadence() {
@@ -9556,6 +9603,7 @@ int main() {
     TestSettingsSchemaMigration();  // A84b §2: the autoTune default migration, out of settings.cpp
     TestLinkPolicy();
     TestSuggestStartFps();
+    TestFoveaGridAndBudget();
     TestFrameGenerationForceCadence();
     TestShouldForceFrameGeneration();
     TestFrameGenerationSlotJolt();

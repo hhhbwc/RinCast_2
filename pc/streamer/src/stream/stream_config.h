@@ -73,7 +73,8 @@ struct VrStreamBuild {
 // mutex); `match` is StartVr's own st.matchSteamVr && !slowPath.
 inline VrStreamBuild BuildVrStreamConfig(const Settings& pc, const ClientStreamSettings& st,
                                          rc::VideoCodec codec, bool slowPath, bool match, int autoscalePct,
-                                         uint32_t eyeWidth, uint32_t eyeHeight, float fps) {
+                                         uint32_t eyeWidth, uint32_t eyeHeight, float fps,
+                                         uint32_t maxFpsAtMaxRes = 0) {
     VrStreamBuild out;
     VrStreamConfig& cfg = out.cfg;
     cfg.codec = codec;
@@ -141,7 +142,8 @@ inline VrStreamBuild BuildVrStreamConfig(const Settings& pc, const ClientStreamS
         // A86b: foveation no longer follows a (now invisible) rung; apply profile floor only on Auto.
         if (reqFovea <= 0.05f) cfg.foveaSize = QualityProfileFoveaFor(cfg.foveaSize);
         const float reqPeriphery = st.foveaPeriphery > 0.01f ? st.foveaPeriphery : pc.foveaPeriphery;
-        const float periphery = reqPeriphery > 0.05f ? reqPeriphery : 0.50f;
+        const float autoPeriphery = Foveator::AutoPeriphery(cfg.foveaSize, cfg.fps, maxFpsAtMaxRes);
+        const float periphery = reqPeriphery > 0.05f ? reqPeriphery : autoPeriphery;
         cfg.foveatedEyeWidth = Foveator::EncodedSize(cfg.eyeWidth, cfg.foveaSize, periphery);
         cfg.foveatedEyeHeight = Foveator::EncodedSize(cfg.eyeHeight, cfg.foveaSize, periphery);
         codedEyeW = rc::ScaledEncodeSize(cfg.foveatedEyeWidth * 2, cfg.encodeScale) / 2;
@@ -170,11 +172,13 @@ inline VrStreamBuild BuildVrStreamConfigGuarded(const Settings& pc, const Client
                                                 rc::VideoCodec codec, bool slowPath, bool match, int autoscalePct,
                                                 uint32_t eyeWidth, uint32_t eyeHeight, float fps,
                                                 const EncoderCaps& enc, const ClientCaps& dec) {
-    VrStreamBuild out = BuildVrStreamConfig(pc, st, codec, slowPath, match, autoscalePct, eyeWidth, eyeHeight, fps);
+    VrStreamBuild out = BuildVrStreamConfig(pc, st, codec, slowPath, match, autoscalePct, eyeWidth, eyeHeight, fps,
+                                            dec.maxFpsAtMaxRes);
     const uint32_t fullWidth = out.codedEyeWidth * 2;  // the side-by-side frame the encoder is asked for
     if (out.cfg.codec == rc::VideoCodec::H264 && fullWidth > 4096 && enc.hevc && dec.hevc &&
         (!st.tenBit || (enc.hevc10 && dec.hevc10))) {
-        out = BuildVrStreamConfig(pc, st, rc::VideoCodec::HEVC, slowPath, match, autoscalePct, eyeWidth, eyeHeight, fps);
+        out = BuildVrStreamConfig(pc, st, rc::VideoCodec::HEVC, slowPath, match, autoscalePct, eyeWidth, eyeHeight, fps,
+                                  dec.maxFpsAtMaxRes);
         out.h264WidthFallback = true;
         out.h264RejectedWidth = fullWidth;
     }
