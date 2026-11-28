@@ -12,6 +12,7 @@
 #include <string>
 
 #include "../settings.h"
+#include "rc/settings_bounds.h"
 #include "../session/client_session.h"  // ClientCaps, ClientStreamSettings
 #include "desktop_stream.h"
 #include "foveator.h"
@@ -135,7 +136,7 @@ inline VrStreamBuild BuildVrStreamConfig(const Settings& pc, const ClientStreamS
     const bool externalEyes = pc.externalEyeTracking;
     const bool effectiveFoveate = st.gazeFoveation || externalEyes;
     const bool effectiveEyesTracked = st.eyesTracked || externalEyes;
-    if (effectiveFoveate && cfg.encodeScale >= 1.0f) {
+    if (effectiveFoveate) {
         const float defaultFovea = effectiveEyesTracked ? Foveator::kFoveaSize : Foveator::kFixedFoveaSize;
         const float reqFovea = st.foveaSize > 0.01f ? st.foveaSize : pc.foveaSize;
         cfg.foveaSize = reqFovea > 0.05f ? reqFovea : defaultFovea;
@@ -143,14 +144,29 @@ inline VrStreamBuild BuildVrStreamConfig(const Settings& pc, const ClientStreamS
         if (reqFovea <= 0.05f) cfg.foveaSize = QualityProfileFoveaFor(cfg.foveaSize);
         const float reqPeriphery = st.foveaPeriphery > 0.01f ? st.foveaPeriphery : pc.foveaPeriphery;
         const float autoPeriphery = Foveator::AutoPeriphery(cfg.foveaSize, cfg.fps, maxFpsAtMaxRes);
-        const float periphery = reqPeriphery > 0.05f ? reqPeriphery : autoPeriphery;
+        // Task 4.2b: the decoder budget caps the periphery band whoever asked for the
+        // density - an Auto solve or a manual slider (the wall is physics, not a
+        // preference). The foveated frame is never scaled either: L7's decode-pressure
+        // relief is expressed as periphery tightening (the budget already follows the
+        // device probe), so gaze foveation survives autoscale dips and a scaled frame
+        // can still never carry a fovea layout.
+        float periphery = std::min(reqPeriphery > 0.05f ? reqPeriphery : autoPeriphery, autoPeriphery);
+        // L7 depth feeds the band: an autoscale dip to 85/67/50% walks the periphery from
+        // its solved density toward the floor (15/33/50% of the way there), so the decode
+        // budget gets its relief without dropping the 1:1 center or the fovea layout.
+        periphery -= (1.0f - std::clamp(cfg.encodeScale, 0.0f, 1.0f)) * (periphery - rc::bounds::kFoveaPeripheryMin);
+        periphery = std::clamp(periphery, rc::bounds::kFoveaPeripheryMin, 0.50f);
+        cfg.foveaPeriphery = periphery;
+        cfg.encodeScale = 1.0f;
         cfg.foveatedEyeWidth = Foveator::EncodedSize(cfg.eyeWidth, cfg.foveaSize, periphery);
         cfg.foveatedEyeHeight = Foveator::EncodedSize(cfg.eyeHeight, cfg.foveaSize, periphery);
-        codedEyeW = rc::ScaledEncodeSize(cfg.foveatedEyeWidth * 2, cfg.encodeScale) / 2;
-        codedEyeH = rc::ScaledEncodeSize(cfg.foveatedEyeHeight, cfg.encodeScale);
+        codedEyeW = cfg.foveatedEyeWidth;
+        codedEyeH = cfg.foveatedEyeHeight;
     }
     // (a scaled frame cannot carry foveation: the sizes above already hold the plain
-    // scaled size and foveatedEyeWidth/Height stay 0 - vr_stream.cpp's else branch.)
+    // scaled size and foveatedEyeWidth/Height stay 0 - vr_stream.cpp's else branch.
+    // With foveation on the scale is pinned to 1.0 above, so this stays true through
+    // autoscale dips.)
     out.codedEyeWidth = codedEyeW;
     out.codedEyeHeight = codedEyeH;
     return out;

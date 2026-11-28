@@ -51,7 +51,8 @@ struct VrStreamConfig {
     // encoded at, 0 = off. eyeWidth x eyeHeight stays the size the headset shows.
     uint32_t foveatedEyeWidth = 0;
     uint32_t foveatedEyeHeight = 0;
-    float foveaSize = 0.45f;  // the full-detail share of each eye (Foveator)
+    float foveaSize = 0.45f;   // the full-detail share of each eye (Foveator)
+    float foveaPeriphery = 0.50f;  // the periphery-band density the config actually built with
     // ROUND18 L2: encode resolution as a fraction of the render size. 1.0 = encode
     // exactly what the game renders. Applied to the final encode size (after any
     // foveation squeeze); the headset always stretches the result back to the panel.
