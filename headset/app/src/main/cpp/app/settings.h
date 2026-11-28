@@ -28,6 +28,8 @@ struct HeadsetSettings {
     bool matchSteamVr = false;          // stream at the resolution SteamVR renders at instead
     bool gazeFoveation = false;         // foveated encoding: full detail only where the eyes look
     bool foveaDebug = false;            // show fovea debug box & crosshair in headset
+    float foveaSize = 0.0f;             // 0 = auto / follow PC, or [0.20, 0.80]
+    float foveaPeriphery = 0.0f;        // 0 = auto / follow PC, or [0.25, 0.80]
     std::string vrQuality = "high";     // the preset nearest vrScale, for PCs before 1.1.0
     float refreshRate = 72;  // ROUND18 L4: conservative default; saved settings win on load
     std::string codec = "auto";         // auto | hevc | av1 | h264

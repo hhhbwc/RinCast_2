@@ -695,6 +695,38 @@ bool PageVrQuality(Ui& ui, const Rect& body) {
         changed = true;
     }
     changed |= CheckRow(ui, c, "adaptive", Tr("vr.adaptive"), s.adaptiveBitrate);
+    Section(ui, c, Tr("vr.foveationSection"));
+    changed |= CheckRow(ui, c, "foveated", Tr("vr.foveated"), s.gazeFoveation,
+                        Tr(app.GazeSupported() ? "vr.foveatedHint" : "vr.foveatedFixedHint"));
+    changed |= CheckRow(ui, c, "foveadebug", Tr("vr.foveaDebug"), s.foveaDebug,
+                        Tr("vr.foveaDebugHint"));
+    const bool foveaControlsActive = s.gazeFoveation || app.ServerInfo().value("externalEyeTracking", false);
+    static float dragFoveaSize = -1.f;
+    float foveaSizeVal = dragFoveaSize >= 0.f ? dragFoveaSize : (s.foveaSize > 0.01f ? s.foveaSize : 0.15f);
+    const std::string foveaSizeText = foveaSizeVal <= 0.16f ? std::string(Tr("codec.auto")) : Percent(foveaSizeVal);
+    if (BarRow(ui, c, "vr-fovea-size", Tr("vr.foveaSize"), foveaSizeVal, 0.15f, 0.80f, 0.05f, foveaSizeText, foveaControlsActive))
+        dragFoveaSize = foveaSizeVal;
+    if (dragFoveaSize >= 0.f && !ui.IsHeld("vr-fovea-size")) {
+        const float nextVal = dragFoveaSize <= 0.16f ? 0.0f : std::clamp(std::round(dragFoveaSize * 20.f) / 20.f, 0.20f, 0.80f);
+        if (std::fabs(s.foveaSize - nextVal) > 0.001f) {
+            s.foveaSize = nextVal;
+            changed = true;
+        }
+        dragFoveaSize = -1.f;
+    }
+    static float dragFoveaPeriph = -1.f;
+    float foveaPeriphVal = dragFoveaPeriph >= 0.f ? dragFoveaPeriph : (s.foveaPeriphery > 0.01f ? s.foveaPeriphery : 0.20f);
+    const std::string foveaPeriphText = foveaPeriphVal <= 0.21f ? std::string(Tr("codec.auto")) : Percent(foveaPeriphVal);
+    if (BarRow(ui, c, "vr-fovea-periph", Tr("vr.foveaPeriphery"), foveaPeriphVal, 0.20f, 0.80f, 0.05f, foveaPeriphText, foveaControlsActive))
+        dragFoveaPeriph = foveaPeriphVal;
+    if (dragFoveaPeriph >= 0.f && !ui.IsHeld("vr-fovea-periph")) {
+        const float nextVal = dragFoveaPeriph <= 0.21f ? 0.0f : std::clamp(std::round(dragFoveaPeriph * 20.f) / 20.f, 0.25f, 0.80f);
+        if (std::fabs(s.foveaPeriphery - nextVal) > 0.001f) {
+            s.foveaPeriphery = nextVal;
+            changed = true;
+        }
+        dragFoveaPeriph = -1.f;
+    }
     Section(ui, c, Tr("vr.tracking"));
     // The Quest can't run body and finger tracking together, so there each turns the other off.
     Headset& device = app.Device();
@@ -720,10 +752,6 @@ bool PageVrQuality(Ui& ui, const Rect& body) {
     changed |= CheckRow(ui, c, "handsgames", Tr("vr.handsInGames"), s.handsInGames);
     if (device.FaceSupported(app.Xr()))
         changed |= CheckRow(ui, c, "face", Tr("vr.faceTracking"), s.faceTracking, device.FaceHint());
-    changed |= CheckRow(ui, c, "foveated", Tr("vr.foveated"), s.gazeFoveation,
-                        Tr(app.GazeSupported() ? "vr.foveatedHint" : "vr.foveatedFixedHint"));
-    changed |= CheckRow(ui, c, "foveadebug", Tr("vr.foveaDebug"), s.foveaDebug,
-                        Tr("vr.foveaDebugHint"));
     // Hand the measured content height to the next frame for the scroll range.
     contentBottom = std::max(l.y, c.y) + scroll;
     ui.EndScroll();

@@ -423,8 +423,6 @@ void App::HandleUiMessage(const std::string& text) {
         PushUi(s);
     } else if (type == "setSettings") {
         json changes = m.value("settings", json::object());
-        if (changes.value("externalEyeTracking", false)) changes["foveatedEncoding"] = false;
-        else if (changes.value("foveatedEncoding", false)) changes["externalEyeTracking"] = false;
         auto save = [&] {
             SettingsStore::Get().Update([&](Settings& s) {
                 json merged = s.ToJson(false);
