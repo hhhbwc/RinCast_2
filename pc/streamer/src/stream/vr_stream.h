@@ -193,7 +193,8 @@ class VrStream {
     // Where frames went, every 10 s while streaming (see Run).
     void LogFrameFlow(int64_t now);
     // Where each eye's full-density square starts for this frame, from the gaze.
-    void PlaceFovea(const float fovTan[2][4], float start[2][2]);
+    void PlaceFovea(const float fovTan[2][4], uint32_t srcEyeW, uint32_t srcEyeH, uint32_t encEyeW,
+                    uint32_t encEyeH, float start[2][2]);
 
     rc::Connection* m_connection;
     VrBridgeHost* m_bridge;

@@ -802,7 +802,12 @@ function renderDependents() {
   const streamNote = $("#streamNote");
   streamNote.textContent = liveBits.length ? liveBits.join(" · ") : "";
   streamNote.hidden = !liveBits.length;
-  if (fromHeadset) $("#vrBitrateBar input").style.setProperty("--fill", `${((session.headsetBitrateMbps - 20) / 480) * 100}%`);
+  if (fromHeadset) {
+    const brInput = $("#vrBitrateBar input");
+    const lo = Number(brInput.min) || 10;
+    const hi = Number(brInput.max) || 500;
+    brInput.style.setProperty("--fill", `${((session.headsetBitrateMbps - lo) / (hi - lo)) * 100}%`);
+  }
   const codec = session?.headsetCodec && session.headsetCodec !== "auto" ? session.headsetCodec : "";
   const chosen = [fromHeadset && t("video.overrideBitrate", { mbps: session.headsetBitrateMbps }), codec && { hevc: "HEVC", av1: "AV1", h264: "H.264" }[codec]].filter(Boolean);
   $("#overrideNote").textContent = chosen.length
