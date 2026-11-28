@@ -12,6 +12,7 @@ Requirements:
      - 100% of non-ASCII characters across all 7 tables are covered in charset.txt (missing = 0).
 """
 
+import json
 import os
 import re
 import sys
@@ -141,6 +142,47 @@ def main():
         errors.append(f"Headset charset.txt: missing {len(charset_missing)} characters: {sorted(list(charset_missing))}")
     else:
         print("Headset charset coverage: 100% (0 missing)")
+
+    # ---------------- 4. Baked SDF atlas coverage (text.json) ----------------
+    # charset.txt having a character is not enough: the baked atlas must contain it too,
+    # or the VR UI renders '?' (the on-device ??清晰度 incident of 2026-11-28).
+    atlas_path = os.path.join(repo_root, "headset", "app", "src", "main", "assets", "ui", "text.json")
+    try:
+        with open(atlas_path, "r", encoding="utf-8") as f:
+            atlas_codepoints = set(json.load(f).get("glyphs", {}).keys())
+        atlas_missing = {c for c in all_hmd_non_ascii if str(ord(c)) not in atlas_codepoints}
+        print(f"Total glyphs in baked text.json: {len(atlas_codepoints)}")
+        if atlas_missing:
+            errors.append(
+                f"Headset text.json: {len(atlas_missing)} non-ASCII character(s) missing from the baked atlas "
+                f"(charset.txt has them but the atlas is stale - re-run tools/assetbaker): "
+                + " ".join(f"{c}(U+{ord(c):04X})" for c in sorted(atlas_missing, key=ord))
+            )
+        else:
+            print("Baked atlas coverage: 100% of strings.cpp non-ASCII baked")
+    except (json.JSONDecodeError, OSError) as e:
+        errors.append(f"Headset text.json: unreadable ({e}) - re-run tools/assetbaker")
+
+    # ---------------- 5. Mojibake guard (lost-encoding detector) ----------------
+    # Translated strings must never carry U+FFFD or runs of literal '?' - both are what a
+    # lost-UTF-8 write looks like (the i18n.js recordLogs incident of 2026-11-28).
+    def mojibake_problems(table, origin):
+        found = []
+        for k, val in table.items():
+            if not any(ord(c) > 127 for c in val):
+                continue  # pure-ASCII (English) strings cannot be mojibake
+            if "\ufffd" in val:
+                found.append(f"{origin} '{k}': contains U+FFFD replacement character: '{val}'")
+            elif re.search(r"\?{2,}", val):
+                found.append(f"{origin} '{k}': contains consecutive '??' (likely lost encoding): '{val}'")
+        return found
+
+    for lang, table in pc_tables.items():
+        if lang != "en":
+            errors += mojibake_problems(table, f"PC i18n.js '{lang}'")
+    for lang, table in hmd_tables.items():
+        if lang != "kEn":
+            errors += mojibake_problems(table, f"Headset strings.cpp '{lang}'")
 
     # ---------------- Report ----------------
     if errors:
