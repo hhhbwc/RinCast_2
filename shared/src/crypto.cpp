@@ -67,11 +67,12 @@ SessionKeys DeriveSessionKeys(const Key& mySecret, const Key& peerPublic, const 
     // a domain-separated value so no fixed key can be forced. Legitimate handshakes
     // never take this branch, so their derived bytes stay byte-identical (wire frozen).
     static const uint8_t kZeroShared[32] = {0};
-    static const char kLowOrderSubstitute[] = "rincast-x25519-loworder-reject!!";  // 32 bytes
-    static_assert(sizeof(kLowOrderSubstitute) - 1 == 32, "domain separator must be 32 bytes");
     if (crypto_verify32(shared, kZeroShared) == 0) {
-        std::memcpy(shared, kLowOrderSubstitute, sizeof(shared));
-        RC_LOGE("X25519 low-order peer public key detected; refusing predictable shared secret");
+        crypto_wipe(shared, sizeof(shared));
+        RC_LOGE("X25519 low-order peer public key detected; rejecting handshake");
+        SessionKeys invalid{};
+        invalid.valid = false;
+        return invalid;
     }
 
     std::vector<uint8_t> transcript;
@@ -87,6 +88,7 @@ SessionKeys DeriveSessionKeys(const Key& mySecret, const Key& peerPublic, const 
     SessionKeys keys;
     std::memcpy(keys.clientToServer.data(), okm, 32);
     std::memcpy(keys.serverToClient.data(), okm + 32, 32);
+    keys.valid = true;
     // transcript holds the connectSecret in the clear for cloud sessions; wipe it
     // before returning. KDF input bytes are untouched.
     crypto_wipe(transcript.data(), transcript.size());

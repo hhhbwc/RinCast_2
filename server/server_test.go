@@ -264,9 +264,12 @@ func TestFullFlow(t *testing.T) {
 		t.Fatalf("server relayed a datagram (%d bytes)", n)
 	}
 
-	// Unlinking the PC.
-	e.call("DELETE", "/pcs/pc-1", pcToken, nil, 200)
-	if pcs := e.call("GET", "/pcs", pcToken, nil, 200)["pcs"].([]any); len(pcs) != 0 {
+	// Unlinking the PC requires a web token; PC tokens cannot delete devices.
+	e.call("DELETE", "/pcs/pc-1", pcToken, nil, 403)
+	webLogin := e.call("POST", "/auth/login", "", map[string]any{"email": "ana@example.com", "password": "hunter2hunter2", "deviceKind": "web"}, 200)
+	webToken := webLogin["accessToken"].(string)
+	e.call("DELETE", "/pcs/pc-1", webToken, nil, 200)
+	if pcs := e.call("GET", "/pcs", webToken, nil, 200)["pcs"].([]any); len(pcs) != 0 {
 		t.Fatal("pc not deleted")
 	}
 }
@@ -285,15 +288,19 @@ func TestDeleteAccount(t *testing.T) {
 	other := e.call("POST", "/auth/register", "", map[string]any{"email": "bob@example.com", "password": "hunter2hunter2"}, 201)
 	e.call("POST", "/pcs", other["accessToken"].(string), map[string]any{"id": "pc-2", "name": "Bob's"}, 200)
 
+	// PC tokens cannot delete the account even with the right password.
+	e.call("DELETE", "/me", tok, map[string]any{"password": "hunter2hunter2"}, 403)
+	webTok := e.call("POST", "/auth/login", "", map[string]any{"email": "ana@example.com", "password": "hunter2hunter2", "deviceKind": "web"}, 200)["accessToken"].(string)
+
 	// Wrong password: 403, not 401, which the site would read as an expired session.
-	bad := e.call("DELETE", "/me", tok, map[string]any{"password": "wrong-password"}, 403)
+	bad := e.call("DELETE", "/me", webTok, map[string]any{"password": "wrong-password"}, 403)
 	if bad["message"] == "" || bad["message"] == nil {
 		t.Fatalf("no message in %v", bad)
 	}
 	e.call("DELETE", "/me", "", map[string]any{"password": "hunter2hunter2"}, 401)
 	e.call("GET", "/me", tok, nil, 200)
 
-	e.call("DELETE", "/me", tok, map[string]any{"password": "hunter2hunter2"}, 200)
+	e.call("DELETE", "/me", webTok, map[string]any{"password": "hunter2hunter2"}, 200)
 
 	// Everything is gone: sign-in, refresh, and the access token still in hand.
 	e.call("POST", "/auth/login", "", map[string]any{"email": "ana@example.com", "password": "hunter2hunter2"}, 401)
@@ -337,7 +344,9 @@ func TestExportAccount(t *testing.T) {
 	_ = e.store.AddHeadset(&Headset{ID: "hs-1", UserID: u.ID, Name: "Quest"}, maxHeadsetsPerUser)
 
 	e.call("GET", "/me/export", "", nil, 401)
-	code, _, raw := e.status("GET", "/me/export", tok, nil)
+	e.call("GET", "/me/export", tok, nil, 403)
+	webTok := e.call("POST", "/auth/login", "", map[string]any{"email": "ana@example.com", "password": "hunter2hunter2", "deviceKind": "web"}, 200)["accessToken"].(string)
+	code, _, raw := e.status("GET", "/me/export", webTok, nil)
 	if code != 200 {
 		t.Fatalf("status %d: %s", code, raw)
 	}
@@ -350,10 +359,20 @@ func TestExportAccount(t *testing.T) {
 	if err := json.Unmarshal(raw, &out); err != nil {
 		t.Fatal(err)
 	}
-	if out.User["email"] != "ana@example.com" || len(out.PCs) != 1 || len(out.Headsets) != 1 || len(out.Sessions) != 1 {
+	if out.User["email"] != "ana@example.com" || len(out.PCs) != 1 || len(out.Headsets) != 1 || len(out.Sessions) != 2 {
 		t.Fatalf("incomplete export: %s", raw)
 	}
-	if out.PCs[0]["name"] != "Desk" || out.Sessions[0]["deviceName"] != "Desk" {
+	if out.PCs[0]["name"] != "Desk" {
+		t.Fatalf("incomplete export: %s", raw)
+	}
+	var pcSession map[string]any
+	for _, session := range out.Sessions {
+		if session["deviceId"] == "pc-1" {
+			pcSession = session
+			break
+		}
+	}
+	if pcSession == nil || pcSession["deviceName"] != "Desk" {
 		t.Fatalf("incomplete export: %s", raw)
 	}
 	for _, secret := range []string{u.PasswordHash, "passwordHash", "password", sha256Hex(reg["refreshToken"].(string)), reg["refreshToken"].(string), "sessionId"} {

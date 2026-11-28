@@ -88,27 +88,27 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /api/v1/auth/register", s.limited(s.handleRegister))
 	mux.HandleFunc("POST /api/v1/auth/login", s.limited(s.handleLogin))
 	mux.HandleFunc("POST /api/v1/auth/refresh", s.limited(s.handleRefresh))
-	mux.HandleFunc("POST /api/v1/auth/logout", s.handleLogout)
+	mux.HandleFunc("POST /api/v1/auth/logout", s.limited(s.handleLogout))
 	mux.HandleFunc("GET /api/v1/me", s.authed(s.handleMe))
-	mux.HandleFunc("PATCH /api/v1/me", s.limited(s.authed(s.handleUpdateMe)))
-	mux.HandleFunc("DELETE /api/v1/me", s.limited(s.authed(s.handleDeleteMe)))
-	mux.HandleFunc("GET /api/v1/me/export", s.limited(s.authed(s.handleExportMe)))
+	mux.HandleFunc("PATCH /api/v1/me", s.limited(s.authed(s.requireKinds(s.handleUpdateMe, "web"))))
+	mux.HandleFunc("DELETE /api/v1/me", s.limited(s.authed(s.requireKinds(s.handleDeleteMe, "web"))))
+	mux.HandleFunc("GET /api/v1/me/export", s.limited(s.authed(s.requireKinds(s.handleExportMe, "web"))))
 
 	mux.HandleFunc("POST /api/v1/device/code", s.limited(s.handleDeviceCode))
 	mux.HandleFunc("POST /api/v1/device/token", s.limitedBy(s.pollLimiter, s.handleDeviceToken))
-	mux.HandleFunc("GET /api/v1/device/lookup", s.limitedBy(s.linkLimiter, s.authed(s.handleDeviceLookup)))
-	mux.HandleFunc("POST /api/v1/device/approve", s.limitedBy(s.linkLimiter, s.authed(s.handleDeviceApprove)))
+	mux.HandleFunc("GET /api/v1/device/lookup", s.limitedBy(s.linkLimiter, s.authed(s.requireKinds(s.handleDeviceLookup, "web", "pc"))))
+	mux.HandleFunc("POST /api/v1/device/approve", s.limitedBy(s.linkLimiter, s.authed(s.requireKinds(s.handleDeviceApprove, "web", "pc"))))
 
 	mux.HandleFunc("GET /api/v1/pcs", s.limitedBy(s.pcLimiter, s.authed(s.handleListPCs)))
-	mux.HandleFunc("POST /api/v1/pcs", s.limitedBy(s.pcLimiter, s.authed(s.handleRegisterPC)))
-	mux.HandleFunc("DELETE /api/v1/pcs/{id}", s.limitedBy(s.pcLimiter, s.authed(s.handleDeletePC)))
-	mux.HandleFunc("POST /api/v1/pcs/{id}/heartbeat", s.limitedBy(s.pcLimiter, s.authed(s.handleHeartbeat)))
-	mux.HandleFunc("GET /api/v1/pcs/{id}/events", s.limitedBy(s.pcLimiter, s.authed(s.handleEvents)))
+	mux.HandleFunc("POST /api/v1/pcs", s.limitedBy(s.pcLimiter, s.authed(s.requireKinds(s.handleRegisterPC, "pc", "web"))))
+	mux.HandleFunc("DELETE /api/v1/pcs/{id}", s.limitedBy(s.pcLimiter, s.authed(s.requireKinds(s.handleDeletePC, "web"))))
+	mux.HandleFunc("POST /api/v1/pcs/{id}/heartbeat", s.limitedBy(s.pcLimiter, s.authed(s.requireKinds(s.handleHeartbeat, "pc", "web"))))
+	mux.HandleFunc("GET /api/v1/pcs/{id}/events", s.limitedBy(s.pcLimiter, s.authed(s.requireKinds(s.handleEvents, "pc", "web"))))
 
 	mux.HandleFunc("GET /api/v1/headsets", s.authed(s.handleListHeadsets))
-	mux.HandleFunc("DELETE /api/v1/headsets/{id}", s.authed(s.handleDeleteHeadset))
+	mux.HandleFunc("DELETE /api/v1/headsets/{id}", s.authed(s.requireKinds(s.handleDeleteHeadset, "web")))
 
-	mux.HandleFunc("POST /api/v1/connect", s.limitedBy(s.connectLimiter, s.authed(s.handleConnect)))
+	mux.HandleFunc("POST /api/v1/connect", s.limitedBy(s.connectLimiter, s.authed(s.requireKinds(s.handleConnect, "headset", "web"))))
 
 	mux.Handle("/", webHandler())
 	return s.securityHeaders(mux)
@@ -215,7 +215,7 @@ func (s *Server) authed(h http.HandlerFunc) http.HandlerFunc {
 		// Access tokens are stateless, so check they haven't outlived the account
 		// or a password change. Clients answer this 401 by refreshing.
 		u, err := s.store.UserByID(claims.Subject)
-		if errors.Is(err, errNotFound) || (err == nil && claims.IssuedAt < u.TokensValidAfter) {
+		if errors.Is(err, errNotFound) || (err == nil && (claims.IssuedAt < u.TokensValidAfter || claims.TokenVersion != u.TokenVersion)) {
 			writeErr(w, 401, "unauthorized", "Session expired, please sign in again")
 			return
 		}
@@ -228,6 +228,19 @@ func (s *Server) authed(h http.HandlerFunc) http.HandlerFunc {
 }
 
 func claimsFrom(r *http.Request) *Claims { return r.Context().Value(claimsKey).(*Claims) }
+
+func (s *Server) requireKinds(h http.HandlerFunc, allowed ...string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		kind := claimsFrom(r).DeviceKind
+		for _, a := range allowed {
+			if kind != "" && kind == a {
+				h(w, r)
+				return
+			}
+		}
+		writeErr(w, 403, "forbidden_scope", "This device token is not permitted for this action")
+	}
+}
 
 type tokenResponse struct {
 	AccessToken  string         `json:"accessToken"`
@@ -251,7 +264,7 @@ func (s *Server) issueSession(u *User, sessionID, kind, deviceID, deviceName str
 		return nil, err
 	}
 	access := s.signer.Sign(Claims{Subject: u.ID, DeviceKind: kind, DeviceID: deviceID, SessionID: sessionID,
-		IssuedAt: now.Unix(), ExpiresAt: now.Add(accessTokenTTL).Unix()})
+		TokenVersion: u.TokenVersion, IssuedAt: now.Unix(), ExpiresAt: now.Add(accessTokenTTL).Unix()})
 	return &tokenResponse{AccessToken: access, RefreshToken: refresh, ExpiresIn: int(accessTokenTTL.Seconds()), User: u.Public()}, nil
 }
 
@@ -451,29 +464,18 @@ func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &body) {
 		return
 	}
-	hash := sha256Hex(body.RefreshToken)
-	t, err := s.store.RefreshTokenByHash(hash)
-	if err != nil || time.Now().After(t.ExpiresAt) {
+	now := time.Now()
+	newRefresh := randomToken(32)
+	u, newTok, err := s.store.RotateRefreshToken(sha256Hex(body.RefreshToken), sha256Hex(newRefresh), now, refreshTokenTTL)
+	if err != nil {
 		writeErr(w, 401, "invalid_refresh_token", "Session expired, please sign in again")
 		return
 	}
-	u, err := s.store.UserByID(t.UserID)
-	if err != nil {
-		writeErr(w, 401, "invalid_refresh_token", "Account no longer exists")
-		return
-	}
-	// Rotate: the old token is single-use.
-	_ = s.store.DeleteRefreshToken(hash)
-	sessionID := t.SessionID
-	if sessionID == "" {
-		sessionID = randomID() // issued before sessions had ids
-	}
-	resp, err := s.issueSession(u, sessionID, t.DeviceKind, t.DeviceID, t.DeviceName)
-	if err != nil {
-		writeErr(w, 500, "internal", "Could not issue tokens")
-		return
-	}
-	writeJSON(w, 200, resp)
+	access := s.signer.Sign(Claims{Subject: u.ID, DeviceKind: newTok.DeviceKind, DeviceID: newTok.DeviceID,
+		SessionID: newTok.SessionID, TokenVersion: u.TokenVersion,
+		IssuedAt: now.Unix(), ExpiresAt: now.Add(accessTokenTTL).Unix()})
+	writeJSON(w, 200, &tokenResponse{AccessToken: access, RefreshToken: newRefresh,
+		ExpiresIn: int(accessTokenTTL.Seconds()), User: u.Public()})
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
@@ -510,10 +512,9 @@ func (s *Server) handleUpdateMe(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "not_found", "Account not found")
 		return
 	}
+	newName := ""
 	if body.Name != nil {
-		if n := clip(*body.Name, 64); n != "" {
-			u.Name = n
-		}
+		newName = clip(*body.Name, 64)
 	}
 	if body.NewPassword != nil {
 		if !s.checkPassword(w, u, body.CurrentPassword) {
@@ -523,16 +524,20 @@ func (s *Server) handleUpdateMe(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 400, "weak_password", weakPasswordMessage)
 			return
 		}
-		if u.PasswordHash, err = HashPassword(*body.NewPassword); err != nil {
+		newHash, hashErr := HashPassword(*body.NewPassword)
+		if hashErr != nil {
 			writeErr(w, 500, "internal", "Could not hash password")
 			return
 		}
 		// Everyone else is signed out. This session's access token goes too, but
 		// its refresh token stays, so it renews without asking again.
-		u.TokensValidAfter = time.Now().Unix()
-		err = s.store.ChangePassword(u, claimsFrom(r).SessionID)
+		u, err = s.store.ChangePassword(u.ID, u.PasswordHash, newHash, newName, time.Now().Unix(), claimsFrom(r).SessionID)
 	} else {
-		err = s.store.UpdateUser(u)
+		u, err = s.store.UpdateUserName(u.ID, newName)
+	}
+	if errors.Is(err, errPasswordMismatch) {
+		writeErr(w, 409, "conflict", "Password was changed concurrently; please try again")
+		return
 	}
 	if err != nil {
 		writeErr(w, 500, "internal", "Could not update account")
@@ -674,6 +679,10 @@ func (s *Server) handleDeviceToken(w http.ResponseWriter, r *http.Request) {
 	err = s.store.AddHeadset(&Headset{ID: dc.DeviceID, UserID: u.ID, Name: dc.DeviceName, Model: dc.Model,
 		CreatedAt: now, LastSeenAt: now}, maxHeadsetsPerUser)
 	if err != nil {
+		if errors.Is(err, errExists) {
+			writeErr(w, 409, "headset_claimed", "This headset is linked to another account")
+			return
+		}
 		writeErr(w, 400, "access_denied", "This account can't link more headsets")
 		return
 	}

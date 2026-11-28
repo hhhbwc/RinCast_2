@@ -1759,6 +1759,7 @@ json ClientSession::StatusJson() {
     j["headsetGazeFoveation"] = m_settings.gazeFoveation;
     j["headsetFoveaSize"] = m_settings.foveaSize;
     j["headsetFoveaPeriphery"] = m_settings.foveaPeriphery;
+    j["headsetFoveaEffective"] = m_vr && m_vr->Config().foveatedEyeWidth > 0 && m_vr->Config().foveatedEyeHeight > 0;
     // A19 audit #14 (the read-only tier, no control): frame generation is owned by
     // the headset - the page shows its state next to the other headset-owned picks.
     j["headsetFrameGeneration"] = m_settings.frameGeneration;

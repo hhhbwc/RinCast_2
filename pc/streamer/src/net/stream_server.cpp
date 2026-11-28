@@ -368,6 +368,10 @@ void StreamServer::HandleHello(const uint8_t* data, size_t size, const rc::NetAd
     const auto keys = rc::crypto::DeriveSessionKeys(hs.serverKeys.secretKey, hello.publicKey, hello.publicKey,
                                                     hs.serverKeys.publicKey,
                                                     rc::SessionContext(clientNonce, hs.serverNonce, connectSecret));
+    if (!keys.valid) {
+        RC_LOGW("Rejecting Hello with low-order X25519 public key");
+        return;
+    }
 
     json welcomeJson{
         {"serverId", settings.serverId},

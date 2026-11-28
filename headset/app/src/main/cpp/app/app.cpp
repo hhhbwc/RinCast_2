@@ -1341,14 +1341,15 @@ void App::ConfigureVrStream(const json& s) {
     if (f.is_object()) {
         const int fw = f.value("eyeWidth", 0), fh = f.value("eyeHeight", 0);
         const float size = f.value("size", 0.f);
-        if (fw > 0 && fh > 0 && fw <= eyeW && fh <= eyeH && size > 0.05f && size < 1.f) {
+        if (fw > 0 && fh > 0 && fw <= eyeW && fh <= eyeH && std::isfinite(size) && size > 0.05f && size < 0.99f &&
+            float(fw) >= float(eyeW) * size && float(fh) >= float(eyeH) * size) {
             codedW = fw;
             codedH = fh;
             m_vrFoveated = true;
             m_vrFoveation = {};
             m_vrFoveation.size = size;
-            m_vrFoveation.density[0] = (float(fw) / eyeW - size) / (1 - size);
-            m_vrFoveation.density[1] = (float(fh) / eyeH - size) / (1 - size);
+            m_vrFoveation.density[0] = std::clamp((float(fw) / eyeW - size) / (1.f - size), 1e-3f, 1.f);
+            m_vrFoveation.density[1] = std::clamp((float(fh) / eyeH - size) / (1.f - size), 1e-3f, 1.f);
             for (int eye = 0; eye < 2; eye++) m_vrFoveation.start[eye][0] = m_vrFoveation.start[eye][1] = (1 - size) / 2;
             RC_LOGI("VR stream: foveated, %dx%d per eye shown at %dx%d", fw, fh, eyeW, eyeH);
         }
@@ -1557,7 +1558,7 @@ void App::Frame() {
     if (Window* kbw = m_windows.Find("keyboard"); kbw && kbw->visible) m_keyboard.Size(*kbw);
     m_windows.RenderCanvases(dt, m_time);
     UpdateUiLayers();
-    if (frame.shouldRender && uiLayer) {
+    if (frame.shouldRender && frame.viewsValid && uiLayer) {
         RenderEyes(frame, dt);
         // The GPU starts on the eye images now instead of when the frame is handed in, so the
         // game's picture, drawn last, isn't queued behind work that could already be done.
@@ -1586,7 +1587,12 @@ void App::Frame() {
     // A decoded frame earns a fresh budget for the empty display slots that follow it.
     // DecideFrameGeneration spends that budget only when a moved frame can actually be drawn.
     if (m_mode == Mode::Vr && m_settings.frameGeneration && !m_vrLatched) GenerateFrame(frame);
-    BuildLayers(frame);
+    if (frame.viewsValid) {
+        BuildLayers(frame);
+    } else {
+        m_underlays.clear();
+        m_overlays.clear();
+    }
     const bool alpha = m_xr.PassthroughActive() || !m_underlays.empty();
     // ROUND19 E1 probe: only VR frames may ask for an earlier display slot; every other commit
     // passes 0, which multiplies out to the untouched displayTime.
@@ -2661,7 +2667,15 @@ void App::LatchVideo(const FrameState& frame, bool late) {
                 continue;
             }
             m_vrMeta = nextMeta;
-            if (m_vrFoveated) std::memcpy(m_vrFoveation.start, nextFoveation.foveaStart, sizeof(nextFoveation.foveaStart));
+            if (m_vrFoveated) {
+                const float maxStart = std::max(0.0f, 1.0f - m_vrFoveation.size);
+                for (int eye = 0; eye < 2; eye++) {
+                    for (int axis = 0; axis < 2; axis++) {
+                        const float v = nextFoveation.foveaStart[eye][axis];
+                        m_vrFoveation.start[eye][axis] = std::isfinite(v) ? std::clamp(v, 0.0f, maxStart) : maxStart * 0.5f;
+                    }
+                }
+            }
             const VideoFoveation* foveation = m_vrFoveated ? &m_vrFoveation : nullptr;
             TimeVrDraw(true);
             const float effectiveSharpen = (!m_vrUpscaled && !m_xr.LayerSettings() && (m_stats.mbps == 0 || m_stats.mbps >= 35))

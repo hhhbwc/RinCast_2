@@ -524,10 +524,15 @@ NTSTATUS CMiniportWaveRTStream::AllocateBufferWithNotification
     //  A WaveRT miniport driver should not require software access to the audio buffer itself."
     //   
     m_pDmaBuffer = (BYTE*)m_pPortStream->MapAllocatedPages(pBufferMdl, MmCached);
+    if (m_pDmaBuffer == NULL)
+    {
+        m_pPortStream->FreePagesFromMdl(pBufferMdl);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
     m_ulNotificationsPerBuffer = NotificationCount_;
     m_ulDmaBufferSize = RequestedSize_;
-    ulBufferDurationMs = (RequestedSize_ * 1000) / m_ulDmaMovementRate;
-    m_ulNotificationIntervalMs = ulBufferDurationMs / NotificationCount_;
+    ulBufferDurationMs = (ULONG)((ULONGLONG(RequestedSize_) * 1000ULL) / max(1UL, m_ulDmaMovementRate));
+    m_ulNotificationIntervalMs = max(1UL, ulBufferDurationMs / max(1UL, NotificationCount_));
 
     *AudioBufferMdl_ = pBufferMdl;
     *ActualSize_ = RequestedSize_;
@@ -760,6 +765,11 @@ _Out_   MEMORY_CACHING_TYPE    *CacheType_
     //  A WaveRT miniport driver should not require software access to the audio buffer itself."
     //   
     m_pDmaBuffer = (BYTE*)m_pPortStream->MapAllocatedPages(pBufferMdl, MmCached);
+    if (m_pDmaBuffer == NULL)
+    {
+        m_pPortStream->FreePagesFromMdl(pBufferMdl);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
 
     m_ulDmaBufferSize = RequestedSize_;
     m_ulNotificationsPerBuffer = 0;
@@ -1200,6 +1210,10 @@ NTSTATUS CMiniportWaveRTStream::SetState
             KeReleaseSpinLock(&m_PositionSpinLock, oldIrql);
 
             // Wait until all work items are completed.
+            if (!m_bCapture && m_pMiniport->GetDeviceType() == eMicFeedDevice)
+            {
+                RinCastLoopbackReset();
+            }
             if (!m_bCapture && !g_DoNotCreateDataFiles)
             {
                 m_SaveData.WaitAllWorkItems();
@@ -1313,23 +1327,17 @@ VOID CMiniportWaveRTStream::UpdatePosition
     // may cause us to lose some of the time, so we will carry the remainder forward 
     // to the next GetPosition() call.
     //
-    ULONG TimeElapsedInMS = (ULONG)(hnsCurrentTime - m_ullDmaTimeStamp + m_hnsElapsedTimeCarryForward)/10000;
-    
-    // Carry forward the remainder of this division so we don't fall behind with our position too much.
-    //
-    m_hnsElapsedTimeCarryForward = (hnsCurrentTime - m_ullDmaTimeStamp + m_hnsElapsedTimeCarryForward) % 10000;
-    
-    // Calculate how many bytes in the DMA buffer would have been processed in the elapsed
-    // time.  Note that the division by 1000 to convert to milliseconds may cause us to 
-    // lose some bytes, so we will carry the remainder forward to the next GetPosition() call.
-    //
-    // need to divide by 1000 because m_ulDmaMovementRate is average bytes per sec.
+    ULONGLONG totalHns = (hnsCurrentTime - m_ullDmaTimeStamp) + m_hnsElapsedTimeCarryForward;
+    ULONGLONG TimeElapsedInMS = totalHns / 10000ULL;
+    m_hnsElapsedTimeCarryForward = (ULONG)(totalHns % 10000ULL);
 
-    ULONG ByteDisplacement = ((m_ulDmaMovementRate * TimeElapsedInMS) + m_byteDisplacementCarryForward) / 1000 ;
-    m_byteDisplacementCarryForward = ((m_ulDmaMovementRate * TimeElapsedInMS) + m_byteDisplacementCarryForward) % 1000;
+    ULONGLONG totalScaledBytes = (ULONGLONG(m_ulDmaMovementRate) * TimeElapsedInMS) + ULONGLONG(m_byteDisplacementCarryForward);
+    ULONGLONG totalBytes = totalScaledBytes / 1000ULL;
+    m_byteDisplacementCarryForward = (ULONG)(totalScaledBytes % 1000ULL);
 
-    // Increment presentation position even after last buffer is rendered.
-    m_ullPresentationPosition += ByteDisplacement;
+    // Increment presentation position in 64-bit even after long sleep; cap per-update DMA copy to one buffer.
+    m_ullPresentationPosition += totalBytes;
+    ULONG ByteDisplacement = (ULONG)min(totalBytes, ULONGLONG(m_ulDmaBufferSize));
 
     if (m_bCapture)
     {
@@ -1365,9 +1373,9 @@ VOID CMiniportWaveRTStream::UpdatePosition
             m_bLastBufferRendered = TRUE;
         }
 
-        if (!g_DoNotCreateDataFiles)
+        if (m_pMiniport->GetDeviceType() == eMicFeedDevice || !g_DoNotCreateDataFiles)
         {
-            // Read from buffer and write to a file.
+            // Feed virtual microphone loopback unconditionally; file dump still respects g_DoNotCreateDataFiles.
             ReadBytes(ByteDisplacement);
         }
     }

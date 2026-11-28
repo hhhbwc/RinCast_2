@@ -212,13 +212,10 @@ static void TestHandshakeHardening() {
     for (size_t i = 0; i < 32; ++i) probeAcc |= probe[i];
     CHECK(probeAcc == 0);  // confirm the crafted input really drives shared to all zeros
 
-    const auto predictable = ReferenceDerive(zeroPublic /* all-zero shared */, clientPublic, serverPublic, context);
     const auto defended = crypto::DeriveSessionKeys(mySecret, zeroPublic, clientPublic, serverPublic, context);
-    CHECK(defended.clientToServer != predictable.clientToServer);
-    CHECK(defended.serverToClient != predictable.serverToClient);
-    const auto defendedAgain = crypto::DeriveSessionKeys(mySecret, zeroPublic, clientPublic, serverPublic, context);
-    CHECK(defendedAgain.clientToServer == defended.clientToServer);  // still deterministic
-    CHECK(defendedAgain.serverToClient == defended.serverToClient);
+    CHECK(!defended.valid);
+    CHECK(defended.clientToServer == zeroPublic);
+    CHECK(defended.serverToClient == zeroPublic);
 
     // --- 1.3: a rejected parse must not clobber the caller's out ---
     HandshakePacket io;

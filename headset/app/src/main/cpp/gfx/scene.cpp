@@ -795,6 +795,15 @@ void SceneRenderer::KeepVideo(GLuint texture, const float* crop, int width, int 
         glGenFramebuffers(1, &m_gsrFbo);
         glBindFramebuffer(GL_FRAMEBUFFER, m_gsrFbo);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_gsrTexture, 0);
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+            RC_LOGW("KeepVideo FBO incomplete (%dx%d), disabling GSR cache", width, height);
+            glDeleteFramebuffers(1, &m_gsrFbo);
+            glDeleteTextures(1, &m_gsrTexture);
+            m_gsrFbo = 0;
+            m_gsrTexture = 0;
+            m_gsrWidth = m_gsrHeight = 0;
+            return;
+        }
         m_gsrWidth = width;
         m_gsrHeight = height;
     }

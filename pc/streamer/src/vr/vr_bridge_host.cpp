@@ -162,6 +162,7 @@ bool VrBridgeHost::CreateTextures(uint32_t width, uint32_t height, bool tenBit) 
 
 bool VrBridgeHost::Configure(const rcvr::DisplayConfig& config, bool tenBit) {
     std::lock_guard lock(m_mutex);
+    if (!m_shared) return false;
     m_driftNsPerS = 0;  // another session, maybe another headset: learn its drift afresh
     rcvr::DisplayConfig c = config;
     c.adapterLuid = m_gpu.luid;

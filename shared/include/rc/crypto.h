@@ -20,6 +20,7 @@ struct KeyPair {
 struct SessionKeys {
     Key clientToServer{};
     Key serverToClient{};
+    bool valid = false;
 };
 
 // A headset's long-lived identity. It signs each connection's temporary key, so the PC

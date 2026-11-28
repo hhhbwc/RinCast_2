@@ -62,6 +62,7 @@ $steam = (Get-ItemProperty 'HKCU:\Software\Valve\Steam' -ErrorAction SilentlyCon
 $vrpathreg = if ($steam) { Join-Path $steam 'steamapps\common\SteamVR\bin\win64\vrpathreg.exe' }
 if ($vrpathreg -and (Test-Path $vrpathreg)) {
     & $vrpathreg removedriver (Join-Path $installDir 'driver\rincast') | Out-Null
+    if ($LASTEXITCODE -ne 0) { Write-Warning "vrpathreg removedriver exited with code $LASTEXITCODE" }
 }
 
 Remove-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'RinCast Streamer' -ErrorAction SilentlyContinue
@@ -81,7 +82,7 @@ if (-not $KeepSettings) {
 $isDriveRoot = $installDir -eq [IO.Path]::GetPathRoot($installDir).TrimEnd('\')
 $isDefault = $installDir -ieq (Join-Path $env:LOCALAPPDATA 'Programs\RinCast') -or
     ($isAdmin -and $installDir -ieq (Join-Path $env:ProgramFiles 'RinCast'))
-if (-not $isDriveRoot -and ($isDefault -or (Test-Path (Join-Path $installDir '.rincast-install')))) {
+if (-not $isDriveRoot -and (Test-Path (Join-Path $installDir '.rincast-install'))) {
     Start-Process cmd.exe -WindowStyle Hidden -ArgumentList "/c timeout /t 2 >nul & rmdir /s /q `"$installDir`""
     Write-Host 'RinCast was removed.' -ForegroundColor Green
 } else {
