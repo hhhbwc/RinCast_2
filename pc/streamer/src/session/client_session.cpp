@@ -829,6 +829,7 @@ void ClientSession::HandleMessage(const json& m) {
 // logs/hmd-<pk>-<run>.log next to streamer.log - evidence without adb. The control
 // channel is reliable and ordered, so chunks are appended in send order.
 void ClientSession::HandleHmdLog(const json& m) {
+    if (!SettingsStore::Get().Snapshot().recordLogs) return;
     std::string run = StrField(m, "run");
     // The run id becomes part of a file name; keep it to a safe alphabet.
     if (!rc::SanitizeHmdLogRunId(run)) return;
