@@ -1,0 +1,47 @@
+# OFFLINE_DIAG_AND_TEST_TOOLS 执行记录（2026-11-28 深夜）
+
+- **执行者**：ZCode（本会话），按 `OFFLINE_DIAG_AND_TEST_TOOLS_20261128.md` 推荐顺序执行
+- **仓库**：`C:\Users\wzy\.zcode\workspace\draft-f4c11c48-5ad3-4301-ac42-79f775847197\RinCast`，分支 `v5-merge-test`
+- **结果总览：推荐顺序第 1 步此前已完成；本轮完成工具 4、1、2 并修复浏览器测试（5 笔提交）；工具 6 部分达成（修复+接入门禁，滑块交互断言未加）；工具 3、5、7 未做；模块 C/D（工具 8-20）全部 NOT RUN**
+
+---
+
+## 1. 工具 4：`tools/run-offline-gates.py` + APK 完整性门禁 ✅ `ce85270`
+
+- 单命令离线总门禁：`--fast`（Python 契约 ×8 + WebUI node 检查 + 6 个 PC 测试二进制，约 1 分钟）/ `--full`（+ 无头浏览器套件 + Android 构建 + APK 完整性）。
+- 统一输出表（秒数 / PASS / FAIL / SKIP + 每项独立日志），JSON 汇总，任一 FAIL 退出码 1。
+- **顺带修复浏览器测试**：`test-setting-browser.mjs` 自 UI 工作开始后就因三处 A86b 历史快照断言失效（高级折叠键数 15→26、展开行数 10→13、video 页 setting 键集 +11 把新键），且点击循环不处理"被依赖开关合法隐藏"的控件。改为不变量断言（≥基线 / open==shut / 更新后的显式键集）+ 跳过隐藏控件并计数。修复后浏览器测试首次全绿（84 秒全流程）。
+- 新增 `tools/test-apk-integrity.py`：纯 ZIP 离线检查（librincast.so、assets/licenses、二进制 Manifest 的 UTF-16LE 字符串池扫描：权限/category/包名/版本号与 VERSION 一致）。修正过一次探测集：真实 Manifest 是 `com.oculus.intent.category.VR` + `com.htc.intent.category.VRAPP` + OpenXR `IMMERSIVE_HMD`，无 PICO 专属 category（PICO 认 oculus 的）。
+
+## 2. 工具 1：`tools/triage.py` ✅ `0a85dc5`
+
+- 双端日志合并时间轴（PC `ts LEVEL msg` / 头显 `[ts] [L] msg` 两种格式）、开关变更时间线、9 大子系统 W/E 归因、首因定位（文件:行号 + 前后 5 行）、严重事件前 10 秒开关关联、会话健康汇总（时长/重建次数/开关次数/子系统 TOP）。
+- `--selftest` 按验收标准覆盖：正常会话、PC 与头显两侧的"改开关→触发重建"关联、中文+emoji 编码存活、断连、FEC 高丢包。**开发中被自测抓了三次**（PC 日志 5 字符补齐导致的前导空格、`[DIVE]` 字符类漏 W、临时目录时序），全部修复后 PASS——自测在正确工作。
+- 已接入 `run-offline-gates`（`--selftest`）。
+
+## 3. 工具 2：`tools/preflight.py` ✅ `8f2b7b1`
+
+- 只读体检：GPU/编码器家族、RinCast 防火墙规则、网络 Profile、端口占用（38710/38711、OSC 9945）、虚拟音频端点、SteamVR runtime + RinCast 驱动注册（解析 `openvrpaths.vrpath`）、WebView2 运行时、`settings.json` 合法性（废弃键/越界值）。`[PASS]/[WARN]/[FAIL]` + 修复提示 + `--json`。
+- **真机首跑即产出真实发现**：本机存在 5 个虚拟显示适配器（Virtual Desktop / GameViewer / MuMu / OrayIdd）共存；UDP 38710/38711 当前被占用；RinCast SteamVR 驱动未注册（drivers 列表为空）。这正是该工具的设计用途。
+- 接入 `run-offline-gates` 为 advisory 项（WARN 不挂门禁，FAIL 才挂）。
+
+## 4. 全量验证
+
+`run-offline-gates --fast`：**20 passed, 0 failed**（含新增 triage/preflight）；`--full`：**21 passed, 0 failed**（含 84 秒浏览器套件、Android 构建 13-15s、APK 完整性）。日志与 JSON 汇总在 `build/gate-out/offline-gates/`。
+
+## 5. 未执行部分（如实记录）
+
+| 工具 | 状态 | 说明 |
+|---|---|---|
+| 6（浏览器滑块 pct-auto 交互断言、7 语言×3 分辨率布局体检） | 部分 | 修复并接入已有套件；滑块交互/多语言布局断言未加，harness 已就绪可续 |
+| 3（replay-session.py 策略回放器） | NOT RUN | 需要 AutoTune/L7/StaleFlush 的 CLI 驱动封装 |
+| 5（headset-sim 回环 E2E） | NOT RUN | 需真实启动流服务端组件，与"不自动启动 EXE"红线需先设计好无头模式 |
+| 7（控制面/设置面 Fuzz） | NOT RUN | 可复用 log_text/settings 纯函数路径起步 |
+| 8-20（模块 C/D） | NOT RUN | 二三阶段；建议从工具 8（log-viewer.html，零风险高收益）与工具 11（shader 离线编译门禁）开始 |
+
+## 6. 当前状态与提示
+
+- 分支本轮新增 4 笔：`ce85270`（工具 4）/ `0a85dc5`（工具 1）/ `8f2b7b1`(工具 2) / 本文档；连同此前共 18 笔，`main` 未动，未 push。
+- 日常开发从今只需一条命令：`python tools/run-offline-gates.py --fast`；发版前跑 `--full`。
+- 真机测试排障：`python tools/triage.py <logs目录>`；新机器部署检查：`python tools/preflight.py`。
+- preflight 首跑的三个 WARN（端口占用 / 驱动未注册 / 虚拟显示器过多）值得在下次真机测试前人工确认。
