@@ -321,12 +321,17 @@ LONG CALLBACK DeadlockStackHandler(PEXCEPTION_POINTERS info) {
 
 static int RunStreamer(HINSTANCE instance, PWSTR cmdLine) {
     g_instance = instance;
-    g_instance = instance;
     // ROUND20 L16 diagnostic: the streamer died with exit 0xE06D7363 (an uncaught C++
     // exception) and no log, no WER event. Surface what was thrown before the fix lands.
-    AddVectoredExceptionHandler(1, DeadlockStackHandler);
-    SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS | SYMOPT_LOAD_LINES);
-    SymInitialize(GetCurrentProcess(), nullptr, TRUE);
+    // Opt-in only: a first-chance handler sees every C++ exception, including the ones
+    // WebView2 and the STL throw and catch internally, so leaving it on costs a symbolized
+    // stack walk per throw and spams the release log. Set RINCAST_DIAG_THROW_STACK=1 to
+    // turn it back on while chasing a throw.
+    if (GetEnvironmentVariableW(L"RINCAST_DIAG_THROW_STACK", nullptr, 0) > 0) {
+        AddVectoredExceptionHandler(1, DeadlockStackHandler);
+        SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS | SYMOPT_LOAD_LINES);
+        SymInitialize(GetCurrentProcess(), nullptr, TRUE);
+    }
     std::set_terminate([] {
         if (std::exception_ptr held = std::current_exception()) {
             try {
