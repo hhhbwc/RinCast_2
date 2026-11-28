@@ -1632,25 +1632,18 @@ void ClientSession::StartVr() {
     const uint32_t codedEyeH = vrBuild.codedEyeHeight;
     const bool externalEyes = SettingsStore::Get().Snapshot().externalEyeTracking;
     const bool effectiveFoveate = st.gazeFoveation || externalEyes;
-    if (effectiveFoveate && cfg.encodeScale >= 1.0f) {
-        const float oneMinusF = std::max(1e-4f, 1.0f - cfg.foveaSize);
-        const float effPeripheryX = cfg.eyeWidth > 0
-            ? std::clamp((float(codedEyeW) / cfg.eyeWidth - cfg.foveaSize) / oneMinusF, 0.0f, 1.0f)
-            : 0.50f;
+    if (effectiveFoveate) {
         const char* gazeSource = externalEyes       ? "where the eyes look (external OSC)"
                                  : st.eyesTracked ? "where the eyes look"
                                                   : "at the lens centre";
-        RC_LOGI("VR stream: foveated %s, encoding %ux%u per eye (scaled from %ux%u, fovea %.2f, periphery %.2f)",
+        // Task 4.2b: the periphery is whatever the config actually built with (already
+        // decode-budget capped); the requested value shows what the budget trimmed.
+        // (There is no "scaled frame pauses foveation" state anymore: the scale is
+        // pinned to 1.0 whenever foveation is on, so this is the only foveated log.)
+        RC_LOGI("VR stream: foveated %s, encoding %ux%u per eye (scaled from %ux%u, fovea %.2f, periphery %.2f, requested %.2f)",
                 gazeSource,
-                codedEyeW, codedEyeH, cfg.foveatedEyeWidth, cfg.foveatedEyeHeight, cfg.foveaSize, effPeripheryX);
-    } else if (effectiveFoveate) {
-        // ROUND18 L2-FIX3: the user still has foveation on, but a scaled frame
-        // cannot carry it. The full-density centre needs F*eye pixels; below that
-        // s = (encEye/eye - F)/(1-F) goes negative and both shaders fold back,
-        // stretching the periphery. Keep the eye sizes at 0 so PlaceFovea,
-        // the squeeze job, the metadata and the headset inverse all switch off
-        // together; codedEyeW/H above already hold the plain scaled size.
-        RC_LOGI("VR stream: foveation paused at encode scale %.2f - plain scaled frame", cfg.encodeScale);
+                codedEyeW, codedEyeH, cfg.foveatedEyeWidth, cfg.foveatedEyeHeight, cfg.foveaSize,
+                cfg.foveaPeriphery, cfg.foveaPeripheryRequested);
     }
     const char* profileName = cfg.profile == rc::StreamProfile::LowLatency ? "latency-first"
                               : cfg.profile == rc::StreamProfile::Quality  ? "quality-first"
