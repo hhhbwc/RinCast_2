@@ -702,6 +702,14 @@ bool PageVrQuality(Ui& ui, const Rect& body) {
                         Tr("vr.foveaDebugHint"));
     const bool foveaControlsActive = s.gazeFoveation || app.ServerInfo().value("externalEyeTracking", false);
     static float dragFoveaSize = -1.f;
+    static float dragFoveaPeriph = -1.f;
+    static float lastFoveaPageSec = -1.f;
+    const float nowSec = ui.Time();
+    if (lastFoveaPageSec >= 0.f && (nowSec - lastFoveaPageSec) > 0.5f) {
+        dragFoveaSize = -1.f;
+        dragFoveaPeriph = -1.f;
+    }
+    lastFoveaPageSec = nowSec;
     float foveaSizeVal = dragFoveaSize >= 0.f ? dragFoveaSize : (s.foveaSize > 0.01f ? s.foveaSize : 0.15f);
     const std::string foveaSizeText = foveaSizeVal <= 0.16f ? std::string(Tr("codec.auto")) : Percent(foveaSizeVal);
     if (BarRow(ui, c, "vr-fovea-size", Tr("vr.foveaSize"), foveaSizeVal, 0.15f, 0.80f, 0.05f, foveaSizeText, foveaControlsActive))
@@ -714,7 +722,6 @@ bool PageVrQuality(Ui& ui, const Rect& body) {
         }
         dragFoveaSize = -1.f;
     }
-    static float dragFoveaPeriph = -1.f;
     float foveaPeriphVal = dragFoveaPeriph >= 0.f ? dragFoveaPeriph : (s.foveaPeriphery > 0.01f ? s.foveaPeriphery : 0.20f);
     const std::string foveaPeriphText = foveaPeriphVal <= 0.21f ? std::string(Tr("codec.auto")) : Percent(foveaPeriphVal);
     if (BarRow(ui, c, "vr-fovea-periph", Tr("vr.foveaPeriphery"), foveaPeriphVal, 0.20f, 0.80f, 0.05f, foveaPeriphText, foveaControlsActive))

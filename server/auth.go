@@ -60,8 +60,9 @@ type Claims struct {
 	Subject    string `json:"sub"`
 	DeviceKind string `json:"dk"`
 	DeviceID   string `json:"did"`
-	SessionID  string `json:"sid,omitempty"`
-	IssuedAt   int64  `json:"iat"`
+	SessionID    string `json:"sid,omitempty"`
+	TokenVersion int64  `json:"ver,omitempty"`
+	IssuedAt     int64  `json:"iat"`
 	ExpiresAt  int64  `json:"exp"`
 }
 

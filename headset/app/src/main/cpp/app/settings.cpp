@@ -105,7 +105,7 @@ void HeadsetSettings::FromJson(const json& j) {
     get("gazeFoveation", gazeFoveation);
     get("foveaDebug", foveaDebug);
     get("foveaSize", foveaSize);
-    foveaSize = foveaSize > 0.01f ? std::clamp(foveaSize, 0.10f, 0.80f) : 0.0f;
+    foveaSize = foveaSize > 0.01f ? std::clamp(foveaSize, 0.20f, 0.80f) : 0.0f;
     get("foveaPeriphery", foveaPeriphery);
     foveaPeriphery = foveaPeriphery > 0.01f ? std::clamp(foveaPeriphery, 0.25f, 0.80f) : 0.0f;
     get("autoConnect", autoConnect);
@@ -195,7 +195,9 @@ HeadsetSettings HeadsetSettings::Load(const std::string& path) {
     std::stringstream ss;
     ss << f.rdbuf();
     try {
-        s.FromJson(json::parse(ss.str()));
+        HeadsetSettings parsed;
+        parsed.FromJson(json::parse(ss.str()));
+        s = std::move(parsed);
     } catch (...) {
         RC_LOGW("settings.json unreadable, using defaults");
     }

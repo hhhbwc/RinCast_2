@@ -300,14 +300,23 @@ function wireSetting(el) {
   });
 }
 $$("[data-setting]").forEach(wireSetting);
-$("#externalEyeResetBtn")?.addEventListener("click", () => {
+$("#externalEyeResetBtn")?.addEventListener("click", async () => {
+  const btn = $("#externalEyeResetBtn");
   const defaults = { externalEyeOffsetX: 0, externalEyeOffsetY: 0, externalEyeGainX: 1, externalEyeGainY: 1 };
-  for (const [k, v] of Object.entries(defaults)) {
-    const el = $(`[data-setting="${k}"]`);
-    if (!el) continue;
-    el.value = v;
-    updateRangeLabel(el);
-    commitSetting(el);
+  if (btn) btn.disabled = true;
+  try {
+    const r = await request({ type: "setSettings", settings: defaults });
+    const failed = !r || r.ok === false || !r.settings;
+    if (r?.settings) acceptSettings(r.settings);
+    if (btn) settingError(btn, failed ? r?.error || t("err.save") : "");
+    if (state) {
+      bindSettings();
+      renderDependents();
+    }
+  } catch (_) {
+    if (btn) settingError(btn, t("err.noResponse"));
+  } finally {
+    if (btn) btn.disabled = false;
   }
 });
 
@@ -832,8 +841,9 @@ function renderDependents() {
   const nvenc = state.system.encoder.backend === "nvenc";
   $("#foveatedRow input").checked = !!state.settings.foveatedEncoding;
   setOff($("#foveatedRow"), !nvenc);
-  const hFoveaSize = Number(state.session?.headsetFoveaSize || 0);
-  const hFoveaPeriph = Number(state.session?.headsetFoveaPeriphery || 0);
+  const foveaEffective = !!state.session?.headsetFoveaEffective;
+  const hFoveaSize = foveaEffective ? Number(state.session?.headsetFoveaSize || 0) : 0;
+  const hFoveaPeriph = foveaEffective ? Number(state.session?.headsetFoveaPeriphery || 0) : 0;
   const hFoveaBadge = $("#foveaHeadsetControl");
   if (hFoveaBadge) hFoveaBadge.hidden = !(hFoveaSize > 0.01 || hFoveaPeriph > 0.01);
   setOff($("#foveaSizeBar"), hFoveaSize > 0.01);

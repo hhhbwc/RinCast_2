@@ -17,9 +17,10 @@ var (
 	bucketPCs           = []byte("pcs")
 	bucketHeadsets      = []byte("headsets")
 
-	errNotFound = errors.New("not found")
-	errExists   = errors.New("already exists")
-	errLimit    = errors.New("limit reached")
+	errNotFound         = errors.New("not found")
+	errExists           = errors.New("already exists")
+	errLimit            = errors.New("limit reached")
+	errPasswordMismatch = errors.New("password changed")
 )
 
 type User struct {
@@ -31,6 +32,7 @@ type User struct {
 	// Access tokens issued before this Unix time are rejected. Set when the
 	// password changes, so a stolen access token dies with the refresh tokens.
 	TokensValidAfter int64 `json:"tokensValidAfter,omitempty"`
+	TokenVersion     int64 `json:"tokenVersion,omitempty"`
 }
 
 func (u *User) Public() map[string]any {
@@ -191,11 +193,46 @@ func (s *Store) UpdateUser(u *User) error {
 	return s.db.Update(func(tx *bolt.Tx) error { return put(tx, bucketUsers, u.ID, u) })
 }
 
-// ChangePassword saves u (with its new hash) and revokes the user's refresh
-// tokens in one step, except those of keepSession (may be empty).
-func (s *Store) ChangePassword(u *User, keepSession string) error {
-	return s.db.Update(func(tx *bolt.Tx) error {
-		if err := put(tx, bucketUsers, u.ID, u); err != nil {
+// UpdateUserName atomically updates only the user's display name on the live record
+// (without clobbering concurrent password/TokenVersion changes; renaming intentionally
+// preserves TokenVersion so active sessions are not kicked).
+func (s *Store) UpdateUserName(userID, name string) (*User, error) {
+	var u User
+	err := s.db.Update(func(tx *bolt.Tx) error {
+		if err := get(tx, bucketUsers, userID, &u); err != nil {
+			return err
+		}
+		if name != "" {
+			u.Name = name
+		}
+		return put(tx, bucketUsers, u.ID, &u)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &u, nil
+}
+
+// ChangePassword atomically updates password hash (and optional name), increments
+// TokenVersion on the live record, and revokes all refresh tokens except keepSession.
+// When expectedPasswordHash is non-empty, it must still match the live record's
+// PasswordHash (CAS) or errPasswordMismatch is returned.
+func (s *Store) ChangePassword(userID, expectedPasswordHash, passwordHash, name string, validAfter int64, keepSession string) (*User, error) {
+	var u User
+	err := s.db.Update(func(tx *bolt.Tx) error {
+		if err := get(tx, bucketUsers, userID, &u); err != nil {
+			return err
+		}
+		if expectedPasswordHash != "" && u.PasswordHash != expectedPasswordHash {
+			return errPasswordMismatch
+		}
+		if name != "" {
+			u.Name = name
+		}
+		u.PasswordHash = passwordHash
+		u.TokensValidAfter = validAfter
+		u.TokenVersion++
+		if err := put(tx, bucketUsers, u.ID, &u); err != nil {
 			return err
 		}
 		return deleteMatching(tx, bucketRefreshTokens, func(v []byte) bool {
@@ -203,6 +240,10 @@ func (s *Store) ChangePassword(u *User, keepSession string) error {
 			return json.Unmarshal(v, &t) == nil && t.UserID == u.ID && (keepSession == "" || t.SessionID != keepSession)
 		})
 	})
+	if err != nil {
+		return nil, err
+	}
+	return &u, nil
 }
 
 // DeleteUser removes the account and everything stored for it. It returns the
@@ -274,8 +315,52 @@ func (s *Store) RefreshTokenByHash(hash string) (*RefreshToken, error) {
 	return &t, nil
 }
 
+// RotateRefreshToken atomically consumes oldHash, verifies the live user still
+// exists, and persists the replacement token under newHash in one bbolt transaction,
+// eliminating any race window against concurrent password change or revocation.
+func (s *Store) RotateRefreshToken(oldHash, newHash string, now time.Time, ttl time.Duration) (*User, *RefreshToken, error) {
+	var oldTok RefreshToken
+	var newTok RefreshToken
+	var u User
+	err := s.db.Update(func(tx *bolt.Tx) error {
+		b := tx.Bucket(bucketRefreshTokens)
+		if err := get(tx, bucketRefreshTokens, oldHash, &oldTok); err != nil {
+			return err
+		}
+		if err := b.Delete([]byte(oldHash)); err != nil {
+			return err
+		}
+		if now.After(oldTok.ExpiresAt) {
+			return errNotFound
+		}
+		if err := get(tx, bucketUsers, oldTok.UserID, &u); err != nil {
+			return err
+		}
+		sessionID := oldTok.SessionID
+		if sessionID == "" {
+			sessionID = randomID()
+		}
+		newTok = RefreshToken{
+			UserID: u.ID, SessionID: sessionID, DeviceKind: oldTok.DeviceKind,
+			DeviceID: oldTok.DeviceID, DeviceName: oldTok.DeviceName,
+			CreatedAt: now, ExpiresAt: now.Add(ttl), LastUsedAt: now,
+		}
+		return put(tx, bucketRefreshTokens, newHash, &newTok)
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return &u, &newTok, nil
+}
+
 func (s *Store) DeleteRefreshToken(hash string) error {
-	return s.db.Update(func(tx *bolt.Tx) error { return tx.Bucket(bucketRefreshTokens).Delete([]byte(hash)) })
+	return s.db.Update(func(tx *bolt.Tx) error {
+		b := tx.Bucket(bucketRefreshTokens)
+		if b.Get([]byte(hash)) == nil {
+			return nil
+		}
+		return b.Delete([]byte(hash))
+	})
 }
 
 // DeleteRefreshTokensForDevice revokes every token issued to a device.
@@ -413,8 +498,15 @@ func (s *Store) PutHeadset(h *Headset) error {
 // AddHeadset links a headset, refusing a new one once the user has limit headsets.
 func (s *Store) AddHeadset(h *Headset, limit int) error {
 	return s.db.Update(func(tx *bolt.Tx) error {
+		b := tx.Bucket(bucketHeadsets)
+		if raw := b.Get([]byte(h.ID)); raw != nil {
+			var existing Headset
+			if json.Unmarshal(raw, &existing) == nil && existing.UserID != h.UserID {
+				return errExists
+			}
+		}
 		n := 0
-		err := tx.Bucket(bucketHeadsets).ForEach(func(k, v []byte) error {
+		err := b.ForEach(func(k, v []byte) error {
 			var other Headset
 			if json.Unmarshal(v, &other) == nil && other.UserID == h.UserID && other.ID != h.ID {
 				n++

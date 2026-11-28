@@ -335,9 +335,27 @@ class Controller : public vr::ITrackedDeviceServerDriver {
         const RigidPose& l = toOculus[m_hand];
         m_lastPose = MakePose(s.pose, valid, connected, timeOffset, true, &l.q, l.t);
         vr::VRServerDriverHost()->TrackedDevicePoseUpdated(m_id, m_lastPose, sizeof(m_lastPose));
-        if (!connected) return;
-
         auto* in = vr::VRDriverInput();
+        if (!connected) {
+            in->UpdateBooleanComponent(m_system, false, 0);
+            in->UpdateBooleanComponent(m_systemTouch, false, 0);
+            in->UpdateBooleanComponent(m_btn1, false, 0);
+            in->UpdateBooleanComponent(m_btn1Touch, false, 0);
+            in->UpdateBooleanComponent(m_btn2, false, 0);
+            in->UpdateBooleanComponent(m_btn2Touch, false, 0);
+            in->UpdateScalarComponent(m_trigger, 0.f, 0);
+            in->UpdateBooleanComponent(m_triggerClick, false, 0);
+            in->UpdateBooleanComponent(m_triggerTouch, false, 0);
+            in->UpdateScalarComponent(m_grip, 0.f, 0);
+            in->UpdateBooleanComponent(m_gripClick, false, 0);
+            in->UpdateBooleanComponent(m_gripTouch, false, 0);
+            in->UpdateScalarComponent(m_stickX, 0.f, 0);
+            in->UpdateScalarComponent(m_stickY, 0.f, 0);
+            in->UpdateBooleanComponent(m_stickClick, false, 0);
+            in->UpdateBooleanComponent(m_stickTouch, false, 0);
+            in->UpdateBooleanComponent(m_thumbrest, false, 0);
+            return;
+        }
         const uint32_t b = s.buttons;
         const bool left = m_hand == 0;
         auto bit = [&](uint32_t mask) { return (b & mask) != 0; };
@@ -496,8 +514,15 @@ class HandDevice : public vr::ITrackedDeviceServerDriver {
         // The pose is already where a controller in that hand would be: see rc::HandDevicePose.
         m_lastPose = MakePose(s.pose, valid, connected, timeOffset, false);
         vr::VRServerDriverHost()->TrackedDevicePoseUpdated(m_id, m_lastPose, sizeof(m_lastPose));
-        if (!connected) return;
         auto* in = vr::VRDriverInput();
+        if (!connected) {
+            in->UpdateBooleanComponent(m_system, false, 0);
+            in->UpdateScalarComponent(m_trigger, 0.f, 0);
+            in->UpdateBooleanComponent(m_triggerClick, false, 0);
+            in->UpdateScalarComponent(m_grip, 0.f, 0);
+            in->UpdateBooleanComponent(m_gripClick, false, 0);
+            return;
+        }
         in->UpdateBooleanComponent(m_system, m_hand == 0 && (s.buttons & (1u << 4)), 0);
         in->UpdateScalarComponent(m_trigger, s.trigger, 0);
         in->UpdateBooleanComponent(m_triggerClick, s.trigger > 0.85f, 0);
@@ -1476,6 +1501,10 @@ class Provider : public vr::IServerTrackedDeviceProvider {
                 }
             } else if (!connected && have) {
                 m_hmd->Update(t, false, 0);
+                for (int i = 0; i < 2; i++) {
+                    if (m_controllers[i]) m_controllers[i]->Update(t, nullptr, false, 0);
+                    if (m_hands[i]) m_hands[i]->Update(t, nullptr, false, 0);
+                }
             }
             UpdateBodyTrackers(s, connected);
             // While a headset is connected but no picture reaches the streamer, say every 10 s how

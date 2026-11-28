@@ -89,7 +89,7 @@ $sentinel = Join-Path $InstallDir $sentinelName
 if ($InstallDir -eq [IO.Path]::GetPathRoot($InstallDir).TrimEnd('\')) {
     throw "Choose a folder for RinCast, not the root of a drive ($InstallDir)."
 }
-if ((Test-Path $InstallDir) -and -not (Test-Path $sentinel) -and $InstallDir -ine (Join-Path $env:LOCALAPPDATA 'Programs\RinCast') -and
+if ((Test-Path $InstallDir) -and -not (Test-Path $sentinel) -and
     (Get-ChildItem $InstallDir -Force | Select-Object -First 1)) {
     throw "$InstallDir already contains other files. Choose an empty folder."
 }
@@ -212,6 +212,7 @@ $null = Invoke-Guarded 'Registering the SteamVR driver' {
     if ($vrpathreg -and (Test-Path $vrpathreg)) {
         Step 'Registering the SteamVR driver'
         & $vrpathreg adddriver $driverDir | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "vrpathreg adddriver exited with code $LASTEXITCODE" }
     } else {
         Write-Host '   SteamVR not found; RinCast Streamer registers the driver once SteamVR is installed.' -ForegroundColor DarkGray
     }

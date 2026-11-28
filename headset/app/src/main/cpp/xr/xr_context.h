@@ -55,6 +55,7 @@ struct FrameState {
     XrTime predictedDisplayTime = 0;
     XrDuration period = 0;
     bool shouldRender = false;
+    bool viewsValid = false;
     EyeView eyes[2];
     Pose head;
     bool headValid = false;

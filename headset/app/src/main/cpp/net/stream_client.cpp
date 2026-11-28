@@ -839,6 +839,10 @@ void StreamClient::Run(ConnectTarget target, json hello) {
         const auto sk = rc::crypto::DeriveSessionKeys(
             keys.secretKey, reply.publicKey, keys.publicKey, reply.publicKey,
             rc::SessionContext(nonce, w.value("nonce", ""), m_remote ? target.connectSecret : ""));
+        if (!sk.valid) {
+            RC_LOGW("Rejecting Welcome with low-order X25519 public key from %s", from.ToString().c_str());
+            continue;
+        }
         auto conn = std::make_unique<rc::Connection>(&m_socket, from, reply.sessionId, sk, false,
                                                      m_remote || m_vpn ? rc::kMaxDatagramWan : rc::kMaxDatagramLan);
         conn->SetControlHandler([this](const std::string& text) {

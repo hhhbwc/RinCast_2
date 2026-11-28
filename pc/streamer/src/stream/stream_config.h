@@ -259,8 +259,6 @@ inline rc::AutoTuneInput BuildAutoTuneInput(const Settings& pc, const ClientStre
     in.cbrOn = rcs::QualityProfileCbr(pc.qualityProfileCbr);
     const bool squeeze = built.foveatedEyeWidth > 0 && built.foveatedEyeHeight > 0;
     in.foveaOn = squeeze;
-    // External eyes already provide geometric foveation, but their QP Map path is
-    // mutually exclusive; only headset gaze can make AutoTune's QP Map action valid.
     in.foveaPossible = st.gazeFoveation && !pc.externalEyeTracking;
     // A84b §3 above: `pc` is the EFFECTIVE snapshot (see ClientSession::RunAutoTune),
     // so this is the rung the live streams are built at - the only thing auto may move.

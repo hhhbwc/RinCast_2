@@ -884,14 +884,17 @@ bool XrContext::BeginFrame(FrameState& frame) {
     // filled the views. It used to be ignored: on a failure the two XrView stay zeroed, e.fov
     // becomes 0/0/0/0, and the app's new fov comparison line would then read as a contract
     // mismatch rather than as what it is - no runtime answer at all. Log only, at most 1 Hz.
-    if (XR_FAILED(located) || count < 2) {
+    frame.viewsValid = !XR_FAILED(located) && count >= 2;
+    if (!frame.viewsValid) {
         static int64_t s_locateWarnNs = 0;
         const int64_t now = rc::NowNs();
         if (now - s_locateWarnNs > 1'000'000'000LL) {
             s_locateWarnNs = now;
-            RC_LOGW("A80-M2 xrLocateViews: %s, %u of 2 views - the runtime fov below is not a measurement",
+            RC_LOGW("A80-M2 xrLocateViews: %s, %u of 2 views - skipping projection layer for this frame",
                     XrResultString(located), count);
         }
+        frame.headValid = LocateSpace(m_viewSpace, fs.predictedDisplayTime, frame.head);
+        return true;
     }
     for (int eye = 0; eye < 2; eye++) {
         EyeView& e = frame.eyes[eye];
@@ -925,6 +928,7 @@ void XrContext::EndFrame(const FrameState& frame, const std::vector<const XrComp
         const bool released0 = ReleaseImage(m_eyes[0]);
         const bool released1 = ReleaseImage(m_eyes[1]);
         projectionReady = projectionReady && released0 && released1;
+        if (!frame.viewsValid) projectionReady = false;
         if (!frame.shouldRender) {
             NoteProjectionOmission(ProjectionOmission::NoRender);
         } else if (!acquired0 || !acquired1) {
@@ -959,7 +963,7 @@ void XrContext::EndFrame(const FrameState& frame, const std::vector<const XrComp
         pt.flags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
         layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&pt));
     }
-    if (frame.shouldRender) {
+    if (frame.shouldRender && frame.viewsValid) {
         layers.insert(layers.end(), underlays.begin(), underlays.end());
         if (projectionReady) layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&proj));
         layers.insert(layers.end(), overlays.begin(), overlays.end());

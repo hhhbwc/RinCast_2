@@ -60,11 +60,11 @@ func resetPassword(dataDir, email string, out io.Writer) error {
 		return fmt.Errorf("no account with the email %q", email)
 	}
 	password := randomToken(18)
-	if u.PasswordHash, err = HashPassword(password); err != nil {
+	newHash, err := HashPassword(password)
+	if err != nil {
 		return err
 	}
-	u.TokensValidAfter = time.Now().Unix()
-	if err := store.ChangePassword(u, ""); err != nil {
+	if _, err := store.ChangePassword(u.ID, "", newHash, "", time.Now().Unix(), ""); err != nil {
 		return err
 	}
 	fmt.Fprintf(out, "New password for %s: %s\nAll of this account's devices are signed out. Give it to the user and ask them to change it in their account settings; it isn't shown again.\n", u.Email, password)
@@ -147,6 +147,7 @@ func main() {
 		Addr:              *httpAddr,
 		Handler:           srv.Routes(),
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      70 * time.Second, // long-poll + margin
 		IdleTimeout:       120 * time.Second,
 	}

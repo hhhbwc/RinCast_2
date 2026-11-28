@@ -80,28 +80,37 @@ VOID RinCastLoopbackWrite(_In_reads_bytes_(Size) const UCHAR* Data, _In_ ULONG S
 
 VOID RinCastLoopbackRead(_Out_writes_bytes_(Size) UCHAR* Data, _In_ ULONG Size)
 {
+    // Ring stores 48 kHz 16-bit stereo (4 B/frame) from eMicFeedDevice;
+    // MicArray capture expects 48 kHz 32-bit stereo (8 B/frame). Expand 16-bit -> 32-bit cleanly.
     KIRQL irql;
     KeAcquireSpinLock(&g_Lock, &irql);
 
-    ULONG available = min(Size, g_Fill);
+    const ULONG requestedInBytes = (Size / 8) * 4;
+    ULONG available = min(requestedInBytes, g_Fill);
     available -= available % 4;
     ULONG remaining = available;
-    UCHAR* out = Data;
-    while (remaining > 0)
+    INT32* out32 = reinterpret_cast<INT32*>(Data);
+    while (remaining >= 2)
     {
         const ULONG run = min(remaining, RINCAST_LOOPBACK_BYTES - g_Read);
-        RtlCopyMemory(out, g_Buffer + g_Read, run);
-        out += run;
-        remaining -= run;
-        g_Read = (g_Read + run) % RINCAST_LOOPBACK_BYTES;
+        const ULONG sampleCount = run / 2;
+        const INT16* src16 = reinterpret_cast<const INT16*>(g_Buffer + g_Read);
+        for (ULONG i = 0; i < sampleCount; ++i)
+        {
+            *out32++ = static_cast<INT32>(src16[i]) << 16;
+        }
+        const ULONG consumed = sampleCount * 2;
+        remaining -= consumed;
+        g_Read = (g_Read + consumed) % RINCAST_LOOPBACK_BYTES;
     }
     g_Fill -= available;
 
     KeReleaseSpinLock(&g_Lock, irql);
 
     // Underrun: silence.
-    if (available < Size)
+    const ULONG writtenBytes = available * 2;
+    if (writtenBytes < Size)
     {
-        RtlZeroMemory(Data + available, Size - available);
+        RtlZeroMemory(Data + writtenBytes, Size - writtenBytes);
     }
 }

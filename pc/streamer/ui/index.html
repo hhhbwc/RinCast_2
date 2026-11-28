@@ -156,12 +156,12 @@
           <div class="row" id="foveatedParams">
             <div class="sub-sliders">
               <div class="sub-slider" data-i18n-title="video.foveaSizeHint">
-                <h3 data-i18n="video.foveaSize">Fovea size</h3>
-                <label class="bar" id="foveaSizeBar"><input type="range" data-setting="foveaSize" data-unit="pct-auto" data-auto-floor="0.15" min="0.15" max="0.80" step="0.05"><output></output></label>
+                <h3 id="l-fovea-size" data-i18n="video.foveaSize">Fovea size</h3>
+                <label class="bar" id="foveaSizeBar"><input type="range" aria-labelledby="l-fovea-size" data-setting="foveaSize" data-unit="pct-auto" data-auto-floor="0.15" min="0.15" max="0.80" step="0.05"><output></output></label>
               </div>
               <div class="sub-slider" data-i18n-title="video.foveaPeripheryHint">
-                <h3 data-i18n="video.foveaPeriphery">Periphery density</h3>
-                <label class="bar" id="foveaPeripheryBar"><input type="range" data-setting="foveaPeriphery" data-unit="pct-auto" data-auto-floor="0.20" min="0.20" max="0.80" step="0.05"><output></output></label>
+                <h3 id="l-fovea-periph" data-i18n="video.foveaPeriphery">Periphery density</h3>
+                <label class="bar" id="foveaPeripheryBar"><input type="range" aria-labelledby="l-fovea-periph" data-setting="foveaPeriphery" data-unit="pct-auto" data-auto-floor="0.20" min="0.20" max="0.80" step="0.05"><output></output></label>
               </div>
             </div>
             <p class="note" data-i18n="video.foveaRangeNote">You can also tune these live inside the headset menu; headset values override PC when set.</p>
@@ -178,23 +178,23 @@
             </div>
             <div class="sub-sliders">
               <div class="sub-slider">
-                <h3 data-i18n="video.externalEyeOffsetX">Offset X (°)</h3>
-                <label class="bar"><input type="range" data-setting="externalEyeOffsetX" data-unit="deg" min="-20" max="20" step="0.5"><output></output></label>
+                <h3 id="l-eye-ox" data-i18n="video.externalEyeOffsetX">Offset X (°)</h3>
+                <label class="bar"><input type="range" aria-labelledby="l-eye-ox" data-setting="externalEyeOffsetX" data-unit="deg" min="-20" max="20" step="0.5"><output></output></label>
               </div>
               <div class="sub-slider">
-                <h3 data-i18n="video.externalEyeOffsetY">Offset Y (°)</h3>
-                <label class="bar"><input type="range" data-setting="externalEyeOffsetY" data-unit="deg" min="-20" max="20" step="0.5"><output></output></label>
+                <h3 id="l-eye-oy" data-i18n="video.externalEyeOffsetY">Offset Y (°)</h3>
+                <label class="bar"><input type="range" aria-labelledby="l-eye-oy" data-setting="externalEyeOffsetY" data-unit="deg" min="-20" max="20" step="0.5"><output></output></label>
               </div>
               <div class="sub-slider">
-                <h3 data-i18n="video.externalEyeGainX">Gain X</h3>
-                <label class="bar"><input type="range" data-setting="externalEyeGainX" data-unit="gain" min="0.2" max="3" step="0.05"><output></output></label>
+                <h3 id="l-eye-gx" data-i18n="video.externalEyeGainX">Gain X</h3>
+                <label class="bar"><input type="range" aria-labelledby="l-eye-gx" data-setting="externalEyeGainX" data-unit="gain" min="0.2" max="3" step="0.05"><output></output></label>
               </div>
               <div class="sub-slider">
-                <h3 data-i18n="video.externalEyeGainY">Gain Y</h3>
-                <label class="bar"><input type="range" data-setting="externalEyeGainY" data-unit="gain" min="0.2" max="3" step="0.05"><output></output></label>
+                <h3 id="l-eye-gy" data-i18n="video.externalEyeGainY">Gain Y</h3>
+                <label class="bar"><input type="range" aria-labelledby="l-eye-gy" data-setting="externalEyeGainY" data-unit="gain" min="0.2" max="3" step="0.05"><output></output></label>
               </div>
             </div>
-            <small id="externalEyeStatus" class="note"></small>
+            <small id="externalEyeStatus" class="note" role="status" aria-live="polite"></small>
           </div>
 
           <!-- 分组 2: 缩放与码率策略 -->

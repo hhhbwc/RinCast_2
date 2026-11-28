@@ -8,6 +8,7 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <thread>
 
 #include "net/firewall.h"
 #include "cloud/cloud_client.h"
@@ -87,6 +88,13 @@ class App {
     UiSink m_uiSink;
     json m_pendingApproval;
     std::atomic<bool> m_streaming{false};
+    struct AsyncTask {
+        std::thread thread;
+        std::shared_ptr<std::atomic<bool>> done;
+    };
+    std::mutex m_asyncMutex;
+    bool m_shuttingDown = false;
+    std::vector<AsyncTask> m_asyncThreads;
     std::mutex m_eventMutex;
     std::vector<json> m_recentEvents;
     std::set<std::string> m_noRemember;  // approved once without "remember"

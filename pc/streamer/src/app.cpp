@@ -113,6 +113,7 @@ bool App::Init() {
     });
     if (!m_server.Start()) {
         RC_LOGE("Could not open the stream socket");
+        m_bridge.Stop();
         return false;
     }
     m_oscEye.SetCallback([this](const rc::GazePayload& g) {
@@ -132,10 +133,19 @@ bool App::Init() {
 }
 
 void App::Shutdown() {
+    std::vector<AsyncTask> toJoin;
+    {
+        std::lock_guard lock(m_asyncMutex);
+        m_shuttingDown = true;
+        toJoin.swap(m_asyncThreads);
+    }
     m_oscEye.Stop();
     m_server.Stop();
     m_cloud.Stop();
     m_bridge.Stop();
+    for (auto& task : toJoin) {
+        if (task.thread.joinable()) task.thread.join();
+    }
     audio::RestoreDefaults();
     SetThreadExecutionState(ES_CONTINUOUS);
     timeEndPeriod(1);
@@ -143,10 +153,34 @@ void App::Shutdown() {
 }
 
 void App::RunAsync(std::function<void()> fn) {
-    std::thread([fn = std::move(fn)] {
-        ScopedCoInit com;
-        fn();
-    }).detach();
+    std::vector<std::thread> finished;
+    {
+        std::lock_guard lock(m_asyncMutex);
+        if (m_shuttingDown) return;
+        for (auto it = m_asyncThreads.begin(); it != m_asyncThreads.end();) {
+            if (it->done->load(std::memory_order_acquire)) {
+                finished.push_back(std::move(it->thread));
+                it = m_asyncThreads.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        auto done = std::make_shared<std::atomic<bool>>(false);
+        m_asyncThreads.push_back(AsyncTask{
+            std::thread([fn = std::move(fn), done] {
+                struct DoneGuard {
+                    std::shared_ptr<std::atomic<bool>> flag;
+                    ~DoneGuard() { flag->store(true, std::memory_order_release); }
+                } guard{done};
+                ScopedCoInit com;
+                fn();
+            }),
+            done,
+        });
+    }
+    for (auto& t : finished) {
+        if (t.joinable()) t.join();
+    }
 }
 
 void App::SetUiSink(UiSink sink) {
@@ -454,17 +488,19 @@ void App::HandleUiMessage(const std::string& text) {
         // approval opens the door, so the session cannot race us. A denial keeps no
         // session to talk on - the headset already shows the Reject's "declined"
         // text on its next Hello, so nothing is sent for it here.
+        const bool remember = m.value("remember", true);
         {
             std::lock_guard lock(m_uiMutex);
-            if (type == "approve") m_approvedNotice.insert(id);
+            if (type == "approve") {
+                m_approvedNotice.insert(id);
+                if (!remember) m_noRemember.insert(id);
+            }
             m_pendingApproval = nullptr;
         }
         if (type == "approve")
-            m_server.Approve(id, m.value("remember", true));
+            m_server.Approve(id, remember);
         else
             m_server.Deny(id);
-        std::lock_guard lock(m_uiMutex);
-        if (type == "approve" && !m.value("remember", true)) m_noRemember.insert(id);
     } else if (type == "restartElevated") {
         if (IsElevated()) reply({{"ok", false}, {"error", "already"}});
         else if (!RestartElevated()) reply({{"ok", false}, {"error", "cancelled"}});
