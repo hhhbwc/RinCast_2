@@ -47,16 +47,17 @@ PC_EXES = ["rincast-streamer-tests", "rincast-core-tests", "rincast-headset-test
            "json-field-test", "hello-trust-test", "portmap-test"]
 
 
-def run_item(name, cmd, cwd, results, log_dir, timeout=1200):
+def run_item(name, cmd, cwd, results, log_dir, timeout=1200, advisory=False):
     start = time.time()
     log_path = log_dir / f"{name.replace(':', '_')}.log"
     try:
         proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True,
                               errors="replace", timeout=timeout)
         ok = proc.returncode == 0
+        status = "PASS" if ok else ("WARN" if advisory else "FAIL")
         log_path.write_text(f"cmd: {' '.join(str(c) for c in cmd)}\nexit: {proc.returncode}\n\n"
                             f"{proc.stdout}\n{proc.stderr}", encoding="utf-8", errors="replace")
-        results.append({"name": name, "status": "PASS" if ok else "FAIL",
+        results.append({"name": name, "status": status,
                         "seconds": round(time.time() - start, 1), "log": str(log_path)})
         return ok
     except FileNotFoundError as e:
@@ -97,6 +98,11 @@ def main():
         run_item(f"node:check:{js}", ["node", "--check", f"pc/streamer/ui/{js}"], REPO, results, log_dir)
 
     run_item("node:setting-intents", ["node", "tools/test-setting-intents.mjs"], REPO, results, log_dir)
+
+    # Advisory environment scan: WARNs are informative, only hard FAILs block the gate.
+    run_item("env:preflight", [sys.executable, "-I", "tools/preflight.py",
+                               "--json", str(OUT / "preflight.json")], REPO, results, log_dir,
+             timeout=600, advisory=True)
 
     for exe in PC_EXES:
         bin_path = BIN / f"{exe}.exe"
