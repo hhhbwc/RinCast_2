@@ -127,7 +127,7 @@ class ClientSession : public std::enable_shared_from_this<ClientSession> {
     void RestartVideoForProfile(bool vr, bool desktop);
     void LaunchSteamVr();
     void UpdateAudio();
-    void ApplyClientInfo(const json& m);
+    bool ApplyClientInfo(const json& m);
     bool AdoptHeadsetOwnedSettingsLocked(const ClientStreamSettings& settings,
                                          const std::map<std::string, json>& owned);
     void LoadPersistedPcOwnership();
