@@ -149,24 +149,16 @@ inline VrStreamBuild BuildVrStreamConfig(const Settings& pc, const ClientStreamS
         if (reqFovea <= 0.05f) cfg.foveaSize = QualityProfileFoveaFor(cfg.foveaSize);
         const float reqPeriphery = st.foveaPeriphery > 0.01f ? st.foveaPeriphery : pc.foveaPeriphery;
         const float autoPeriphery = Foveator::AutoPeriphery(cfg.foveaSize, cfg.fps, maxFpsAtMaxRes);
-        const float sReq = std::clamp(reqPeriphery > 0.05f ? reqPeriphery : autoPeriphery,
-                                      rc::bounds::kFoveaPeripheryMin, rc::bounds::kFoveaPeripheryMax);
-        // Task 4.2/P1: the buffer never collapses with small fovea params. The decode
-        // probe sets a per-axis floor for the buffer share (0.8 headroom on
-        // maxFpsAtMaxRes - the same budget AutoPeriphery solves): a smaller clear region
-        // keeps the center 1:1 while the periphery regains density from the leftover
-        // budget, instead of the whole frame shrinking (the on-device 1040x1040
-        // incident). Above the floor the requested params run as asked (decode risk
-        // accepted; AutoTune profile-down still protects), and without a probe the
-        // params run unconstrained. The warp and the headset inverse both key on
-        // (fovea, periphery), and cfg carries the resolved pair, so every consumer
-        // stays on one density model.
-        const float budgetFrac = maxFpsAtMaxRes != 0
-            ? std::clamp(0.80f * float(maxFpsAtMaxRes) / std::max(cfg.fps, 1.0f), cfg.foveaSize, 1.0f)
-            : cfg.foveaSize + (1.0f - cfg.foveaSize) * sReq;
-        const float frac = std::max(cfg.foveaSize + (1.0f - cfg.foveaSize) * sReq, budgetFrac);
-        const float periphery = std::clamp((frac - cfg.foveaSize) / std::max(1.0f - cfg.foveaSize, 1e-4f),
-                                           rc::bounds::kFoveaPeripheryMin, 1.0f);
+        // Task 4.2c review fix: Auto solves the periphery density from the decode budget
+        // (2D area via per-axis sqrt, 0.8 headroom - AutoPeriphery). A manual slider is
+        // the user's call and is respected verbatim within [kFoveaPeripheryMin,
+        // kFoveaPeripheryMax]: the previous code lifted manual values toward 1.0 whenever
+        // the probe was generous (90 Hz decode / 72 Hz request), silently defeating
+        // foveated encoding. The buffer never drops below the center's own 1:1 share by
+        // construction (frac = foveaSize + (1-foveaSize)*periphery >= foveaSize), so the
+        // extreme-demo mode stays decode-friendly without touching the center.
+        const float periphery = std::clamp(reqPeriphery > 0.05f ? reqPeriphery : autoPeriphery,
+                                           rc::bounds::kFoveaPeripheryMin, rc::bounds::kFoveaPeripheryMax);
         cfg.encodeScale = 1.0f;
         cfg.foveaPeriphery = periphery;
         cfg.foveatedEyeWidth = Foveator::EncodedSize(cfg.eyeWidth, cfg.foveaSize, periphery);
