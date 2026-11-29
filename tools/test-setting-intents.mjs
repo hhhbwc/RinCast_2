@@ -19,13 +19,15 @@ const ui = resolve(repo, 'pc/streamer/ui');
 const current = readFileSync(resolve(ui, 'app.js'), 'utf8');
 const i18n = readFileSync(resolve(ui, 'i18n.js'), 'utf8');
 const indexHtml = readFileSync(resolve(ui, 'index.html'), 'utf8');
-const keys = ['codec', 'tenBit', 'vrBitrateMbps', 'pcBitrateWins', 'desktopBitrateMbps', 'adaptiveBitrate', 'encodeScalePct', 'l7Autoscale', 'qualityProfileCbr', 'fillMode', 'fecPercent', 'foveatedEncoding', 'adaptiveQuantization', 'twoPassEncoding', 'desktopMaxHeight'];
+const keys = ['codec', 'tenBit', 'vrBitrateMbps', 'pcBitrateWins', 'desktopBitrateMbps', 'adaptiveBitrate', 'encodeScalePct', 'l7Autoscale', 'qualityProfileCbr', 'fillMode', 'fecPercent', 'foveatedEncoding', 'adaptiveQuantization', 'twoPassEncoding', 'desktopMaxHeight', 'foveaSize', 'foveaPeriphery'];
 const bools = new Set(['tenBit', 'pcBitrateWins', 'adaptiveBitrate', 'l7Autoscale', 'qualityProfileCbr', 'fillMode', 'foveatedEncoding', 'adaptiveQuantization', 'twoPassEncoding']);
 const radios = new Set(['codec', 'encodeScalePct', 'fecPercent', 'desktopMaxHeight']);
 const strings = new Set(['codec']);
 const initial = Object.fromEntries(keys.map(k => [k, bools.has(k) ? true : strings.has(k) ? 'auto' : 1]));
 initial.pcName = 'fixture';
 initial._revision = 1;
+initial.foveaSize = 0;
+initial.foveaPeriphery = 0;
 
 for (const key of keys) {
   assert.ok(indexHtml.includes(`data-setting="${key}"`), `index.html missing UI setting control for ${key}`);
@@ -41,16 +43,21 @@ class Element {
     this.checked = true;
     this.value = '1';
     this.min = '0'; this.max = '500';
-    this.style = { setProperty() {} };
+    this.style = { properties: new Map(), setProperty(k, v) { this.properties.set(k, v); } };
     this.classList = { add() {}, remove() {}, toggle() {}, contains() { return false; } };
     this.events = new Map();
-    this.parentElement = this;
+    this.attributes = new Map();
+    this.parentElement = null;
+    this.children = new Map();
   }
-  querySelector() { return this; }
+  querySelector(selector) {
+    if (!this.children.has(selector)) this.children.set(selector, new Element());
+    return this.children.get(selector);
+  }
   querySelectorAll() { return []; }
   addEventListener(name, fn) { this.events.set(name, fn); }
-  setAttribute() {}
-  removeAttribute() {}
+  setAttribute(k, v) { this.attributes.set(k, String(v)); }
+  removeAttribute(k) { this.attributes.delete(k); }
   replaceChildren() {}
   closest() { return this; }
   after(el) { this.nextElementSibling = el; }
@@ -65,10 +72,26 @@ async function fixture(source = current) {
   const dom = {
     activeElement: null,
     querySelectorAll: s => s === '[data-setting]' ? [...elements.values()] : [],
-    querySelector: s => { if (!other.has(s)) other.set(s, new Element()); return other.get(s); },
+    querySelector: s => {
+      const nested = s.match(/^(#\S+) (input|output)$/);
+      if (nested) return dom.querySelector(nested[1]).querySelector(nested[2]);
+      if (!other.has(s)) other.set(s, new Element());
+      return other.get(s);
+    },
     createElement: () => new Element(),
     documentElement: new Element(), body: new Element(),
   };
+  for (const el of elements.values()) {
+    if (el.parentElement) continue;
+    el.parentElement = new Element();
+    el.parentElement.children.set('output', new Element());
+  }
+  for (const [key, row] of [['vrBitrateMbps', '#vrBitrateBar'], ['foveaSize', '#foveaSizeBar'], ['foveaPeriphery', '#foveaPeripheryBar']]) {
+    const input = elements.get(key);
+    input.parentElement = dom.querySelector(row);
+    input.parentElement.children.set('input', input);
+    input.parentElement.children.set('output', new Element());
+  }
   const context = vm.createContext({
     console, document: dom,
     window: { chrome: { webview: { postMessage(s) { sent.push(JSON.parse(s)); }, addEventListener() {} } }, addEventListener() {} },
@@ -83,8 +106,16 @@ async function fixture(source = current) {
 export { commitSetting, receive, wireSetting };
 const originalDependents = renderDependents;
 export function testRenderDependents(settings, session) {
-  state = { settings, session, system: { encoder: { backend: 'nvenc', hevc: true }, audioDriver: {} } };
+  state = { settings, session, system: { encoder: { backend: 'nvenc', hevc: true }, audioDriver: {}, steamvr: { installed: false }, firewall: {} }, cloud: {}, pendingApproval: null };
   originalDependents();
+}
+export function testStatsOnly(session) {
+  const home = renderHome, status = renderStatus, autoscale = renderAutoscale;
+  const dependents = renderDependents;
+  renderHome = () => {}; renderStatus = () => {}; renderAutoscale = () => {};
+  renderDependents = originalDependents;
+  try { receive({ type: 'stats', session }); return structuredClone(state.session); }
+  finally { renderHome = home; renderStatus = status; renderAutoscale = autoscale; renderDependents = dependents; }
 }
 export function testEarlyPushes() {
   state = null;
@@ -124,7 +155,7 @@ export function testView() { return structuredClone(state.settings); }
     server = { ...server, ...settings, _revision: ++revision };
     await deliver({ type: 'state', settings: server });
   }
-  return { api, elements, changes, click, apply, deliver, state, timers, other };
+  return { api, elements, changes, click, apply, deliver, state, timers, other, dom };
 }
 
 const results = [];
@@ -210,16 +241,84 @@ assert.equal(range.changes().length, 1);
 results.push({ test: 'range_input_label_only_change_commits', status: 'PASS' });
 
 const regression = await fixture();
+const bitrateRow = regression.other.get('#vrBitrateBar');
+const bitrateInput = bitrateRow.querySelector('input');
+const bitrateOutput = bitrateRow.querySelector('output');
+assert.notEqual(bitrateInput, bitrateOutput);
 for (const [pcWins, headset, disabled] of [[true, 123, false], [false, 123, true], [true, 0, false]]) {
   regression.api.testRenderDependents({ ...initial, pcBitrateWins: pcWins, vrBitrateMbps: 100 }, { headsetBitrateMbps: headset });
-  assert.equal(regression.other.get('#vrBitrateBar').disabled, disabled);
-  assert.equal(regression.other.get('#vrBitrateBar output').textContent, `${disabled ? headset : 100} Mbps`);
-  assert.equal(regression.other.get('#overrideNote').textContent.includes('123'), disabled);
+  assert.equal(bitrateInput.disabled, disabled);
+  assert.equal(bitrateOutput.textContent, `${disabled ? headset : 100} Mbps`);
+  assert.equal(bitrateInput.value, String(disabled ? headset : 100));
+  assert.equal(bitrateInput.attributes.get('aria-valuetext'), bitrateOutput.textContent);
+  assert.ok(bitrateInput.style.properties.has('--fill'));
+  if (disabled) assert.equal(regression.other.get('#overrideNote').textContent.includes('123'), true);
 }
 results.push({ test: 'round7_pc_bitrate_wins', cases: 3 });
+
+const sizeRow = regression.other.get('#foveaSizeBar');
+const peripheryRow = regression.other.get('#foveaPeripheryBar');
+const sizeInput = sizeRow.querySelector('input');
+const peripheryInput = peripheryRow.querySelector('input');
+for (const [input, unit, floor] of [[sizeInput, 'pct-auto', '0.15'], [peripheryInput, 'pct-auto', '0.20']]) {
+  input.dataset.unit = unit;
+  input.dataset.autoFloor = floor;
+  input.min = floor;
+  input.max = '0.80';
+  assert.notEqual(input, input.parentElement.querySelector('output'));
+}
+regression.api.testRenderDependents(
+  { ...initial, vrBitrateMbps: 100, foveaSize: 0.20, foveaPeriphery: 0.25 },
+  { headsetFoveaEffective: true, headsetOwnsFoveaSize: true, headsetOwnsFoveaPeriphery: true, headsetFoveaSize: 0.35, headsetFoveaPeriphery: 0.45 },
+);
+assert.equal(sizeInput.disabled, true);
+assert.equal(sizeInput.value, '0.35');
+assert.equal(sizeRow.querySelector('output').textContent, '35%');
+assert.equal(sizeInput.attributes.get('aria-valuetext'), '35%');
+assert.equal(peripheryInput.disabled, true);
+assert.equal(peripheryInput.value, '0.45');
+assert.equal(peripheryRow.querySelector('output').textContent, '45%');
+const endedSession = regression.api.testStatsOnly({ headsetBitrateMbps: 0, headsetFoveaEffective: true, headsetOwnsFoveaSize: false, headsetOwnsFoveaPeriphery: false });
+assert.equal(bitrateInput.disabled, false);
+assert.equal(bitrateInput.value, '100');
+assert.equal(bitrateOutput.textContent, '100 Mbps');
+assert.equal(bitrateInput.attributes.get('aria-valuetext'), '100 Mbps');
+assert.equal(sizeInput.disabled, false, JSON.stringify({ endedSession, rowSame: sizeRow.querySelector('input') === sizeInput, rowDisabled: sizeRow.querySelector('input').disabled, childKeys: [...sizeRow.children.keys()] }));
+assert.equal(sizeInput.value, '0.2');
+assert.equal(sizeRow.querySelector('output').textContent, '20%');
+assert.equal(sizeInput.attributes.get('aria-valuetext'), '20%');
+assert.equal(peripheryInput.disabled, false);
+assert.equal(peripheryInput.value, '0.25');
+assert.equal(peripheryRow.querySelector('output').textContent, '25%');
+assert.equal(peripheryInput.attributes.get('aria-valuetext'), '25%');
+results.push({ test: 'stats_only_takeover_end_restores_pc_sliders', channels: 'value/output/aria/fill' });
+
+regression.api.testRenderDependents(
+  { ...initial, foveaSize: 0, foveaPeriphery: 0 },
+  { headsetFoveaEffective: true, headsetOwnsFoveaSize: false, headsetOwnsFoveaPeriphery: false, headsetFoveaSize: 0.35, headsetFoveaPeriphery: 0.45 },
+);
+assert.equal(sizeInput.disabled, false);
+assert.equal(sizeInput.value, '0.15');
+assert.equal(sizeRow.querySelector('output').textContent, 'Automatic');
+assert.equal(peripheryInput.disabled, false);
+assert.equal(peripheryInput.value, '0.2');
+assert.equal(peripheryRow.querySelector('output').textContent, 'Automatic');
+assert.equal(regression.other.get('#foveaHeadsetControl').hidden, true);
+results.push({ test: 'pc_owned_fovea_stays_editable_with_effective_state', autoFloor: true });
+
+regression.dom.activeElement = bitrateInput;
+bitrateInput.value = '240';
+regression.api.testRenderDependents({ ...initial, pcBitrateWins: true, vrBitrateMbps: 160 }, { headsetBitrateMbps: 0 });
+assert.equal(bitrateInput.value, '240', 'background stats overwrote a focused bitrate slider');
+regression.dom.activeElement = sizeInput;
+sizeInput.value = '0.30';
+regression.api.testRenderDependents({ ...initial, foveaSize: 0.40 }, { headsetFoveaEffective: true, headsetOwnsFoveaSize: false });
+assert.equal(sizeInput.value, '0.30', 'background stats overwrote a focused fovea slider');
+regression.dom.activeElement = null;
+results.push({ test: 'focused_sliders_not_overwritten_by_stats', controls: 2 });
 for (const [session, disabled] of [[null, false], [{ matchSteamVr: false, slowPath: false }, false], [{ matchSteamVr: true, slowPath: false }, true], [{ matchSteamVr: false, slowPath: true }, true], [{ matchSteamVr: true, slowPath: true }, true]]) {
   regression.api.testRenderDependents({ ...initial }, session);
-  assert.equal(regression.other.get('#cbrRow').disabled, disabled);
+  assert.equal(regression.other.get('#cbrRow').querySelector('input').disabled, disabled);
 }
 results.push({ test: 'a86b_cbr_link_gates', cases: 5 });
 for (const [codec, encWidth, headsetCodec, gaze, tenBitOff, foveatedOff, codecHintHidden] of [
@@ -232,9 +331,9 @@ for (const [codec, encWidth, headsetCodec, gaze, tenBitOff, foveatedOff, codecHi
     { ...initial, codec },
     { headsetCodec, headsetGazeFoveation: gaze, vr: { encWidth } },
   );
-  assert.equal(regression.other.get('#tenBitRow').disabled, tenBitOff);
+  assert.equal(regression.other.get('#tenBitRow').querySelector('input').disabled, tenBitOff);
   assert.equal(regression.other.get('#tenBitHint').hidden, !tenBitOff);
-  assert.equal(regression.other.get('#foveatedRow').disabled, foveatedOff);
+  assert.equal(regression.other.get('#foveatedRow').querySelector('input').disabled, foveatedOff);
   assert.equal(regression.other.get('#codecHint').hidden, codecHintHidden);
 }
 results.push({ test: 'a86b_independent_video_toggles', cases: 4 });
