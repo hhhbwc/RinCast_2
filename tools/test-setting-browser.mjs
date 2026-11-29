@@ -41,7 +41,7 @@ function bridgeFixture() {
   Object.defineProperty(navigator, 'languages', { get: () => ['zh-CN'] });
   const base = {
     type: 'state', version: 'ROUND8 browser fixture', downloadUrl: '', downloadSite: '',
-    settings: { _revision: 1, pcName: 'Browser fixture', codec: 'auto', tenBit: false, vrBitrateMbps: 200, desktopBitrateMbps: 40, adaptiveBitrate: true, qualityProfileCbr: false, pcBitrateWins: true, fecPercent: 5, foveatedEncoding: false, adaptiveQuantization: true, twoPassEncoding: false, desktopMaxHeight: 0, streamAudio: true, playOnPcToo: false, micPassthrough: true, switchDefaultAudio: true, audioDevices: 'auto', autoRegisterSteamVrDriver: true, requireApproval: true, desktopInput: true, startWithWindows: false, preventSleep: true, cloudUrl: '', trustedDevices: [] },
+    settings: { _revision: 1, pcName: 'Browser fixture', codec: 'auto', tenBit: false, vrBitrateMbps: 200, desktopBitrateMbps: 40, adaptiveBitrate: true, qualityProfileCbr: false, pcBitrateWins: true, fecPercent: 5, foveatedEncoding: false, foveaSize: 0, foveaPeriphery: 0, adaptiveQuantization: true, twoPassEncoding: false, desktopMaxHeight: 0, streamAudio: true, playOnPcToo: false, micPassthrough: true, switchDefaultAudio: true, audioDevices: 'auto', autoRegisterSteamVrDriver: true, requireApproval: true, desktopInput: true, startWithWindows: false, preventSleep: true, cloudUrl: '', trustedDevices: [] },
     cloud: { signedIn: false },
     system: { gpu: 'NVIDIA test fixture', port: 38711, addresses: [], vpnAddresses: [], firewall: { otherNetworksOpen: true }, encoder: { backend: 'nvenc', h264: true, hevc: true, av1: true, hevc10: true }, steamvr: { installed: true, running: false, driverRegistered: true }, openxr: { rincastAvailable: false, rincastActive: false, steamvrActive: true }, audioDriver: { speaker: false, microphone: false, steam: { speaker: true, microphone: true }, active: { speaker: 'steam', microphone: 'steam' } } },
     session: { deviceName: 'Fixture headset', model: 'Fixture', address: '127.0.0.1', connectedSeconds: 60, rttMs: 3, vrState: 'idle', headsetBitrateMbps: 0, headsetCodec: 'auto', desktop: [], client: {} },
@@ -255,6 +255,104 @@ try {
     }
     check(old ? 'baseline_20_real_clicks' : 'candidate_20_real_clicks_last_intent', { clicks: 20, ms, inflightRequests: count, totalRequests: await js('__bridge.changes().length') });
   }
+
+  await fresh(false);
+  await js(`__bridge.state(
+    { pcBitrateWins: false, vrBitrateMbps: 100, foveaSize: 0, foveaPeriphery: 0 },
+    { headsetBitrateMbps: 123, headsetFoveaEffective: true, headsetOwnsFoveaSize: true, headsetOwnsFoveaPeriphery: true, headsetFoveaSize: 0.35, headsetFoveaPeriphery: 0.45 },
+  )`);
+  await wait(80);
+  const headsetEcho = await js(`(() => {
+    const bitrate = document.querySelector('#vrBitrateBar');
+    const size = document.querySelector('#foveaSizeBar');
+    const periphery = document.querySelector('#foveaPeripheryBar');
+    return {
+      bitrateDisabled: bitrate.querySelector('input').disabled,
+      bitrateValue: bitrate.querySelector('input').value,
+      bitrateText: bitrate.querySelector('output').textContent,
+      bitrateAria: bitrate.querySelector('input').getAttribute('aria-valuetext'),
+      sizeDisabled: size.querySelector('input').disabled,
+      sizeValue: size.querySelector('input').value,
+      sizeText: size.querySelector('output').textContent,
+      peripheryDisabled: periphery.querySelector('input').disabled,
+      peripheryValue: periphery.querySelector('input').value,
+      peripheryText: periphery.querySelector('output').textContent,
+    };
+  })()`);
+  assert.deepEqual(headsetEcho, {
+    bitrateDisabled: true,
+    bitrateValue: '120',
+    bitrateText: '120 Mbps',
+    bitrateAria: '120 Mbps',
+    sizeDisabled: true,
+    sizeValue: '0.35',
+    sizeText: '35%',
+    peripheryDisabled: true,
+    peripheryValue: '0.45',
+    peripheryText: '45%',
+  });
+  assert.deepEqual(await js('__bridge.pageErrors'), []);
+  check('disabled_headset_effective_echo', headsetEcho);
+
+  const sliderState = () => js(`(() => {
+    const read = id => {
+      const row = document.querySelector(id), input = row.querySelector('input'), output = row.querySelector('output');
+      return { disabled: input.disabled, value: input.value, text: output.textContent,
+        aria: input.getAttribute('aria-valuetext'), fill: parseFloat(input.style.getPropertyValue('--fill')) };
+    };
+    return { bitrate: read('#vrBitrateBar'), size: read('#foveaSizeBar'), periphery: read('#foveaPeripheryBar') };
+  })()`);
+  const endedSession = { headsetBitrateMbps: 0, headsetFoveaEffective: true, headsetOwnsFoveaSize: false, headsetOwnsFoveaPeriphery: false, headsetFoveaSize: 0.35, headsetFoveaPeriphery: 0.45 };
+  await js(`(() => {
+    Object.assign(__bridge.base.session, ${JSON.stringify(endedSession)});
+    __bridge.emit({ type: 'stats', session: structuredClone(__bridge.base.session) });
+  })()`);
+  await wait(40);
+  const restored = await sliderState();
+  assert.deepEqual(restored, {
+    bitrate: { disabled: false, value: '100', text: '100 Mbps', aria: '100 Mbps', fill: (100 - 10) / (500 - 10) * 100 },
+    size: { disabled: false, value: '0.15', text: '自动', aria: '自动', fill: 0 },
+    periphery: { disabled: false, value: '0.2', text: '自动', aria: '自动', fill: 0 },
+  });
+  check('r1_stats_only_takeover_end_restores_pc_sliders', restored);
+  check('r4_effective_foveation_with_pc_ownership_stays_editable', {
+    effective: true, ownsSize: false, ownsPeriphery: false,
+    sizeDisabled: restored.size.disabled, peripheryDisabled: restored.periphery.disabled,
+  });
+
+  await js(`__bridge.state(
+    { pcBitrateWins: true, vrBitrateMbps: 160, foveaSize: 0.40, foveaPeriphery: 0.30 },
+    ${JSON.stringify(endedSession)},
+  )`);
+  await wait(40);
+  const pcOwned = await sliderState();
+  assert.equal(pcOwned.size.disabled, false);
+  assert.equal(pcOwned.size.value, '0.4');
+  assert.equal(pcOwned.periphery.disabled, false);
+  assert.equal(pcOwned.periphery.value, '0.3');
+  await js(`(() => {
+    const bitrate = document.querySelector('#vrBitrateBar input');
+    bitrate.focus(); bitrate.value = '240';
+    __bridge.emit({ type: 'stats', session: structuredClone(__bridge.base.session) });
+  })()`);
+  assert.equal((await sliderState()).bitrate.value, '240', 'background stats overwrote a focused bitrate slider');
+  await js(`(() => {
+    const size = document.querySelector('#foveaSizeBar input');
+    size.focus(); size.value = '0.30';
+    __bridge.emit({ type: 'stats', session: structuredClone(__bridge.base.session) });
+  })()`);
+  assert.equal((await sliderState()).size.value, '0.3', 'background stats overwrote a focused fovea slider');
+  await js(`(() => {
+    document.activeElement.blur();
+    __bridge.emit({ type: 'stats', session: structuredClone(__bridge.base.session) });
+  })()`);
+  const unfocused = await sliderState();
+  assert.equal(unfocused.bitrate.value, '160');
+  assert.equal(unfocused.size.value, '0.4');
+  assert.deepEqual(await js('__bridge.pageErrors'), []);
+  check('r1_focused_sliders_not_overwritten_then_restore_on_blur', {
+    focusedBitrate: '240', focusedFovea: '0.3', restoredBitrate: unfocused.bitrate.value, restoredFovea: unfocused.size.value,
+  });
 
   // A48 progressive disclosure, re-pointed at A74's single bottom-of-page fold. What has to
   // hold unchanged: hiding a block hides its heading with it, a heading never stands over
@@ -490,7 +588,7 @@ try {
   for (const [pcWins, headset, disabled] of [[true,123,false],[false,123,true],[true,0,false]]) {
     await js(`__bridge.state({pcBitrateWins:${pcWins},vrBitrateMbps:100},{headsetBitrateMbps:${headset}})`);
     assert.equal(await js(`document.querySelector('#vrBitrateBar input').disabled`), disabled);
-    assert.equal(await js(`document.querySelector('#vrBitrateBar output').textContent`), `${disabled ? headset : 100} Mbps`);
+    assert.equal(await js(`document.querySelector('#vrBitrateBar output').textContent`), disabled ? '120 Mbps' : '100 Mbps');
   }
   // A86b: CBR is an independent switch. Neither a tier number nor a "let the tier
   // drive video" checkbox exists on this page any more - that coupling made the
