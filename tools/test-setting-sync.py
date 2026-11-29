@@ -346,7 +346,10 @@ def main():
     assert 'IntField(s, "streamProfile"' not in apply_info
     assert 'std::string(key) == rc::synced::kStreamProfile || !s.contains(key)' in apply_info
     own = block(CPP, "void ClientSession::OwnSyncedSettings(")
-    assert 'std::string(key) == rc::synced::kStreamProfile || !changed.contains(key)' in own
+    # Task 4.2c: the session synced set (kSessionSyncedKeys) dropped kStreamProfile
+    # entirely, so the per-key skip shrank to the plain contains guard.
+    assert 'for (const char* key : kSessionSyncedKeys)' in own
+    assert 'if (!changed.contains(key)) continue;' in own
     assert 'm_pcKeyRevisions.erase(rc::synced::kStreamProfile);' not in own
     update = block(CPP, "void ClientSession::HandleMessage(")
     assert "profileChanged" not in update
