@@ -480,7 +480,7 @@ def build_report(pc_meta, pc_records, hmd_meta, hmd_records, offset_ms, segs, al
             bad.append("repeated %d/%d" % (repeated, displays))
         if hr == "ON":
             bad.append("halfRate ON")
-        if wire is not None and target and wire < target * 0.7:
+        if wire is not None and target and wire * 1000 < target * 0.7:
             bad.append("wire %.1f << target %d" % (wire, target))
         pq = p.get("queueMs")
         if pq is not None and pq > 45.0:
@@ -510,7 +510,7 @@ def build_report(pc_meta, pc_records, hmd_meta, hmd_records, offset_ms, segs, al
         hints.append("halfRate ON 的秒：%s … %s（共 %d 秒）" % (hr_on[0], hr_on[-1], len(hr_on)))
     low_spend = [k for k, p in pc_sec.items()
                  if p.get("wireMbps") is not None and p.get("targetKbps")
-                 and p["wireMbps"] < p["targetKbps"] * 0.5]
+                 and p["wireMbps"] * 1000 < p["targetKbps"] * 0.5]
     if low_spend:
         hints.append("wire < 50%% target 的秒有 %d 个 → 编码器没花满（QP 下限/内容简单/编码器限制）" % len(low_spend))
     if not hints:
@@ -542,6 +542,17 @@ def selftest(args):
           and d1["targetKbps"] == 100000 and abs(d1["wireMbps"] - 96.4) < 0.01
           and abs(d1["queueMs"] - 3.0) < 0.01 and abs(d1["qp"] - 20.5) < 0.01
           and d1["encW"] == 2416 and d1["encH"] == 2416, "新格式 PC: rc diag 1s 字段值")
+    if d1 is not None:
+        ts = next(t for t, k, _ in pc_rec if k == "diag1s")
+        healthy = build_report({}, [(ts, "diag1s", d1)], {}, [], 0,
+                               segment_by_profile([(ts, "diag1s", d1)]), False)
+        low = dict(d1, wireMbps=40.0)
+        report = build_report({}, [(ts, "diag1s", low)], {}, [], 0,
+                              segment_by_profile([(ts, "diag1s", low)]), False)
+        CHECK("wire 96.4 << target" not in healthy and "wire < 50% target" not in healthy,
+              "Mbps/kbps 阈值：96.4 Mbps 对 100000 kbps 不误报")
+        CHECK("wire 40.0 << target" in report and "wire < 50% target" in report,
+              "Mbps/kbps 阈值：40 Mbps 对 100000 kbps 正确告警")
     e5 = [f for _, k, f in pc_rec if k == "enc5s" and f.get("qpMin") is not None]
     CHECK(bool(e5), "新格式 PC: ENC 5s 新字段（qpRange/kbRange）被解析")
     if e5:
@@ -627,6 +638,9 @@ def main(argv=None):
                       if (since is None or t >= since) and (until is None or t <= until)]
         hmd_records = [(t, k, f) for t, k, f in hmd_records
                        if (since is None or t >= since) and (until is None or t <= until)]
+    if not any(kind != "other" for _, kind, _ in pc_records + hmd_records):
+        print("FAILED: no usable RinCast records found in the supplied logs", file=sys.stderr)
+        return 1
     segs = segment_by_profile(pc_records)
     if args.estimate_offset and pc_records and hmd_records:
         off, note = estimate_offset(pc_records, hmd_records)

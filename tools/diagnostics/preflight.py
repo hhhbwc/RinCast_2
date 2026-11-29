@@ -18,7 +18,7 @@ from datetime import datetime
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-DEF_ROOT = HERE.parent
+DEF_ROOT = HERE.parent.parent
 
 
 def txt(p):

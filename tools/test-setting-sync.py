@@ -2257,8 +2257,11 @@ def main():
     args = parser.parse_args()
     args.out = args.out.resolve()
     args.out.mkdir(parents=True, exist_ok=True)
-    baseline = subprocess.check_output(["git", "-C", str(REPO), "show", "636f9a4:pc/streamer/src/session/client_session.cpp"], encoding="utf-8")
-    assert 'if (type == "_profile") return RestartVideoForProfile();' in baseline
+    try:
+        baseline = subprocess.check_output(["git", "-C", str(REPO), "show", "636f9a4:pc/streamer/src/session/client_session.cpp"], encoding="utf-8", stderr=subprocess.DEVNULL)
+        assert 'if (type == "_profile") return RestartVideoForProfile();' in baseline
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        print("SKIP: historical baseline 636f9a4 unavailable; current-source regressions still run")
     methods = ["void ClientSession::Enqueue(", "void ClientSession::EnqueueLocked(",
                "void ClientSession::ScheduleVideoRestart(",
                "void ClientSession::WorkerLoop(", "bool ClientSession::ApplyClientInfo(",

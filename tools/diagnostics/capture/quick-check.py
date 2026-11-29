@@ -42,11 +42,18 @@ def main():
     print(" ROUND15 快速验证（只查 3 个关键点）")
     print("=" * 62)
     pc, hmd, err, tmp = grab()
+    ok = err is None and pc is not None and hmd is not None
+    if err:
+        print(f"FAILED: headset log unavailable: {err}")
 
     # 1) A: rc diag 1s 是否有值
     print("\n[1] A 修复：rc diag 1s 的 fps/qp/尺寸")
     if not pc:
+        ok = False
         print("    ! 没找到 PC 日志（程序没启动过？）")
+    elif not os.path.getsize(pc):
+        ok = False
+        print("    ! PC 日志为空")
     else:
         txt = open(pc, encoding="utf-8", errors="replace").read()
         diag = re.findall(r"^.*rc diag 1s: game ([\d.]+)/s enc ([\d.]+)/s drop ([\d.]+)/s.*?qp ([\d.-]+), (\d+)x(\d+)", txt, re.M)
@@ -54,12 +61,14 @@ def main():
         good = [d for d in diag if float(d[1]) > 0 and float(d[3]) >= 0 and int(d[4]) > 0]
         print(f"    总条数 {total}，其中有值（enc>0 且 qp>=0 且尺寸>0）的 {len(good)} 条")
         if total == 0:
+            ok = False
             print("    ✗ 一条都没有：程序没串流，或装的不是新包")
         elif good:
             d = good[-1]
             print(f"    最后一条样本: enc {d[1]}/s, qp {d[3]}, {d[4]}x{d[5]}")
             print("    ✓ A 修复生效（字段有值了）")
         else:
+            ok = False
             print("    ✗ 全是 0/-1/0x0：A 的修复没生效（还是旧 exe？）")
 
     # 2) B: 平衡档 QP 是否被托住
@@ -83,6 +92,7 @@ def main():
             if lo >= 15.5:
                 print("    ✓ 下限守住了（≥16）")
             else:
+                ok = False
                 print("    ✗ 仍有低于 16 的样本：B 没生效，或还在旧包")
 
     # 3) 头显侧
@@ -93,14 +103,16 @@ def main():
         t = open(hmd, encoding="utf-8", errors="replace").read()
         n = len(re.findall(r"rc vr rx 1s:", t))
         d = len(re.findall(r"rc vr diag 1s:", t))
+        if n == 0:
+            ok = False
         print(f"    rc vr rx 1s: {n} 条，rc vr diag 1s: {d} 条")
         print("    ✓ 头显日志正常" if n > 0 else "    ✗ 没抓到：APK 没装对，或没连上串流")
 
     print("\n" + "=" * 62)
-    print(" 原始日志留在: " + tmp)
+    print(("PASS" if ok else "FAILED") + ": " + tmp)
     print(" 若要我深看，把上面这个路径发我即可。")
     print("=" * 62)
-    return 0
+    return 0 if ok else 1
 
 if __name__ == "__main__":
     try:

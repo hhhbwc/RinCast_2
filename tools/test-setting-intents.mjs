@@ -159,11 +159,18 @@ export function testView() { return structuredClone(state.settings); }
 }
 
 const results = [];
-const baseline = execFileSync('git', ['-C', repo, 'show', '636f9a4:pc/streamer/ui/app.js'], { encoding: 'utf8' });
-const old = await fixture(baseline);
-for (let i = 0; i < 20; i++) old.click('adaptiveBitrate', !!(i % 2));
-assert.equal(old.changes().length, 20);
-results.push({ test: 'baseline_same_key_inflight', requests: 20 });
+let baseline = null;
+try {
+  baseline = execFileSync('git', ['-C', repo, 'show', '636f9a4:pc/streamer/ui/app.js'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+} catch {
+  results.push({ test: 'baseline_same_key_inflight', status: 'SKIP', reason: 'historical commit 636f9a4 unavailable (shallow clone or missing history)' });
+}
+if (baseline !== null) {
+  const old = await fixture(baseline);
+  for (let i = 0; i < 20; i++) old.click('adaptiveBitrate', !!(i % 2));
+  assert.equal(old.changes().length, 20);
+  results.push({ test: 'baseline_same_key_inflight', status: 'PASS', requests: 20 });
+}
 
 const serial = await fixture();
 serial.click('adaptiveBitrate', false);

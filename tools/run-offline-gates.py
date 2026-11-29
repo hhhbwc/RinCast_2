@@ -12,8 +12,10 @@ product EXE and never touches a device.
 import argparse
 import json
 import os
+import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -51,20 +53,59 @@ def run_item(name, cmd, cwd, results, log_dir, timeout=1200, advisory=False, env
     start = time.time()
     log_path = log_dir / f"{name.replace(':', '_')}.log"
     try:
-        proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True,
-                              errors="replace", timeout=timeout, env=env)
-        ok = proc.returncode == 0
-        # Tool CLI convention: 0 = PASS, 1 = FAIL, 2 = SKIP/BLOCKED (tool declared
-        # itself unable to run, e.g. an optional SDK is missing).
-        if proc.returncode == 2:
-            log_path.write_text(f"cmd: {' '.join(str(c) for c in cmd)}\nexit: {proc.returncode} (SKIP)\n\n"
-                                f"{proc.stdout}\n{proc.stderr}", encoding="utf-8", errors="replace")
+        proc = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                encoding="utf-8", errors="replace", env=env, start_new_session=True)
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+            returncode = proc.returncode
+        except subprocess.TimeoutExpired:
+            termination = "process tree terminated"
+            try:
+                if os.name == "nt":
+                    taskkill = str(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/taskkill.exe")
+                    killed = subprocess.run(
+                        [taskkill, "/PID", str(proc.pid), "/T", "/F"], capture_output=True,
+                        encoding="utf-8", errors="replace", timeout=30)
+                    if killed.returncode:
+                        termination = "taskkill failed: " + (
+                            killed.stderr.strip() or killed.stdout.strip() or f"exit {killed.returncode}")
+                        proc.kill()
+                else:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        proc.kill()
+            except (OSError, subprocess.SubprocessError) as exc:
+                termination = f"termination error: {exc}"
+                proc.kill()
+            try:
+                proc.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                termination += "; pipe drain timed out"
+                for stream in (proc.stdout, proc.stderr):
+                    if stream:
+                        threading.Thread(target=stream.close, daemon=True).start()
+                proc.kill()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+            log_path.write_text(
+                f"cmd: {' '.join(str(c) for c in cmd)}\nexit: TIMEOUT ({termination})\n",
+                encoding="utf-8", errors="replace")
+            results.append({"name": name, "status": "FAIL", "seconds": round(time.time() - start, 1),
+                            "log": f"TIMEOUT ({termination})"})
+            return False
+        ok = returncode == 0
+        if returncode == 2:
+            log_path.write_text(f"cmd: {' '.join(str(c) for c in cmd)}\nexit: {returncode} (SKIP)\n\n"
+                                f"{stdout}\n{stderr}", encoding="utf-8", errors="replace")
             results.append({"name": name, "status": "SKIP", "seconds": round(time.time() - start, 1),
                             "log": str(log_path)})
             return True
         status = "PASS" if ok else ("WARN" if advisory else "FAIL")
-        log_path.write_text(f"cmd: {' '.join(str(c) for c in cmd)}\nexit: {proc.returncode}\n\n"
-                            f"{proc.stdout}\n{proc.stderr}", encoding="utf-8", errors="replace")
+        log_path.write_text(f"cmd: {' '.join(str(c) for c in cmd)}\nexit: {returncode}\n\n"
+                            f"{stdout}\n{stderr}", encoding="utf-8", errors="replace")
         results.append({"name": name, "status": status,
                         "seconds": round(time.time() - start, 1), "log": str(log_path)})
         return ok
@@ -72,15 +113,13 @@ def run_item(name, cmd, cwd, results, log_dir, timeout=1200, advisory=False, env
         results.append({"name": name, "status": "SKIP", "seconds": 0,
                         "log": f"not available: {e}"})
         return True
-    except subprocess.TimeoutExpired:
-        results.append({"name": name, "status": "FAIL", "seconds": timeout, "log": "TIMEOUT"})
-        return False
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--fast", action="store_true", help="contracts + PC tests, no Android/browser")
     parser.add_argument("--full", action="store_true", help="everything (default when neither flag given)")
+    parser.add_argument("--allow-skip", action="store_true", help="allow SKIP results to pass --full")
     parser.add_argument("--out", type=Path, default=OUT / "offline-gates-summary.json")
     args = parser.parse_args()
     full = args.full or not args.fast
@@ -139,15 +178,19 @@ def main():
 
     failed = [r for r in results if r["status"] == "FAIL"]
     skipped = [r for r in results if r["status"] == "SKIP"]
+    required_skips = skipped if full and not args.allow_skip else []
     width = max(len(r["name"]) for r in results)
     for r in results:
         print(f"{r['status']:4} {r['seconds']:7.1f}s  {r['name']:{width}}  {r['log'] if r['status'] != 'PASS' else ''}")
     print(f"\n{len(results) - len(failed) - len(skipped)} passed, {len(failed)} failed, {len(skipped)} skipped"
           f"  ({'--full' if full else '--fast'})")
-    summary = {"status": "FAIL" if failed else "PASS", "results": results}
+    if required_skips:
+        print("--full failed: required checks skipped (use --allow-skip only for an explicitly partial run)")
+    summary = {"status": "FAIL" if failed or required_skips else "PASS", "results": results,
+               "allowSkip": args.allow_skip}
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(summary, indent=2), encoding="utf-8")
-    return 1 if failed else 0
+    return 1 if failed or required_skips else 0
 
 
 if __name__ == "__main__":
