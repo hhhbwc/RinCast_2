@@ -134,7 +134,12 @@ inline VrStreamBuild BuildVrStreamConfig(const Settings& pc, const ClientStreamS
     uint32_t codedEyeW = rc::ScaledEncodeSize(cfg.eyeWidth * 2, cfg.encodeScale) / 2;
     uint32_t codedEyeH = rc::ScaledEncodeSize(cfg.eyeHeight, cfg.encodeScale);
     const bool externalEyes = pc.externalEyeTracking;
-    const bool effectiveFoveate = st.gazeFoveation || externalEyes;
+    // Task 4.2 fix: the foveation switches (headset gaze toggle / PC foveated-encoding
+    // switch) are the sole masters of whether foveation is active - external eye
+    // tracking only supplies the gaze coordinates (effectiveEyesTracked below). The old
+    // `|| externalEyes` locked foveation on whenever a tracker was running: users could
+    // turn off both foveation switches and the stream stayed foveated at 1040x1040.
+    const bool effectiveFoveate = st.gazeFoveation || pc.foveatedEncoding;
     const bool effectiveEyesTracked = st.eyesTracked || externalEyes;
     if (effectiveFoveate) {
         const float defaultFovea = effectiveEyesTracked ? Foveator::kFoveaSize : Foveator::kFixedFoveaSize;
