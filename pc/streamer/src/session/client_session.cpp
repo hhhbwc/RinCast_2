@@ -27,6 +27,16 @@
 
 namespace rcs {
 
+// Section 7 root cause 1: the session-level synced set - rc::synced::kAll
+// (protocol/legacy) plus the foveation/fovea/audio keys both UIs share. Keys ride the
+// existing settings JSON channel; old headsets ignore unknown keys, so this is a
+// protocol-free extension.
+constexpr const char* kSessionSyncedKeys[] = {
+    rc::synced::kCodec,      rc::synced::kTenBit,     rc::synced::kAdaptiveBitrate,
+    rc::synced::kDesktopFps, "gazeFoveation",         "foveaSize",
+    "foveaPeriphery",        "streamAudio",           "micPassthrough",
+};
+
 namespace {
 
 // QualityScale and Align moved to stream/stream_config.h (the pure config builders;
@@ -1118,15 +1128,6 @@ void ClientSession::SendServerInfo() {
     if (const std::string diagnosis = DiagnosisCode(); !diagnosis.empty()) info["diagnosis"] = diagnosis;
     SendControl(info);
 }
-
-// §7 根因 1: the session-level synced set - rc::synced::kAll (protocol/legacy) plus the
-// foveation/fovea/audio keys both UIs share. Keys ride the existing settings JSON
-// channel; old headsets ignore unknown keys, so this is protocol-free extension.
-constexpr const char* kSessionSyncedKeys[] = {
-    rc::synced::kCodec,    rc::synced::kTenBit,       rc::synced::kAdaptiveBitrate,
-    rc::synced::kDesktopFps, "gazeFoveation",         "foveaSize",
-    "foveaPeriphery",      "streamAudio",             "micPassthrough",
-};
 
 // The synced settings the PC still owns, as a json object for server.info.
 json ClientSession::OwnedSettingsJson() {
