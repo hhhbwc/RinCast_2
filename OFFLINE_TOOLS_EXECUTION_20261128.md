@@ -99,7 +99,7 @@
 ### 8.4 当前状态
 
 - 门禁：`--fast` 20/20，`--full` **23/23**（新增 pct_auto_slider_boundaries、layout_7lang_3size 两个 check）。
-- 分支本轮新增 3 笔：`6a09345` / `0d67620` / 本文档；累计 23 笔，`main` 未动，未 push，工作树干净。
+- 分支本轮新增 3 笔：`6a09345` / `0d67620` / 本文档；累计 23 笔，`main` 未动，未 push，工作树在该轮结束时干净。
 
 ---
 
@@ -141,11 +141,20 @@
 - **验证**：core-tests 全绿（A12 扫描 0 fail + case 2 改写后 PASS）、streamer-tests 全绿、`--full` 23/23。
 - **待真机**：条目 4.2 全链路的用户体验验证（中心锐度 A/B + decodeMs 进预算）——设备就绪即可测。
 
-## 13. 最终交付（2026-11-29 深夜，含全部审查修复轮）
+## 13. 最终交付（2026-11-29，设置同步最终修复后重建）
 
-| 产物 | SHA-256 | 说明 |
-|---|---|---|
-| `dist\RinCast-2.0.0-Setup.exe`（3,566,249 B） | `20a68ccc2cf67efdb725f51d0c9e2b62e5f6f5e42bf9f3e861add06138e23466` | **最终交付版**：含 A12/L7 + budgetFrac 修复（c7cac7a）+ 设置同步（8c2f678）+ 全部审查修复。此前 `4568e97d…`/`14388077…`/`644d5888…` 均过时 |
-| `headset/.../app-standard-debug.apk` | `0a8df68f…` | 含 Task 4.2 + 字库修复；本轮 PC-only 改动后重编确认无漂移。设备上 01:16:29 版**缺 §7 头显回填**——需重装此新 APK 后 §7 同步才完整生效 |
+- **最终产品提交**：`9eeb05f578a1468add1782f94ca32a50ec15dc98`；基线 `17b569b319f6fe2313225bff9855575b66fbc2b5`；分支 `feat/foveation-and-scheduler-v2`。文档收口提交另记，未 push、未合入 main。
+- **最终门禁**：`python tools/run-offline-gates.py --full` = **23 passed / 0 failed / 0 skipped**；日志 `build/settings-sync-round19-full-gates-20261129.log`。
+- **深度变异**：89/89 被杀（78 行为层、11 静态层），0 survivor、0 infrastructure error，逐字节恢复；汇总 `build/settings-sync-deep-red-final-20261129/mutations/summary.json`。
+- **APK 重建**：Temurin JDK 17.0.20，Standard/Quest1 均 `--rerun-tasks --offline`；日志 `build/settings-sync-round19-standard-apk-20261129.log`、`build/settings-sync-round19-quest1-apk-20261129.log`。
+- **PC 打包**：`build/settings-sync-round19-package-20261129.log`；未启动或安装产品 EXE。
+- **独立产物校验**：`build/verify-final-artifacts-20261129.py` = PASS；锁定最终 HEAD，校验不可变重建哈希、`aapt2` 真实 AXML、`llvm-readelf` AArch64 ELF、完整 ZIP 条目/字节、内嵌 UI、暂存 EXE、Setup 与 APK 输出一致性。该旁路校验不表示独立审计 C-01 已修复。
 
-分支 HEAD = `be1ecc1`（settings-sync 测试期望）+ 后续 docs；`main`/tag/远端未动。**待真机 A/B**：中心锐度、decodeMs 进预算、L7 收紧（重建闪断属正常）、`外围清晰度` 显示、断连不回弹、PC UI 即时刷新。
+| 产物 | 大小 | SHA-256 |
+|---|---:|---|
+| `dist\RinCast-2.0.0-Setup.exe` | 3,626,603 B | `11a4f512a1f66b3b301fb04ef219816d38593d753d6ab376edd45ba229a5e79c` |
+| `dist\RinCast-2.0.0-debug.apk` | 36,217,849 B | `28873ef6d1ead4ce4c6dbad097e069c9cd7d6d0be1c3c302a24974eb249a2ba9` |
+| `dist\RinCast-2.0.0-quest1-debug.apk` | 36,386,967 B | `b2f1c4f903c50db37e84769917551b18e47b4ebfc86e6b62a72395c8f4f91600` |
+| `dist\RinCast-2.0.0-windows-x64.zip` | 1,546,218 B | `881d0faed726f78c916b6899df7db0dd73ee683bcf5036b47e2aa964f49580dd` |
+
+P6 离线 LWW：重连时持久化 PC revision 更新者胜出，头显离线编辑可能丢失；已修复的同 PC applied/local-edit barrier 重启丢失是另一问题。独立审计 C-01 与 P-01 仍开放。下一步仅剩用户真机验收。
