@@ -47,6 +47,9 @@ option(RINCAST_CORE_TESTS "Build rincast-core tests" OFF)
 if(RINCAST_CORE_TESTS)
   add_executable(rincast-core-tests tests/core_tests.cpp)
   target_link_libraries(rincast-core-tests PRIVATE rincast-core)
+  if(WIN32)
+    target_link_libraries(rincast-core-tests PRIVATE winmm)
+  endif()
 endif()
 
 # ROUND19 T2: CPU-only hardening options, all default off (release builds unaffected).
