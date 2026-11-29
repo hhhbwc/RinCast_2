@@ -70,8 +70,15 @@ bool DesktopCapture::CreateDuplication() {
     }
     if (FAILED(hr)) {
         // E_ACCESSDENIED happens on the secure desktop (UAC, lock screen); caller retries.
-        if (m_dupFailures++ % 50 == 0)
-            RC_LOGW("DuplicateOutput failed for %s: %s (retrying)", m_monitor.id.c_str(), HResultString(hr).c_str());
+        // The first two logged occurrences are routine startup transients - triage used to
+        // flag them as FIRST FAILURE. Sustained failure past ~100 retries is a real problem.
+        const int attempt = ++m_dupFailures;
+        if (attempt % 50 == 1) {
+            if (attempt > 100)
+                RC_LOGW("DuplicateOutput failed for %s: %s (retrying)", m_monitor.id.c_str(), HResultString(hr).c_str());
+            else
+                RC_LOGI("DuplicateOutput failed for %s: %s (retrying)", m_monitor.id.c_str(), HResultString(hr).c_str());
+        }
         return false;
     }
     m_dup->GetDesc(&m_dupDesc);

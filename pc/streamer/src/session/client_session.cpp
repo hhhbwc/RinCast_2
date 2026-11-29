@@ -1335,6 +1335,14 @@ void ClientSession::RunAutoTune() {
 
     if (r.action == rc::AutoAction::None) return;
     if (r.action == rc::AutoAction::LogOnly) {
+        // The classification flaps across a tier boundary when a game hovers at the
+        // 0.75x-of-target edge (observed every 5 s on-device): a repeated same-key line
+        // logs at most every 30 s; a real state change logs immediately.
+        const std::string key = std::string(rc::BottleneckName(r.cls)) + " -> " + r.reason;
+        const int64_t nowNs = rc::NowNs();
+        if (key == m_lastAutoLogKey && nowNs - m_lastAutoLogNs < 30'000'000'000LL) return;
+        m_lastAutoLogKey = key;
+        m_lastAutoLogNs = nowNs;
         RC_LOGI("AUTO: %s -> %s", rc::BottleneckName(r.cls), r.reason);
         return;
     }
