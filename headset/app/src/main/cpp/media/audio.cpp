@@ -27,6 +27,11 @@ void AudioPlayer::Stop() {
     StopLocked();
 }
 
+bool AudioPlayer::Running() const {
+    std::lock_guard lock(m_mutex);
+    return m_stream != nullptr;
+}
+
 bool AudioPlayer::StartLocked() {
     StopLocked();
     if (!m_decoder.Init(rc::kAudioSampleRate, 2)) return false;
@@ -128,6 +133,11 @@ bool AudioPlayer::Start(bool lowLatencyPath) {
 void AudioPlayer::Stop() {
     std::lock_guard lock(m_mutex);
     StopLocked();
+}
+
+bool AudioPlayer::Running() const {
+    std::lock_guard lock(m_mutex);
+    return m_stream != nullptr;
 }
 
 bool AudioPlayer::StartLocked() {
