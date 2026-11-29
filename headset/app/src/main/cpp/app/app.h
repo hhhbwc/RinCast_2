@@ -3,6 +3,7 @@
 
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -87,9 +88,14 @@ class App {
     // overload; mutable call sites keep binding to the non-const one above.
     const HeadsetSettings& Settings() const { return m_settings; }
     kb::Keyboard& Kb() { return m_keyboard; }
-    void SaveSettings();
+    bool SaveSettings();
     void ApplyStreamSettings();      // pushes streaming settings to the PC
-    void ApplyPcSettings(const nlohmann::json& serverInfo);  // PC 推来的可同步设置，本地回填不回传
+    bool ApplyPcSettings(const nlohmann::json& serverInfo, bool persist = true);  // PC 推来的可同步设置，本地回填不回传
+    bool PrepareSettingsSyncForPc(const std::string& serverId,
+                                  std::function<bool(HeadsetSettings&)> mutateSettings = {});
+    bool ApplyServerInfo(const nlohmann::json& serverInfo);
+    void RestoreSettingsSyncState();
+    void MarkLocalSyncedSettings();
     void ApplyAudioRuntimeFromSettings();
     Mode CurrentMode() const { return m_mode; }
     Discovery& Lan() { return m_discovery; }
@@ -178,6 +184,7 @@ class App {
     void HandleAndroidEvents();
     void Frame();
     nlohmann::json StreamSettingsForPc();
+    nlohmann::json SettingsUpdateForPc();
     void FollowDisplayRate();
     void UpdateInput(const FrameState& frame, float dt);
     void UpdateStickCalibration();
@@ -209,6 +216,7 @@ class App {
     android_app* m_android;
     Assets m_assets;
     HeadsetSettings m_settings;
+    HeadsetSettings m_lastSavedSettings;
     std::string m_settingsPath;
 
     XrContext m_xr;
@@ -245,6 +253,7 @@ class App {
     // Network -> main thread
     std::mutex m_netMutex;
     std::vector<json> m_controlQueue;
+    uint64_t m_cloudConnectionGeneration = 0;
     // HMD log sync (rc::msg::kHmdLog): pushes the previous run's log once, then the
     // live log's growth, so evidence lands next to streamer.log without adb.
     bool m_hmdLogPrevDone = false;          // nothing more to send for the previous run
@@ -257,6 +266,10 @@ class App {
     json m_serverInfo = json::object();
     json m_serverStats = json::object();
     std::map<std::string, uint64_t> m_appliedPcRevisions;
+    std::map<std::string, uint64_t> m_localEditPcRevisions;
+    std::string m_settingsSyncPcId;
+    uint64_t m_settingsUpdateRevision = 0;
+    json m_lastSyncedSettings = json::object();
     std::vector<MonitorInfo> m_monitors;
     std::vector<GameInfo> m_games;
     std::map<std::string, Texture> m_envThumbnails;

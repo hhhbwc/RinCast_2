@@ -92,7 +92,7 @@ class ClientSession : public std::enable_shared_from_this<ClientSession> {
     void NotifyVrState(const std::string& state, const std::string& producer, const std::string& app,
                        const std::string& error = {}, const std::string& errorKey = {});
     void OnSettingsChanged(const json& changed);
-    void OwnSyncedSettings(const json& changed, const std::function<void()>& save);
+    void OwnSyncedSettings(const json& changed);
     // Rebuild streams affected by build-time settings; live picture-tier moves do not call this.
     void OnStreamProfileChanged();
     void OnExternalGaze(const rc::GazePayload& gaze);
@@ -114,6 +114,7 @@ class ClientSession : public std::enable_shared_from_this<ClientSession> {
     void WorkerLoop();
     void HandleMessage(const json& m);
     void Enqueue(json message);
+    void EnqueueLocked(json message);
     void ScheduleVideoRestart(bool vr, bool desktop);
 
     void SendServerInfo();
@@ -127,7 +128,10 @@ class ClientSession : public std::enable_shared_from_this<ClientSession> {
     void LaunchSteamVr();
     void UpdateAudio();
     void ApplyClientInfo(const json& m);
+    bool AdoptHeadsetOwnedSettingsLocked(const ClientStreamSettings& settings,
+                                         const std::map<std::string, json>& owned);
     void LoadPersistedPcOwnership();
+    void EnableAutoFoveationLocked();
     void HandleHmdLog(const json& m);
     void CloseHmdLogs();
     // PLAN-AUTO-TUNE P1: the one-per-session capability summary (read-only) and
@@ -213,6 +217,7 @@ class ClientSession : public std::enable_shared_from_this<ClientSession> {
     std::map<std::string, json> m_ownedSettings;
     uint64_t m_pcRevision = 0;
     std::map<std::string, uint64_t> m_pcKeyRevisions;
+    uint64_t m_headsetSettingsUpdateRevision = 0;
     // A19 audit #5: when each synced key last announced its ownership move; a key
     // that just moved stays quiet for 10 s so a settings batch can't spam notices.
     std::map<std::string, int64_t> m_ownershipNoticeNs;

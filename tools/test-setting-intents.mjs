@@ -278,6 +278,29 @@ assert.equal(sizeInput.attributes.get('aria-valuetext'), '35%');
 assert.equal(peripheryInput.disabled, true);
 assert.equal(peripheryInput.value, '0.45');
 assert.equal(peripheryRow.querySelector('output').textContent, '45%');
+assert.equal(peripheryInput.attributes.get('aria-valuetext'), '45%');
+for (const [input, row, value] of [[sizeInput, sizeRow, '0.15'], [peripheryInput, peripheryRow, '0.20']]) {
+  regression.api.testRenderDependents(
+    { ...initial, vrBitrateMbps: 100, foveaSize: 0, foveaPeriphery: 0 },
+    { headsetFoveaEffective: true, headsetOwnsFoveaSize: true, headsetOwnsFoveaPeriphery: true,
+      headsetFoveaSize: 0.15, headsetFoveaPeriphery: 0.20 },
+  );
+  assert.equal(input.disabled, true);
+  assert.equal(input.value, String(Number(value)));
+  assert.equal(row.querySelector('output').textContent, `${Math.round(Number(value) * 100)}%`);
+  assert.equal(input.attributes.get('aria-valuetext'), row.querySelector('output').textContent);
+}
+regression.api.testRenderDependents(
+  { ...initial, vrBitrateMbps: 100, foveaSize: 0, foveaPeriphery: 0 },
+  { headsetFoveaEffective: true, headsetOwnsFoveaSize: true, headsetOwnsFoveaPeriphery: true,
+    headsetFoveaSize: 0.37, headsetFoveaPeriphery: 0.42 },
+);
+assert.equal(sizeRow.querySelector('output').textContent, '37%');
+assert.equal(sizeInput.attributes.get('aria-valuetext'), '37%');
+assert.equal(peripheryRow.querySelector('output').textContent, '42%');
+assert.equal(peripheryInput.attributes.get('aria-valuetext'), '42%');
+results.push({ test: 'headset_fovea_echo_preserves_effective_value', cases: 4 });
+regression.api.testRenderDependents({ ...initial, vrBitrateMbps: 100, foveaSize: 0.20, foveaPeriphery: 0.25 }, null);
 const endedSession = regression.api.testStatsOnly({ headsetBitrateMbps: 0, headsetFoveaEffective: true, headsetOwnsFoveaSize: false, headsetOwnsFoveaPeriphery: false });
 assert.equal(bitrateInput.disabled, false);
 assert.equal(bitrateInput.value, '100');
@@ -291,6 +314,8 @@ assert.equal(peripheryInput.disabled, false);
 assert.equal(peripheryInput.value, '0.25');
 assert.equal(peripheryRow.querySelector('output').textContent, '25%');
 assert.equal(peripheryInput.attributes.get('aria-valuetext'), '25%');
+assert.equal(sizeInput.style.properties.get('--fill'), ((0.20 - 0.15) / (0.80 - 0.15) * 100) + '%');
+assert.equal(peripheryInput.style.properties.get('--fill'), ((0.25 - 0.20) / (0.80 - 0.20) * 100) + '%');
 results.push({ test: 'stats_only_takeover_end_restores_pc_sliders', channels: 'value/output/aria/fill' });
 
 regression.api.testRenderDependents(
@@ -305,11 +330,31 @@ assert.equal(peripheryInput.value, '0.2');
 assert.equal(peripheryRow.querySelector('output').textContent, 'Automatic');
 assert.equal(regression.other.get('#foveaHeadsetControl').hidden, true);
 results.push({ test: 'pc_owned_fovea_stays_editable_with_effective_state', autoFloor: true });
+regression.api.testRenderDependents(
+  { ...initial, foveaSize: 0.37, foveaPeriphery: 0.42 },
+  { headsetFoveaEffective: true, headsetOwnsFoveaSize: false, headsetOwnsFoveaPeriphery: false, headsetFoveaSize: 0.35, headsetFoveaPeriphery: 0.45 },
+);
+assert.equal(sizeInput.disabled, false);
+assert.equal(sizeInput.value, '0.37');
+assert.equal(sizeRow.querySelector('output').textContent, '37%');
+assert.equal(sizeInput.attributes.get('aria-valuetext'), '37%');
+assert.equal(sizeInput.style.properties.get('--fill'), ((0.37 - 0.15) / (0.80 - 0.15) * 100) + '%');
+assert.equal(peripheryInput.disabled, false);
+assert.equal(peripheryInput.value, '0.42');
+assert.equal(peripheryRow.querySelector('output').textContent, '42%');
+assert.equal(peripheryInput.attributes.get('aria-valuetext'), '42%');
+assert.equal(peripheryInput.style.properties.get('--fill'), ((0.42 - 0.20) / (0.80 - 0.20) * 100) + '%');
+results.push({ test: 'pc_owned_fovea_restores_exact_text_and_fill', cases: 2 });
 
 regression.dom.activeElement = bitrateInput;
+regression.api.wireSetting(bitrateInput);
 bitrateInput.value = '240';
+bitrateInput.events.get('input')();
 regression.api.testRenderDependents({ ...initial, pcBitrateWins: true, vrBitrateMbps: 160 }, { headsetBitrateMbps: 0 });
 assert.equal(bitrateInput.value, '240', 'background stats overwrote a focused bitrate slider');
+assert.equal(bitrateOutput.textContent, '240 Mbps', 'focused bitrate value and output diverged');
+assert.equal(bitrateInput.attributes.get('aria-valuetext'), '240 Mbps', 'focused bitrate value and ARIA diverged');
+assert.equal(bitrateInput.style.properties.get('--fill'), ((240 - bitrateInput.min) / (bitrateInput.max - bitrateInput.min)) * 100 + '%', 'focused bitrate value and fill diverged');
 regression.dom.activeElement = sizeInput;
 sizeInput.value = '0.30';
 regression.api.testRenderDependents({ ...initial, foveaSize: 0.40 }, { headsetFoveaEffective: true, headsetOwnsFoveaSize: false });

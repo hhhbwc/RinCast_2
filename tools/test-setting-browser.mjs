@@ -259,7 +259,7 @@ try {
   await fresh(false);
   await js(`__bridge.state(
     { pcBitrateWins: false, vrBitrateMbps: 100, foveaSize: 0, foveaPeriphery: 0 },
-    { headsetBitrateMbps: 123, headsetFoveaEffective: true, headsetOwnsFoveaSize: true, headsetOwnsFoveaPeriphery: true, headsetFoveaSize: 0.35, headsetFoveaPeriphery: 0.45 },
+    { headsetBitrateMbps: 123, headsetFoveaEffective: true, headsetOwnsFoveaSize: true, headsetOwnsFoveaPeriphery: true, headsetFoveaSize: 0.37, headsetFoveaPeriphery: 0.42 },
   )`);
   await wait(80);
   const headsetEcho = await js(`(() => {
@@ -274,25 +274,49 @@ try {
       sizeDisabled: size.querySelector('input').disabled,
       sizeValue: size.querySelector('input').value,
       sizeText: size.querySelector('output').textContent,
+      sizeAria: size.querySelector('input').getAttribute('aria-valuetext'),
       peripheryDisabled: periphery.querySelector('input').disabled,
       peripheryValue: periphery.querySelector('input').value,
       peripheryText: periphery.querySelector('output').textContent,
+      peripheryAria: periphery.querySelector('input').getAttribute('aria-valuetext'),
     };
   })()`);
   assert.deepEqual(headsetEcho, {
     bitrateDisabled: true,
     bitrateValue: '120',
-    bitrateText: '120 Mbps',
-    bitrateAria: '120 Mbps',
+    bitrateText: '123 Mbps',
+    bitrateAria: '123 Mbps',
     sizeDisabled: true,
     sizeValue: '0.35',
-    sizeText: '35%',
+    sizeText: '37%',
+    sizeAria: '37%',
     peripheryDisabled: true,
-    peripheryValue: '0.45',
-    peripheryText: '45%',
+    peripheryValue: '0.4',
+    peripheryText: '42%',
+    peripheryAria: '42%',
   });
   assert.deepEqual(await js('__bridge.pageErrors'), []);
   check('disabled_headset_effective_echo', headsetEcho);
+
+  await js(`(() => {
+    Object.assign(__bridge.base.session, { headsetFoveaSize: 0.15, headsetFoveaPeriphery: 0.20 });
+    __bridge.emit({ type: 'stats', session: structuredClone(__bridge.base.session) });
+  })()`);
+  await wait(40);
+  const floorEcho = await js(`(() => {
+    const read = id => {
+      const input = document.querySelector(id + ' input');
+      const output = document.querySelector(id + ' output');
+      return { disabled: input.disabled, value: input.value, text: output.textContent,
+        aria: input.getAttribute('aria-valuetext') };
+    };
+    return { size: read('#foveaSizeBar'), periphery: read('#foveaPeripheryBar') };
+  })()`);
+  assert.deepEqual(floorEcho, {
+    size: { disabled: true, value: '0.15', text: '15%', aria: '15%' },
+    periphery: { disabled: true, value: '0.2', text: '20%', aria: '20%' },
+  });
+  check('headset_positive_fovea_at_auto_floor_is_not_automatic', floorEcho);
 
   const sliderState = () => js(`(() => {
     const read = id => {
@@ -321,38 +345,104 @@ try {
   });
 
   await js(`__bridge.state(
-    { pcBitrateWins: true, vrBitrateMbps: 160, foveaSize: 0.40, foveaPeriphery: 0.30 },
+    { pcBitrateWins: true, vrBitrateMbps: 160, foveaSize: 0.37, foveaPeriphery: 0.42 },
     ${JSON.stringify(endedSession)},
   )`);
   await wait(40);
   const pcOwned = await sliderState();
-  assert.equal(pcOwned.size.disabled, false);
-  assert.equal(pcOwned.size.value, '0.4');
-  assert.equal(pcOwned.periphery.disabled, false);
-  assert.equal(pcOwned.periphery.value, '0.3');
+  assert.deepEqual(pcOwned.size, {
+    disabled: false, value: '0.35', text: '37%', aria: '37%', fill: (0.35 - 0.15) / (0.80 - 0.15) * 100,
+  });
+  assert.deepEqual(pcOwned.periphery, {
+    disabled: false, value: '0.4', text: '42%', aria: '42%', fill: (0.40 - 0.20) / (0.80 - 0.20) * 100,
+  });
   await js(`(() => {
     const bitrate = document.querySelector('#vrBitrateBar input');
     bitrate.focus(); bitrate.value = '240';
+    bitrate.dispatchEvent(new Event('input'));
     __bridge.emit({ type: 'stats', session: structuredClone(__bridge.base.session) });
   })()`);
-  assert.equal((await sliderState()).bitrate.value, '240', 'background stats overwrote a focused bitrate slider');
+  const focusedBitrate = (await sliderState()).bitrate;
+  assert.equal(focusedBitrate.value, '240', 'background stats overwrote a focused bitrate slider');
+  assert.equal(focusedBitrate.text, '240 Mbps', 'focused bitrate value and output diverged');
+  assert.equal(focusedBitrate.aria, focusedBitrate.text, 'focused bitrate value and ARIA diverged');
+  assert.equal(focusedBitrate.fill, (240 - 10) / (500 - 10) * 100, 'focused bitrate value and fill diverged');
   await js(`(() => {
     const size = document.querySelector('#foveaSizeBar input');
     size.focus(); size.value = '0.30';
     __bridge.emit({ type: 'stats', session: structuredClone(__bridge.base.session) });
   })()`);
   assert.equal((await sliderState()).size.value, '0.3', 'background stats overwrote a focused fovea slider');
-  await js(`(() => {
-    document.activeElement.blur();
+  const focusTransfer = await js(`(async () => {
+    document.querySelector('#advancedHead').focus();
     __bridge.emit({ type: 'stats', session: structuredClone(__bridge.base.session) });
+    await new Promise(resolve => requestAnimationFrame(resolve));
+    return document.activeElement.id;
   })()`);
+  assert.equal(focusTransfer, 'advancedHead', 'focus did not move to a real page control');
   const unfocused = await sliderState();
   assert.equal(unfocused.bitrate.value, '160');
-  assert.equal(unfocused.size.value, '0.4');
+  assert.equal(unfocused.size.value, '0.35');
+  assert.equal(unfocused.size.text, '37%');
+  assert.equal(unfocused.size.aria, '37%');
   assert.deepEqual(await js('__bridge.pageErrors'), []);
   check('r1_focused_sliders_not_overwritten_then_restore_on_blur', {
     focusedBitrate: '240', focusedFovea: '0.3', restoredBitrate: unfocused.bitrate.value, restoredFovea: unfocused.size.value,
   });
+
+  await fresh(false);
+  const focusedTakeover = await js(`(() => {
+    __bridge.state({ pcBitrateWins: false, vrBitrateMbps: 160, foveaSize: 0.40 },
+      { headsetBitrateMbps: 0, headsetFoveaEffective: true, headsetOwnsFoveaSize: false, headsetFoveaSize: 0.35 });
+    const read = id => {
+      const row = document.querySelector(id), input = row.querySelector('input'), output = row.querySelector('output');
+      return { disabled: input.disabled, value: input.value, text: output.textContent,
+        aria: input.getAttribute('aria-valuetext'), fill: parseFloat(input.style.getPropertyValue('--fill')) };
+    };
+    const bitrate = document.querySelector('#vrBitrateBar input');
+    bitrate.focus(); bitrate.value = '240';
+    bitrate.dispatchEvent(new Event('input'));
+    Object.assign(__bridge.base.session, { headsetBitrateMbps: 123 });
+    __bridge.emit({ type: 'stats', session: structuredClone(__bridge.base.session) });
+    const bitrateTakeover = read('#vrBitrateBar');
+    const size = document.querySelector('#foveaSizeBar input');
+    size.focus(); size.value = '0.30';
+    size.dispatchEvent(new Event('input'));
+    Object.assign(__bridge.base.session, { headsetOwnsFoveaSize: true });
+    __bridge.emit({ type: 'stats', session: structuredClone(__bridge.base.session) });
+    return { bitrate: bitrateTakeover, size: read('#foveaSizeBar') };
+  })()`);
+  assert.equal(focusedTakeover.bitrate.disabled, true);
+  assert.equal(focusedTakeover.bitrate.value, '240', 'headset takeover overwrote a focused bitrate slider');
+  assert.equal(focusedTakeover.bitrate.text, '240 Mbps');
+  assert.equal(focusedTakeover.bitrate.aria, '240 Mbps');
+  assert.equal(focusedTakeover.bitrate.fill, (240 - 10) / (500 - 10) * 100);
+  assert.equal(focusedTakeover.size.disabled, true);
+  assert.equal(focusedTakeover.size.value, '0.3', 'headset takeover overwrote a focused fovea slider');
+  assert.equal(focusedTakeover.size.text, '30%');
+  assert.equal(focusedTakeover.size.aria, '30%');
+  assert.equal(focusedTakeover.size.fill, (0.30 - 0.15) / (0.80 - 0.15) * 100);
+  const takeoverFocus = await js(`(async () => {
+    const slider = document.querySelector('#foveaSizeBar input');
+    const activeBefore = document.activeElement.id || document.activeElement.dataset.setting || document.activeElement.tagName;
+    const naturallyBlurred = document.activeElement !== slider;
+    // A normal focus transfer must be enough to restore the disabled headset echo;
+    // no additional stats packet may be required to make the UI converge.
+    if (!naturallyBlurred) document.querySelector('#advancedHead').focus();
+    await new Promise(resolve => requestAnimationFrame(resolve));
+    return { activeBefore, naturallyBlurred,
+      activeAfter: document.activeElement.id || document.activeElement.dataset.setting || document.activeElement.tagName };
+  })()`);
+  assert.notEqual(takeoverFocus.activeAfter, 'foveaSize', 'focused input survived takeover without a natural/user focus transfer');
+  const afterTakeoverRestore = await sliderState();
+  assert.deepEqual(afterTakeoverRestore.bitrate, {
+    disabled: true, value: '120', text: '123 Mbps', aria: '123 Mbps', fill: (120 - 10) / (500 - 10) * 100,
+  });
+  assert.deepEqual(afterTakeoverRestore.size, {
+    disabled: true, value: '0.35', text: '35%', aria: '35%', fill: (0.35 - 0.15) / (0.80 - 0.15) * 100,
+  });
+  assert.deepEqual(await js('__bridge.pageErrors'), []);
+  check('r1_focused_pc_to_headset_takeover_preserves_edit', { focusedTakeover, takeoverFocus, afterTakeoverRestore });
 
   // A48 progressive disclosure, re-pointed at A74's single bottom-of-page fold. What has to
   // hold unchanged: hiding a block hides its heading with it, a heading never stands over
@@ -588,7 +678,7 @@ try {
   for (const [pcWins, headset, disabled] of [[true,123,false],[false,123,true],[true,0,false]]) {
     await js(`__bridge.state({pcBitrateWins:${pcWins},vrBitrateMbps:100},{headsetBitrateMbps:${headset}})`);
     assert.equal(await js(`document.querySelector('#vrBitrateBar input').disabled`), disabled);
-    assert.equal(await js(`document.querySelector('#vrBitrateBar output').textContent`), disabled ? '120 Mbps' : '100 Mbps');
+    assert.equal(await js(`document.querySelector('#vrBitrateBar output').textContent`), disabled ? `${headset} Mbps` : '100 Mbps');
   }
   // A86b: CBR is an independent switch. Neither a tier number nor a "let the tier
   // drive video" checkbox exists on this page any more - that coupling made the

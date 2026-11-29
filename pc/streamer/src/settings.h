@@ -1,6 +1,7 @@
 // Persistent streamer settings (%LOCALAPPDATA%\RinCast\settings.json).
 #pragma once
 
+#include <cstdint>
 #include <map>
 #include <mutex>
 #include <string>
@@ -156,11 +157,21 @@ struct Settings {
     std::string cloudUserName;
     std::string cloudEmail;
     std::map<std::string, std::string> syncedSettingOwners;
+    std::map<std::string, uint64_t> syncedSettingRevisions;
+    uint64_t syncedSettingsRevision = 0;
 
     json ToJson(bool forUi) const;
     void FromJson(const json& j);
 };
 
+uint64_t SyncedSettingsRevisionEpoch();
+uint64_t SyncedSettingsRevisionFromJson(const json& j);
+uint64_t NextSyncedSettingsRevision(Settings& settings);
+bool ValidSyncedSettingValue(const char* key, const json& value);
+json NormalizePcSettingsChanges(const json& changes);
+uint64_t ApplyPcSettingsEdit(Settings& settings, const json& changes);
+void MigrateSyncedSettingOwners(Settings& settings);
+bool MigrateSyncedSettingRevisions(Settings& settings);
 void MarkPcOwnedSyncedSettings(Settings& settings, const json& changed);
 
 // The Best-picture profile's full-density centre share (0.8), used by the
@@ -215,11 +226,11 @@ class SettingsStore {
     static SettingsStore& Get();
 
     Settings Snapshot() const;
-    void Update(const std::function<void(Settings&)>& mutate);  // mutates + saves
+    bool Update(const std::function<void(Settings&)>& mutate);  // mutates + saves; false rolls back
     void Load(bool emitLog = true);
 
    private:
-    void SaveLocked();
+    bool SaveLocked();
     mutable std::mutex m_mutex;
     Settings m_settings;
 };

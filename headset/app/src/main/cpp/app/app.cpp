@@ -28,6 +28,7 @@
 #include "rc/log_text.h"
 #include "rc/platform.h"
 #include "rc/protocol.h"
+#include "rc/settings_bounds.h"
 #include "rc/vr_queue_policy.h"
 #include "stb/stb_image.h"
 #include "file_log.h"
@@ -138,6 +139,7 @@ void App::Run() {
 #endif
 
 static json HeadsetSettingsForLog(const HeadsetSettings& s);
+static json SyncedSettingsSnapshot(const HeadsetSettings& s);
 
 void App::Init() {
     Platform::Init(m_android);
@@ -147,6 +149,9 @@ void App::Init() {
     std::error_code firstRunEc;
     const bool firstRun = !std::filesystem::exists(m_settingsPath, firstRunEc);
     m_settings = HeadsetSettings::Load(m_settingsPath);
+    m_lastSavedSettings = m_settings;
+    RestoreSettingsSyncState();
+    m_lastSyncedSettings = SyncedSettingsSnapshot(m_settings);
     m_loggedSettings = HeadsetSettingsForLog(m_settings);
     RC_LOGI("Headset settings loaded: %s", m_loggedSettings.dump().c_str());
     m_xr.SetCompatPlainOpenXr(m_settings.compatPlainOpenXr);
@@ -316,8 +321,15 @@ static json HeadsetSettingsForLog(const HeadsetSettings& s) {
     return j;
 }
 
-void App::SaveSettings() {
-    m_settings.Save(m_settingsPath);
+bool App::SaveSettings() {
+    m_settings.settingsSyncPcId = m_settingsSyncPcId;
+    m_settings.appliedPcRevisions = m_appliedPcRevisions;
+    m_settings.localEditPcRevisions = m_localEditPcRevisions;
+    if (!m_settings.Save(m_settingsPath)) {
+        m_settings = m_lastSavedSettings;
+        return false;
+    }
+    m_lastSavedSettings = m_settings;
     const json cur = HeadsetSettingsForLog(m_settings);
     if (!m_loggedSettings.empty()) {
         for (auto it = cur.begin(); it != cur.end(); ++it) {
@@ -330,40 +342,215 @@ void App::SaveSettings() {
         }
     }
     m_loggedSettings = cur;
+    return true;
+}
+
+static json SyncedSettingsSnapshot(const HeadsetSettings& s) {
+    return {{"codec", s.codec},            {"tenBit", s.tenBit},             {"adaptiveBitrate", s.adaptiveBitrate},
+            {"desktopFps", s.desktopFps},  {"gazeFoveation", s.gazeFoveation}, {"foveaSize", s.foveaSize},
+            {"foveaPeriphery", s.foveaPeriphery}, {"streamAudio", s.streamAudio}, {"micPassthrough", s.micPassthrough}};
+}
+
+void App::RestoreSettingsSyncState() {
+    m_settingsSyncPcId = m_settings.settingsSyncPcId;
+    m_appliedPcRevisions = m_settings.appliedPcRevisions;
+    m_localEditPcRevisions = m_settings.localEditPcRevisions;
+}
+
+bool App::PrepareSettingsSyncForPc(const std::string& serverId,
+                                   std::function<bool(HeadsetSettings&)> mutateSettings) {
+    if (serverId == m_settingsSyncPcId && !mutateSettings) return true;
+    auto previousPcId = m_settingsSyncPcId;
+    auto previousApplied = m_appliedPcRevisions;
+    auto previousLocal = m_localEditPcRevisions;
+    HeadsetSettings previousSettings = m_settings;
+    const auto previousRevision = m_settingsUpdateRevision;
+    if (serverId != m_settingsSyncPcId) {
+        m_settingsSyncPcId = serverId;
+        m_appliedPcRevisions.clear();
+        m_localEditPcRevisions.clear();
+        m_settingsUpdateRevision = 0;
+    }
+    if (mutateSettings && !mutateSettings(m_settings)) {
+        m_settings = std::move(previousSettings);
+        m_settingsSyncPcId = std::move(previousPcId);
+        m_appliedPcRevisions = std::move(previousApplied);
+        m_localEditPcRevisions = std::move(previousLocal);
+        m_settingsUpdateRevision = previousRevision;
+        return false;
+    }
+    if (!SaveSettings()) {
+        m_settingsSyncPcId = std::move(previousPcId);
+        m_appliedPcRevisions = std::move(previousApplied);
+        m_localEditPcRevisions = std::move(previousLocal);
+        m_settingsUpdateRevision = previousRevision;
+        return false;
+    }
+    return true;
+}
+
+bool App::ApplyServerInfo(const json& m) {
+    const auto serverId = m.find("serverId");
+    if (serverId != m.end() &&
+        (!serverId->is_string() || serverId->get<std::string>().empty()))
+        return false;
+    const auto diagnosis = m.find("diagnosis");
+    if (diagnosis != m.end() && !diagnosis->is_string()) return false;
+    const std::string diagnosisCode = diagnosis == m.end() ? std::string() : diagnosis->get<std::string>();
+    const std::string targetPcId = serverId != m.end() ? serverId->get<std::string>() : m_settingsSyncPcId;
+    if (!PrepareSettingsSyncForPc(targetPcId, [&](HeadsetSettings&) { return ApplyPcSettings(m, false); })) {
+        RC_LOGW("Server settings rejected: settings validation or persistence failed");
+        return false;
+    }
+    m_lastSyncedSettings = SyncedSettingsSnapshot(m_settings);
+    ApplyAudioRuntimeFromSettings();
+    m_serverInfo = m;
+    // TASK-OPLOGIC-FIX-HMD-2026-11-22 §1.3: the PC's optional diagnosis short code (A21
+    // adds it PC-side; absent on old PCs) is what connect-failure text keys off of.
+    m_client.SetDiagnosis(diagnosisCode);
+    m_hmdLogNextPumpNs = rc::NowNs();  // a PC is listening: start shipping the logs
+    return true;
+}
+
+void App::MarkLocalSyncedSettings() {
+    const json current = SyncedSettingsSnapshot(m_settings);
+    for (auto it = current.begin(); it != current.end(); ++it) {
+        const auto previous = m_lastSyncedSettings.find(it.key());
+        if (previous == m_lastSyncedSettings.end() || *previous != it.value()) {
+            m_localEditPcRevisions[it.key()] = m_appliedPcRevisions[it.key()];
+        }
+    }
+    m_lastSyncedSettings = current;
 }
 
 // PC 端改了共享设置后推到一体机：本地回填并保存，但**不回传**（避免 PC↔一体机互相回显成环）。
-void App::ApplyPcSettings(const json& info) {
+bool App::ApplyPcSettings(const json& info, bool persist) {
     const auto settings = info.find("settings");
-    if (settings == info.end() || !settings->is_object() || settings->empty()) return;
-    const json& s = *settings;
-    if (s.contains("codec")) m_settings.codec = s.value("codec", m_settings.codec);
-    if (s.contains("tenBit")) m_settings.tenBit = s.value("tenBit", m_settings.tenBit);
-    if (s.contains("adaptiveBitrate")) m_settings.adaptiveBitrate = s.value("adaptiveBitrate", m_settings.adaptiveBitrate);
-    if (s.contains("desktopFps")) m_settings.desktopFps = s.value("desktopFps", m_settings.desktopFps);
-    // §7 根因 1: the foveation/audio keys both UIs share ride the same channel. The PC's
-    // foveatedEncoding switch and the headset's gazeFoveation toggle are the same feature
-    // (Task 4.2: one masters nothing - the effective state is the OR, last change wins);
-    // the wire key is the headset-canonical "gazeFoveation". Old PCs never send it, so
-    // this is forward-safe.
-    if (s.contains("gazeFoveation")) m_settings.gazeFoveation = s.value("gazeFoveation", m_settings.gazeFoveation);
-    if (s.contains("foveaSize")) m_settings.foveaSize = s.value("foveaSize", m_settings.foveaSize);
-    if (s.contains("foveaPeriphery")) m_settings.foveaPeriphery = s.value("foveaPeriphery", m_settings.foveaPeriphery);
-    if (s.contains("streamAudio")) m_settings.streamAudio = s.value("streamAudio", m_settings.streamAudio);
-    if (s.contains("micPassthrough")) m_settings.micPassthrough = s.value("micPassthrough", m_settings.micPassthrough);
-    // A86 (user, 2026-11-23): "streamProfile" is deliberately NOT adopted any more. The
-    // PC no longer sends it and this headset no longer shows it; a PC that still does
-    // (older build) is ignored rather than writing a value no UI can change back.
-    if (const auto revisions = info.find("pcRevisions");
-        revisions != info.end() && revisions->is_object()) {
-        for (auto it = revisions->begin(); it != revisions->end(); ++it) {
-            if (!s.contains(it.key()) || !it.value().is_number_integer()) continue;
-            const auto revision = it.value().get<int64_t>();
-            if (revision >= 0) m_appliedPcRevisions[it.key()] = uint64_t(revision);
+    if (settings != info.end() && !settings->is_object()) return false;
+    const json emptySettings = json::object();
+    const json& s = settings == info.end() ? emptySettings : *settings;
+    static constexpr const char* kKeys[] = {"codec", "tenBit", "adaptiveBitrate", "desktopFps", "gazeFoveation",
+                                            "foveaSize", "foveaPeriphery", "streamAudio", "micPassthrough"};
+    const auto recognized = [&](const std::string& key) {
+        return std::find(std::begin(kKeys), std::end(kKeys), key) != std::end(kKeys);
+    };
+    const auto valid = [&](const std::string& key, const json& value) {
+        if (key == "codec") {
+            if (!value.is_string()) return false;
+            const std::string codec = value.get<std::string>();
+            return codec == "auto" || codec == "h264" || codec == "hevc" || codec == "av1";
+        }
+        if (key == "tenBit" || key == "adaptiveBitrate" || key == "gazeFoveation" || key == "streamAudio" ||
+            key == "micPassthrough")
+            return value.is_boolean();
+        if (key == "desktopFps") {
+            if (!value.is_number_integer()) return false;
+            const double fps = value.get<double>();
+            return fps >= 0.0 && fps <= 240.0;
+        }
+        if (key == "foveaSize" || key == "foveaPeriphery") {
+            if (!value.is_number()) return false;
+            const double v = value.get<double>();
+            return std::isfinite(v) && v >= 0.0 && v <= 1.0;
+        }
+        return false;
+    };
+    for (auto it = s.begin(); it != s.end(); ++it) {
+        if (recognized(it.key()) && !valid(it.key(), it.value())) return false;
+    }
+    json accepted = s;
+    const auto revisions = info.find("pcRevisions");
+    if (revisions != info.end()) {
+        if (!revisions->is_object()) return false;
+        for (auto rev = revisions->begin(); rev != revisions->end(); ++rev) {
+            bool validRevision = false;
+            if (rev->is_number_unsigned()) validRevision = rev->get<uint64_t>() < UINT64_MAX;
+            else if (rev->is_number_integer()) {
+                const auto value = rev->get<int64_t>();
+                validRevision = value >= 0 && uint64_t(value) < UINT64_MAX;
+            }
+            if (!validRevision) return false;
         }
     }
-    SaveSettings();
+    if (s.empty()) return true;
+    const json emptyRevisions = json::object();
+    const json& effectiveRevisions = revisions == info.end() ? emptyRevisions : *revisions;
+    {
+        for (auto it = accepted.begin(); it != accepted.end();) {
+            if (!recognized(it.key())) {
+                ++it;
+                continue;
+            }
+            const auto rev = effectiveRevisions.find(it.key());
+            bool validRevision = true;
+            uint64_t incoming = 0;
+            if (rev != effectiveRevisions.end()) {
+                if (rev->is_number_unsigned()) {
+                    incoming = rev->get<uint64_t>();
+                    if (incoming == UINT64_MAX) validRevision = false;
+                } else if (rev->is_number_integer()) {
+                    const auto value = rev->get<int64_t>();
+                    if (value >= 0) incoming = uint64_t(value);
+                    else validRevision = false;
+                } else {
+                    validRevision = false;
+                }
+            }
+            const auto local = m_localEditPcRevisions.find(it.key());
+            const auto applied = m_appliedPcRevisions.find(it.key());
+            if (!validRevision || (applied != m_appliedPcRevisions.end() && incoming < applied->second) ||
+                (local != m_localEditPcRevisions.end() && incoming <= local->second))
+                it = accepted.erase(it);
+            else
+                ++it;
+        }
+    }
+    const auto previousApplied = m_appliedPcRevisions;
+    const auto previousLocal = m_localEditPcRevisions;
+    const json previousSnapshot = m_lastSyncedSettings;
+    if (accepted.contains("codec")) m_settings.codec = accepted["codec"].get<std::string>();
+    if (accepted.contains("tenBit")) m_settings.tenBit = accepted["tenBit"].get<bool>();
+    if (accepted.contains("adaptiveBitrate")) m_settings.adaptiveBitrate = accepted["adaptiveBitrate"].get<bool>();
+    if (accepted.contains("desktopFps")) m_settings.desktopFps = accepted["desktopFps"].get<int>();
+    if (accepted.contains("gazeFoveation")) m_settings.gazeFoveation = accepted["gazeFoveation"].get<bool>();
+    if (accepted.contains("foveaSize")) {
+        const float v = accepted["foveaSize"].get<float>();
+        m_settings.foveaSize = v > 0.01f ? std::clamp(v, rc::bounds::kFoveaSizeMin, rc::bounds::kFoveaSizeMax) : 0.0f;
+    }
+    if (accepted.contains("foveaPeriphery")) {
+        const float v = accepted["foveaPeriphery"].get<float>();
+        m_settings.foveaPeriphery =
+            v > 0.01f ? std::clamp(v, rc::bounds::kFoveaPeripheryMin, rc::bounds::kFoveaPeripheryMax) : 0.0f;
+    }
+    if (accepted.contains("streamAudio")) m_settings.streamAudio = accepted["streamAudio"].get<bool>();
+    if (accepted.contains("micPassthrough")) m_settings.micPassthrough = accepted["micPassthrough"].get<bool>();
+    if (revisions != info.end() && revisions->is_object()) {
+        for (auto it = accepted.begin(); it != accepted.end(); ++it) {
+            if (!recognized(it.key())) continue;
+            const auto rev = revisions->find(it.key());
+            if (rev == revisions->end()) continue;
+            uint64_t incoming = 0;
+            if (rev->is_number_unsigned()) incoming = rev->get<uint64_t>();
+            else if (rev->is_number_integer() && rev->get<int64_t>() >= 0) incoming = uint64_t(rev->get<int64_t>());
+            else continue;
+            auto& applied = m_appliedPcRevisions[it.key()];
+            applied = std::max(applied, incoming);
+            const auto local = m_localEditPcRevisions.find(it.key());
+            if (local != m_localEditPcRevisions.end() && incoming > local->second) {
+                m_localEditPcRevisions.erase(local);
+            }
+        }
+    }
+    if (!persist) return true;
+    m_lastSyncedSettings = SyncedSettingsSnapshot(m_settings);
+    if (!SaveSettings()) {
+        m_appliedPcRevisions = std::move(previousApplied);
+        m_localEditPcRevisions = std::move(previousLocal);
+        m_lastSyncedSettings = std::move(previousSnapshot);
+        return false;
+    }
     ApplyAudioRuntimeFromSettings();
+    return true;
 }
 
 void App::ApplyAudioRuntimeFromSettings() {
@@ -382,7 +569,17 @@ void App::ApplyAudioRuntimeFromSettings() {
 }
 
 void App::ApplyStreamSettings() {
-    SaveSettings();
+    const auto previousApplied = m_appliedPcRevisions;
+    const auto previousLocal = m_localEditPcRevisions;
+    const json previousSnapshot = m_lastSyncedSettings;
+    MarkLocalSyncedSettings();
+    if (!SaveSettings()) {
+        m_settings = m_lastSavedSettings;
+        m_appliedPcRevisions = std::move(previousApplied);
+        m_localEditPcRevisions = std::move(previousLocal);
+        m_lastSyncedSettings = std::move(previousSnapshot);
+        return;
+    }
     VideoDecoder::SetCompatPlain(m_settings.compatPlainOpenXr);
     m_xr.SetRefreshRate(m_settings.refreshRate);
     // ROUND18 L8-TELEM: the rate the display actually runs at with this config (0: could not read).
@@ -392,7 +589,16 @@ void App::ApplyStreamSettings() {
     m_displayHzForPc = 0;
     m_displayOffSince = -1;
     if (m_client.GetState() == StreamClient::State::Connected)
-        m_client.SendControl({{"type", rc::msg::kUpdateSettings}, {"settings", StreamSettingsForPc()}});
+        m_client.SendControl(SettingsUpdateForPc());
+}
+
+json App::SettingsUpdateForPc() {
+    if (m_settingsUpdateRevision < UINT64_MAX - 1) ++m_settingsUpdateRevision;
+    json message = {{"type", rc::msg::kUpdateSettings},
+                    {"settings", StreamSettingsForPc()},
+                    {"ackPcRevisions", m_appliedPcRevisions}};
+    if (m_settingsUpdateRevision < UINT64_MAX - 1) message["settingsUpdateRevision"] = m_settingsUpdateRevision;
+    return message;
 }
 
 json App::StreamSettingsForPc() {
@@ -405,7 +611,6 @@ json App::StreamSettingsForPc() {
     // Always sent, 0 included: the PC keeps the last parsed value when the key is absent,
     // so omitting it at 0 would leave the override armed forever (ROUND20 L17 rework R1).
     s["debugEncodeScalePct"] = m_forceEncodeScale;
-    s["ackPcRevisions"] = m_appliedPcRevisions;
     return s;
 }
 
@@ -429,7 +634,7 @@ void App::FollowDisplayRate() {
     RC_LOGI("The PC renders at %.0f Hz: the display is at %.0f, %.0f asked for", forPc > 0 ? forPc : m_settings.refreshRate,
             hz, m_settings.refreshRate);
     if (m_client.GetState() == StreamClient::State::Connected)
-        m_client.SendControl({{"type", rc::msg::kUpdateSettings}, {"settings", StreamSettingsForPc()}});
+        m_client.SendControl(SettingsUpdateForPc());
 }
 
 // ---------------------------------------------------------------------------
@@ -480,19 +685,27 @@ static FrameState g_lastFrame;
 static bool g_haveFrame = false;
 
 void App::ConnectLan(const DiscoveredPc& pc) {
-    m_haveLast = true;
-    m_lastIsCloud = false;
-    m_lastLan = pc;
     ConnectTarget t;
     t.name = pc.name;
     t.direct = pc.address;
     t.viaVpn = pc.viaVpn;
     if (pc.viaUsb) t.usbNetwork = m_usbNetwork.handle;
-    m_settings.lastPc = pc.serverId;
-    // A link-local address means nothing on another day or cable.
-    if (!pc.viaUsb) m_settings.lastPcAddress = pc.address.IpString();
-    SaveSettings();
-    m_appliedPcRevisions.clear();
+    if (!PrepareSettingsSyncForPc(pc.serverId, [&](HeadsetSettings& settings) {
+            settings.lastPc = pc.serverId;
+            // A link-local address means nothing on another day or cable.
+            if (!pc.viaUsb) settings.lastPcAddress = pc.address.IpString();
+            return true;
+        })) {
+        RC_LOGW("LAN connection aborted: settings persistence failed");
+        return;
+    }
+    m_haveLast = true;
+    m_lastIsCloud = false;
+    m_lastLan = pc;
+    {
+        std::lock_guard lock(m_netMutex);
+        ++m_cloudConnectionGeneration;
+    }
     m_client.Connect(t, HelloJson(m_xr, *m_headset, StreamSettingsForPc(), g_haveFrame ? &g_lastFrame : nullptr));
     EnterMode(Mode::Connecting);
 }
@@ -529,12 +742,6 @@ void App::UpdateUsbNetwork() {
 }
 
 void App::ConnectCloud(const CloudPc& pc) {
-    m_haveLast = true;
-    m_lastIsCloud = true;
-    m_lastCloud = pc;
-    m_settings.lastPc = pc.id;
-    SaveSettings();
-    EnterMode(Mode::Connecting);
     // If the PC is also on this network, prefer the direct path.
     for (const auto& lan : m_discovery.List()) {
         if (lan.serverId == pc.id) {
@@ -542,18 +749,38 @@ void App::ConnectCloud(const CloudPc& pc) {
             return;
         }
     }
-    m_cloud.Connect(pc.id, pc.name, [this](bool ok, ConnectTarget target, std::string error) {
+    const std::string serverId = pc.id;
+    if (!PrepareSettingsSyncForPc(serverId, [&](HeadsetSettings& settings) {
+            settings.lastPc = pc.id;
+            return true;
+        })) {
+        RC_LOGW("Cloud connection aborted: settings persistence failed");
+        return;
+    }
+    m_haveLast = true;
+    m_lastIsCloud = true;
+    m_lastCloud = pc;
+    EnterMode(Mode::Connecting);
+    uint64_t generation;
+    {
         std::lock_guard lock(m_netMutex);
+        generation = ++m_cloudConnectionGeneration;
+    }
+    m_cloud.Connect(serverId, pc.name, [this, serverId, generation](bool ok, ConnectTarget target, std::string error) {
+        std::lock_guard lock(m_netMutex);
+        if (generation != m_cloudConnectionGeneration) return;
         if (!ok) {
-            m_controlQueue.push_back(json{{"type", "_connectFailed"}, {"error", error}});
+            m_controlQueue.push_back(json{{"type", "_connectFailed"}, {"error", error}, {"generation", generation}});
             return;
         }
         // Hand the target to the main thread (it owns the client lifecycle).
         json t{{"type", "_cloudTarget"},
                {"name", target.name},
+               {"serverId", serverId},
                {"session", target.cloudSession},
                {"secret", target.connectSecret},
-               {"token", target.sessionToken}};
+               {"token", target.sessionToken},
+               {"generation", generation}};
         json rendezvous = json::array(), locals = json::array();
         for (const auto& a : target.rendezvous) rendezvous.push_back(a.ToString());
         for (const auto& a : target.pcLocalAddrs) locals.push_back(a.ToString());
@@ -569,6 +796,10 @@ void App::Disconnect() { m_disconnectRequested = true; }
 
 void App::DisconnectNow() {
     m_disconnectRequested = false;
+    {
+        std::lock_guard lock(m_netMutex);
+        ++m_cloudConnectionGeneration;
+    }
     m_client.Disconnect();
     m_audio.Stop();
     m_mic.Stop();
@@ -966,6 +1197,9 @@ void App::UpdateMode(float dt) {
                 // Introduce ourselves, then show the desktop.
                 json info = HelloJson(m_xr, *m_headset, StreamSettingsForPc(), g_haveFrame ? &g_lastFrame : nullptr);
                 info["type"] = rc::msg::kClientInfo;
+                info["ackPcRevisions"] = m_appliedPcRevisions;
+                if (m_settingsUpdateRevision < UINT64_MAX - 1) ++m_settingsUpdateRevision;
+                info["settingsUpdateRevision"] = m_settingsUpdateRevision;
                 m_client.SendControl(info);
                 Platform::SetStreamingLocks(true);
                 ApplyAudioRuntimeFromSettings();
@@ -1193,9 +1427,15 @@ void App::HandleControl(const json& m) {
         m_settings.cloudUserName = m.value("name", "");
         SaveSettings();
     } else if (type == "_connectFailed") {
+        if (!m.contains("generation") || !m["generation"].is_number_unsigned() ||
+            m["generation"].get<uint64_t>() != m_cloudConnectionGeneration)
+            return;
         m_problem = m.value("error", Tr("computers.couldntConnect"));
         EnterMode(Mode::Home);
     } else if (type == "_cloudTarget") {
+        if (!m.contains("generation") || !m["generation"].is_number_unsigned() ||
+            m["generation"].get<uint64_t>() != m_cloudConnectionGeneration)
+            return;
         ConnectTarget t;
         t.name = m.value("name", "");
         t.cloudSession = m.value("session", "");
@@ -1209,18 +1449,16 @@ void App::HandleControl(const json& m) {
         };
         endpoints(m.value("rendezvous", json::array()), t.rendezvous);
         endpoints(m.value("locals", json::array()), t.pcLocalAddrs);
-        m_appliedPcRevisions.clear();
+        if (!PrepareSettingsSyncForPc(m.value("serverId", std::string()))) {
+            RC_LOGW("Cloud target rejected: settings sync preparation failed");
+            return;
+        }
         m_client.Connect(t, HelloJson(m_xr, *m_headset, StreamSettingsForPc(), g_haveFrame ? &g_lastFrame : nullptr));
     } else if (type == "_haptic") {
         m_input.Vibrate(m.value("hand", 0), m.value("amplitude", 0.f), std::max(0.02f, m.value("duration", 0.05f)),
                         m.value("frequency", 0.f) > 0 ? m.value("frequency", 0.f) : XR_FREQUENCY_UNSPECIFIED);
     } else if (type == rc::msg::kServerInfo) {
-        m_serverInfo = m;
-        // TASK-OPLOGIC-FIX-HMD-2026-11-22 §1.3: the PC's optional diagnosis short code (A21
-        // adds it PC-side; absent on old PCs) is what connect-failure text keys off of.
-        m_client.SetDiagnosis(m.value("diagnosis", ""));
-        ApplyPcSettings(m);  // 回填 PC 端改过的可同步设置（不回传）
-        m_hmdLogNextPumpNs = rc::NowNs();  // a PC is listening: start shipping the logs
+        if (!ApplyServerInfo(m)) return;
     } else if (type == rc::msg::kMonitors) {
         m_monitors.clear();
         for (const auto& mon : m.value("monitors", json::array()))
@@ -3067,7 +3305,7 @@ void App::LatchVideo(const FrameState& frame, bool late) {
                 if (v != m_forceEncodeScale) {
                     m_forceEncodeScale = v;
                     RC_LOGI("Debug force_encode_scale: %d (0 off, else the encode scale percent)", v);
-                    m_client.SendControl({{"type", rc::msg::kUpdateSettings}, {"settings", StreamSettingsForPc()}});
+                    m_client.SendControl(SettingsUpdateForPc());
                 }
             }
             {
@@ -3076,7 +3314,7 @@ void App::LatchVideo(const FrameState& frame, bool late) {
                 if (v != m_forceFoveation) {
                     m_forceFoveation = v;
                     RC_LOGI("Debug force_foveation: %d (0 off, 1 on, 2 follow settings)", v);
-                    m_client.SendControl({{"type", rc::msg::kUpdateSettings}, {"settings", StreamSettingsForPc()}});
+                    m_client.SendControl(SettingsUpdateForPc());
                 }
             }
             {
