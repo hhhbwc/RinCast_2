@@ -6658,14 +6658,14 @@ static void TestFoveaGridAndBudget() {
     const auto capped = rcs::BuildVrStreamConfig(pc, st, rc::VideoCodec::HEVC, false, false, 100, 2368, 2368, 72.f, 45);
     CHECK(capped.codedEyeWidth < uncapped.codedEyeWidth);
     CHECK(float(capped.codedEyeWidth) >= 2368.f * capped.cfg.foveaSize);
-    pc.foveaPeriphery = 0.45f;  // Task 4.2b (user decision): an explicit slider is CAPPED by
-    // the decode budget (min(0.45, 0.268)) - the wall is physics; a value already under the
-    // budget (a denser choice the decoder sustains) is respected as-is.
+    pc.foveaPeriphery = 0.45f;  // Task 4.2c (user decision): a manual slider ABOVE the
+    // decode-budget solve is honored (the decode risk is the user's; AutoTune profile-down
+    // still protects), and values already at/below the budget are respected as-is.
     const auto manual = rcs::BuildVrStreamConfig(pc, st, rc::VideoCodec::HEVC, false, false, 100, 2368, 2368, 72.f, 45);
-    CHECK(manual.codedEyeWidth == rcs::Foveator::EncodedSize(2368, 0.60f, rcs::Foveator::AutoPeriphery(0.60f, 72.0f, 45)));
-    pc.foveaPeriphery = rc::bounds::kFoveaPeripheryMin;  // at the floor, denser than the budget: respected
+    CHECK(manual.codedEyeWidth == rcs::Foveator::EncodedSize(2368, 0.60f, 0.45f));
+    pc.foveaPeriphery = rc::bounds::kFoveaPeripheryMin;  // at the floor: stays at the floor
     const auto floorManual = rcs::BuildVrStreamConfig(pc, st, rc::VideoCodec::HEVC, false, false, 100, 2368, 2368, 72.f, 45);
-    CHECK(floorManual.cfg.foveaPeriphery == rc::bounds::kFoveaPeripheryMin);
+    CHECK(std::fabs(floorManual.cfg.foveaPeriphery - rc::bounds::kFoveaPeripheryMin) < 1e-5f);
     std::printf("ok\n");
 }
 
@@ -7930,7 +7930,7 @@ static void TestConfigCouplingCases() {
         CHECK(build.cfg.foveatedEyeWidth > 0 && build.cfg.foveatedEyeHeight > 0);
         CHECK(build.cfg.foveatedEyeWidth == rcs::Foveator::EncodedSize(kEyeW, build.cfg.foveaSize, build.cfg.foveaPeriphery));
         CHECK(build.cfg.foveatedEyeHeight == rcs::Foveator::EncodedSize(kEyeH, build.cfg.foveaSize, build.cfg.foveaPeriphery));
-        CHECK(build.cfg.foveaPeriphery < 0.50f);  // the 85% rung tightened the band below the default
+        CHECK(std::fabs(build.cfg.foveaPeriphery - 0.50f) < 1e-5f);  // probe=100 is unconstrained: the Auto default 0.50 is honored (no L7 depth walk - a65ea68 removed it)
         CHECK(build.cfg.foveated);                // the lens QP map runs on the squeezed frame
         st.gazeFoveation = false;
         std::printf("A12 case 2: scale 85%% + foveated -> periphery tightened to %.2f, center 1:1 kept, lens budget on the squeezed frame\n",
