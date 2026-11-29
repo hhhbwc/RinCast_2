@@ -340,6 +340,16 @@ void App::ApplyPcSettings(const json& info) {
     if (s.contains("tenBit")) m_settings.tenBit = s.value("tenBit", m_settings.tenBit);
     if (s.contains("adaptiveBitrate")) m_settings.adaptiveBitrate = s.value("adaptiveBitrate", m_settings.adaptiveBitrate);
     if (s.contains("desktopFps")) m_settings.desktopFps = s.value("desktopFps", m_settings.desktopFps);
+    // §7 根因 1: the foveation/audio keys both UIs share ride the same channel. The PC's
+    // foveatedEncoding switch and the headset's gazeFoveation toggle are the same feature
+    // (Task 4.2: one masters nothing - the effective state is the OR, last change wins);
+    // the wire key is the headset-canonical "gazeFoveation". Old PCs never send it, so
+    // this is forward-safe.
+    if (s.contains("gazeFoveation")) m_settings.gazeFoveation = s.value("gazeFoveation", m_settings.gazeFoveation);
+    if (s.contains("foveaSize")) m_settings.foveaSize = s.value("foveaSize", m_settings.foveaSize);
+    if (s.contains("foveaPeriphery")) m_settings.foveaPeriphery = s.value("foveaPeriphery", m_settings.foveaPeriphery);
+    if (s.contains("streamAudio")) m_settings.streamAudio = s.value("streamAudio", m_settings.streamAudio);
+    if (s.contains("micPassthrough")) m_settings.micPassthrough = s.value("micPassthrough", m_settings.micPassthrough);
     // A86 (user, 2026-11-23): "streamProfile" is deliberately NOT adopted any more. The
     // PC no longer sends it and this headset no longer shows it; a PC that still does
     // (older build) is ignored rather than writing a value no UI can change back.
