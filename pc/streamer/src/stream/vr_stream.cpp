@@ -22,6 +22,7 @@
 
 #include <avrt.h>
 
+#include "../encode/encode_time_budget.h"
 #include "../vr/vr_bridge_host.h"
 #include "rc/platform.h"
 
@@ -1051,6 +1052,11 @@ void VrStream::RunEncoder() {
     uint32_t appliedKbps = 0;
     rc::StreamProfile appliedProfile = rc::StreamProfile::Balanced;
     int64_t profileAttemptNs = 0;
+    int appliedPreset = 0;
+    int64_t presetWindowStartNs = 0;
+    std::vector<double> presetEncodeMs;
+    presetEncodeMs.reserve(2048);
+    rcs::PresetLatencyGate presetLatencyGate;
     EncodedFrame out;
     std::vector<uint8_t> frameMeta;
     while (m_running) {
@@ -1098,7 +1104,12 @@ void VrStream::RunEncoder() {
             ec.sliceCount = (m_config.sliceCount > 1 && ec.bitrateKbps >= 40000) ? m_config.sliceCount : 1;
             ec.cappedVbr = m_config.cappedVbr;
             ec.fillMode = m_config.fillMode;
+            if (appliedPreset > 0) ec.preset = appliedPreset;
             encoder = CreateEncoder(device, m_bridge->VendorId(), ec);
+            if (encoder) appliedPreset = encoder->Preset();
+            presetLatencyGate = rcs::PresetLatencyGate{};
+            presetEncodeMs.clear();
+            presetWindowStartNs = 0;
             // The stats path reads these from any thread; the encoder is local to
             // RunEncoder, so its QP and size travel out through atomics.
             m_statEncW.store(ec.width, std::memory_order_relaxed);
@@ -1171,6 +1182,34 @@ void VrStream::RunEncoder() {
         m_flowEncodeNs += encEnd - encStart;
         const int64_t encodeAvg = m_encodeAvgNs;
         m_encodeAvgNs = encodeAvg ? (encodeAvg * 7 + (encEnd - encStart)) / 8 : encEnd - encStart;
+
+        if (std::strcmp(encoder->Name(), "NVENC") == 0) {
+            if (!presetWindowStartNs) presetWindowStartNs = encStart;
+            presetEncodeMs.push_back(rc::NsToMs(encEnd - encStart));
+            if (encEnd - presetWindowStartNs >= 5'000'000'000LL) {
+                const double p50Ms = rcs::Median(presetEncodeMs);
+                const int next = presetLatencyGate.Observe(appliedPreset, p50Ms, m_config.fps);
+                if (next != appliedPreset) {
+                    RC_LOGW("VR: encode p50 %.2f ms exceeds %.2f ms at %.0f Hz for two 5 s windows; lowering P%d -> P%d",
+                            p50Ms, rcs::PresetLatencyThresholdMs(m_config.fps), m_config.fps,
+                            appliedPreset, next);
+                    if (!encoder->LowerPreset()) {
+                        RC_LOGW("VR: NVENC preset reconfiguration refused; rebuilding encoder once at P%d", next);
+                        appliedPreset = next;
+                        encoder.reset();
+                        presetEncodeMs.clear();
+                        presetWindowStartNs = 0;
+                        continue;
+                    }
+                    appliedPreset = next;
+                    presetEncodeMs.clear();
+                    presetWindowStartNs = encEnd;
+                } else {
+                    presetEncodeMs.clear();
+                    presetWindowStartNs = encEnd;
+                }
+            }
+        }
 
         rc::VrFrameMetadata meta{};
         meta.trackingTimestampNs = job.headsetTargetNs;

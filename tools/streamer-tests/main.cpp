@@ -37,6 +37,7 @@
 #include <vector>
 
 #include "encode/color_convert.h"
+#include "encode/encode_time_budget.h"
 #include "encode/encoder.h"
 #include "vr/osc_eye_receiver.h"
 #include "gpu.h"
@@ -63,7 +64,7 @@ using Microsoft::WRL::ComPtr;
 
 namespace {
 
-int g_failures = 0;
+std::atomic<int> g_failures{0};
 
 #define CHECK(cond)                                                              \
     do {                                                                         \
@@ -2329,6 +2330,30 @@ void TestOscEyeReceiverAndSettings() {
     std::printf("streamer OSC eye receiver (OSC 1.0, #bundle, blink hold, malformed guards, port clamp): ok\n");
 }
 
+void TestPresetLatencyBudget() {
+    CHECK(rcs::NextLowerPreset(3) == 2);
+    CHECK(rcs::NextLowerPreset(2) == 1);
+    CHECK(rcs::NextLowerPreset(1) == 1);
+    CHECK(rcs::NextLowerPreset(4) == 4);
+    for (double hz : {60.0, 72.0, 80.0, 90.0, 120.0, 144.0}) {
+        const double threshold = rcs::PresetLatencyThresholdMs(hz);
+        CHECK(std::abs(threshold - 850.0 / hz) < 1e-9);
+        rcs::PresetLatencyGate gate;
+        CHECK(gate.Observe(3, threshold, hz) == 3);
+        CHECK(gate.Observe(3, threshold + 0.001, hz) == 3);
+        CHECK(gate.Observe(3, threshold, hz) == 3);
+        CHECK(gate.Observe(3, threshold + 0.001, hz) == 3);
+        CHECK(gate.Observe(3, threshold + 0.001, hz) == 2);
+        CHECK(gate.Observe(2, threshold + 0.001, hz) == 2);
+        CHECK(gate.Observe(2, threshold + 0.001, hz) == 1);
+        CHECK(gate.Observe(1, threshold + 0.001, hz) == 1);
+    }
+    rcs::PresetLatencyGate invalid;
+    CHECK(invalid.Observe(3, 100.0, 0.0) == 3);
+    CHECK(invalid.Observe(3, NAN, 72.0) == 3);
+    std::printf("streamer NVENC preset threshold and hysteresis: ok\n");
+}
+
 }  // namespace
 
 int main() {
@@ -2348,13 +2373,14 @@ int main() {
     TestLayerReprojection();
     Test10BitPipelineDitherStereoAndSrgb();
     TestSlicedEncodingConfigAndNvencIdr();
+    TestPresetLatencyBudget();
     TestOscEyeReceiverAndSettings();
     CoUninitialize();
 
     std::error_code ec;
     std::filesystem::remove_all(rcs::DataDir(), ec);
     if (g_failures) {
-        std::printf("FAILED: %d check(s)\n", g_failures);
+        std::printf("FAILED: %d check(s)\n", g_failures.load());
         return 1;
     }
     std::printf("ALL STREAMER TESTS PASSED\n");

@@ -44,7 +44,10 @@ void ToggleMenu(App& app);
 
 static const char* kVersion = RINCAST_VERSION_STRING;
 
-App::~App() { Shutdown(); }
+App::~App() {
+    m_cloud.Stop();
+    Shutdown();
+}
 
 #ifdef __ANDROID__
 App::App(android_app* androidApp) : m_android(androidApp), m_assets(androidApp->activity->assetManager) {}
@@ -796,6 +799,7 @@ void App::Disconnect() { m_disconnectRequested = true; }
 
 void App::DisconnectNow() {
     m_disconnectRequested = false;
+    m_retryUntil = 0;
     {
         std::lock_guard lock(m_netMutex);
         ++m_cloudConnectionGeneration;
