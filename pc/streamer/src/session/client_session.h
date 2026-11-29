@@ -127,6 +127,7 @@ class ClientSession : public std::enable_shared_from_this<ClientSession> {
     void LaunchSteamVr();
     void UpdateAudio();
     void ApplyClientInfo(const json& m);
+    void LoadPersistedPcOwnership();
     void HandleHmdLog(const json& m);
     void CloseHmdLogs();
     // PLAN-AUTO-TUNE P1: the one-per-session capability summary (read-only) and
@@ -153,7 +154,7 @@ class ClientSession : public std::enable_shared_from_this<ClientSession> {
     // write exists. Used on both first connect and later changes. Returns true if written back.
     bool AdoptHeadsetOwnedSettings();
     void MeasurePoseWait(int64_t receivedNs);
-    json OwnedSettingsJson();
+    json OwnedSettingsJson(json* revisions = nullptr);
 
     std::unique_ptr<rc::Connection> m_connection;
     // Network thread only: how long each tracking packet waited for SteamVR to take a pose,

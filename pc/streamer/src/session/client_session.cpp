@@ -27,16 +27,6 @@
 
 namespace rcs {
 
-// Section 7 root cause 1: the session-level synced set - rc::synced::kAll
-// (protocol/legacy) plus the foveation/fovea/audio keys both UIs share. Keys ride the
-// existing settings JSON channel; old headsets ignore unknown keys, so this is a
-// protocol-free extension.
-constexpr const char* kSessionSyncedKeys[] = {
-    rc::synced::kCodec,      rc::synced::kTenBit,     rc::synced::kAdaptiveBitrate,
-    rc::synced::kDesktopFps, "gazeFoveation",         "foveaSize",
-    "foveaPeriphery",        "streamAudio",           "micPassthrough",
-};
-
 namespace {
 
 // QualityScale and Align moved to stream/stream_config.h (the pure config builders;
@@ -194,12 +184,34 @@ ClientSession::ClientSession(std::unique_ptr<rc::Connection> connection, const H
     m_connection->SetControlHandler([this](const std::string& text) { OnControl(text); });
     m_connection->SetPacketHandler(
         [this](rc::PacketType type, const uint8_t* p, size_t n) { OnPacket(type, p, n); });
+    LoadPersistedPcOwnership();
     if (hello.raw.contains("display") || hello.raw.contains("decoders")) {
         json initialInfo = hello.raw;
         initialInfo.erase("_pcRevisions");
         ApplyClientInfo(initialInfo);
     }
     m_inputAllowed = SettingsStore::Get().Snapshot().desktopInput;
+}
+
+void ClientSession::LoadPersistedPcOwnership() {
+    const Settings pc = SettingsStore::Get().Snapshot();
+    const json values = pc.ToJson(true);
+    for (const char* key : kSessionSyncedKeys) {
+        const auto owner = pc.syncedSettingOwners.find(key);
+        if (owner == pc.syncedSettingOwners.end() || owner->second != "pc") continue;
+        const std::string uiKey = std::string(key) == "gazeFoveation" ? "foveatedEncoding" : key;
+        m_ownedSettings[key] = values.at(uiKey);
+        m_pcKeyRevisions[key] = ++m_pcRevision;
+        if (std::string(key) == rc::synced::kCodec) m_settings.codec = pc.codec;
+        else if (std::string(key) == rc::synced::kTenBit) m_settings.tenBit = pc.tenBit;
+        else if (std::string(key) == rc::synced::kAdaptiveBitrate) m_settings.adaptiveBitrate = pc.adaptiveBitrate;
+        else if (std::string(key) == rc::synced::kDesktopFps) m_settings.desktopFps = pc.desktopFps;
+        else if (std::string(key) == "gazeFoveation") m_settings.gazeFoveation = pc.foveatedEncoding;
+        else if (std::string(key) == "foveaSize") m_settings.foveaSize = pc.foveaSize;
+        else if (std::string(key) == "foveaPeriphery") m_settings.foveaPeriphery = pc.foveaPeriphery;
+        else if (std::string(key) == "streamAudio") m_settings.streamAudio = pc.streamAudio;
+        else if (std::string(key) == "micPassthrough") m_settings.micPassthrough = pc.micPassthrough;
+    }
 }
 
 // Picks up the setting. With announce, tells the headset when it changed, so a click that does
@@ -294,21 +306,13 @@ json ClientSession::SyncedSettingsForUi() {
     out[rc::synced::kAdaptiveBitrate] = s.adaptiveBitrate;
     out[rc::synced::kDesktopFps] = s.desktopFps;
     out[rc::synced::kStreamProfile] = s.streamProfile;
-    for (const char* key : rc::synced::kAll) {
-        if (std::string(key) == rc::synced::kStreamProfile) continue;  // A86: tuner-only, not a headset pick
-        if (m_ownedSettings.count(key)) continue;  // PC still owns it
+    for (const char* key : kSessionSyncedKeys) {
+        if (m_ownedSettings.count(key)) continue;
         if (std::string(key) == rc::synced::kCodec) out[key] = m_settings.codec;
         else if (std::string(key) == rc::synced::kTenBit) out[key] = m_settings.tenBit;
         else if (std::string(key) == rc::synced::kAdaptiveBitrate) out[key] = m_settings.adaptiveBitrate;
         else if (std::string(key) == rc::synced::kDesktopFps) out[key] = m_settings.desktopFps;
-    }
-    // §7 根因 4: headset-owned foveation/fovea/audio values ride to the PC UI so the
-    // greyed controls display the ACTUAL effective values instead of stale PC ones.
-    static constexpr const char* kHeadsetEchoKeys[] = {"gazeFoveation", "foveaSize",
-                                                       "foveaPeriphery", "streamAudio", "micPassthrough"};
-    for (const char* key : kHeadsetEchoKeys) {
-        if (m_ownedSettings.count(key)) continue;  // PC still owns it
-        if (std::string(key) == "gazeFoveation") out["foveatedEncoding"] = m_settings.gazeFoveation;
+        else if (std::string(key) == "gazeFoveation") out["foveatedEncoding"] = m_settings.gazeFoveation;
         else if (std::string(key) == "foveaSize") out[key] = m_settings.foveaSize;
         else if (std::string(key) == "foveaPeriphery") out[key] = m_settings.foveaPeriphery;
         else if (std::string(key) == "streamAudio") out[key] = m_settings.streamAudio;
@@ -326,21 +330,42 @@ bool ClientSession::AdoptHeadsetOwnedSettings() {
     // slider became the tuner's floor; both sliders are gone now, so a value a
     // headset still sends is IGNORED - never adopted. Adaptive bitrate keeps the
     // pre-A86 rule untouched.
-    // §7 根因 3: codec/tenBit/desktopFps are headset-owned synced keys too - persist
-    // them the same way, so a disconnect no longer snaps the PC UI back to stale
-    // saved values.
     const bool adaptiveDiff = !m_ownedSettings.count(rc::synced::kAdaptiveBitrate) &&
                               pc.adaptiveBitrate != m_settings.adaptiveBitrate;
     const bool codecDiff = !m_ownedSettings.count(rc::synced::kCodec) && pc.codec != m_settings.codec;
     const bool tenBitDiff = !m_ownedSettings.count(rc::synced::kTenBit) && pc.tenBit != m_settings.tenBit;
     const bool desktopFpsDiff = !m_ownedSettings.count(rc::synced::kDesktopFps) &&
                                 pc.desktopFps != m_settings.desktopFps;
-    if (!adaptiveDiff && !codecDiff && !tenBitDiff && !desktopFpsDiff) return false;
+    const bool foveatedDiff = !m_ownedSettings.count("gazeFoveation") &&
+                              pc.foveatedEncoding != m_settings.gazeFoveation;
+    const bool foveaSizeDiff = !m_ownedSettings.count("foveaSize") && pc.foveaSize != m_settings.foveaSize;
+    const bool foveaPeripheryDiff = !m_ownedSettings.count("foveaPeriphery") &&
+                                   pc.foveaPeriphery != m_settings.foveaPeriphery;
+    const bool streamAudioDiff = !m_ownedSettings.count("streamAudio") && pc.streamAudio != m_settings.streamAudio;
+    const bool micPassthroughDiff = !m_ownedSettings.count("micPassthrough") &&
+                                    pc.micPassthrough != m_settings.micPassthrough;
+    if (!adaptiveDiff && !codecDiff && !tenBitDiff && !desktopFpsDiff && !foveatedDiff && !foveaSizeDiff &&
+        !foveaPeripheryDiff && !streamAudioDiff && !micPassthroughDiff)
+        return false;
     SettingsStore::Get().Update([&](Settings& s) {
         if (adaptiveDiff) s.adaptiveBitrate = m_settings.adaptiveBitrate;
         if (codecDiff) s.codec = m_settings.codec;
         if (tenBitDiff) s.tenBit = m_settings.tenBit;
         if (desktopFpsDiff) s.desktopFps = m_settings.desktopFps;
+        if (foveatedDiff) s.foveatedEncoding = m_settings.gazeFoveation;
+        if (foveaSizeDiff) s.foveaSize = m_settings.foveaSize;
+        if (foveaPeripheryDiff) s.foveaPeriphery = m_settings.foveaPeriphery;
+        if (streamAudioDiff) s.streamAudio = m_settings.streamAudio;
+        if (micPassthroughDiff) s.micPassthrough = m_settings.micPassthrough;
+        if (adaptiveDiff) s.syncedSettingOwners[rc::synced::kAdaptiveBitrate] = "headset";
+        if (codecDiff) s.syncedSettingOwners[rc::synced::kCodec] = "headset";
+        if (tenBitDiff) s.syncedSettingOwners[rc::synced::kTenBit] = "headset";
+        if (desktopFpsDiff) s.syncedSettingOwners[rc::synced::kDesktopFps] = "headset";
+        if (foveatedDiff) s.syncedSettingOwners["gazeFoveation"] = "headset";
+        if (foveaSizeDiff) s.syncedSettingOwners["foveaSize"] = "headset";
+        if (foveaPeripheryDiff) s.syncedSettingOwners["foveaPeriphery"] = "headset";
+        if (streamAudioDiff) s.syncedSettingOwners["streamAudio"] = "headset";
+        if (micPassthroughDiff) s.syncedSettingOwners["micPassthrough"] = "headset";
     });
     return true;
 }
@@ -384,15 +409,7 @@ void ClientSession::OnControl(const std::string& text) {
         return;
     }
     if (type.front() == '_') return;
-    m.erase("_pcRevisions");
-    if (m.contains("settings")) {
-        // Enqueue merges this into a queued message; a non-object has nothing to merge.
-        if (!m["settings"].is_object()) return;
-        std::lock_guard lock(m_mutex);
-        m["_pcRevisions"] = json::object();
-        for (const char* key : rc::synced::kAll)
-            if (m["settings"].contains(key)) m["_pcRevisions"][key] = m_pcKeyRevisions[key];
-    }
+    if (m.contains("settings") && !m["settings"].is_object()) return;
     Enqueue(std::move(m));
 }
 
@@ -420,9 +437,14 @@ void ClientSession::Enqueue(json message) {
                 if (!queued.is_object()) break;
                 const json& incoming = ObjectField(message, "settings");
                 if (!incoming.empty()) queued.update(incoming);
-                if (const auto revisions = message.find("_pcRevisions");
-                    revisions != message.end() && revisions->is_object())
-                    (*it)["_pcRevisions"].update(*revisions);
+                for (const char* field : {"_pcRevisions", "ackPcRevisions"}) {
+                    if (const auto revisions = message.find(field);
+                        revisions != message.end() && revisions->is_object()) {
+                        json& merged = (*it)[field];
+                        if (!merged.is_object()) merged = json::object();
+                        merged.update(*revisions);
+                    }
+                }
             }
             return;
         }
@@ -985,9 +1007,10 @@ void ClientSession::ApplyClientInfo(const json& m) {
     }
     if (const auto info = m.find("settings"); info != m.end() && info->is_object()) {
         json s = *info;
-        const json& revisions = ObjectField(m, "_pcRevisions");
+        const bool hasAck = m.contains("ackPcRevisions");
+        const json& revisions = ObjectField(m, hasAck ? "ackPcRevisions" : "_pcRevisions");
         // A headset snapshot queued before a PC edit must not undo that edit later.
-        for (const char* key : rc::synced::kAll) {
+        for (const char* key : kSessionSyncedKeys) {
             const auto rev = revisions.find(key);
             // Compared as a double so an absurd revision cannot overflow a cast: any value at
             // least the PC's means "the headset's copy is newer", which is what the number says.
@@ -1108,6 +1131,8 @@ void ClientSession::SendServerInfo() {
     const EncoderCaps& caps = App::Get().Caps();
     const auto route = audio::ResolveRoute(s.audioDevices);
     const auto svr = steamvr::SteamVrPath();
+    json pcRevisions = json::object();
+    json ownedSettings = OwnedSettingsJson(&pcRevisions);
     json info{
         {"type", rc::msg::kServerInfo},
         {"pcName", s.pcName},
@@ -1132,7 +1157,8 @@ void ClientSession::SendServerInfo() {
         {"vrState", vrState},
         // 可同步的共享设置：只推 PC 仍然拥有的那些项（头显改过的项所有权已收回）。
         // 码率不算：头显已有「跟随 PC」的 0 值语义，双向覆盖会破坏它。
-        {"settings", OwnedSettingsJson()},
+        {"settings", std::move(ownedSettings)},
+        {"pcRevisions", std::move(pcRevisions)},
     };
     // A19 audit #10: an optional additive short code for "what's wrong on this PC"
     // (see DiagnosisCode). A json key, not a protocol field - protocol.h is untouched
@@ -1142,11 +1168,15 @@ void ClientSession::SendServerInfo() {
 }
 
 // The synced settings the PC still owns, as a json object for server.info.
-json ClientSession::OwnedSettingsJson() {
+json ClientSession::OwnedSettingsJson(json* revisions) {
     std::lock_guard lock(m_mutex);
     json out = json::object();
-    for (const auto& [k, v] : m_ownedSettings)
-        if (k != rc::synced::kStreamProfile) out[k] = v;
+    if (revisions) *revisions = json::object();
+    for (const auto& [k, v] : m_ownedSettings) {
+        if (k == rc::synced::kStreamProfile) continue;
+        out[k] = v;
+        if (revisions) (*revisions)[k] = m_pcKeyRevisions[k];
+    }
     return out;
 }
 
@@ -1174,6 +1204,8 @@ void ClientSession::OwnSyncedSettings(const json& changed, const std::function<v
     // reflects adopted values without waiting for the store round-trip.
     if (changed.contains("streamAudio")) m_settings.streamAudio = s.streamAudio;
     if (changed.contains("micPassthrough")) m_settings.micPassthrough = s.micPassthrough;
+    if (changed.contains("foveaSize")) m_settings.foveaSize = s.foveaSize;
+    if (changed.contains("foveaPeriphery")) m_settings.foveaPeriphery = s.foveaPeriphery;
     if (changed.contains(rc::synced::kCodec)) m_settings.codec = s.codec;
     if (changed.contains(rc::synced::kTenBit)) m_settings.tenBit = s.tenBit;
     if (changed.contains(rc::synced::kAdaptiveBitrate)) m_settings.adaptiveBitrate = s.adaptiveBitrate;
@@ -1417,7 +1449,10 @@ void ClientSession::RunAutoTune() {
             SettingsStore::Get().Update([](Settings& s) { s.qualityProfileCbr = false; });
             break;
         case rc::AutoAction::FoveaOn:
-            SettingsStore::Get().Update([](Settings& s) { s.foveatedEncoding = true; });
+            SettingsStore::Get().Update([](Settings& s) {
+                s.foveatedEncoding = true;
+                MarkPcOwnedSyncedSettings(s, json{{"foveatedEncoding", true}});
+            });
             break;
         // A84: the picture rung is NOT a settings write any more. Moving the synced
         // key would move the user's floor with it - which is how the slider became a
@@ -1929,11 +1964,13 @@ json ClientSession::StatusJson() {
     // What the headset chose itself, which goes before this PC's settings.
     j["headsetBitrateMbps"] = m_settings.vrBitrateMbps;
     j["headsetCodec"] = m_settings.codec;
-    // The headset's foveation settings are read-only here; manual values override
-    // the PC defaults and disable the corresponding PC sliders.
+    // Headset values take control only for keys this PC has not claimed. Effective
+    // foveation is independent picture state and never implies ownership.
     j["headsetGazeFoveation"] = m_settings.gazeFoveation;
     j["headsetFoveaSize"] = m_settings.foveaSize;
     j["headsetFoveaPeriphery"] = m_settings.foveaPeriphery;
+    j["headsetOwnsFoveaSize"] = !m_ownedSettings.count("foveaSize");
+    j["headsetOwnsFoveaPeriphery"] = !m_ownedSettings.count("foveaPeriphery");
     j["headsetFoveaEffective"] = m_vr && m_vr->Config().foveatedEyeWidth > 0 && m_vr->Config().foveatedEyeHeight > 0;
     // A19 audit #14 (the read-only tier, no control): frame generation is owned by
     // the headset - the page shows its state next to the other headset-owned picks.

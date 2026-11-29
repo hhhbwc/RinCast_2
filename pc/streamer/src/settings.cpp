@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <iterator>
 
 #include "rc/platform.h"
 #include "rc/settings_bounds.h"
@@ -78,6 +79,7 @@ json Settings::ToJson(bool forUi) const {
         // Written as the constant (not a field) so the UI's read-modify-write round
         // trip in app.cpp (merged = ToJson, patch, FromJson) always re-stamps.
         {"settingsSchema", kSettingsSchema},
+        {"syncedSettingOwners", syncedSettingOwners},
     };
     if (!forUi) j["cloudRefreshTokenProtected"] = cloudRefreshTokenProtected;
     return j;
@@ -145,6 +147,18 @@ void Settings::FromJson(const json& j) {
     get("cloudRefreshTokenProtected", cloudRefreshTokenProtected);
     get("cloudUserName", cloudUserName);
     get("cloudEmail", cloudEmail);
+    if (const auto owners = j.find("syncedSettingOwners"); owners != j.end() && owners->is_object()) {
+        syncedSettingOwners.clear();
+        for (auto it = owners->begin(); it != owners->end(); ++it) {
+            if (!it.value().is_string()) continue;
+            const std::string owner = it.value().get<std::string>();
+            if (owner != "pc" && owner != "headset") continue;
+            if (std::find(std::begin(kSessionSyncedKeys), std::end(kSessionSyncedKeys), it.key()) ==
+                std::end(kSessionSyncedKeys))
+                continue;
+            syncedSettingOwners[it.key()] = owner;
+        }
+    }
     // A86b: the autoTune schema migration is gone with the persisted key. There is
     // no file state to migrate any more - the tuner is always on, and the only way
     // to force a rung is a process-lifetime environment variable (see app.cpp).
@@ -202,6 +216,13 @@ void Settings::FromJson(const json& j) {
     if (openxrRuntime != "rincast" && openxrRuntime != "steamvr") openxrRuntime = "steamvr";
     if (audioDevices != "auto" && audioDevices != "rincast" && audioDevices != "steam" && audioDevices != "system")
         audioDevices = "auto";
+}
+
+void MarkPcOwnedSyncedSettings(Settings& settings, const json& changed) {
+    for (const char* key : kSessionSyncedKeys) {
+        const std::string uiKey = std::string(key) == "gazeFoveation" ? "foveatedEncoding" : key;
+        if (changed.contains(uiKey) || changed.contains(key)) settings.syncedSettingOwners[key] = "pc";
+    }
 }
 
 SettingsStore& SettingsStore::Get() {
