@@ -63,10 +63,18 @@ constexpr auto kCodec="codec", kTenBit="tenBit", kAdaptiveBitrate="adaptiveBitra
 constexpr const char* kAll[]={kCodec,kTenBit,kAdaptiveBitrate,kDesktopFps,kStreamProfile};
 }
 }
+// Task 4.2c: the session synced set (superset of rc::synced::kAll) at global scope so
+// both the rcs-extracted blocks and the rc stub see it.
+constexpr const char* kSessionSyncedKeys[] = {
+    "codec", "tenBit", "adaptiveBitrate", "desktopFps",
+    "gazeFoveation", "foveaSize", "foveaPeriphery", "streamAudio", "micPassthrough",
+};
 struct ScopedCoInit {};
 struct Settings {
     std::string codec="auto";
     bool tenBit=false, adaptiveBitrate=true, recordLogs=true;
+    bool foveatedEncoding=true, streamAudio=true, micPassthrough=true;
+    float foveaSize=0.0f, foveaPeriphery=0.0f;
     int desktopFps=60, streamProfile=1;
     json ToJson(bool) const { return {{"codec",codec},{"tenBit",tenBit},{"adaptiveBitrate",adaptiveBitrate},{"desktopFps",desktopFps},{"streamProfile",streamProfile},{"pcName","fixture"}}; }
 };
