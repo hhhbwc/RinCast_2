@@ -89,9 +89,9 @@ def main():
     log_dir.mkdir(parents=True, exist_ok=True)
     results = []
 
-    # Build the PC test binaries once; missing build tree turns the exe items into SKIPs.
+    # Build the PC tests and streamer once; missing build tree turns the exe items into SKIPs.
     if BUILD.exists():
-        targets = [t for t in PC_EXES]
+        targets = [*PC_EXES, "rincast-streamer"]
         run_item("build-pc-tests",
                  ["cmake", "--build", str(BUILD), "--config", "Release", "--parallel", "--target", *targets],
                  REPO, results, log_dir, timeout=1800)
