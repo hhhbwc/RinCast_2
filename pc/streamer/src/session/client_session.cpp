@@ -506,7 +506,7 @@ void ClientSession::EnqueueLocked(json message) {
     if (m_closed) return;
     const auto coalesces = [](const std::string& type) {
         return type == rc::msg::kUpdateSettings || type == "_profile" || type == "_serverInfo" ||
-               type == "_audio" || type == "_tick" || type == "_monitors";
+               type == "_pushUi" || type == "_audio" || type == "_tick" || type == "_monitors";
     };
     // A92: Enqueue is also reached from the receive thread. Every message in
     // this queue has its type validated before it gets here, but reading it
@@ -818,6 +818,10 @@ void ClientSession::HandleMessage(const json& m) {
     if (type == "_profile") return ScheduleVideoRestart(true, true);
     if (type == "_rebuild") return RestartVideoForProfile(m.value("vr", false), m.value("desktop", false));
     if (type == "_serverInfo") return SendServerInfo();
+    if (type == "_pushUi") {
+        App::Get().PushUi(App::Get().StateJson());
+        return;
+    }
     if (type == rc::msg::kClientInfo) {
         if (!ApplyClientInfo(m)) return;
         {
@@ -1173,7 +1177,9 @@ bool ClientSession::ApplyClientInfo(const json& m) {
             const auto rev = revisions.find(key);
             uint64_t theirs = 0;
             const bool valid = rev == revisions.end() || ReadPcRevision(*rev, theirs);
-            if (!valid || theirs < m_pcKeyRevisions[key] || theirs > m_pcKeyRevisions[key]) s.erase(key);
+            if (!valid || theirs > m_pcKeyRevisions[key] ||
+                (m_ownedSettings.count(key) > 0 && theirs < m_pcKeyRevisions[key]))
+                s.erase(key);
         }
         if (const std::string codec = StrField(s, "codec"); !codec.empty()) settings.codec = codec;
         settings.tenBit = BoolField(s, "tenBit", settings.tenBit);
@@ -1618,9 +1624,12 @@ void ClientSession::RunAutoTune() {
     switch (r.action) {
         case rc::AutoAction::CbrOff:
             if (!SettingsStore::Get().Update([](Settings& s) { s.qualityProfileCbr = false; })) return;
+            EnqueueLocked(json{{"type", "_pushUi"}});
             break;
         case rc::AutoAction::FoveaOn:
             EnableAutoFoveationLocked();
+            EnqueueLocked(json{{"type", "_serverInfo"}});
+            EnqueueLocked(json{{"type", "_pushUi"}});
             break;
         // A84: the picture rung is NOT a settings write any more. Moving the synced
         // key would move the user's floor with it - which is how the slider became a

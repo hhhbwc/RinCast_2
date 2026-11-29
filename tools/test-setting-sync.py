@@ -2007,6 +2007,33 @@ try {
                 "malformed client.info adopted session defaults over a persisted headset-owned value");
     }
     {
+        SettingsStore::Get().Update([](Settings& s) { s.codec="h264"; });
+        ClientSession pcEdit;
+        pcEdit.OwnSyncedSettings({{"codec","av1"}});
+        const auto issued=pcEdit.m_pcKeyRevisions.at("codec");
+        pcEdit.ApplyClientInfo(ackReport({{"codec","hevc"}},{{"codec",issued}}));
+        recheck(!pcEdit.m_ownedSettings.count("codec") &&
+                SettingsStore::Get().Snapshot().syncedSettingOwners.at("codec")=="headset" &&
+                SettingsStore::Get().Snapshot().syncedSettingRevisions.at("codec")==issued,
+                "headset takeover did not retain the previously issued PC revision");
+
+        ClientSession freshHeadset;
+        freshHeadset.LoadPersistedPcOwnership();
+        recheck(freshHeadset.m_pcKeyRevisions.at("codec")==issued &&
+                !freshHeadset.m_ownedSettings.count("codec"),
+                "fresh headset reconnect lost the historical revision or PC ownership");
+        auto emptyAck=ackReport({{"codec","h264"}},json::object());
+        freshHeadset.ApplyClientInfo(emptyAck);
+        recheck(freshHeadset.StreamSettings().codec=="h264" &&
+                !freshHeadset.m_ownedSettings.count("codec") &&
+                freshHeadset.m_pcKeyRevisions.at("codec")==issued,
+                "fresh headset empty ACK discarded a valid headset-owned edit");
+        auto futureAck=ackReport({{"codec","hevc"}},{{"codec",issued+1}});
+        freshHeadset.ApplyClientInfo(futureAck);
+        recheck(freshHeadset.StreamSettings().codec=="h264",
+                "headset-owned edit bypassed the issued ACK upper bound");
+    }
+    {
         ClientSession unissuedAck;
         unissuedAck.m_pcRevision=10;
         auto fabricated=ackReport(json::object(),{{"desktopFps",5}});
@@ -2155,9 +2182,46 @@ try {
               "auto-CBR could not retry after persistence recovered");
         {
             std::lock_guard lock(cbrPersistence.m_queueMutex);
-            check(cbrPersistence.m_queue.size()==1 && cbrPersistence.m_queue.front().at("type")=="_profile",
-                  "successful real RunAutoTune CBR change did not enqueue exactly one rebuild");
+            check(cbrPersistence.m_queue.size()==2 &&
+                  cbrPersistence.m_queue[0].at("type")=="_pushUi" &&
+                  cbrPersistence.m_queue[1].at("type")=="_profile",
+                  "successful real RunAutoTune CBR change did not enqueue UI sync and one rebuild");
         }
+    }
+    {
+        SettingsStore::Get().Update([](Settings& s) {
+            s.l7Autoscale=false; s.qualityProfileCbr=false; s.foveatedEncoding=false;
+            s.externalEyeTracking=false;
+        });
+        ClientSession foveaUi;
+        foveaUi.m_settings.gazeFoveation=true;
+        foveaUi.m_vr->config.foveatedEyeWidth=0;
+        foveaUi.m_vr->config.foveatedEyeHeight=0;
+        foveaUi.m_vr->stats.mbps=52.3;
+        foveaUi.m_vr->stats.bitrateKbps=98000;
+        foveaUi.m_vr->stats.qp=23.8;
+        rc::AutoTune::Config cfg;
+        cfg.overNs=0; cfg.cooldownNs=0;
+        foveaUi.m_autoTune.Configure(cfg);
+        auto tick=[&] { foveaUi.HandleMessage({{"type",rc::msg::kStats},{"stats",json::object()}}); };
+        tick(); tick();
+        recheck(SettingsStore::Get().Snapshot().foveatedEncoding &&
+                foveaUi.m_settings.gazeFoveation &&
+                foveaUi.m_ownedSettings.at("gazeFoveation")==json(true),
+                "real RunAutoTune FoveaOn did not persist and publish automatic foveation");
+        {
+            std::lock_guard lock(foveaUi.m_queueMutex);
+            recheck(foveaUi.m_queue.size()==3 &&
+                    foveaUi.m_queue[0].at("type")=="_serverInfo" &&
+                    foveaUi.m_queue[1].at("type")=="_pushUi" &&
+                    foveaUi.m_queue[2].at("type")=="_profile",
+                    "real RunAutoTune FoveaOn did not enqueue headset sync, UI sync and rebuild");
+        }
+        const auto pushesBefore=App::Get().pushUiCalls;
+        std::lock_guard sessionLock(foveaUi.m_mutex);
+        foveaUi.HandleMessage({{"type","_pushUi"}});
+        recheck(App::Get().pushUiCalls==pushesBefore+1,
+                "queued automatic UI update did not call PushUi outside the session mutex");
     }
     if(!recheckFailures.empty()) {
         for(const auto& failure:recheckFailures) std::fprintf(stderr,"FAIL: %s\n",failure.c_str());
@@ -2178,7 +2242,8 @@ try {
         {"reviewerReconnectHeadsetRevision","PASS"},{"reviewerAckOnlyCoalescing","PASS"},
         {"reviewerMixedAckFields","PASS"},{"reviewerRejectedClientInfo","PASS"},
         {"reviewerSequencedValueValidation","PASS"},{"reviewerRealStatsAutoTune","PASS"},
-        {"reviewerCbrPersistenceRetry","PASS"},{"status","PASS"}};
+        {"reviewerCbrPersistenceRetry","PASS"},{"reviewerFreshHeadsetEmptyAck","PASS"},
+        {"reviewerAutoFoveationQueueSync","PASS"},{"status","PASS"}};
     std::puts(result.dump(2).c_str());
     return 0;
 } catch(const std::exception& e) { std::fprintf(stderr,"FAIL: %s\n",e.what()); return 1; }
@@ -2377,11 +2442,13 @@ def main():
     assert 'if (!ValidSettingsUpdateEnvelope(m, m_pcKeyRevisions)) return false;' in apply_info
     assert apply_info.index("if (!AdoptHeadsetOwnedSettingsLocked(settings, owned)) return false;") < apply_info.index("m_settings = std::move(settings);")
     assert apply_info.index("m_settings = std::move(settings);") < apply_info.index("SendControl(")
-    assert 'if (!valid || theirs < m_pcKeyRevisions[key] || theirs > m_pcKeyRevisions[key]) s.erase(key);' in apply_info
+    assert 'if (!valid || theirs > m_pcKeyRevisions[key] ||' in apply_info
+    assert '(m_ownedSettings.count(key) > 0 && theirs < m_pcKeyRevisions[key])' in apply_info
     revision_parser = block(CPP, "bool ReadPcRevision(")
     assert 'return revision < UINT64_MAX;' in revision_parser
     enqueue = block(CPP, "void ClientSession::EnqueueLocked(")
     assert 'if (type == rc::msg::kUpdateSettings && !ValidSettingsUpdateEnvelope(message, m_pcKeyRevisions)) return;' in enqueue
+    assert 'type == "_pushUi"' in enqueue
     send_server = block(CPP, "void ClientSession::SendServerInfo(")
     assert "OwnedSettingsJson(&pcRevisions)" in send_server
     assert '{"pcRevisions", std::move(pcRevisions)}' in send_server
@@ -2402,6 +2469,9 @@ def main():
     assert 'm_pcKeyRevisions.erase(rc::synced::kStreamProfile);' not in own
     update = block(CPP, "void ClientSession::HandleMessage(")
     assert "profileChanged" not in update
+    push_ui = block(update, 'if (type == "_pushUi")')
+    assert "App::Get().PushUi(App::Get().StateJson());" in push_ui
+    assert update.index('if (type == "_pushUi")') < update.index("if (type == rc::msg::kClientInfo)")
     sender = (REPO / "pc/streamer/src/stream/video_sender.cpp").read_text(encoding="utf-8")
     send = block(sender, "void VideoSender::Send(")
     assert send.index("m_packetizer.SendFrame(") < send.index("m_lastFrameNs.store(")
@@ -2503,6 +2573,7 @@ def main():
         const std::string type=m.value("type","");
         if(type=="_profile") return ScheduleVideoRestart(true,true);
         if(type=="_rebuild") return RestartVideoForProfile(m.value("vr",false),m.value("desktop",false));
+        if(type=="_pushUi") { App::Get().PushUi(App::Get().StateJson()); return; }
     ''' + handler + "\n" + stats_handler + "\n}\n"
     session_keys = block(SETTINGS_HEADER, "inline constexpr const char* kSessionSyncedKeys[] =") + ";"
     production_settings = "constexpr int kSettingsSchema=rc::kCurrentSettingsSchema;\n"
@@ -2644,6 +2715,14 @@ struct UiFixture {
     cbr_guard = "if (!SettingsStore::Get().Update([](Settings& s) { s.qualityProfileCbr = false; })) return;"
     assert cbr_guard in auto_tune_persistence, "auto-CBR persistence failure still reaches stream rebuild"
     assert auto_tune_persistence.index(cbr_guard) < auto_tune_persistence.index("if (needRebuild) EnqueueLocked(")
+    cbr_start = auto_tune_persistence.index("case rc::AutoAction::CbrOff:")
+    fovea_start = auto_tune_persistence.index("case rc::AutoAction::FoveaOn:")
+    profile_start = auto_tune_persistence.index("case rc::AutoAction::ProfileDown:")
+    cbr_case = auto_tune_persistence[cbr_start:fovea_start]
+    fovea_case = auto_tune_persistence[fovea_start:profile_start]
+    assert 'EnqueueLocked(json{{"type", "_pushUi"}});' in cbr_case
+    assert fovea_case.index("EnableAutoFoveationLocked();") < fovea_case.index('EnqueueLocked(json{{"type", "_serverInfo"}});')
+    assert 'EnqueueLocked(json{{"type", "_pushUi"}});' in fovea_case
     harness_failed = result.returncode
     r3_source = R3_PRELUDE + block(HEADSET_CPP, "static json HeadsetSettingsForLog(const HeadsetSettings& s) {") + "\n"
     r3_source += block(HEADSET_CPP, "bool App::SaveSettings() {") + "\n"
