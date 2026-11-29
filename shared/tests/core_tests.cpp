@@ -7422,7 +7422,7 @@ static void TestQualityGenerationProduct() {
                                 pc.pcBitrateWins = (adaptive & 1) != 0;
                                 pc.adaptiveBitrate = (adaptive & 2) != 0;
                                 pc.encodeScalePct = scale;
-                                pc.foveatedEncoding = true;
+                                pc.foveatedEncoding = gaze;  // Task 4.2 fix: the switch masters squeeze
                                 rcs::ClientStreamSettings st;
                                 st.vrBitrateMbps = bitrate == 20 ? 100 : bitrate;
                                 st.frameGeneration = frameGeneration;
@@ -7591,7 +7591,7 @@ static void TestVrConfigComboSweep() {
                     A12_CHECK(!squeeze, "A3-scale-fovea", b, n, gazeFovea, slowPath,
                               "scaled frame carries a fovea layout");
                 if (squeeze)
-                    A12_CHECK(gazeFovea && cfg.encodeScale >= 1.0f &&
+                    A12_CHECK((gazeFovea || b[A12FoveatedEncoding]) && cfg.encodeScale >= 1.0f &&
                                   cfg.foveatedEyeWidth == rcs::Foveator::EncodedSize(cfg.eyeWidth, cfg.foveaSize, cfg.foveaPeriphery) &&
                                   cfg.foveatedEyeHeight == rcs::Foveator::EncodedSize(cfg.eyeHeight, cfg.foveaSize, cfg.foveaPeriphery),
                               "A3-scale-fovea", b, n, gazeFovea, slowPath,

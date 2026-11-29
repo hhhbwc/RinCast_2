@@ -1631,7 +1631,9 @@ void ClientSession::StartVr() {
     const uint32_t codedEyeW = vrBuild.codedEyeWidth;
     const uint32_t codedEyeH = vrBuild.codedEyeHeight;
     const bool externalEyes = SettingsStore::Get().Snapshot().externalEyeTracking;
-    const bool effectiveFoveate = st.gazeFoveation || externalEyes;
+    // Task 4.2 fix: the foveation switches master the feature; external eye tracking
+    // only supplies gaze coordinates (see stream_config.h).
+    const bool effectiveFoveate = st.gazeFoveation || SettingsStore::Get().Snapshot().foveatedEncoding;
     if (effectiveFoveate) {
         const char* gazeSource = externalEyes       ? "where the eyes look (external OSC)"
                                  : st.eyesTracked ? "where the eyes look"
