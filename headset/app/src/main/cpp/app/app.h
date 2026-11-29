@@ -90,6 +90,7 @@ class App {
     void SaveSettings();
     void ApplyStreamSettings();      // pushes streaming settings to the PC
     void ApplyPcSettings(const nlohmann::json& serverInfo);  // PC 推来的可同步设置，本地回填不回传
+    void ApplyAudioRuntimeFromSettings();
     Mode CurrentMode() const { return m_mode; }
     Discovery& Lan() { return m_discovery; }
     Cloud& Account() { return m_cloud; }
@@ -255,6 +256,7 @@ class App {
 
     json m_serverInfo = json::object();
     json m_serverStats = json::object();
+    std::map<std::string, uint64_t> m_appliedPcRevisions;
     std::vector<MonitorInfo> m_monitors;
     std::vector<GameInfo> m_games;
     std::map<std::string, Texture> m_envThumbnails;

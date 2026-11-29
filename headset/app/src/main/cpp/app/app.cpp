@@ -334,8 +334,9 @@ void App::SaveSettings() {
 
 // PC 端改了共享设置后推到一体机：本地回填并保存，但**不回传**（避免 PC↔一体机互相回显成环）。
 void App::ApplyPcSettings(const json& info) {
-    const json& s = info.value("settings", json::object());
-    if (s.empty()) return;
+    const auto settings = info.find("settings");
+    if (settings == info.end() || !settings->is_object() || settings->empty()) return;
+    const json& s = *settings;
     if (s.contains("codec")) m_settings.codec = s.value("codec", m_settings.codec);
     if (s.contains("tenBit")) m_settings.tenBit = s.value("tenBit", m_settings.tenBit);
     if (s.contains("adaptiveBitrate")) m_settings.adaptiveBitrate = s.value("adaptiveBitrate", m_settings.adaptiveBitrate);
@@ -353,7 +354,31 @@ void App::ApplyPcSettings(const json& info) {
     // A86 (user, 2026-11-23): "streamProfile" is deliberately NOT adopted any more. The
     // PC no longer sends it and this headset no longer shows it; a PC that still does
     // (older build) is ignored rather than writing a value no UI can change back.
+    if (const auto revisions = info.find("pcRevisions");
+        revisions != info.end() && revisions->is_object()) {
+        for (auto it = revisions->begin(); it != revisions->end(); ++it) {
+            if (!s.contains(it.key()) || !it.value().is_number_integer()) continue;
+            const auto revision = it.value().get<int64_t>();
+            if (revision >= 0) m_appliedPcRevisions[it.key()] = uint64_t(revision);
+        }
+    }
     SaveSettings();
+    ApplyAudioRuntimeFromSettings();
+}
+
+void App::ApplyAudioRuntimeFromSettings() {
+    const bool connected = m_client.GetState() == StreamClient::State::Connected;
+    if (m_settings.streamAudio && connected) {
+        if (!m_audio.Running()) m_audio.Start(!m_client.IsRemote() && !m_client.IsVpn());
+    } else {
+        m_audio.Stop();
+    }
+    m_audio.SetVolume(m_settings.volume);
+    m_mic.SetGain(m_settings.micVolume);
+    if (m_settings.micPassthrough && connected && !m_micReleased && !m_mic.Running())
+        m_mic.Start([this](const uint8_t* d, size_t n) { m_client.SendAudio(d, n); });
+    else if (!m_settings.micPassthrough || !connected)
+        m_mic.Stop();
 }
 
 void App::ApplyStreamSettings() {
@@ -362,16 +387,12 @@ void App::ApplyStreamSettings() {
     m_xr.SetRefreshRate(m_settings.refreshRate);
     // ROUND18 L8-TELEM: the rate the display actually runs at with this config (0: could not read).
     RC_LOGI("Stream config: %.0f Hz asked, %.0f Hz on the display", m_settings.refreshRate, m_xr.RefreshRate());
-    m_audio.SetVolume(m_settings.volume);
-    m_mic.SetGain(m_settings.micVolume);
+    ApplyAudioRuntimeFromSettings();
     // A new rate gets its own chance before the PC is told the display is elsewhere.
     m_displayHzForPc = 0;
     m_displayOffSince = -1;
     if (m_client.GetState() == StreamClient::State::Connected)
         m_client.SendControl({{"type", rc::msg::kUpdateSettings}, {"settings", StreamSettingsForPc()}});
-    if (m_settings.micPassthrough && m_client.GetState() == StreamClient::State::Connected && !m_mic.Running())
-        m_mic.Start([this](const uint8_t* d, size_t n) { m_client.SendAudio(d, n); });
-    if (!m_settings.micPassthrough) m_mic.Stop();
 }
 
 json App::StreamSettingsForPc() {
@@ -384,6 +405,7 @@ json App::StreamSettingsForPc() {
     // Always sent, 0 included: the PC keeps the last parsed value when the key is absent,
     // so omitting it at 0 would leave the override armed forever (ROUND20 L17 rework R1).
     s["debugEncodeScalePct"] = m_forceEncodeScale;
+    s["ackPcRevisions"] = m_appliedPcRevisions;
     return s;
 }
 
@@ -470,6 +492,7 @@ void App::ConnectLan(const DiscoveredPc& pc) {
     // A link-local address means nothing on another day or cable.
     if (!pc.viaUsb) m_settings.lastPcAddress = pc.address.IpString();
     SaveSettings();
+    m_appliedPcRevisions.clear();
     m_client.Connect(t, HelloJson(m_xr, *m_headset, StreamSettingsForPc(), g_haveFrame ? &g_lastFrame : nullptr));
     EnterMode(Mode::Connecting);
 }
@@ -945,11 +968,7 @@ void App::UpdateMode(float dt) {
                 info["type"] = rc::msg::kClientInfo;
                 m_client.SendControl(info);
                 Platform::SetStreamingLocks(true);
-                if (m_settings.streamAudio) m_audio.Start(!m_client.IsRemote() && !m_client.IsVpn());
-                m_audio.SetVolume(m_settings.volume);
-                m_mic.SetGain(m_settings.micVolume);
-                if (m_settings.micPassthrough)
-                    m_mic.Start([this](const uint8_t* d, size_t n) { m_client.SendAudio(d, n); });
+                ApplyAudioRuntimeFromSettings();
                 // Straight into SteamVR when asked, but not on a reconnect: one that comes back
                 // while a game runs goes back into it anyway (kVrState), and one that comes back
                 // on the desktop stays there.
@@ -1190,6 +1209,7 @@ void App::HandleControl(const json& m) {
         };
         endpoints(m.value("rendezvous", json::array()), t.rendezvous);
         endpoints(m.value("locals", json::array()), t.pcLocalAddrs);
+        m_appliedPcRevisions.clear();
         m_client.Connect(t, HelloJson(m_xr, *m_headset, StreamSettingsForPc(), g_haveFrame ? &g_lastFrame : nullptr));
     } else if (type == "_haptic") {
         m_input.Vibrate(m.value("hand", 0), m.value("amplitude", 0.f), std::max(0.02f, m.value("duration", 0.05f)),
