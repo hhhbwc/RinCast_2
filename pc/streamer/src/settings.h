@@ -1,10 +1,12 @@
 // Persistent streamer settings (%LOCALAPPDATA%\RinCast\settings.json).
 #pragma once
 
+#include <map>
 #include <mutex>
 #include <string>
 #include <vector>
 
+#include "rc/protocol.h"
 #include "rc/settings_migration.h"
 #include "util.h"
 
@@ -35,6 +37,12 @@ struct TrustedDevice {
 // is no v1 anywhere in this repository, so a 2 was an unsourced magic number) and
 // for what an unstamped file means.
 constexpr int kSettingsSchema = rc::kCurrentSettingsSchema;
+
+inline constexpr const char* kSessionSyncedKeys[] = {
+    rc::synced::kCodec,      rc::synced::kTenBit,     rc::synced::kAdaptiveBitrate,
+    rc::synced::kDesktopFps, "gazeFoveation",         "foveaSize",
+    "foveaPeriphery",        "streamAudio",           "micPassthrough",
+};
 
 struct Settings {
     // Identity
@@ -147,10 +155,13 @@ struct Settings {
     std::string cloudRefreshTokenProtected;  // DPAPI
     std::string cloudUserName;
     std::string cloudEmail;
+    std::map<std::string, std::string> syncedSettingOwners;
 
     json ToJson(bool forUi) const;
     void FromJson(const json& j);
 };
+
+void MarkPcOwnedSyncedSettings(Settings& settings, const json& changed);
 
 // The Best-picture profile's full-density centre share (0.8), used by the
 // per-profile floor below. The headset stretches whatever size it is sent, so

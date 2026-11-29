@@ -504,10 +504,13 @@ void App::HandleUiMessage(const std::string& text) {
             SettingsStore::Get().Update([&](Settings& s) {
                 json merged = s.ToJson(false);
                 for (auto& [k, v] : changes.items()) {
-                    if (k == "serverId" || k == "cloudRefreshTokenProtected" || k == "trustedDevices") continue;
+                    if (k == "serverId" || k == "cloudRefreshTokenProtected" || k == "trustedDevices" ||
+                        k == "syncedSettingOwners")
+                        continue;
                     merged[k] = v;
                 }
                 s.FromJson(merged);
+                MarkPcOwnedSyncedSettings(s, changes);
             });
         };
         if (changes.contains("recordLogs") && changes["recordLogs"].is_boolean() && changes["recordLogs"].get<bool>())
