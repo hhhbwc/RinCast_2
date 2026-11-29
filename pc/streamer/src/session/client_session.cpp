@@ -302,6 +302,18 @@ json ClientSession::SyncedSettingsForUi() {
         else if (std::string(key) == rc::synced::kAdaptiveBitrate) out[key] = m_settings.adaptiveBitrate;
         else if (std::string(key) == rc::synced::kDesktopFps) out[key] = m_settings.desktopFps;
     }
+    // §7 根因 4: headset-owned foveation/fovea/audio values ride to the PC UI so the
+    // greyed controls display the ACTUAL effective values instead of stale PC ones.
+    static constexpr const char* kHeadsetEchoKeys[] = {"gazeFoveation", "foveaSize",
+                                                       "foveaPeriphery", "streamAudio", "micPassthrough"};
+    for (const char* key : kHeadsetEchoKeys) {
+        if (m_ownedSettings.count(key)) continue;  // PC still owns it
+        if (std::string(key) == "gazeFoveation") out["foveatedEncoding"] = m_settings.gazeFoveation;
+        else if (std::string(key) == "foveaSize") out[key] = m_settings.foveaSize;
+        else if (std::string(key) == "foveaPeriphery") out[key] = m_settings.foveaPeriphery;
+        else if (std::string(key) == "streamAudio") out[key] = m_settings.streamAudio;
+        else if (std::string(key) == "micPassthrough") out[key] = m_settings.micPassthrough;
+    }
     return out;
 }
 
@@ -1144,17 +1156,24 @@ void ClientSession::OwnSyncedSettings(const json& changed, const std::function<v
     const Settings s = SettingsStore::Get().Snapshot();
     const json values = s.ToJson(true);
     ++m_pcRevision;
-    // §7 根因 1: the extended set adds the foveation/fovea/audio keys the UIs share.
+    // §7 根因 1: the extended set adds the foveation/fovea/audio keys the UIs share. The
+    // combined gaze-foveation switch is special-cased: the PC field is foveatedEncoding,
+    // the wire/headset key is gazeFoveation (the headset's canonical name).
     for (const char* key : kSessionSyncedKeys) {
+        if (std::string(key) == "gazeFoveation") continue;
         if (!changed.contains(key)) continue;
         m_ownedSettings[key] = values[key];
         m_pcKeyRevisions[key] = m_pcRevision;
     }
-    // The combined gaze-foveation switch maps to the PC's foveatedEncoding field.
-    if (changed.contains("gazeFoveation")) {
+    if (changed.contains("foveatedEncoding")) {
         m_ownedSettings["gazeFoveation"] = values["foveatedEncoding"];
+        m_pcKeyRevisions["gazeFoveation"] = m_pcRevision;
         m_settings.gazeFoveation = s.foveatedEncoding;
     }
+    // §7: mirror the headset-shared audio keys into the in-memory settings so the PC UI
+    // reflects adopted values without waiting for the store round-trip.
+    if (changed.contains("streamAudio")) m_settings.streamAudio = s.streamAudio;
+    if (changed.contains("micPassthrough")) m_settings.micPassthrough = s.micPassthrough;
     if (changed.contains(rc::synced::kCodec)) m_settings.codec = s.codec;
     if (changed.contains(rc::synced::kTenBit)) m_settings.tenBit = s.tenBit;
     if (changed.contains(rc::synced::kAdaptiveBitrate)) m_settings.adaptiveBitrate = s.adaptiveBitrate;
