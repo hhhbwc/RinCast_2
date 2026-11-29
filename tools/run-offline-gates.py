@@ -47,12 +47,12 @@ PC_EXES = ["rincast-streamer-tests", "rincast-core-tests", "rincast-headset-test
            "json-field-test", "hello-trust-test", "portmap-test"]
 
 
-def run_item(name, cmd, cwd, results, log_dir, timeout=1200, advisory=False):
+def run_item(name, cmd, cwd, results, log_dir, timeout=1200, advisory=False, env=None):
     start = time.time()
     log_path = log_dir / f"{name.replace(':', '_')}.log"
     try:
         proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True,
-                              errors="replace", timeout=timeout)
+                              errors="replace", timeout=timeout, env=env)
         ok = proc.returncode == 0
         # Tool CLI convention: 0 = PASS, 1 = FAIL, 2 = SKIP/BLOCKED (tool declared
         # itself unable to run, e.g. an optional SDK is missing).
@@ -127,7 +127,7 @@ def main():
         gradle = run_item("android:assembleStandardDebug",
                           ["cmd", "/c", "gradlew.bat", "--no-daemon", ":app:assembleStandardDebug",
                            "--offline", "--console=plain"],
-                          REPO / "headset", results, log_dir, timeout=1800)
+                          REPO / "headset", results, log_dir, timeout=1800, env=env)
         results[-1]["cmd_env"] = f"JAVA_HOME={JAVA_HOME}"
         if gradle:
             run_item("apk:integrity",

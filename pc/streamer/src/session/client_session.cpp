@@ -304,10 +304,22 @@ bool ClientSession::AdoptHeadsetOwnedSettings() {
     // slider became the tuner's floor; both sliders are gone now, so a value a
     // headset still sends is IGNORED - never adopted. Adaptive bitrate keeps the
     // pre-A86 rule untouched.
+    // §7 根因 3: codec/tenBit/desktopFps are headset-owned synced keys too - persist
+    // them the same way, so a disconnect no longer snaps the PC UI back to stale
+    // saved values.
     const bool adaptiveDiff = !m_ownedSettings.count(rc::synced::kAdaptiveBitrate) &&
                               pc.adaptiveBitrate != m_settings.adaptiveBitrate;
-    if (!adaptiveDiff) return false;
-    SettingsStore::Get().Update([&](Settings& s) { s.adaptiveBitrate = m_settings.adaptiveBitrate; });
+    const bool codecDiff = !m_ownedSettings.count(rc::synced::kCodec) && pc.codec != m_settings.codec;
+    const bool tenBitDiff = !m_ownedSettings.count(rc::synced::kTenBit) && pc.tenBit != m_settings.tenBit;
+    const bool desktopFpsDiff = !m_ownedSettings.count(rc::synced::kDesktopFps) &&
+                                pc.desktopFps != m_settings.desktopFps;
+    if (!adaptiveDiff && !codecDiff && !tenBitDiff && !desktopFpsDiff) return false;
+    SettingsStore::Get().Update([&](Settings& s) {
+        if (adaptiveDiff) s.adaptiveBitrate = m_settings.adaptiveBitrate;
+        if (codecDiff) s.codec = m_settings.codec;
+        if (tenBitDiff) s.tenBit = m_settings.tenBit;
+        if (desktopFpsDiff) s.desktopFps = m_settings.desktopFps;
+    });
     return true;
 }
 
@@ -716,7 +728,17 @@ void ClientSession::HandleMessage(const json& m) {
         const bool syncedChanged = before.codec != after.codec || before.tenBit != after.tenBit ||
                                    before.adaptiveBitrate != after.adaptiveBitrate ||
                                    before.desktopFps != after.desktopFps;
-        if (syncedChanged) App::Get().PushUi(App::Get().StateJson());
+        // §7 根因 2: the PC UI must refresh on ANY headset change the UI displays
+        // (fovea params, gaze foveation, VR bitrate, audio routing) - not just the four
+        // synced keys. before/after already cover exactly those fields.
+        const bool uiVisibleChanged = syncedChanged ||
+                                      before.foveaSize != after.foveaSize ||
+                                      std::fabs(before.foveaPeriphery - after.foveaPeriphery) > 0.001f ||
+                                      before.gazeFoveation != after.gazeFoveation ||
+                                      before.vrBitrateMbps != after.vrBitrateMbps ||
+                                      before.streamAudio != after.streamAudio ||
+                                      before.micPassthrough != after.micPassthrough;
+        if (uiVisibleChanged) App::Get().PushUi(App::Get().StateJson());
         return;
     }
     if (type == rc::msg::kHmdLog) return HandleHmdLog(m);
