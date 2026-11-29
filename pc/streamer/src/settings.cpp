@@ -1,8 +1,11 @@
 #include "settings.h"
 
 #include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <functional>
 #include <iterator>
+#include <stdexcept>
 
 #include "rc/platform.h"
 #include "rc/settings_bounds.h"
@@ -80,13 +83,123 @@ json Settings::ToJson(bool forUi) const {
         // trip in app.cpp (merged = ToJson, patch, FromJson) always re-stamps.
         {"settingsSchema", kSettingsSchema},
         {"syncedSettingOwners", syncedSettingOwners},
+        {"syncedSettingsRevision", syncedSettingsRevision},
     };
-    if (!forUi) j["cloudRefreshTokenProtected"] = cloudRefreshTokenProtected;
+    if (!forUi) {
+        j["cloudRefreshTokenProtected"] = cloudRefreshTokenProtected;
+        j["syncedSettingRevisions"] = syncedSettingRevisions;
+    }
     return j;
+}
+
+uint64_t SyncedSettingsRevisionEpoch() {
+    return uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::system_clock::now().time_since_epoch())
+                        .count());
+}
+
+uint64_t SyncedSettingsRevisionFromJson(const json& j) {
+    if (const auto it = j.find("syncedSettingsRevision"); it != j.end()) {
+        if (it->is_number_unsigned()) {
+            const auto value = it->get<uint64_t>();
+            if (value < UINT64_MAX) return value;
+        } else if (it->is_number_integer()) {
+            const auto value = it->get<int64_t>();
+            if (value >= 0 && uint64_t(value) < UINT64_MAX) return uint64_t(value);
+        }
+    }
+    return SyncedSettingsRevisionEpoch();
+}
+
+uint64_t NextSyncedSettingsRevision(Settings& settings) {
+    if (settings.syncedSettingsRevision >= UINT64_MAX - 1)
+        throw std::overflow_error("settings synchronization revision space exhausted");
+    return ++settings.syncedSettingsRevision;
+}
+
+bool ValidSyncedSettingValue(const char* key, const json& value) {
+    const std::string name(key);
+    if (name == rc::synced::kCodec) {
+        if (!value.is_string()) return false;
+        const std::string codec = value.get<std::string>();
+        return codec == "auto" || codec == "h264" || codec == "hevc" || codec == "av1";
+    }
+    if (name == rc::synced::kTenBit || name == rc::synced::kAdaptiveBitrate || name == "gazeFoveation" ||
+        name == "streamAudio" || name == "micPassthrough")
+        return value.is_boolean();
+    if (name == rc::synced::kDesktopFps) {
+        if (!value.is_number_integer()) return false;
+        const double v = value.get<double>();
+        return v >= 0.0 && v <= 240.0;
+    }
+    if (name == "foveaSize" || name == "foveaPeriphery") {
+        if (!value.is_number()) return false;
+        const double v = value.get<double>();
+        return std::isfinite(v) && v >= 0.0 && v <= 1.0;
+    }
+    return false;
+}
+
+json NormalizePcSettingsChanges(const json& changes) {
+    json normalized = changes;
+    if (const auto alias = normalized.find("gazeFoveation"); alias != normalized.end()) {
+        if (!normalized.contains("foveatedEncoding")) normalized["foveatedEncoding"] = alias.value();
+        normalized.erase(alias);
+    }
+    return normalized;
+}
+
+uint64_t ApplyPcSettingsEdit(Settings& settings, const json& changes) {
+    if (settings.syncedSettingsRevision >= UINT64_MAX - 1)
+        throw std::overflow_error("settings synchronization revision space exhausted");
+    for (const char* key : kSessionSyncedKeys) {
+        const std::string uiKey = std::string(key) == "gazeFoveation" ? "foveatedEncoding" : key;
+        const auto uiValue = changes.find(uiKey);
+        if (uiValue != changes.end() && !ValidSyncedSettingValue(key, *uiValue))
+            throw std::invalid_argument("invalid synchronized setting: " + uiKey);
+        const auto wireValue = changes.find(key);
+        if (wireValue != changes.end() && !ValidSyncedSettingValue(key, *wireValue))
+            throw std::invalid_argument("invalid synchronized setting: " + std::string(key));
+    }
+    const json normalized = NormalizePcSettingsChanges(changes);
+    json merged = settings.ToJson(false);
+    for (auto it = normalized.begin(); it != normalized.end(); ++it) {
+        if (it.key() == "serverId" || it.key() == "cloudRefreshTokenProtected" || it.key() == "trustedDevices" ||
+            it.key() == "syncedSettingOwners" || it.key() == "syncedSettingRevisions" ||
+            it.key() == "syncedSettingsRevision")
+            continue;
+        merged[it.key()] = it.value();
+    }
+    settings.FromJson(merged);
+    const uint64_t revision = NextSyncedSettingsRevision(settings);
+    MarkPcOwnedSyncedSettings(settings, normalized);
+    return revision;
+}
+
+void MigrateSyncedSettingOwners(Settings& settings) {
+    // Legacy files have no ownership evidence. Preserve their first-connect behavior:
+    // the headset may take over until the PC explicitly edits a key.
+    for (const char* key : kSessionSyncedKeys) settings.syncedSettingOwners.try_emplace(key, "headset");
+}
+
+bool MigrateSyncedSettingRevisions(Settings& settings) {
+    bool dirty = false;
+    const uint64_t baseline = settings.syncedSettingsRevision ? settings.syncedSettingsRevision
+                                                              : SyncedSettingsRevisionEpoch();
+    for (const char* key : kSessionSyncedKeys) {
+        const auto owner = settings.syncedSettingOwners.find(key);
+        if (owner == settings.syncedSettingOwners.end() || owner->second != "pc") continue;
+        dirty = dirty || !settings.syncedSettingRevisions.contains(key);
+        settings.syncedSettingRevisions.try_emplace(key, baseline);
+    }
+    return dirty;
 }
 
 void Settings::FromJson(const json& j) {
     if (!j.is_object()) return;
+    syncedSettingOwners.clear();
+    syncedSettingRevisions.clear();
+    syncedSettingsRevision = SyncedSettingsRevisionFromJson(j);
     auto get = [&](const char* key, auto& field) {
         if (j.contains(key) && !j[key].is_null()) {
             try {
@@ -148,7 +261,6 @@ void Settings::FromJson(const json& j) {
     get("cloudUserName", cloudUserName);
     get("cloudEmail", cloudEmail);
     if (const auto owners = j.find("syncedSettingOwners"); owners != j.end() && owners->is_object()) {
-        syncedSettingOwners.clear();
         for (auto it = owners->begin(); it != owners->end(); ++it) {
             if (!it.value().is_string()) continue;
             const std::string owner = it.value().get<std::string>();
@@ -159,6 +271,25 @@ void Settings::FromJson(const json& j) {
             syncedSettingOwners[it.key()] = owner;
         }
     }
+    if (const auto revisions = j.find("syncedSettingRevisions"); revisions != j.end() && revisions->is_object()) {
+        for (auto it = revisions->begin(); it != revisions->end(); ++it) {
+            if (std::find(std::begin(kSessionSyncedKeys), std::end(kSessionSyncedKeys), it.key()) ==
+                std::end(kSessionSyncedKeys))
+                continue;
+            uint64_t value = 0;
+            if (it->is_number_unsigned()) value = it->get<uint64_t>();
+            else if (it->is_number_integer()) {
+                const auto signedValue = it->get<int64_t>();
+                if (signedValue < 0) continue;
+                value = uint64_t(signedValue);
+            } else {
+                continue;
+            }
+            if (value < UINT64_MAX) syncedSettingRevisions[it.key()] = value;
+        }
+    }
+    MigrateSyncedSettingOwners(*this);
+    MigrateSyncedSettingRevisions(*this);
     // A86b: the autoTune schema migration is gone with the persisted key. There is
     // no file state to migrate any more - the tuner is always on, and the only way
     // to force a rung is a process-lifetime environment variable (see app.cpp).
@@ -221,7 +352,10 @@ void Settings::FromJson(const json& j) {
 void MarkPcOwnedSyncedSettings(Settings& settings, const json& changed) {
     for (const char* key : kSessionSyncedKeys) {
         const std::string uiKey = std::string(key) == "gazeFoveation" ? "foveatedEncoding" : key;
-        if (changed.contains(uiKey) || changed.contains(key)) settings.syncedSettingOwners[key] = "pc";
+        if (changed.contains(uiKey) || changed.contains(key)) {
+            settings.syncedSettingOwners[key] = "pc";
+            settings.syncedSettingRevisions[key] = settings.syncedSettingsRevision;
+        }
     }
 }
 
@@ -267,14 +401,82 @@ void LogPcSettingsDiff(const json& before, const json& after) {
 void SettingsStore::Load(bool emitLog) {
     std::lock_guard lock(m_mutex);
     std::vector<uint8_t> bytes;
+    json persisted = json::object();
     if (ReadFileBytes(DataDir() / L"settings.json", bytes)) {
         try {
-            m_settings.FromJson(json::parse(bytes.begin(), bytes.end()));
+            persisted = json::parse(bytes.begin(), bytes.end());
         } catch (const std::exception& e) {
             RC_LOGW("settings.json is corrupt (%s), using defaults", e.what());
         }
     }
-    bool dirty = false;
+    bool ownersIncomplete = false;
+    bool revisionsIncomplete = false;
+    bool globalRevisionIncomplete = false;
+    if (!persisted.is_object()) {
+        persisted = json::object();
+        globalRevisionIncomplete = true;
+    }
+    const json owners = persisted.value("syncedSettingOwners", json::object());
+    const json revisions = persisted.value("syncedSettingRevisions", json::object());
+    auto readRevision = [](const json& value, uint64_t& revision) {
+        if (value.is_number_unsigned()) {
+            revision = value.get<uint64_t>();
+        } else if (value.is_number_integer()) {
+            const auto parsed = value.get<int64_t>();
+            if (parsed < 0) return false;
+            revision = uint64_t(parsed);
+        } else {
+            return false;
+        }
+        return revision < UINT64_MAX;
+    };
+    uint64_t maximumRevision = 0;
+    if (revisions.is_object()) {
+        for (const char* key : kSessionSyncedKeys) {
+            const auto revision = revisions.find(key);
+            uint64_t parsed = 0;
+            if (revision != revisions.end() && readRevision(*revision, parsed))
+                maximumRevision = std::max(maximumRevision, parsed);
+        }
+    }
+    uint64_t globalRevision = 0;
+    bool validGlobalRevision = false;
+    if (persisted.is_object()) {
+        const auto revision = persisted.find("syncedSettingsRevision");
+        validGlobalRevision = revision != persisted.end() && readRevision(*revision, globalRevision) && globalRevision > 0;
+    }
+    if (!validGlobalRevision || maximumRevision > globalRevision) {
+        globalRevision = validGlobalRevision ? std::max(globalRevision, maximumRevision)
+                                            : std::max(uint64_t(SyncedSettingsRevisionEpoch()), maximumRevision);
+        persisted["syncedSettingsRevision"] = globalRevision;
+        globalRevisionIncomplete = true;
+    }
+    try {
+        m_settings.FromJson(persisted);
+    } catch (const std::exception& e) {
+        RC_LOGW("settings.json is corrupt (%s), using defaults", e.what());
+    }
+    for (const char* key : kSessionSyncedKeys) {
+        const auto owner = owners.find(key);
+        if (!owners.is_object() || owner == owners.end() || !owner->is_string() ||
+            (owner->get<std::string>() != "pc" && owner->get<std::string>() != "headset")) {
+            ownersIncomplete = true;
+            continue;
+        }
+        if (owner->get<std::string>() != "pc") continue;
+        const auto revision = revisions.find(key);
+        uint64_t parsed = 0;
+        const bool validRevision = revisions.is_object() && revision != revisions.end() && readRevision(*revision, parsed);
+        revisionsIncomplete = revisionsIncomplete || !validRevision;
+    }
+    MigrateSyncedSettingOwners(m_settings);
+    MigrateSyncedSettingRevisions(m_settings);
+    for (const auto& entry : m_settings.syncedSettingRevisions) {
+        if (entry.second <= m_settings.syncedSettingsRevision) continue;
+        m_settings.syncedSettingsRevision = entry.second;
+        globalRevisionIncomplete = true;
+    }
+    bool dirty = ownersIncomplete || revisionsIncomplete || globalRevisionIncomplete;
     if (m_settings.serverId.empty()) {
         uint8_t id[12];
         rc::RandomBytes(id, sizeof(id));
@@ -285,7 +487,8 @@ void SettingsStore::Load(bool emitLog) {
         m_settings.pcName = ComputerName();
         dirty = true;
     }
-    if (dirty) SaveLocked();
+    if (dirty && !SaveLocked())
+        RC_LOGW("PC settings load-time repairs could not be saved; retrying on the next settings update");
     if (emitLog) RC_LOGI("PC settings loaded: %s", PcSettingsForLog(m_settings).dump().c_str());
 }
 
@@ -294,18 +497,22 @@ Settings SettingsStore::Snapshot() const {
     return m_settings;
 }
 
-void SettingsStore::Update(const std::function<void(Settings&)>& mutate) {
+bool SettingsStore::Update(const std::function<void(Settings&)>& mutate) {
     std::lock_guard lock(m_mutex);
-    const json before = PcSettingsForLog(m_settings);
+    Settings before = m_settings;
     mutate(m_settings);
+    if (!SaveLocked()) {
+        RC_LOGW("Failed to save settings; rolled back in-memory changes");
+        m_settings = std::move(before);
+        return false;
+    }
     const json after = PcSettingsForLog(m_settings);
-    SaveLocked();
-    LogPcSettingsDiff(before, after);
+    LogPcSettingsDiff(PcSettingsForLog(before), after);
+    return true;
 }
 
-void SettingsStore::SaveLocked() {
-    if (!WriteFileAtomic(DataDir() / L"settings.json", m_settings.ToJson(false).dump(2)))
-        RC_LOGW("Failed to save settings");
+bool SettingsStore::SaveLocked() {
+    return WriteFileAtomic(DataDir() / L"settings.json", m_settings.ToJson(false).dump(2));
 }
 
 }  // namespace rcs

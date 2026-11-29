@@ -10,6 +10,7 @@
 #include <chrono>
 #include <ctime>
 #include <fstream>
+#include <stdexcept>
 #include <vector>
 
 #include "audio/audio.h"
@@ -262,19 +263,22 @@ void App::OnSessionStarted(ClientSession* session) {
         std::lock_guard lock(m_uiMutex);
         remember = m_noRemember.erase(session->DeviceId()) == 0;
     }
-    if (remember) SettingsStore::Get().Update([&](Settings& s) {
-        const int64_t now = std::time(nullptr);
-        for (auto& d : s.trustedDevices) {
-            if (d.id == session->DeviceId()) {
-                d.lastSeen = now;
-                d.name = session->DeviceName();
-                if (!session->DeviceKey().empty()) d.publicKey = session->DeviceKey();
-                return;
+    if (remember && !SettingsStore::Get().Update([&](Settings& s) {
+            const int64_t now = std::time(nullptr);
+            for (auto& d : s.trustedDevices) {
+                if (d.id == session->DeviceId()) {
+                    d.lastSeen = now;
+                    d.name = session->DeviceName();
+                    if (!session->DeviceKey().empty()) d.publicKey = session->DeviceKey();
+                    return;
+                }
             }
-        }
-        // Approved locally (or via the account): remember it.
-        s.trustedDevices.push_back({session->DeviceId(), session->DeviceName(), session->Model(), now, now, session->DeviceKey()});
-    });
+            // Approved locally (or via the account): remember it.
+            s.trustedDevices.push_back({session->DeviceId(), session->DeviceName(), session->Model(), now, now, session->DeviceKey()});
+        })) {
+        RC_LOGW("Failed to remember trusted device; skipping connected UI and sleep state");
+        return;
+    }
     {
         std::lock_guard lock(m_uiMutex);
         m_pendingApproval = nullptr;
@@ -444,7 +448,10 @@ std::string App::ApplySettingSideEffects(const json& changed) {
     std::string error;
     if (changed.contains("startWithWindows") && !SetStartWithWindows(changed["startWithWindows"].get<bool>())) {
         error = "Windows didn't accept this change.";
-        SettingsStore::Get().Update([](Settings& s) { s.startWithWindows = !s.startWithWindows; });
+        if (!SettingsStore::Get().Update([](Settings& s) { s.startWithWindows = !s.startWithWindows; })) {
+            RC_LOGW("Failed to roll back startWithWindows setting");
+            return "Windows didn't accept this change, and the setting could not be restored.";
+        }
     }
     if (changed.contains("pcName") || changed.contains("allowRemote") || changed.contains("cloudUrl")) m_cloud.Wake();
     if (changed.contains("externalEyeTracking") || changed.contains("externalEyeOscPort") ||
@@ -499,24 +506,22 @@ void App::HandleUiMessage(const std::string& text) {
         s["requestId"] = requestId;
         PushUi(s);
     } else if (type == "setSettings") {
-        json changes = m.value("settings", json::object());
-        auto save = [&] {
-            SettingsStore::Get().Update([&](Settings& s) {
-                json merged = s.ToJson(false);
-                for (auto& [k, v] : changes.items()) {
-                    if (k == "serverId" || k == "cloudRefreshTokenProtected" || k == "trustedDevices" ||
-                        k == "syncedSettingOwners")
-                        continue;
-                    merged[k] = v;
-                }
-                s.FromJson(merged);
-                MarkPcOwnedSyncedSettings(s, changes);
-            });
-        };
+        json changes;
+        try {
+            if (m.contains("settings") && !m["settings"].is_object())
+                throw std::invalid_argument("settings must be an object");
+            changes = NormalizePcSettingsChanges(m.value("settings", json::object()));
+            if (auto session = m_server.ActiveSession()) session->OwnSyncedSettings(changes);
+            else {
+                if (!SettingsStore::Get().Update([&](Settings& s) { ApplyPcSettingsEdit(s, changes); }))
+                    throw std::runtime_error("Failed to save settings");
+            }
+        } catch (const std::exception& e) {
+            reply({{"ok", false}, {"error", e.what()}, {"settings", SettingsForUi()}});
+            return;
+        }
         if (changes.contains("recordLogs") && changes["recordLogs"].is_boolean() && changes["recordLogs"].get<bool>())
             g_recordLogs.store(true, std::memory_order_relaxed);
-        if (auto session = m_server.ActiveSession()) session->OwnSyncedSettings(changes, save);
-        else save();
         const bool rec = SettingsStore::Get().Snapshot().recordLogs;
         g_recordLogs.store(rec, std::memory_order_relaxed);
         if (!rec) CloseStreamerLog();
@@ -563,9 +568,12 @@ void App::HandleUiMessage(const std::string& text) {
         RunAsync([this] { m_server.DisconnectActive("disconnected_by_pc"); });
     } else if (type == "removeTrusted") {
         const std::string id = m.value("deviceId", "");
-        SettingsStore::Get().Update([&](Settings& s) {
-            std::erase_if(s.trustedDevices, [&](const TrustedDevice& d) { return d.id == id; });
-        });
+        if (!SettingsStore::Get().Update([&](Settings& s) {
+                std::erase_if(s.trustedDevices, [&](const TrustedDevice& d) { return d.id == id; });
+            })) {
+            reply({{"ok", false}, {"error", "Failed to save settings"}});
+            return;
+        }
         reply({{"ok", true}});
     } else if (type == "signIn" || type == "register") {
         const std::string email = m.value("email", ""), password = m.value("password", ""), name = m.value("name", "");
@@ -590,9 +598,23 @@ void App::HandleUiMessage(const std::string& text) {
     } else if (type == "setOpenXrRuntime") {
         const std::string runtime = m.value("runtime", "steamvr");
         RunAsync([=] {
-            const bool ok = openxr::SetActiveRuntime(runtime);
-            if (ok) SettingsStore::Get().Update([&](Settings& s) { s.openxrRuntime = runtime; });
-            reply({{"ok", ok}});
+            std::string previous;
+            if (!SettingsStore::Get().Update([&](Settings& s) {
+                    previous = s.openxrRuntime;
+                    s.openxrRuntime = runtime;
+                })) {
+                reply({{"ok", false}, {"error", "Failed to save settings"}});
+                return;
+            }
+            if (!openxr::SetActiveRuntime(runtime)) {
+                const bool restored = SettingsStore::Get().Update([&](Settings& s) {
+                    if (s.openxrRuntime == runtime) s.openxrRuntime = previous;
+                });
+                reply({{"ok", false}, {"error", restored ? "Windows didn't accept this runtime."
+                                                          : "Windows didn't accept this runtime, and the setting could not be restored."}});
+                return;
+            }
+            reply({{"ok", true}});
         });
     } else if (type == "setFirewall") {
         const bool allowPublic = m.value("allowPublic", false);

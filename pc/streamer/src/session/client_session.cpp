@@ -143,6 +143,66 @@ static void LogVrShapeReadings() {
             fovOff ? "announced-vs-fov-tan over 2%, " : "", renderOff ? "announced-vs-rendered over 2%" : "");
 }
 
+bool ReadPcRevision(const json& value, uint64_t& revision) {
+    if (value.is_number_unsigned()) {
+        revision = value.get<uint64_t>();
+    } else if (value.is_number_integer()) {
+        const auto parsed = value.get<int64_t>();
+        if (parsed < 0) return false;
+        revision = uint64_t(parsed);
+    } else {
+        return false;
+    }
+    return revision < UINT64_MAX;
+}
+
+bool ReadSettingsUpdateRevision(const json& message, uint64_t& revision, bool& present) {
+    const auto field = message.find("settingsUpdateRevision");
+    present = field != message.end();
+    if (!present) return true;
+    if (field->is_number_unsigned()) {
+        revision = field->get<uint64_t>();
+    } else if (field->is_number_integer()) {
+        const auto value = field->get<int64_t>();
+        if (value <= 0) return false;
+        revision = uint64_t(value);
+    } else {
+        return false;
+    }
+    return revision > 0 && revision < UINT64_MAX;
+}
+
+bool HasSettingsSnapshot(const json& message) {
+    const auto settings = message.find("settings");
+    return settings != message.end() && settings->is_object() && !settings->empty();
+}
+
+bool ValidSettingsUpdateEnvelope(const json& message, const std::map<std::string, uint64_t>& issuedRevisions) {
+    uint64_t sequence = 0;
+    bool present = false;
+    if (!ReadSettingsUpdateRevision(message, sequence, present)) return false;
+    if (const auto settings = message.find("settings"); settings != message.end()) {
+        if (!settings->is_object()) return false;
+        for (const char* key : kSessionSyncedKeys) {
+            const auto value = settings->find(key);
+            if (value != settings->end() && !ValidSyncedSettingValue(key, *value)) return false;
+        }
+    }
+    for (const char* field : {"_pcRevisions", "ackPcRevisions"}) {
+        const auto revisions = message.find(field);
+        if (revisions == message.end()) continue;
+        if (!revisions->is_object()) return false;
+        for (auto rev = revisions->begin(); rev != revisions->end(); ++rev) {
+            uint64_t parsed = 0;
+            if (!ReadPcRevision(rev.value(), parsed)) return false;
+            const auto issued = issuedRevisions.find(rev.key());
+            const uint64_t upperBound = issued == issuedRevisions.end() ? 0 : issued->second;
+            if (parsed > upperBound) return false;
+        }
+    }
+    return true;
+}
+
 // A19 audit #5: readable names for the synced keys in the ownership notice.
 std::string SyncedKeyTitle(const std::string& key) {
     if (key == rc::synced::kCodec) return "Video codec";
@@ -196,12 +256,13 @@ ClientSession::ClientSession(std::unique_ptr<rc::Connection> connection, const H
 void ClientSession::LoadPersistedPcOwnership() {
     const Settings pc = SettingsStore::Get().Snapshot();
     const json values = pc.ToJson(true);
+    m_pcRevision = pc.syncedSettingsRevision ? pc.syncedSettingsRevision : SyncedSettingsRevisionEpoch();
     for (const char* key : kSessionSyncedKeys) {
+        const auto revision = pc.syncedSettingRevisions.find(key);
+        if (revision != pc.syncedSettingRevisions.end() && revision->second < UINT64_MAX)
+            m_pcKeyRevisions[key] = revision->second;
         const auto owner = pc.syncedSettingOwners.find(key);
-        if (owner == pc.syncedSettingOwners.end() || owner->second != "pc") continue;
-        const std::string uiKey = std::string(key) == "gazeFoveation" ? "foveatedEncoding" : key;
-        m_ownedSettings[key] = values.at(uiKey);
-        m_pcKeyRevisions[key] = ++m_pcRevision;
+        // Rejected hello packets must not turn headset-owned persisted values into session defaults.
         if (std::string(key) == rc::synced::kCodec) m_settings.codec = pc.codec;
         else if (std::string(key) == rc::synced::kTenBit) m_settings.tenBit = pc.tenBit;
         else if (std::string(key) == rc::synced::kAdaptiveBitrate) m_settings.adaptiveBitrate = pc.adaptiveBitrate;
@@ -211,7 +272,23 @@ void ClientSession::LoadPersistedPcOwnership() {
         else if (std::string(key) == "foveaPeriphery") m_settings.foveaPeriphery = pc.foveaPeriphery;
         else if (std::string(key) == "streamAudio") m_settings.streamAudio = pc.streamAudio;
         else if (std::string(key) == "micPassthrough") m_settings.micPassthrough = pc.micPassthrough;
+        if (owner == pc.syncedSettingOwners.end() || owner->second != "pc") continue;
+        const std::string uiKey = std::string(key) == "gazeFoveation" ? "foveatedEncoding" : key;
+        m_ownedSettings[key] = values.at(uiKey);
+        if (!m_pcKeyRevisions.count(key)) m_pcKeyRevisions[key] = m_pcRevision;
     }
+}
+
+void ClientSession::EnableAutoFoveationLocked() {
+    uint64_t revision = 0;
+    if (!SettingsStore::Get().Update([&](Settings& s) {
+            revision = ApplyPcSettingsEdit(s, json{{"foveatedEncoding", true}});
+        }))
+        throw std::runtime_error("Failed to save settings");
+    m_pcRevision = revision;
+    m_ownedSettings["gazeFoveation"] = json(true);
+    m_pcKeyRevisions["gazeFoveation"] = revision;
+    m_settings.gazeFoveation = true;
 }
 
 // Picks up the setting. With announce, tells the headset when it changed, so a click that does
@@ -324,49 +401,55 @@ json ClientSession::SyncedSettingsForUi() {
 bool ClientSession::AdoptHeadsetOwnedSettings() {
     // Ownership and persistence share the PC edit's lock, so no newer PC write is overwritten.
     std::lock_guard lock(m_mutex);
+    return AdoptHeadsetOwnedSettingsLocked(m_settings, m_ownedSettings);
+}
+
+bool ClientSession::AdoptHeadsetOwnedSettingsLocked(const ClientStreamSettings& settings,
+                                                    const std::map<std::string, json>& owned) {
     const Settings pc = SettingsStore::Get().Snapshot();
     // A86 (user, 2026-11-23): the picture tier is no longer a synced choice. The PC
     // used to adopt a headset-owned streamProfile into its settings so the headset's
     // slider became the tuner's floor; both sliders are gone now, so a value a
     // headset still sends is IGNORED - never adopted. Adaptive bitrate keeps the
     // pre-A86 rule untouched.
-    const bool adaptiveDiff = !m_ownedSettings.count(rc::synced::kAdaptiveBitrate) &&
-                              pc.adaptiveBitrate != m_settings.adaptiveBitrate;
-    const bool codecDiff = !m_ownedSettings.count(rc::synced::kCodec) && pc.codec != m_settings.codec;
-    const bool tenBitDiff = !m_ownedSettings.count(rc::synced::kTenBit) && pc.tenBit != m_settings.tenBit;
-    const bool desktopFpsDiff = !m_ownedSettings.count(rc::synced::kDesktopFps) &&
-                                pc.desktopFps != m_settings.desktopFps;
-    const bool foveatedDiff = !m_ownedSettings.count("gazeFoveation") &&
-                              pc.foveatedEncoding != m_settings.gazeFoveation;
-    const bool foveaSizeDiff = !m_ownedSettings.count("foveaSize") && pc.foveaSize != m_settings.foveaSize;
-    const bool foveaPeripheryDiff = !m_ownedSettings.count("foveaPeriphery") &&
-                                   pc.foveaPeriphery != m_settings.foveaPeriphery;
-    const bool streamAudioDiff = !m_ownedSettings.count("streamAudio") && pc.streamAudio != m_settings.streamAudio;
-    const bool micPassthroughDiff = !m_ownedSettings.count("micPassthrough") &&
-                                    pc.micPassthrough != m_settings.micPassthrough;
+    const bool adaptiveDiff = !owned.count(rc::synced::kAdaptiveBitrate) &&
+                              pc.adaptiveBitrate != settings.adaptiveBitrate;
+    const bool codecDiff = !owned.count(rc::synced::kCodec) && pc.codec != settings.codec;
+    const bool tenBitDiff = !owned.count(rc::synced::kTenBit) && pc.tenBit != settings.tenBit;
+    const bool desktopFpsDiff = !owned.count(rc::synced::kDesktopFps) &&
+                                pc.desktopFps != settings.desktopFps;
+    const bool foveatedDiff = !owned.count("gazeFoveation") &&
+                              pc.foveatedEncoding != settings.gazeFoveation;
+    const bool foveaSizeDiff = !owned.count("foveaSize") && pc.foveaSize != settings.foveaSize;
+    const bool foveaPeripheryDiff = !owned.count("foveaPeriphery") &&
+                                   pc.foveaPeriphery != settings.foveaPeriphery;
+    const bool streamAudioDiff = !owned.count("streamAudio") && pc.streamAudio != settings.streamAudio;
+    const bool micPassthroughDiff = !owned.count("micPassthrough") &&
+                                    pc.micPassthrough != settings.micPassthrough;
     if (!adaptiveDiff && !codecDiff && !tenBitDiff && !desktopFpsDiff && !foveatedDiff && !foveaSizeDiff &&
         !foveaPeripheryDiff && !streamAudioDiff && !micPassthroughDiff)
+        return true;
+    if (!SettingsStore::Get().Update([&](Settings& s) {
+            if (adaptiveDiff) s.adaptiveBitrate = settings.adaptiveBitrate;
+            if (codecDiff) s.codec = settings.codec;
+            if (tenBitDiff) s.tenBit = settings.tenBit;
+            if (desktopFpsDiff) s.desktopFps = settings.desktopFps;
+            if (foveatedDiff) s.foveatedEncoding = settings.gazeFoveation;
+            if (foveaSizeDiff) s.foveaSize = settings.foveaSize;
+            if (foveaPeripheryDiff) s.foveaPeriphery = settings.foveaPeriphery;
+            if (streamAudioDiff) s.streamAudio = settings.streamAudio;
+            if (micPassthroughDiff) s.micPassthrough = settings.micPassthrough;
+            if (adaptiveDiff) s.syncedSettingOwners[rc::synced::kAdaptiveBitrate] = "headset";
+            if (codecDiff) s.syncedSettingOwners[rc::synced::kCodec] = "headset";
+            if (tenBitDiff) s.syncedSettingOwners[rc::synced::kTenBit] = "headset";
+            if (desktopFpsDiff) s.syncedSettingOwners[rc::synced::kDesktopFps] = "headset";
+            if (foveatedDiff) s.syncedSettingOwners["gazeFoveation"] = "headset";
+            if (foveaSizeDiff) s.syncedSettingOwners["foveaSize"] = "headset";
+            if (foveaPeripheryDiff) s.syncedSettingOwners["foveaPeriphery"] = "headset";
+            if (streamAudioDiff) s.syncedSettingOwners["streamAudio"] = "headset";
+            if (micPassthroughDiff) s.syncedSettingOwners["micPassthrough"] = "headset";
+        }))
         return false;
-    SettingsStore::Get().Update([&](Settings& s) {
-        if (adaptiveDiff) s.adaptiveBitrate = m_settings.adaptiveBitrate;
-        if (codecDiff) s.codec = m_settings.codec;
-        if (tenBitDiff) s.tenBit = m_settings.tenBit;
-        if (desktopFpsDiff) s.desktopFps = m_settings.desktopFps;
-        if (foveatedDiff) s.foveatedEncoding = m_settings.gazeFoveation;
-        if (foveaSizeDiff) s.foveaSize = m_settings.foveaSize;
-        if (foveaPeripheryDiff) s.foveaPeriphery = m_settings.foveaPeriphery;
-        if (streamAudioDiff) s.streamAudio = m_settings.streamAudio;
-        if (micPassthroughDiff) s.micPassthrough = m_settings.micPassthrough;
-        if (adaptiveDiff) s.syncedSettingOwners[rc::synced::kAdaptiveBitrate] = "headset";
-        if (codecDiff) s.syncedSettingOwners[rc::synced::kCodec] = "headset";
-        if (tenBitDiff) s.syncedSettingOwners[rc::synced::kTenBit] = "headset";
-        if (desktopFpsDiff) s.syncedSettingOwners[rc::synced::kDesktopFps] = "headset";
-        if (foveatedDiff) s.syncedSettingOwners["gazeFoveation"] = "headset";
-        if (foveaSizeDiff) s.syncedSettingOwners["foveaSize"] = "headset";
-        if (foveaPeripheryDiff) s.syncedSettingOwners["foveaPeriphery"] = "headset";
-        if (streamAudioDiff) s.syncedSettingOwners["streamAudio"] = "headset";
-        if (micPassthroughDiff) s.syncedSettingOwners["micPassthrough"] = "headset";
-    });
     return true;
 }
 
@@ -414,6 +497,11 @@ void ClientSession::OnControl(const std::string& text) {
 }
 
 void ClientSession::Enqueue(json message) {
+    std::lock_guard sessionLock(m_mutex);
+    EnqueueLocked(std::move(message));
+}
+
+void ClientSession::EnqueueLocked(json message) {
     std::lock_guard lock(m_queueMutex);
     if (m_closed) return;
     const auto coalesces = [](const std::string& type) {
@@ -425,24 +513,78 @@ void ClientSession::Enqueue(json message) {
     // through the throwing accessor would still be one malformed control
     // message away from std::terminate if that ever changed.
     const std::string type = StrField(message, "type");
+    if (type == rc::msg::kUpdateSettings && !ValidSettingsUpdateEnvelope(message, m_pcKeyRevisions)) return;
     if (coalesces(type)) {
         for (auto it = m_queue.rbegin(); it != m_queue.rend(); ++it) {
             const std::string queuedType = StrField(*it, "type");
             if (!coalesces(queuedType)) break;
             if (queuedType != type) continue;
             if (type == rc::msg::kUpdateSettings) {
-                // Merged without value() so a wrong-typed "settings" reads as nothing to merge
-                // instead of throwing (this is reached from the receive thread).
+                uint64_t incomingRevision = 0, queuedRevision = 0;
+                bool incomingPresent = false, queuedPresent = false;
+                if (!ReadSettingsUpdateRevision(message, incomingRevision, incomingPresent)) return;
+                const bool queuedValid = ReadSettingsUpdateRevision(*it, queuedRevision, queuedPresent);
+                const bool incomingSnapshot = HasSettingsSnapshot(message);
+                const bool queuedSnapshot = HasSettingsSnapshot(*it);
+                if (incomingSnapshot) {
+                    if (!queuedSnapshot) {
+                        *it = std::move(message);
+                        return;
+                    }
+                    if (queuedValid && queuedPresent) {
+                        if (!incomingPresent || incomingRevision <= queuedRevision) return;
+                        *it = std::move(message);
+                        return;
+                    }
+                    if (queuedValid && incomingPresent) {
+                        *it = std::move(message);
+                        return;
+                    }
+                } else if (!queuedSnapshot && !queuedPresent && incomingPresent) {
+                    (*it)["settingsUpdateRevision"] = incomingRevision;
+                }
+                // Legacy endpoints have no snapshot sequence. A value and its ACK are one
+                // decision: an ACK-only update retires the older queued value for that key.
                 json& queued = (*it)["settings"];
-                if (!queued.is_object()) break;
+                if (!queued.is_object()) {
+                    if (incomingSnapshot || queuedSnapshot) break;
+                    queued = json::object();
+                }
                 const json& incoming = ObjectField(message, "settings");
-                if (!incoming.empty()) queued.update(incoming);
-                for (const char* field : {"_pcRevisions", "ackPcRevisions"}) {
-                    if (const auto revisions = message.find(field);
-                        revisions != message.end() && revisions->is_object()) {
-                        json& merged = (*it)[field];
-                        if (!merged.is_object()) merged = json::object();
-                        merged.update(*revisions);
+                const auto effectiveRevisions = [](const json& envelope) -> const json* {
+                    if (const auto revisions = envelope.find("ackPcRevisions"); revisions != envelope.end())
+                        return &*revisions;
+                    if (const auto revisions = envelope.find("_pcRevisions"); revisions != envelope.end())
+                        return &*revisions;
+                    return nullptr;
+                };
+                const auto revisionFor = [&](const json& envelope, const std::string& key) {
+                    const json* revisions = effectiveRevisions(envelope);
+                    if (!revisions) return uint64_t{0};
+                    const auto rev = revisions->find(key);
+                    return rev == revisions->end() ? uint64_t{0} : rev->get<uint64_t>();
+                };
+                const json* queuedRevisions = effectiveRevisions(*it);
+                json mergedRevisions = queuedRevisions ? *queuedRevisions : json::object();
+                (*it).erase("_pcRevisions");
+                (*it)["ackPcRevisions"] = std::move(mergedRevisions);
+                json& merged = (*it)["ackPcRevisions"];
+                for (auto value = incoming.begin(); value != incoming.end(); ++value) {
+                    const bool synced = std::find(std::begin(kSessionSyncedKeys), std::end(kSessionSyncedKeys),
+                                                  value.key()) != std::end(kSessionSyncedKeys);
+                    if (synced && revisionFor(message, value.key()) < revisionFor(*it, value.key())) continue;
+                    queued[value.key()] = value.value();
+                }
+                if (const json* incomingRevisions = effectiveRevisions(message)) {
+                    const bool preserveQueuedValues = (incomingPresent || queuedPresent) && !incomingSnapshot;
+                    for (auto rev = incomingRevisions->begin(); rev != incomingRevisions->end(); ++rev) {
+                        const auto previous = merged.find(rev.key());
+                        const uint64_t queuedRevision = previous == merged.end() ? 0 : previous->get<uint64_t>();
+                        const uint64_t incomingRevision = rev->get<uint64_t>();
+                        if (incomingRevision < queuedRevision) continue;
+                        merged[rev.key()] = rev.value();
+                        if (incomingRevision > queuedRevision && !incoming.contains(rev.key()) && !preserveQueuedValues)
+                            queued.erase(rev.key());
                     }
                 }
             }
@@ -677,7 +819,7 @@ void ClientSession::HandleMessage(const json& m) {
     if (type == "_rebuild") return RestartVideoForProfile(m.value("vr", false), m.value("desktop", false));
     if (type == "_serverInfo") return SendServerInfo();
     if (type == rc::msg::kClientInfo) {
-        ApplyClientInfo(m);
+        if (!ApplyClientInfo(m)) return;
         {
             const ClientStreamSettings hs = StreamSettings();
             RC_LOGI("Headset initial settings: codec=%s tenBit=%d frameGen=%d scale=%.2f matchSteamVr=%d "
@@ -688,7 +830,6 @@ void ClientSession::HandleMessage(const json& m) {
                     hs.vrBitrateMbps, int(hs.adaptiveBitrate), int(hs.streamAudio), int(hs.micPassthrough),
                     hs.debugEncodeScalePct);
         }
-        AdoptHeadsetOwnedSettings();
         LogAutoCapability();
         SendServerInfo();
         SendMonitors();
@@ -698,7 +839,7 @@ void ClientSession::HandleMessage(const json& m) {
     }
     if (type == rc::msg::kUpdateSettings) {
         ClientStreamSettings before = StreamSettings();
-        ApplyClientInfo(m);
+        if (!ApplyClientInfo(m)) return;
         ClientStreamSettings after = StreamSettings();
         {
             auto logBool = [](const char* k, bool a, bool b) {
@@ -748,7 +889,6 @@ void ClientSession::HandleMessage(const json& m) {
             RC_LOGI("Headset moved refreshRate %.0f -> %.0f Hz but both map to the %.0f Hz the stream already "
                     "runs at (device list [%s]) - no rebuild",
                     before.refreshRate, after.refreshRate, hzAfter, A82RateList(m_caps.refreshRates).c_str());
-        AdoptHeadsetOwnedSettings();
         // A86: the headset slider and its floor are gone. Legacy clients still send
         // streamProfile, but it is not adopted and cannot restart a stream.
         const bool videoChanged = before.codec != after.codec || before.tenBit != after.tenBit ||
@@ -877,7 +1017,7 @@ void ClientSession::HandleMessage(const json& m) {
                         m_autoscale.Pct(), decodeMs, c.decodeBudgetMs, dropped);
             if (r.changed) {
                 m_autoTune.NoteLadderStep(rc::NowNs());  // one variable per cooldown window
-                OnStreamProfileChanged();
+                EnqueueLocked(json{{"type", "_profile"}});
             }
         }
         // PLAN-AUTO-TUNE / A84b §1: the decision layer, called on every stats tick
@@ -952,19 +1092,23 @@ void ClientSession::HandleHmdLog(const json& m) {
     }
 }
 
-void ClientSession::ApplyClientInfo(const json& m) {
+bool ClientSession::ApplyClientInfo(const json& m) {
     std::lock_guard lock(m_mutex);
+    if (!ValidSettingsUpdateEnvelope(m, m_pcKeyRevisions)) return false;
+    ClientCaps caps = m_caps;
+    ClientStreamSettings settings = m_settings;
+    auto owned = m_ownedSettings;
     // Everything here comes off the wire, and every read is type-checked (json_field.h). A field
     // of the wrong type used to throw type_error out of the handshake and out of the receive
     // thread, where an uncaught throw is std::terminate.
     if (const auto display = m.find("display"); display != m.end() && display->is_object()) {
         const json& d = *display;
-        const uint32_t eyeW = UIntField(d, "eyeWidth", m_caps.recommendedEyeWidth);
-        if (rc::PlausibleEyeSize(eyeW)) m_caps.recommendedEyeWidth = eyeW;
-        const uint32_t eyeH = UIntField(d, "eyeHeight", m_caps.recommendedEyeHeight);
-        if (rc::PlausibleEyeSize(eyeH)) m_caps.recommendedEyeHeight = eyeH;
-        const float ipd = FloatField(d, "ipd", m_caps.ipd);
-        if (rc::PlausibleIpd(ipd)) m_caps.ipd = ipd;
+        const uint32_t eyeW = UIntField(d, "eyeWidth", caps.recommendedEyeWidth);
+        if (rc::PlausibleEyeSize(eyeW)) caps.recommendedEyeWidth = eyeW;
+        const uint32_t eyeH = UIntField(d, "eyeHeight", caps.recommendedEyeHeight);
+        if (rc::PlausibleEyeSize(eyeH)) caps.recommendedEyeHeight = eyeH;
+        const float ipd = FloatField(d, "ipd", caps.ipd);
+        if (rc::PlausibleIpd(ipd)) caps.ipd = ipd;
         if (const auto rates = d.find("refreshRates"); rates != d.end() && rates->is_array()) {
             std::vector<float> valid;
             for (const auto& r : *rates) {
@@ -972,7 +1116,7 @@ void ClientSession::ApplyClientInfo(const json& m) {
                 const float hzF = float(r.get<double>());
                 if (rc::PlausibleRefreshRate(hzF)) valid.push_back(hzF);
             }
-            if (!valid.empty()) m_caps.refreshRates = std::move(valid);
+            if (!valid.empty()) caps.refreshRates = std::move(valid);
         }
         // Two eyes, four tan halves each - anything else is not a projection we can use, and the
         // shape has to be checked before indexing into it.
@@ -981,94 +1125,118 @@ void ClientSession::ApplyClientInfo(const json& m) {
                                          (*fov)[1].is_array() && (*fov)[1].size() == 4) {
             float t[2][4];
             for (int e = 0; e < 2; e++)
-                for (int k = 0; k < 4; k++) t[e][k] = FloatAt((*fov)[e], size_t(k), m_caps.fovTan[e][k]);
+                for (int k = 0; k < 4; k++) t[e][k] = FloatAt((*fov)[e], size_t(k), caps.fovTan[e][k]);
             // A61: two in-range halves can still sum to zero (0,0 / -1,1); such a pair
             // collapses SteamVR's frustum and makes the fovea placement divide by zero.
             // A block we cannot use keeps the previous one whole.
             if (rc::PlausibleFovPair(t[0][0], t[0][1]) && rc::PlausibleFovPair(t[0][2], t[0][3]) &&
                 rc::PlausibleFovPair(t[1][0], t[1][1]) && rc::PlausibleFovPair(t[1][2], t[1][3]))
-                std::memcpy(m_caps.fovTan, t, sizeof(t));
+                std::memcpy(caps.fovTan, t, sizeof(t));
         }
     }
     if (const auto decoders = m.find("decoders"); decoders != m.end() && decoders->is_object()) {
         const json& d = *decoders;
-        m_caps.h264 = BoolField(d, "h264", true);
-        m_caps.hevc = BoolField(d, "hevc", true);
-        m_caps.hevc10 = BoolField(d, "hevc10", false);
-        m_caps.av1 = BoolField(d, "av1", false);
-        m_caps.av110 = BoolField(d, "av110", false);
-        const uint32_t mw = UIntField(d, "maxWidth", m_caps.maxDecodeWidth);
-        if (rc::PlausibleDecodeSize(mw)) m_caps.maxDecodeWidth = mw;
-        const uint32_t mh = UIntField(d, "maxHeight", m_caps.maxDecodeHeight);
-        if (rc::PlausibleDecodeSize(mh)) m_caps.maxDecodeHeight = mh;
+        caps.h264 = BoolField(d, "h264", true);
+        caps.hevc = BoolField(d, "hevc", true);
+        caps.hevc10 = BoolField(d, "hevc10", false);
+        caps.av1 = BoolField(d, "av1", false);
+        caps.av110 = BoolField(d, "av110", false);
+        const uint32_t mw = UIntField(d, "maxWidth", caps.maxDecodeWidth);
+        if (rc::PlausibleDecodeSize(mw)) caps.maxDecodeWidth = mw;
+        const uint32_t mh = UIntField(d, "maxHeight", caps.maxDecodeHeight);
+        if (rc::PlausibleDecodeSize(mh)) caps.maxDecodeHeight = mh;
         // ROUND18 L3: optional fps ceiling. 0/missing = old headset, no warning.
         // Reject malformed values via the shared validator (also unit-tested).
-        m_caps.maxFpsAtMaxRes = rc::ValidateDecodeFpsHint(UIntField(d, "maxFpsAtMaxRes", 0u));
+        caps.maxFpsAtMaxRes = rc::ValidateDecodeFpsHint(UIntField(d, "maxFpsAtMaxRes", 0u));
     }
-    if (const auto info = m.find("settings"); info != m.end() && info->is_object()) {
-        json s = *info;
+    uint64_t settingsUpdateRevision = 0;
+    bool hasSettingsUpdateRevision = false;
+    bool settingsSequenceValid =
+        ReadSettingsUpdateRevision(m, settingsUpdateRevision, hasSettingsUpdateRevision) &&
+        (!hasSettingsUpdateRevision || settingsUpdateRevision > m_headsetSettingsUpdateRevision);
+    const json* settingsInfo = nullptr;
+    if (HasSettingsSnapshot(m)) settingsInfo = &m.at("settings");
+    std::map<std::string, int64_t> notices = m_ownershipNoticeNs;
+    std::vector<std::string> ownershipMoves;
+    if (settingsSequenceValid && settingsInfo) {
+        json s = *settingsInfo;
+        for (const char* key : kSessionSyncedKeys) {
+            const auto value = s.find(key);
+            if (value != s.end() && !ValidSyncedSettingValue(key, *value)) s.erase(key);
+        }
         const bool hasAck = m.contains("ackPcRevisions");
         const json& revisions = ObjectField(m, hasAck ? "ackPcRevisions" : "_pcRevisions");
-        // A headset snapshot queued before a PC edit must not undo that edit later.
+        // A snapshot only carries the revisions the headset had observed when it was
+        // created. A delayed local-edit marker cannot make that snapshot newer, and an
+        // ACK above the revision issued for that key cannot participate in ordering.
         for (const char* key : kSessionSyncedKeys) {
             const auto rev = revisions.find(key);
-            // Compared as a double so an absurd revision cannot overflow a cast: any value at
-            // least the PC's means "the headset's copy is newer", which is what the number says.
-            const double theirs = rev != revisions.end() && rev->is_number() ? rev->get<double>() : 0.0;
-            if (!(theirs >= double(m_pcKeyRevisions[key]))) s.erase(key);
+            uint64_t theirs = 0;
+            const bool valid = rev == revisions.end() || ReadPcRevision(*rev, theirs);
+            if (!valid || theirs < m_pcKeyRevisions[key] || theirs > m_pcKeyRevisions[key]) s.erase(key);
         }
-        if (const std::string codec = StrField(s, "codec"); !codec.empty()) m_settings.codec = codec;
-        m_settings.tenBit = BoolField(s, "tenBit", m_settings.tenBit);
-        if (const std::string quality = StrField(s, "vrQuality"); !quality.empty()) m_settings.vrQuality = quality;
-        m_settings.vrScale = FloatField(s, "vrScale", m_settings.vrScale);
-        m_settings.matchSteamVr = BoolField(s, "matchSteamVr", m_settings.matchSteamVr);
-        m_settings.gazeFoveation = BoolField(s, "gazeFoveation", m_settings.gazeFoveation);
-        const float hFovea = FloatField(s, "foveaSize", m_settings.foveaSize);
-        m_settings.foveaSize = hFovea > 0.01f
-                                   ? std::clamp(hFovea, rc::bounds::kFoveaSizeMin, rc::bounds::kFoveaSizeMax)
-                                   : 0.0f;
-        const float hPeriph = FloatField(s, "foveaPeriphery", m_settings.foveaPeriphery);
-        m_settings.foveaPeriphery = hPeriph > 0.01f
-                                        ? std::clamp(hPeriph, rc::bounds::kFoveaPeripheryMin, rc::bounds::kFoveaPeripheryMax)
-                                        : 0.0f;
+        if (const std::string codec = StrField(s, "codec"); !codec.empty()) settings.codec = codec;
+        settings.tenBit = BoolField(s, "tenBit", settings.tenBit);
+        if (const std::string quality = StrField(s, "vrQuality"); !quality.empty()) settings.vrQuality = quality;
+        settings.vrScale = FloatField(s, "vrScale", settings.vrScale);
+        settings.matchSteamVr = BoolField(s, "matchSteamVr", settings.matchSteamVr);
+        settings.gazeFoveation = BoolField(s, "gazeFoveation", settings.gazeFoveation);
+        const float hFovea = FloatField(s, "foveaSize", settings.foveaSize);
+        settings.foveaSize = hFovea > 0.01f
+                                 ? std::clamp(hFovea, rc::bounds::kFoveaSizeMin, rc::bounds::kFoveaSizeMax)
+                                 : 0.0f;
+        const float hPeriph = FloatField(s, "foveaPeriphery", settings.foveaPeriphery);
+        settings.foveaPeriphery = hPeriph > 0.01f
+                                      ? std::clamp(hPeriph, rc::bounds::kFoveaPeripheryMin, rc::bounds::kFoveaPeripheryMax)
+                                      : 0.0f;
         // headsets before 1.2.1 only foveate tracked
-        m_settings.eyesTracked = BoolField(s, "eyesTracked", m_settings.eyesTracked);
-        m_settings.frameGeneration = BoolField(s, "frameGeneration", m_settings.frameGeneration);
-        const float hz = FloatField(s, "refreshRate", m_settings.refreshRate);
-        if (rc::PlausibleRefreshRate(hz)) m_settings.refreshRate = hz;
-        const int vrMbps = IntField(s, "vrBitrateMbps", m_settings.vrBitrateMbps);
-        m_settings.vrBitrateMbps = vrMbps ? std::clamp(vrMbps, rc::bounds::kVrBitrateMin, rc::bounds::kVrBitrateMax) : 0;
-        const int desktopMbps = IntField(s, "desktopBitrateMbps", m_settings.desktopBitrateMbps);
-        m_settings.desktopBitrateMbps =
+        settings.eyesTracked = BoolField(s, "eyesTracked", settings.eyesTracked);
+        settings.frameGeneration = BoolField(s, "frameGeneration", settings.frameGeneration);
+        const float hz = FloatField(s, "refreshRate", settings.refreshRate);
+        if (rc::PlausibleRefreshRate(hz)) settings.refreshRate = hz;
+        const int vrMbps = IntField(s, "vrBitrateMbps", settings.vrBitrateMbps);
+        settings.vrBitrateMbps = vrMbps ? std::clamp(vrMbps, rc::bounds::kVrBitrateMin, rc::bounds::kVrBitrateMax) : 0;
+        const int desktopMbps = IntField(s, "desktopBitrateMbps", settings.desktopBitrateMbps);
+        settings.desktopBitrateMbps =
             desktopMbps ? std::clamp(desktopMbps, rc::bounds::kDesktopBitrateMin, rc::bounds::kDesktopBitrateMax) : 0;
-        m_settings.desktopFps = IntField(s, "desktopFps", m_settings.desktopFps);
-        m_settings.adaptiveBitrate = BoolField(s, "adaptiveBitrate", m_settings.adaptiveBitrate);
-        m_settings.debugEncodeScalePct =
-            std::clamp(IntField(s, "debugEncodeScalePct", m_settings.debugEncodeScalePct), 0, 100);  // ROUND20 L17
-        m_settings.streamAudio = BoolField(s, "streamAudio", m_settings.streamAudio);
-        m_settings.micPassthrough = BoolField(s, "micPassthrough", m_settings.micPassthrough);
+        settings.desktopFps = IntField(s, "desktopFps", settings.desktopFps);
+        settings.adaptiveBitrate = BoolField(s, "adaptiveBitrate", settings.adaptiveBitrate);
+        settings.debugEncodeScalePct =
+            std::clamp(IntField(s, "debugEncodeScalePct", settings.debugEncodeScalePct), 0, 100);  // ROUND20 L17
+        settings.streamAudio = BoolField(s, "streamAudio", settings.streamAudio);
+        settings.micPassthrough = BoolField(s, "micPassthrough", settings.micPassthrough);
         // 头显改了某个可同步项（值与 PC 推过去的不一样）→ 这一项的所有权归它，PC 不再推。
         // §7 根因 1: the extended set adds the foveation/fovea/audio keys the UIs share.
         for (const char* key : kSessionSyncedKeys) {
             if (std::string(key) == rc::synced::kStreamProfile || !s.contains(key)) continue;
-            auto it = m_ownedSettings.find(key);
-            if (it == m_ownedSettings.end()) continue;
-            if (it->second != s[key]) {
-                m_ownedSettings.erase(it);
-                // A19 audit #5: an ownership move used to be silent on both ends - say
-                // so on the existing notice channel instead. The same key stays quiet
-                // for 10 s: one settings batch can move several keys, and repeated
-                // edits must not spam the headset.
-                const int64_t now = rc::NowNs();
-                if (now - m_ownershipNoticeNs[key] > 10'000'000'000LL) {
-                    m_ownershipNoticeNs[key] = now;
-                    SendControl({{"type", rc::msg::kNotice},
-                                 {"level", "info"},
-                                 {"text", SyncedKeyTitle(key) + " is now controlled by the headset."}});
-                }
+            auto it = owned.find(key);
+            if (it == owned.end() || it->second == s[key]) continue;
+            owned.erase(it);
+            // A19 audit #5: an ownership move used to be silent on both ends - say
+            // so on the existing notice channel instead. The same key stays quiet
+            // for 10 s: one settings batch can move several keys, and repeated
+            // edits must not spam the headset.
+            const int64_t now = rc::NowNs();
+            if (now - notices[key] > 10'000'000'000LL) {
+                notices[key] = now;
+                ownershipMoves.push_back(key);
             }
         }
+        if (!AdoptHeadsetOwnedSettingsLocked(settings, owned)) return false;
+        m_caps = std::move(caps);
+        m_settings = std::move(settings);
+        m_ownedSettings = std::move(owned);
+        m_ownershipNoticeNs = std::move(notices);
+        for (const auto& key : ownershipMoves) {
+            SendControl({{"type", rc::msg::kNotice},
+                         {"level", "info"},
+                         {"text", SyncedKeyTitle(key) + " is now controlled by the headset."}});
+        }
+        if (hasSettingsUpdateRevision) m_headsetSettingsUpdateRevision = settingsUpdateRevision;
+        return true;
     }
+    m_caps = std::move(caps);
+    return true;
 }
 
 rc::VideoCodec ClientSession::ChooseCodec(bool forVr) const {
@@ -1180,36 +1348,39 @@ json ClientSession::OwnedSettingsJson(json* revisions) {
     return out;
 }
 
-void ClientSession::OwnSyncedSettings(const json& changed, const std::function<void()>& save) {
+void ClientSession::OwnSyncedSettings(const json& changed) {
     std::lock_guard lock(m_mutex);
-    save();
+    const json normalized = NormalizePcSettingsChanges(changed);
+    uint64_t revision = 0;
+    if (!SettingsStore::Get().Update([&](Settings& s) { revision = ApplyPcSettingsEdit(s, normalized); }))
+        throw std::runtime_error("Failed to save settings");
     const Settings s = SettingsStore::Get().Snapshot();
     const json values = s.ToJson(true);
-    ++m_pcRevision;
+    m_pcRevision = revision;
     // §7 根因 1: the extended set adds the foveation/fovea/audio keys the UIs share. The
     // combined gaze-foveation switch is special-cased: the PC field is foveatedEncoding,
     // the wire/headset key is gazeFoveation (the headset's canonical name).
     for (const char* key : kSessionSyncedKeys) {
         if (std::string(key) == "gazeFoveation") continue;
-        if (!changed.contains(key)) continue;
+        if (!normalized.contains(key)) continue;
         m_ownedSettings[key] = values[key];
         m_pcKeyRevisions[key] = m_pcRevision;
     }
-    if (changed.contains("foveatedEncoding")) {
+    if (normalized.contains("foveatedEncoding")) {
         m_ownedSettings["gazeFoveation"] = values["foveatedEncoding"];
         m_pcKeyRevisions["gazeFoveation"] = m_pcRevision;
         m_settings.gazeFoveation = s.foveatedEncoding;
     }
     // §7: mirror the headset-shared audio keys into the in-memory settings so the PC UI
     // reflects adopted values without waiting for the store round-trip.
-    if (changed.contains("streamAudio")) m_settings.streamAudio = s.streamAudio;
-    if (changed.contains("micPassthrough")) m_settings.micPassthrough = s.micPassthrough;
-    if (changed.contains("foveaSize")) m_settings.foveaSize = s.foveaSize;
-    if (changed.contains("foveaPeriphery")) m_settings.foveaPeriphery = s.foveaPeriphery;
-    if (changed.contains(rc::synced::kCodec)) m_settings.codec = s.codec;
-    if (changed.contains(rc::synced::kTenBit)) m_settings.tenBit = s.tenBit;
-    if (changed.contains(rc::synced::kAdaptiveBitrate)) m_settings.adaptiveBitrate = s.adaptiveBitrate;
-    if (changed.contains(rc::synced::kDesktopFps)) m_settings.desktopFps = s.desktopFps;
+    if (normalized.contains("streamAudio")) m_settings.streamAudio = s.streamAudio;
+    if (normalized.contains("micPassthrough")) m_settings.micPassthrough = s.micPassthrough;
+    if (normalized.contains("foveaSize")) m_settings.foveaSize = s.foveaSize;
+    if (normalized.contains("foveaPeriphery")) m_settings.foveaPeriphery = s.foveaPeriphery;
+    if (normalized.contains(rc::synced::kCodec)) m_settings.codec = s.codec;
+    if (normalized.contains(rc::synced::kTenBit)) m_settings.tenBit = s.tenBit;
+    if (normalized.contains(rc::synced::kAdaptiveBitrate)) m_settings.adaptiveBitrate = s.adaptiveBitrate;
+    if (normalized.contains(rc::synced::kDesktopFps)) m_settings.desktopFps = s.desktopFps;
 }
 
 void ClientSession::SendMonitors() {
@@ -1446,13 +1617,10 @@ void ClientSession::RunAutoTune() {
     bool needRebuild = true;
     switch (r.action) {
         case rc::AutoAction::CbrOff:
-            SettingsStore::Get().Update([](Settings& s) { s.qualityProfileCbr = false; });
+            if (!SettingsStore::Get().Update([](Settings& s) { s.qualityProfileCbr = false; })) return;
             break;
         case rc::AutoAction::FoveaOn:
-            SettingsStore::Get().Update([](Settings& s) {
-                s.foveatedEncoding = true;
-                MarkPcOwnedSyncedSettings(s, json{{"foveatedEncoding", true}});
-            });
+            EnableAutoFoveationLocked();
             break;
         // A84: the picture rung is NOT a settings write any more. Moving the synced
         // key would move the user's floor with it - which is how the slider became a
@@ -1496,7 +1664,7 @@ void ClientSession::RunAutoTune() {
     }
     // CBR/foveation are settings writes: the user's own channel takes this same
     // rebuild path (App::ApplySettingSideEffects -> OnStreamProfileChanged).
-    if (needRebuild) OnStreamProfileChanged();
+    if (needRebuild) EnqueueLocked(json{{"type", "_profile"}});
 }
 
 void ClientSession::RestartVideoForProfile(bool vr, bool desktop) {

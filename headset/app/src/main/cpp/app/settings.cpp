@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <system_error>
 
@@ -70,6 +71,9 @@ json HeadsetSettings::ToJson() const {
             {"vrMenuHints", vrMenuHints},
             {"manualPc", manualPc},
             {"deviceSecret", deviceSecret},
+            {"settingsSyncPcId", settingsSyncPcId},
+            {"appliedPcRevisions", appliedPcRevisions},
+            {"localEditPcRevisions", localEditPcRevisions},
             {"cloudServer", cloudServer},
             {"cloudRefreshToken", cloudRefreshToken},
             {"cloudUserName", cloudUserName},
@@ -166,6 +170,19 @@ void HeadsetSettings::FromJson(const json& j) {
     get("vrMenuHints", vrMenuHints);
     get("manualPc", manualPc);
     get("deviceSecret", deviceSecret);
+    get("settingsSyncPcId", settingsSyncPcId);
+    const auto readRevisions = [&](const char* key, std::map<std::string, uint64_t>& out) {
+        out.clear();
+        const auto field = j.find(key);
+        if (field == j.end() || !field->is_object()) return;
+        for (auto it = field->begin(); it != field->end(); ++it) {
+            if (!it.value().is_number_unsigned()) continue;
+            const uint64_t revision = it.value().get<uint64_t>();
+            if (revision < std::numeric_limits<uint64_t>::max()) out[it.key()] = revision;
+        }
+    };
+    readRevisions("appliedPcRevisions", appliedPcRevisions);
+    readRevisions("localEditPcRevisions", localEditPcRevisions);
     get("cloudServer", cloudServer);
     get("cloudRefreshToken", cloudRefreshToken);
     get("cloudUserName", cloudUserName);
@@ -209,7 +226,7 @@ HeadsetSettings HeadsetSettings::Load(const std::string& path) {
     return s;
 }
 
-void HeadsetSettings::Save(const std::string& path) const {
+bool HeadsetSettings::Save(const std::string& path) const {
     const auto toPath = [](const std::string& p) {
         const auto* u8 = reinterpret_cast<const char8_t*>(p.data());
         return std::filesystem::path(u8, u8 + p.size());
@@ -221,12 +238,16 @@ void HeadsetSettings::Save(const std::string& path) const {
         f.flush();
         if (!f) {
             RC_LOGW("settings.json write failed, keeping existing");
-            return;
+            return false;
         }
     }
     std::error_code ec;
     std::filesystem::rename(toPath(tmp), toPath(path), ec);
-    if (ec) RC_LOGW("settings.json rename failed: %s", ec.message().c_str());
+    if (ec) {
+        RC_LOGW("settings.json rename failed: %s", ec.message().c_str());
+        return false;
+    }
+    return true;
 }
 
 }  // namespace rv

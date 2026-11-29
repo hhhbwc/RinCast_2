@@ -195,9 +195,9 @@ function bindSettings() {
 // never has to know its own setting key.
 // A86: the picture-priority slider (data-unit="profile") is gone, so no control on the
 // page names a tier any more and this is the bitrate formatter only.
-function rangeText(el) {
+function rangeText(el, value = Number(el.value)) {
   const unit = el.dataset.unit || "mbps";
-  const num = Number(el.value);
+  const num = Number(value);
   if (unit === "pct-auto") {
     const floor = Number(el.dataset.autoFloor || 0);
     return num <= floor + 0.005 ? t("video.encScaleAuto") : `${Math.round(num * 100)}%`;
@@ -206,16 +206,21 @@ function rangeText(el) {
   if (unit === "gain") return `${num.toFixed(2)}×`;
   return `${el.value} Mbps`;
 }
-function updateRangeLabel(el) {
-  const text = rangeText(el);
+function updateRangeLabel(el, text = rangeText(el)) {
   el.parentElement.querySelector("output").textContent = text;
   el.setAttribute("aria-valuetext", text);
   el.style.setProperty("--fill", `${((el.value - el.min) / (el.max - el.min)) * 100}%`);
 }
-function renderRangeValue(el, value) {
+function renderRangeValue(el, value, text) {
   if (document.activeElement === el) return;
   el.value = String(value);
-  updateRangeLabel(el);
+  updateRangeLabel(el, text);
+}
+function renderFoveaValue(el, value) {
+  const number = Number(value);
+  const automatic = !(number > 0.01);
+  renderRangeValue(el, automatic ? Number(el.dataset.autoFloor) : number,
+    automatic ? t("video.encScaleAuto") : `${Math.round(number * 100)}%`);
 }
 // A setting that failed says so next to itself. One that worked just stays as you left it.
 function settingError(el, text) {
@@ -294,7 +299,12 @@ function submitSetting(key) {
   });
 }
 function wireSetting(el) {
-  if (el.type === "range") el.addEventListener("input", () => updateRangeLabel(el));
+  if (el.type === "range") {
+    el.addEventListener("input", () => updateRangeLabel(el));
+    el.addEventListener("blur", () => {
+      if (el.disabled) Promise.resolve().then(() => { if (state) renderDependents(); });
+    });
+  }
   el.addEventListener("change", async () => {
     if (el.dataset.setting === "requireApproval" && !el.checked &&
         !(await confirmAction(t("confirm.stopAsking.title"), t("confirm.stopAsking.text"), t("confirm.stopAsking.action")))) {
@@ -784,7 +794,10 @@ function renderDependents() {
   // "Use this PC's limit" wins: the headset's number only takes over when that
   // switch is off, matching EffectiveVrBitrate() on the server.
   const fromHeadset = !state.settings.pcBitrateWins && session?.headsetBitrateMbps > 0;
+  const brInput = $("#vrBitrateBar input");
+  const brFocused = document.activeElement === brInput;
   setOff($("#vrBitrateBar"), !!fromHeadset);
+  if (brFocused && fromHeadset) brInput.blur();
   const vrBadge = $("#vrBitrateHeadsetControl");
   if (vrBadge) vrBadge.hidden = !fromHeadset;
   // "actual / ceiling": the throughput the encoder really managed, next to the cap,
@@ -799,7 +812,6 @@ function renderDependents() {
   const qp = session?.vr?.qp || -1;
   const gameFps = Math.round(session?.vr?.gameFps || 0);
   const encFps = Math.round(session?.vr?.encFps || 0);
-  $("#vrBitrateBar output").textContent = actual ? `${Math.round(actual)} / ${ceiling} Mbps` : `${ceiling} Mbps`;
   const liveBits = [];
   if (actual && encW > 0) liveBits.push(`${Math.round(encW / 2)}²`);
   if (actual && qp > 0) liveBits.push(`QP ${qp.toFixed(1)}`);
@@ -807,12 +819,11 @@ function renderDependents() {
   const streamNote = $("#streamNote");
   streamNote.textContent = liveBits.length ? liveBits.join(" · ") : "";
   streamNote.hidden = !liveBits.length;
-  if (fromHeadset) {
-    const brInput = $("#vrBitrateBar input");
-    renderRangeValue(brInput, session.headsetBitrateMbps);
-    brInput.setAttribute("aria-valuetext", $("#vrBitrateBar output").textContent);
-  } else {
-    renderRangeValue($("#vrBitrateBar input"), state.settings.vrBitrateMbps);
+  if (!brFocused) {
+    renderRangeValue(brInput, fromHeadset ? session.headsetBitrateMbps : state.settings.vrBitrateMbps);
+    const bitrateText = actual ? `${Math.round(actual)} / ${ceiling} Mbps` : `${ceiling} Mbps`;
+    $("#vrBitrateBar output").textContent = bitrateText;
+    brInput.setAttribute("aria-valuetext", bitrateText);
   }
   const codec = session?.headsetCodec && session.headsetCodec !== "auto" ? session.headsetCodec : "";
   const chosen = [fromHeadset && t("video.overrideBitrate", { mbps: session.headsetBitrateMbps }), codec && { hevc: "HEVC", av1: "AV1", h264: "H.264" }[codec]].filter(Boolean);
@@ -857,14 +868,22 @@ function renderDependents() {
   const hFoveaPeriph = foveaEffective && session?.headsetOwnsFoveaPeriphery ? Number(session.headsetFoveaPeriphery || 0) : 0;
   const hFoveaBadge = $("#foveaHeadsetControl");
   if (hFoveaBadge) hFoveaBadge.hidden = !(hFoveaSize > 0.01 || hFoveaPeriph > 0.01);
-  setOff($("#foveaSizeBar"), hFoveaSize > 0.01);
-  setOff($("#foveaPeripheryBar"), hFoveaPeriph > 0.01);
   const sizeInput = $("#foveaSizeBar input");
   const peripheryInput = $("#foveaPeripheryBar input");
-  if (hFoveaSize > 0.01) renderRangeValue(sizeInput, hFoveaSize);
-  else renderRangeValue(sizeInput, Number(state.settings.foveaSize) > 0.01 ? state.settings.foveaSize : Number(sizeInput.dataset.autoFloor));
-  if (hFoveaPeriph > 0.01) renderRangeValue(peripheryInput, hFoveaPeriph);
-  else renderRangeValue(peripheryInput, Number(state.settings.foveaPeriphery) > 0.01 ? state.settings.foveaPeriphery : Number(peripheryInput.dataset.autoFloor));
+  const sizeFocused = document.activeElement === sizeInput;
+  const peripheryFocused = document.activeElement === peripheryInput;
+  setOff($("#foveaSizeBar"), hFoveaSize > 0.01);
+  setOff($("#foveaPeripheryBar"), hFoveaPeriph > 0.01);
+  if (sizeFocused && hFoveaSize > 0.01) sizeInput.blur();
+  if (peripheryFocused && hFoveaPeriph > 0.01) peripheryInput.blur();
+  if (!sizeFocused) {
+    if (hFoveaSize > 0.01) renderFoveaValue(sizeInput, hFoveaSize);
+    else renderFoveaValue(sizeInput, state.settings.foveaSize);
+  }
+  if (!peripheryFocused) {
+    if (hFoveaPeriph > 0.01) renderFoveaValue(peripheryInput, hFoveaPeriph);
+    else renderFoveaValue(peripheryInput, state.settings.foveaPeriphery);
+  }
   renderOscEyeStatus();
   // Two-pass is the user's own switch. A profile no longer forces it on (the old
   // Best-picture behaviour surprised users who had left it off), so the checkbox

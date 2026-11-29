@@ -3,6 +3,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <map>
 #include <string>
 
 #include "keyboard/kb_config.h"
@@ -92,6 +94,9 @@ struct HeadsetSettings {
     bool compatPlainOpenXr = false;     // pure standard OpenXR simulation (bypasses vendor extensions)
     std::string manualPc;               // for networks that block discovery
     std::string deviceSecret;           // identity seed (hex), made on first start
+    std::string settingsSyncPcId;
+    std::map<std::string, uint64_t> appliedPcRevisions;
+    std::map<std::string, uint64_t> localEditPcRevisions;
 
     nlohmann::json ToJson() const;
     void FromJson(const nlohmann::json& j);
@@ -107,7 +112,7 @@ struct HeadsetSettings {
     }
 
     static HeadsetSettings Load(const std::string& path);
-    void Save(const std::string& path) const;
+    bool Save(const std::string& path) const;
 };
 
 }  // namespace rv

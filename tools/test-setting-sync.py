@@ -12,6 +12,7 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 REPO = Path(__file__).resolve().parents[1]
 CPP = (REPO / "pc/streamer/src/session/client_session.cpp").read_text(encoding="utf-8")
 HEADER = (REPO / "pc/streamer/src/session/client_session.h").read_text(encoding="utf-8")
+VIDEO_SENDER_HEADER = (REPO / "pc/streamer/src/stream/video_sender.h").read_text(encoding="utf-8")
 SETTINGS_HEADER = (REPO / "pc/streamer/src/settings.h").read_text(encoding="utf-8")
 SETTINGS_CPP = (REPO / "pc/streamer/src/settings.cpp").read_text(encoding="utf-8")
 HEADSET_CPP = (REPO / "headset/app/src/main/cpp/app/app.cpp").read_text(encoding="utf-8")
@@ -41,49 +42,108 @@ PRELUDE = r'''
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
+#include <cstdint>
 #include <cstdio>
 #include <deque>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <future>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <type_traits>
+#include <cstdlib>
 #include <vector>
 using json = nlohmann::json;
 using namespace rcs;
 using namespace std::chrono_literals;
 #define RC_LOGI(...) ((void)0)
-#define RC_LOGW(...) (++errors)
+#define RC_LOGW(...) ((void)0)
+int errors=0;
+void StartDeadlockWatchdog() {
+    std::thread([] {
+        std::this_thread::sleep_for(10s);
+        std::fputs("FAIL: production-method harness deadlock watchdog expired\n", stderr);
+        std::fflush(stderr);
+        std::_Exit(70);
+    }).detach();
+}
 namespace rc {
+constexpr int kCurrentSettingsSchema=1;
 int64_t NowNs() { return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
-namespace msg { constexpr auto kUpdateSettings = "settings.update"; constexpr auto kNotice = "notice"; }
+void RandomBytes(uint8_t* out, size_t n) { for(size_t i=0;i<n;++i) out[i]=uint8_t(i+1); }
+std::string HexEncode(const uint8_t* bytes, size_t n) {
+    static constexpr char hex[]="0123456789abcdef";
+    std::string out(n*2,'0');
+    for(size_t i=0;i<n;++i) { out[i*2]=hex[bytes[i]>>4]; out[i*2+1]=hex[bytes[i]&15]; }
+    return out;
+}
+namespace msg { constexpr auto kUpdateSettings = "settings.update"; constexpr auto kNotice = "notice"; constexpr auto kStats = "stats"; }
 namespace synced {
 constexpr auto kCodec="codec", kTenBit="tenBit", kAdaptiveBitrate="adaptiveBitrate", kDesktopFps="desktopFps", kStreamProfile="streamProfile";
 constexpr const char* kAll[]={kCodec,kTenBit,kAdaptiveBitrate,kDesktopFps,kStreamProfile};
 }
-struct L7Autoscale { float Pct() { return 100.0f; } };
+struct L7Autoscale {
+    struct Config { double decodeBudgetMs=20, droppedFps=3; int64_t overNs=0, cooldownNs=0; };
+    struct Result { int level=0; bool changed=false; };
+    bool forceChange=false;
+    int pct=100;
+    void Configure(const Config&) {}
+    Result Update(double,double,int64_t) { Result r; r.changed=forceChange; if(forceChange) pct=85; return r; }
+    int Pct() { return pct; }
+};
 }
 // __SESSION_SYNCED_KEYS__
 struct ScopedCoInit {};
-struct Settings {
-    std::string codec="auto";
-    bool tenBit=false, adaptiveBitrate=true, recordLogs=true;
-    bool foveatedEncoding=true, streamAudio=true, micPassthrough=true, l7Autoscale=true;
-    float foveaSize=0.0f, foveaPeriphery=0.0f;
-    int desktopFps=60, streamProfile=1;
-    std::map<std::string,std::string> syncedSettingOwners;
-    json ToJson(bool) const { return {{"codec",codec},{"tenBit",tenBit},{"adaptiveBitrate",adaptiveBitrate},{"desktopFps",desktopFps},{"streamProfile",streamProfile},{"pcName","fixture"},{"foveatedEncoding",foveatedEncoding},{"foveaSize",foveaSize},{"foveaPeriphery",foveaPeriphery},{"streamAudio",streamAudio},{"micPassthrough",micPassthrough},{"syncedSettingOwners",syncedSettingOwners}}; }
+// __PRODUCTION_SETTINGS__
+namespace rcs {
+std::filesystem::path DataDir() { return std::filesystem::path(R"(__SETTING_TEST_DIR__)"); }
+bool ReadFileBytes(const std::filesystem::path& path, std::vector<uint8_t>& bytes) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return false;
+    bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    return true;
+}
+bool g_failSettingsWrite=false;
+bool WriteFileAtomic(const std::filesystem::path& path, const std::string& text) {
+    if (g_failSettingsWrite) return false;
+    std::filesystem::create_directories(path.parent_path());
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(text.data(), std::streamsize(text.size()));
+    return bool(out);
+}
+std::string ComputerName() { return "Fixture"; }
+json PcSettingsForLog(const Settings&);
+void LogPcSettingsDiff(const json&, const json&) {}
+class SettingsStore;
+}
+namespace rcs {
+class SettingsStore {
+   public:
+    size_t updates=0;
+    static SettingsStore& Get();
+    Settings Snapshot() const;
+    bool Update(const std::function<void(Settings&)>& mutate);
+    void Load(bool emitLog = true);
+   private:
+    bool SaveLocked();
+    mutable std::mutex m_mutex;
+    Settings m_settings;
 };
-struct SettingsStore {
-    std::mutex mutex;
-    Settings settings;
-    static SettingsStore& Get() { static SettingsStore s; return s; }
-    Settings Snapshot() { std::lock_guard lock(mutex); return settings; }
-    void Update(const std::function<void(Settings&)>& f) { std::lock_guard lock(mutex); f(settings); }
+}
+struct HeadsetAckEnvelope {
+    std::map<std::string,uint64_t> m_appliedPcRevisions;
+    uint64_t m_settingsUpdateRevision=0;
+    json StreamSettingsForPc() { return json::object(); }
+    json SettingsUpdateForPc();
 };
 struct App {
     static App& Get() { static App a; return a; }
@@ -117,18 +177,32 @@ struct FakeConnection {
     Stats Stats() { return {}; }
 };
 template<class T> std::string CodecName(T) { return "HEVC"; }
+// __VIDEO_SENDER_STATS__
+struct VrStreamConfig {
+    uint32_t foveatedEyeWidth=0, foveatedEyeHeight=0;
+    int codec=0, eyeWidth=2000, eyeHeight=2000, fps=72;
+};
 struct FakeVr {
     struct Config {
         int foveatedEyeWidth=100, foveatedEyeHeight=100;
         int codec=0, eyeWidth=2000, eyeHeight=2000, fps=72;
-    };
-    struct Stats {
-        double fps=72, encodeMs=4, mbps=80, bitrateKbps=100000, clientLatencyMs=40, clientDecodeMs=8, qp=24;
-        double gameFps=72, encFps=72, droppedFps=0, encWidth=2000, encHeight=2000;
+        operator VrStreamConfig() const {
+            return {uint32_t(foveatedEyeWidth),uint32_t(foveatedEyeHeight)};
+        }
     };
     Config config;
-    Config Config() { return config; }
-    Stats Stats() { return {}; }
+    VideoSenderStats stats;
+    FakeVr() {
+        stats.fps=72; stats.encodeMs=4; stats.mbps=20; stats.bitrateKbps=100000;
+        stats.clientLatencyMs=40; stats.clientDecodeMs=8; stats.qp=24;
+        stats.gameFps=72; stats.encFps=72; stats.droppedFps=0;
+        stats.encWidth=2000; stats.encHeight=2000; stats.queueMs=-1;
+        stats.lastFrameNs=rc::NowNs(); stats.lastFeedbackNs=rc::NowNs();
+    }
+    VrStreamConfig Config() { return config; }
+    VideoSenderStats Stats() { return stats; }
+    bool Running() { return true; }
+    void ApplyProfileRung(int) {}
     bool Paused() { return false; }
 };
 '''
@@ -144,10 +218,15 @@ struct ClientSession {
     int64_t m_restartDueNs=0, m_lastSettingsRestartNs=0;
     uint64_t m_pcRevision=0;
     std::map<std::string,uint64_t> m_pcKeyRevisions;
+    uint64_t m_headsetSettingsUpdateRevision=0;
     std::map<std::string,json> m_ownedSettings;
     std::map<std::string,int64_t> m_ownershipNoticeNs;
-    rc::AutoTune m_autoTune;
     rc::L7Autoscale m_autoscale;
+    rc::AutoTune m_autoTune;
+    int m_autoProfileEff=-1;
+    int64_t m_autoSignalLogNs=0;
+    std::string m_lastAutoLogKey;
+    int64_t m_lastAutoLogNs=0;
     ClientCaps m_caps;
     ClientStreamSettings m_settings;
     std::unique_ptr<FakeVr> m_vr=std::make_unique<FakeVr>();
@@ -159,6 +238,7 @@ struct ClientSession {
     json m_clientStats=json::object();
     std::map<int,std::unique_ptr<FakeDesktop>> m_desktop;
     std::atomic<int> vrRestarts{0}, desktopRestarts{0}, handled{0}, errors{0}, hmdLogsClosed{0};
+    int sentControls=0;
     ClientStreamSettings StreamSettings() { std::lock_guard lock(m_mutex); return m_settings; }
     void RestartVr() { ++vrRestarts; }
     void StopDesktop() {}
@@ -166,15 +246,18 @@ struct ClientSession {
     void ApplyInputSetting(bool) {}
     void CloseHmdLogs() { ++hmdLogsClosed; }
     void SendServerInfo() {}
-    void SendControl(const json&) {}
+    void SendControl(const json&) { ++sentControls; }
     void SendMonitors() {}
     void Enqueue(json);
+    void EnqueueLocked(json);
     void ScheduleVideoRestart(bool,bool);
     void WorkerLoop();
-    void ApplyClientInfo(const json&);
+    bool ApplyClientInfo(const json&);
+    bool AdoptHeadsetOwnedSettingsLocked(const ClientStreamSettings&, const std::map<std::string,json>&);
+    void EnableAutoFoveationLocked();
     void LoadPersistedPcOwnership();
     bool AdoptHeadsetOwnedSettings();
-    void OwnSyncedSettings(const json&,const std::function<void()>&);
+    void OwnSyncedSettings(const json&);
     json SyncedSettingsForUi();
     json OwnedSettingsJson(json* revisions=nullptr);
     json StatusJson();
@@ -183,6 +266,8 @@ struct ClientSession {
     void RestartVideoForProfile(bool,bool);
     void BaselineRestartVideoForProfile();
     void HandleMessage(const json& m);
+    int EffectiveProfileLocked();
+    void RunAutoTune();
     void Start() { m_worker=std::thread([this]{WorkerLoop();}); }
     void Close() {
         { std::lock_guard lock(m_queueMutex); m_closed=true; }
@@ -195,25 +280,102 @@ struct ClientSession {
 
 R3_PRELUDE = r'''
 #include <nlohmann/json.hpp>
+#include "rc/settings_bounds.h"
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <deque>
+#include <functional>
 #include <map>
+#include <memory>
+#include <mutex>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
 using json = nlohmann::json;
-namespace rc { namespace msg { constexpr auto kUpdateSettings = "settings.update"; } }
+#define RC_LOGI(...) ((void)0)
+#define RC_LOGW(...) ((void)0)
+namespace rc { inline int64_t NowNs() { return 100; } namespace msg { constexpr auto kUpdateSettings = "settings.update"; } }
+bool g_failHeadsetSave=false;
+int g_failHeadsetSaveOnCall=0;
+int g_headsetSaveCalls=0;
 struct HeadsetSettings {
     std::string codec="auto";
     bool tenBit=false, adaptiveBitrate=true, gazeFoveation=false;
     bool streamAudio=false, micPassthrough=false;
     int desktopFps=60;
     float foveaSize=0, foveaPeriphery=0, volume=1, micVolume=1;
+    bool compatPlainOpenXr=false;
+    float refreshRate=72;
+    std::string settingsSyncPcId;
+    std::string lastPc, lastPcAddress;
+    std::map<std::string,uint64_t> appliedPcRevisions, localEditPcRevisions;
+    mutable int saveCalls=0;
+    bool Save(const std::string&) const {
+        ++saveCalls;
+        ++g_headsetSaveCalls;
+        return !g_failHeadsetSave && saveCalls != g_failHeadsetSaveOnCall;
+    }
+    json ToJson() const {
+        auto j=StreamSettingsJson();
+        j["settingsSyncPcId"]=settingsSyncPcId;
+        j["lastPc"]=lastPc;
+        j["appliedPcRevisions"]=appliedPcRevisions;
+        j["localEditPcRevisions"]=localEditPcRevisions;
+        return j;
+    }
+    json StreamSettingsJson() const {
+        return {{"codec",codec},{"tenBit",tenBit},{"adaptiveBitrate",adaptiveBitrate},
+                {"desktopFps",desktopFps},{"gazeFoveation",gazeFoveation},
+                {"foveaSize",foveaSize},{"foveaPeriphery",foveaPeriphery},
+                {"streamAudio",streamAudio},{"micPassthrough",micPassthrough}};
+    }
 };
+struct FakeAddress {
+    std::string IpString() const { return "127.0.0.1"; }
+    std::string ToString() const { return IpString(); }
+    bool IsLinkLocalV6() const { return false; }
+};
+struct DiscoveredPc {
+    std::string name,serverId;
+    FakeAddress address;
+    bool viaVpn=false,viaUsb=false;
+};
+struct CloudPc { std::string id,name; };
+struct ConnectTarget {
+    std::string name,cloudSession,connectSecret,sessionToken;
+    FakeAddress direct;
+    bool viaVpn=false;
+    uint64_t usbNetwork=0;
+    std::vector<FakeAddress> rendezvous,pcLocalAddrs;
+};
+struct UsbNetwork { uint64_t handle=7; };
+struct FakeDiscovery {
+    std::vector<DiscoveredPc> pcs;
+    const std::vector<DiscoveredPc>& List() const { return pcs; }
+};
+struct FakeCloud {
+    int connectCalls=0;
+    std::vector<std::function<void(bool,ConnectTarget,std::string)>> callbacks;
+    void Connect(const std::string&,const std::string&,std::function<void(bool,ConnectTarget,std::string)> cb) {
+        ++connectCalls;
+        callbacks.push_back(std::move(cb));
+    }
+};
+enum class Mode { Home, Connecting, Desktop, LaunchingVr, Vr };
+struct FrameState {};
+struct FakeHeadset {};
 struct StreamClient {
     enum class State { Connected, Disconnected };
     State state=State::Connected;
     std::vector<json> controls;
+    int connectCalls=0;
+    int diagnosisCalls=0;
+    std::string diagnosis;
+    void SetDiagnosis(const std::string& value) { ++diagnosisCalls; diagnosis=value; }
+    void Connect(const ConnectTarget&,const json&) { ++connectCalls; }
     State GetState() const { return state; }
     bool IsRemote() const { return false; }
     bool IsVpn() const { return false; }
@@ -238,53 +400,624 @@ struct FakeMic {
     bool Running() const { return running; }
     void SetGain(float v) { gain=v; }
 };
+struct FakeXr {
+    int refreshCalls=0;
+    float hz=72;
+    void SetRefreshRate(float value) { ++refreshCalls; hz=value; }
+    float RefreshRate() { return hz; }
+};
+static FrameState g_lastFrame;
+static bool g_haveFrame=false;
+static json HelloJson(FakeXr&,FakeHeadset&,const json&,const FrameState*) { return json::object(); }
+struct VideoDecoder {
+    static int compatCalls;
+    static bool compatPlain;
+    static void SetCompatPlain(bool value) { ++compatCalls; compatPlain=value; }
+};
+int VideoDecoder::compatCalls=0;
+bool VideoDecoder::compatPlain=false;
 struct App {
     HeadsetSettings m_settings;
+    HeadsetSettings m_lastSavedSettings;
+    std::string m_settingsPath="fixture/settings.json";
+    json m_loggedSettings=json::object();
     StreamClient m_client;
     FakeAudio m_audio;
     FakeMic m_mic;
+    FakeXr m_xr;
+    std::unique_ptr<FakeHeadset> m_headset=std::make_unique<FakeHeadset>();
+    UsbNetwork m_usbNetwork;
+    FakeDiscovery m_discovery;
+    FakeCloud m_cloud;
+    std::mutex m_netMutex;
+    std::vector<json> m_controlQueue;
+    uint64_t m_cloudConnectionGeneration=0;
+    bool m_haveLast=false,m_lastIsCloud=false;
+    DiscoveredPc m_lastLan;
+    CloudPc m_lastCloud;
+    Mode m_mode=Mode::Home;
+    float m_displayHzForPc=0;
+    float m_displayOffSince=-1;
     std::map<std::string,uint64_t> m_appliedPcRevisions;
+    std::map<std::string,uint64_t> m_localEditPcRevisions;
+    std::string m_settingsSyncPcId;
+    uint64_t m_settingsUpdateRevision=0;
+    json m_lastSyncedSettings=json::object();
+    json m_serverInfo=json::object();
+    int64_t m_hmdLogNextPumpNs=0;
     bool m_micReleased=false;
-    int saves=0;
-    void SaveSettings() { ++saves; }
-    void ApplyPcSettings(const json&);
+    bool SaveSettings();
+    bool ApplyPcSettings(const json&, bool persist=true);
+    void ApplyStreamSettings();
+    bool PrepareSettingsSyncForPc(const std::string&, std::function<bool(HeadsetSettings&)> mutateSettings={});
+    bool ApplyServerInfo(const json&);
+    void ConnectLan(const DiscoveredPc&);
+    void ConnectCloud(const CloudPc&);
+    void EnterMode(Mode mode) { m_mode=mode; }
+    void RestoreSettingsSyncState();
+    void MarkLocalSyncedSettings();
     void ApplyAudioRuntimeFromSettings();
+    json StreamSettingsForPc();
+    json SettingsUpdateForPc();
 };
+json App::StreamSettingsForPc() { return m_settings.StreamSettingsJson(); }
 '''
 
 R3_TESTS = r'''
 void check(bool ok,const char* message) { if(!ok) throw std::runtime_error(message); }
 int main() {
     try {
+        std::vector<std::string> recheckFailures;
+        auto recheck=[&](bool ok,const char* message) { if(!ok) recheckFailures.push_back(message); };
+        {
+            App saveFailure;
+            saveFailure.m_settings.settingsSyncPcId="old-pc";
+            saveFailure.m_settings.appliedPcRevisions={{"codec",3}};
+            saveFailure.m_settings.localEditPcRevisions={{"codec",4}};
+            saveFailure.m_settings.lastPc="old-last-pc";
+            saveFailure.m_lastSavedSettings=saveFailure.m_settings;
+            const auto before=saveFailure.m_settings;
+            saveFailure.m_settingsSyncPcId="new-pc";
+            saveFailure.m_appliedPcRevisions={{"codec",8}};
+            saveFailure.m_localEditPcRevisions={{"codec",9}};
+            saveFailure.m_settings.lastPc="new-last-pc";
+            g_failHeadsetSave=true;
+            recheck(!saveFailure.SaveSettings() &&
+                  saveFailure.m_settings.lastPc==before.lastPc &&
+                  saveFailure.m_settings.settingsSyncPcId==before.settingsSyncPcId &&
+                  saveFailure.m_settings.appliedPcRevisions==before.appliedPcRevisions &&
+                  saveFailure.m_settings.localEditPcRevisions==before.localEditPcRevisions &&
+                  saveFailure.m_settingsSyncPcId=="new-pc" &&
+                  saveFailure.m_appliedPcRevisions.at("codec")==8 &&
+                  saveFailure.m_localEditPcRevisions.at("codec")==9 &&
+                  saveFailure.m_lastSavedSettings.lastPc=="old-last-pc",
+                  "production SaveSettings did not roll back ordinary settings after write failure");
+            g_failHeadsetSave=false;
+            check(saveFailure.SaveSettings() && saveFailure.m_lastSavedSettings.settingsSyncPcId=="new-pc" &&
+                  saveFailure.m_lastSavedSettings.appliedPcRevisions==saveFailure.m_appliedPcRevisions &&
+                  saveFailure.m_lastSavedSettings.localEditPcRevisions==saveFailure.m_localEditPcRevisions,
+                  "production SaveSettings could not commit after write recovery");
+        }
+        {
+            App prepareFailure;
+            prepareFailure.m_settings.settingsSyncPcId="old-pc";
+            prepareFailure.m_settings.appliedPcRevisions={{"codec",3}};
+            prepareFailure.m_settings.localEditPcRevisions={{"codec",4}};
+            prepareFailure.m_settingsSyncPcId="old-pc";
+            prepareFailure.m_appliedPcRevisions={{"codec",3}};
+            prepareFailure.m_localEditPcRevisions={{"codec",4}};
+            prepareFailure.m_settingsUpdateRevision=41;
+            prepareFailure.m_lastSavedSettings=prepareFailure.m_settings;
+            g_failHeadsetSave=true;
+            recheck(!prepareFailure.PrepareSettingsSyncForPc("new-pc") &&
+                  prepareFailure.m_settingsSyncPcId=="old-pc" &&
+                  prepareFailure.m_settings.settingsSyncPcId=="old-pc" &&
+                  prepareFailure.m_appliedPcRevisions.at("codec")==3 &&
+                  prepareFailure.m_localEditPcRevisions.at("codec")==4 &&
+                  prepareFailure.m_settingsUpdateRevision==41,
+                  "failed PC-switch preparation committed runtime identity, barriers or sequence");
+            g_failHeadsetSave=false;
+            recheck(prepareFailure.PrepareSettingsSyncForPc("new-pc") &&
+                  prepareFailure.m_settingsSyncPcId=="new-pc" &&
+                  prepareFailure.m_settings.settingsSyncPcId=="new-pc" &&
+                  prepareFailure.m_appliedPcRevisions.empty() &&
+                  prepareFailure.m_localEditPcRevisions.empty() &&
+                  prepareFailure.SettingsUpdateForPc().at("settingsUpdateRevision").get<uint64_t>()==1,
+                  "PC-switch preparation could not retry after write recovery");
+        }
+        {
+            App callbackFailure;
+            callbackFailure.m_settings.settingsSyncPcId="old-pc";
+            callbackFailure.m_settingsSyncPcId="old-pc";
+            callbackFailure.m_settingsUpdateRevision=9;
+            callbackFailure.m_appliedPcRevisions={{"codec",4}};
+            callbackFailure.m_localEditPcRevisions={{"codec",3}};
+            callbackFailure.m_lastSavedSettings=callbackFailure.m_settings;
+            g_headsetSaveCalls=0;
+            recheck(!callbackFailure.PrepareSettingsSyncForPc("new-pc",[](HeadsetSettings& s) {
+                        s.codec="hevc";
+                        s.lastPc="partial-pc";
+                        return false;
+                    }) && callbackFailure.m_settingsSyncPcId=="old-pc" &&
+                    callbackFailure.m_settings.settingsSyncPcId=="old-pc" &&
+                    callbackFailure.m_settings.codec=="auto" && callbackFailure.m_settings.lastPc.empty() &&
+                    callbackFailure.m_appliedPcRevisions==std::map<std::string,uint64_t>({{"codec",4}}) &&
+                    callbackFailure.m_localEditPcRevisions==std::map<std::string,uint64_t>({{"codec",3}}) &&
+                    callbackFailure.m_settingsUpdateRevision==9 && g_headsetSaveCalls==0,
+                  "failed settings mutation callback did not roll back before any save");
+        }
+        {
+            App samePc;
+            samePc.m_settings.settingsSyncPcId="same-pc";
+            samePc.m_settings.lastPc="old-last-pc";
+            samePc.m_settingsSyncPcId="same-pc";
+            samePc.m_lastSavedSettings=samePc.m_settings;
+            g_headsetSaveCalls=0;
+            g_failHeadsetSave=true;
+            recheck(!samePc.PrepareSettingsSyncForPc("same-pc",[](HeadsetSettings& s){s.lastPc="new-last-pc";return true;}) &&
+                    samePc.m_settings.lastPc=="old-last-pc" && g_headsetSaveCalls==1,
+                  "same-PC preparation skipped persistence of connection settings");
+            g_failHeadsetSave=false;
+            g_headsetSaveCalls=0;
+            recheck(samePc.PrepareSettingsSyncForPc("same-pc",[](HeadsetSettings& s){s.lastPc="new-last-pc";return true;}) &&
+                    samePc.m_settings.lastPc=="new-last-pc" && g_headsetSaveCalls==1,
+                  "same-PC preparation did not commit connection settings in one save");
+        }
+        {
+            App serverInfo;
+            serverInfo.m_serverInfo={{"type","old"}};
+            serverInfo.m_client.diagnosis="old-diagnosis";
+            serverInfo.m_client.diagnosisCalls=1;
+            serverInfo.m_hmdLogNextPumpNs=17;
+            g_failHeadsetSave=true;
+            recheck(!serverInfo.ApplyServerInfo({{"serverId","new-pc"},{"diagnosis","new-diagnosis"},
+                                                 {"settings",{{"codec","hevc"}}},
+                                                 {"pcRevisions",{{"codec",5}}}}) &&
+                    serverInfo.m_serverInfo==json({{"type","old"}}) &&
+                    serverInfo.m_client.diagnosis=="old-diagnosis" && serverInfo.m_client.diagnosisCalls==1 &&
+                    serverInfo.m_hmdLogNextPumpNs==17 && serverInfo.m_settings.codec=="auto" &&
+                    serverInfo.m_appliedPcRevisions.empty() && serverInfo.m_audio.starts==0,
+                  "failed server-info save adopted metadata or caused diagnosis/runtime/log-shipping side effects");
+            g_failHeadsetSave=false;
+            recheck(serverInfo.ApplyServerInfo({{"serverId","new-pc"},{"diagnosis","new-diagnosis"},
+                                                {"settings",{{"codec","hevc"},{"streamAudio",true}}},
+                                                {"pcRevisions",{{"codec",5},{"streamAudio",5}}}}) &&
+                    serverInfo.m_serverInfo.at("diagnosis")=="new-diagnosis" &&
+                    serverInfo.m_client.diagnosis=="new-diagnosis" && serverInfo.m_client.diagnosisCalls==2 &&
+                    serverInfo.m_hmdLogNextPumpNs>17 && serverInfo.m_settings.codec=="hevc" &&
+                    serverInfo.m_audio.running && serverInfo.m_settings.saveCalls==1,
+                  "server-info settings could not commit after persistence recovered");
+            const int beforeSaves=serverInfo.m_settings.saveCalls;
+            recheck(!serverInfo.ApplyServerInfo({{"diagnosis","malformed"},{"settings",{{"codec",17}}}}) &&
+                    serverInfo.m_serverInfo.at("diagnosis")=="new-diagnosis" &&
+                    serverInfo.m_client.diagnosisCalls==2 && serverInfo.m_settings.saveCalls==beforeSaves,
+                  "malformed server-info settings were adopted after validation failure");
+        }
+        {
+            App partialServerInfo;
+            partialServerInfo.m_settings.settingsSyncPcId="old-pc";
+            partialServerInfo.m_settingsSyncPcId="old-pc";
+            partialServerInfo.m_lastSavedSettings=partialServerInfo.m_settings;
+            partialServerInfo.m_serverInfo={{"type","old"}};
+            partialServerInfo.m_client.diagnosisCalls=1;
+            partialServerInfo.m_hmdLogNextPumpNs=17;
+            g_headsetSaveCalls=0;
+            g_failHeadsetSaveOnCall=2;
+            recheck(partialServerInfo.ApplyServerInfo({{"serverId","new-pc"},{"diagnosis","new-diagnosis"},
+                                                       {"settings",{{"codec","hevc"}}},
+                                                       {"pcRevisions",{{"codec",5}}}}) &&
+                    partialServerInfo.m_settingsSyncPcId=="new-pc" &&
+                    partialServerInfo.m_settings.settingsSyncPcId=="new-pc" &&
+                    partialServerInfo.m_settings.codec=="hevc" &&
+                    partialServerInfo.m_serverInfo.at("diagnosis")=="new-diagnosis" &&
+                    partialServerInfo.m_client.diagnosisCalls==2 &&
+                    partialServerInfo.m_hmdLogNextPumpNs>17 && g_headsetSaveCalls==1,
+                  "server-info did not commit PC identity and settings in one atomic save");
+            g_failHeadsetSaveOnCall=0;
+        }
+        {
+            App malformedSwitch;
+            malformedSwitch.m_settings.settingsSyncPcId="old-pc";
+            malformedSwitch.m_settingsSyncPcId="old-pc";
+            malformedSwitch.m_lastSavedSettings=malformedSwitch.m_settings;
+            malformedSwitch.m_serverInfo={{"type","old"}};
+            recheck(!malformedSwitch.ApplyServerInfo({{"serverId","new-pc"},{"settings",{{"codec",17}}}}) &&
+                    malformedSwitch.m_settingsSyncPcId=="old-pc" &&
+                    malformedSwitch.m_settings.settingsSyncPcId=="old-pc" &&
+                    malformedSwitch.m_settings.saveCalls==0 &&
+                    malformedSwitch.m_serverInfo==json({{"type","old"}}),
+                  "malformed server-info settings committed PC-switch preparation before validation");
+            recheck(!malformedSwitch.ApplyServerInfo({{"settings",json::array()}}) &&
+                    malformedSwitch.m_serverInfo==json({{"type","old"}}),
+                  "non-object server-info settings envelope was accepted");
+            recheck(!malformedSwitch.ApplyServerInfo({{"settings",json::object()},{"pcRevisions",json::array()}}) &&
+                    malformedSwitch.m_serverInfo==json({{"type","old"}}),
+                  "empty server-info settings bypassed malformed revision-envelope validation");
+        }
         App app;
         app.ApplyPcSettings({{"settings",{{"streamAudio",true},{"micPassthrough",true}}},
                              {"pcRevisions",{{"streamAudio",4},{"micPassthrough",5}}}});
         check(app.m_audio.running && app.m_mic.running,"PC enable did not start audio and mic runtime");
         check(app.m_audio.starts==1 && app.m_mic.starts==1,"initial runtime start was duplicated");
         check(app.m_client.controls.empty(),"ApplyPcSettings created a settings feedback loop");
-        check(app.saves==1 && app.m_appliedPcRevisions["streamAudio"]==4 &&
+        check(app.m_settings.saveCalls==1 && app.m_appliedPcRevisions["streamAudio"]==4 &&
                   app.m_appliedPcRevisions["micPassthrough"]==5,"PC settings/revisions were not saved");
         app.ApplyPcSettings({{"settings",{{"streamAudio",true},{"micPassthrough",true}}}});
         check(app.m_audio.starts==1 && app.m_mic.starts==1,"unchanged runtime settings restarted devices");
-        app.ApplyPcSettings({{"settings",{{"streamAudio",false}}}});
+        app.ApplyPcSettings({{"settings",{{"streamAudio",false}}},{"pcRevisions",{{"streamAudio",6}}}});
         check(!app.m_audio.running && app.m_mic.running,"partial PC update did not change only audio runtime");
-        app.ApplyPcSettings({{"settings",{{"micPassthrough",false}}}});
+        app.ApplyPcSettings({{"settings",{{"micPassthrough",false}}},{"pcRevisions",{{"micPassthrough",7}}}});
         check(!app.m_mic.running && app.m_audio.stops==1 && app.m_mic.stops==1,"PC disable did not stop runtime");
         app.m_client.state=StreamClient::State::Disconnected;
-        app.ApplyPcSettings({{"settings",{{"streamAudio",true},{"micPassthrough",true}}}});
+        app.ApplyPcSettings({{"settings",{{"streamAudio",true},{"micPassthrough",true}}},
+                             {"pcRevisions",{{"streamAudio",8},{"micPassthrough",9}}}});
         check(!app.m_audio.running && !app.m_mic.running,"disconnected PC update started runtime");
         app.m_client.state=StreamClient::State::Connected;
         app.m_micReleased=true;
-        app.ApplyPcSettings({{"settings",{{"streamAudio",true},{"micPassthrough",true}}}});
+        app.ApplyPcSettings({{"settings",{{"streamAudio",true},{"micPassthrough",true}}},
+                             {"pcRevisions",{{"streamAudio",10},{"micPassthrough",10}}}});
         check(app.m_audio.running && !app.m_mic.running,"background microphone release was not respected");
         app.m_micReleased=false;
-        app.ApplyPcSettings({{"settings",{{"micPassthrough",true}}}});
+        app.ApplyPcSettings({{"settings",{{"micPassthrough",true}}},{"pcRevisions",{{"micPassthrough",11}}}});
         check(app.m_mic.running,"foreground PC update did not resume the microphone");
         check(app.m_client.controls.empty(),"runtime reconciliation sent settings back to the PC");
+        {
+            App failed;
+            failed.m_settings.streamAudio=true; failed.m_settings.micPassthrough=true;
+            failed.m_audio.running=true; failed.m_mic.running=true;
+            failed.m_appliedPcRevisions["codec"]=4;
+            failed.m_localEditPcRevisions["codec"]=4;
+            failed.m_settings.appliedPcRevisions=failed.m_appliedPcRevisions;
+            failed.m_settings.localEditPcRevisions=failed.m_localEditPcRevisions;
+            failed.m_lastSavedSettings=failed.m_settings;
+            failed.m_lastSyncedSettings=SyncedSettingsSnapshot(failed.m_settings);
+            const auto beforeSettings=failed.m_settings.StreamSettingsJson();
+            const auto beforeApplied=failed.m_appliedPcRevisions;
+            const auto beforeLocal=failed.m_localEditPcRevisions;
+            const auto beforeSnapshot=failed.m_lastSyncedSettings;
+            g_failHeadsetSave=true;
+            recheck(!failed.ApplyPcSettings({{"settings",{{"codec","hevc"},{"streamAudio",false},{"micPassthrough",false}}},
+                                            {"pcRevisions",{{"codec",5},{"streamAudio",5},{"micPassthrough",5}}}}) &&
+                  failed.m_settings.StreamSettingsJson()==beforeSettings &&
+                  failed.m_appliedPcRevisions==beforeApplied && failed.m_localEditPcRevisions==beforeLocal &&
+                  failed.m_lastSyncedSettings==beforeSnapshot && failed.m_audio.running && failed.m_mic.running &&
+                  failed.m_audio.stops==0 && failed.m_mic.stops==0 && failed.m_client.controls.empty(),
+                  "failed headset save retained values, ACK barriers or runtime side effects");
+            g_failHeadsetSave=false;
+            failed.ApplyPcSettings({{"settings",{{"codec","hevc"},{"streamAudio",false},{"micPassthrough",false}}},
+                                    {"pcRevisions",{{"codec",5},{"streamAudio",5},{"micPassthrough",5}}}});
+            check(failed.m_settings.codec=="hevc" && !failed.m_settings.streamAudio && !failed.m_settings.micPassthrough &&
+                  failed.m_appliedPcRevisions["codec"]==5 && failed.m_localEditPcRevisions.empty() &&
+                  !failed.m_audio.running && !failed.m_mic.running,
+                  "same PC update could not commit after headset persistence recovered");
+        }
+        {
+            App streamFailure;
+            streamFailure.m_settings.codec="h264";
+            streamFailure.m_settings.refreshRate=72;
+            streamFailure.m_lastSavedSettings=streamFailure.m_settings;
+            streamFailure.m_appliedPcRevisions["codec"]=4;
+            streamFailure.m_lastSyncedSettings=SyncedSettingsSnapshot(streamFailure.m_settings);
+            streamFailure.m_settings.codec="hevc";
+            streamFailure.m_settings.refreshRate=90;
+            streamFailure.m_settings.compatPlainOpenXr=true;
+            streamFailure.m_settings.streamAudio=true;
+            streamFailure.m_settings.micPassthrough=true;
+            streamFailure.m_displayHzForPc=90;
+            streamFailure.m_displayOffSince=5;
+            const auto beforeApplied=streamFailure.m_appliedPcRevisions;
+            const auto beforeLocal=streamFailure.m_localEditPcRevisions;
+            const auto beforeSnapshot=streamFailure.m_lastSyncedSettings;
+            VideoDecoder::compatCalls=0;
+            g_failHeadsetSave=true;
+            streamFailure.ApplyStreamSettings();
+            check(streamFailure.m_settings.codec=="h264" && streamFailure.m_settings.refreshRate==72 &&
+                  !streamFailure.m_settings.compatPlainOpenXr && !streamFailure.m_settings.streamAudio &&
+                  !streamFailure.m_settings.micPassthrough && streamFailure.m_appliedPcRevisions==beforeApplied &&
+                  streamFailure.m_localEditPcRevisions==beforeLocal && streamFailure.m_lastSyncedSettings==beforeSnapshot &&
+                  VideoDecoder::compatCalls==0 && streamFailure.m_xr.refreshCalls==0 &&
+                  !streamFailure.m_audio.running && !streamFailure.m_mic.running &&
+                  streamFailure.m_displayHzForPc==90 && streamFailure.m_displayOffSince==5 &&
+                  streamFailure.m_client.controls.empty(),
+                  "failed ApplyStreamSettings retained values, barriers or runtime side effects");
+            g_failHeadsetSave=false;
+            streamFailure.m_settings.codec="hevc";
+            streamFailure.m_settings.refreshRate=90;
+            streamFailure.m_settings.compatPlainOpenXr=true;
+            streamFailure.m_settings.streamAudio=true;
+            streamFailure.m_settings.micPassthrough=true;
+            streamFailure.ApplyStreamSettings();
+            check(streamFailure.m_settings.codec=="hevc" && streamFailure.m_settings.refreshRate==90 &&
+                  streamFailure.m_settings.compatPlainOpenXr && streamFailure.m_audio.running && streamFailure.m_mic.running &&
+                  streamFailure.m_localEditPcRevisions.at("codec")==4 &&
+                  streamFailure.m_lastSavedSettings.codec=="hevc" && VideoDecoder::compatCalls==1 &&
+                  streamFailure.m_xr.refreshCalls==1 && streamFailure.m_displayHzForPc==0 &&
+                  streamFailure.m_displayOffSince==-1 && streamFailure.m_client.controls.size()==1,
+                  "ApplyStreamSettings could not commit the same local edit after persistence recovered");
+        }
+        {
+            const int beforeSaves=app.m_settings.saveCalls, beforeStarts=app.m_audio.starts;
+            app.ApplyPcSettings({{"settings",{{"streamAudio",false},{"micPassthrough",false},{"codec",17}}}});
+            check(app.m_settings.saveCalls==beforeSaves && app.m_audio.starts==beforeStarts && app.m_audio.running && app.m_mic.running,
+                  "malformed headset settings partially applied");
+        }
+        {
+            App strict;
+            const int beforeSaves=strict.m_settings.saveCalls;
+            strict.ApplyPcSettings({{"settings",{{"codec","hevc"},{"desktopFps",90}}},
+                                    {"pcRevisions",{{"codec",1},{"futureSetting","bad"}}}});
+            check(strict.m_settings.codec=="auto" && strict.m_settings.desktopFps==60 && strict.m_settings.saveCalls==beforeSaves &&
+                  strict.m_appliedPcRevisions.empty(),
+                  "malformed sibling PC revision partially applied on the headset");
+        }
+        app.ApplyPcSettings({{"settings",{{"foveaSize",0.005f}}},{"pcRevisions",{{"foveaSize",8}}}});
+        check(app.m_settings.foveaSize==0.0f && app.m_appliedPcRevisions["foveaSize"]==8,
+              "Auto floor or initial applied revision was lost");
+        app.ApplyPcSettings({{"settings",{{"foveaSize",0.35f}}},{"pcRevisions",{{"foveaSize",3}}}});
+        check(app.m_appliedPcRevisions["foveaSize"]==8,"applied PC revision moved backward");
+        recheck(app.m_settings.foveaSize==0.0f,"delayed PC revision overwrote a newer applied headset value");
+        App local;
+        local.m_lastSyncedSettings=SyncedSettingsSnapshot(local.m_settings);
+        local.ApplyPcSettings({{"settings",{{"codec","hevc"}}},{"pcRevisions",{{"codec",8}}}});
+        local.m_settings.codec="av1";
+        local.MarkLocalSyncedSettings();
+        const auto localUpdate=local.SettingsUpdateForPc();
+        check(localUpdate.at("ackPcRevisions").at("codec")==8 &&
+              localUpdate.at("settingsUpdateRevision").get<uint64_t>()>0 &&
+              !localUpdate.contains("localEditedKeys"),
+              "local headset edit did not preserve its ACK and sequenced snapshot envelope");
+        local.ApplyPcSettings({{"settings",{{"codec","hevc"}}},{"pcRevisions",{{"codec",8}}}});
+        check(local.m_settings.codec=="av1","delayed PC snapshot overwrote a newer local headset edit");
+        local.m_appliedPcRevisions.clear();
+        local.ApplyPcSettings({{"settings",{{"codec","hevc"}}}});
+        check(local.m_settings.codec=="av1",
+              "legacy PC snapshot without revisions bypassed the local-edit barrier");
+        for(const json& malformed:{json::array(),json(nullptr),json("8")}) {
+            local.ApplyPcSettings({{"settings",{{"codec","hevc"}}},{"pcRevisions",malformed}});
+            check(local.m_settings.codec=="av1","malformed revision envelope bypassed the local-edit barrier");
+        }
+        local.ApplyPcSettings({{"settings",{{"codec","h264"}}},{"pcRevisions",{{"codec",9}}}});
+        check(local.m_settings.codec=="h264" && local.m_localEditPcRevisions.empty(),
+              "newer PC revision did not supersede the local headset edit");
+        const auto update=app.SettingsUpdateForPc();
+        check(update.at("type")=="settings.update" && update.at("ackPcRevisions").at("foveaSize")==8,
+              "production settings.update did not expose top-level ACK");
+        check(!update.at("settings").contains("ackPcRevisions"),"production ACK remained nested under settings");
+        App sequenceBoundary;
+        sequenceBoundary.m_settingsUpdateRevision=UINT64_MAX-1;
+        const auto boundaryUpdate=sequenceBoundary.SettingsUpdateForPc();
+        recheck(!boundaryUpdate.contains("settingsUpdateRevision") &&
+                !sequenceBoundary.SettingsUpdateForPc().contains("settingsUpdateRevision"),
+                "headset snapshot exhaustion froze synchronization instead of falling back to legacy delivery");
+        sequenceBoundary.PrepareSettingsSyncForPc("new-pc");
+        recheck(sequenceBoundary.SettingsUpdateForPc().at("settingsUpdateRevision").get<uint64_t>()==1,
+                "switching PCs did not start a fresh snapshot sequence namespace");
+        App offlineConflict;
+        offlineConflict.m_lastSyncedSettings=SyncedSettingsSnapshot(offlineConflict.m_settings);
+        offlineConflict.ApplyPcSettings({{"settings",{{"codec","h264"}}},{"pcRevisions",{{"codec",7}}}});
+        offlineConflict.m_settings.codec="av1";
+        offlineConflict.MarkLocalSyncedSettings();
+        offlineConflict.ApplyPcSettings({{"settings",{{"codec","hevc"}}},{"pcRevisions",{{"codec",8}}}});
+        check(offlineConflict.m_settings.codec=="hevc" && offlineConflict.m_localEditPcRevisions.empty(),
+              "newer persisted PC revision did not win the documented offline last-write conflict");
+        App reconnect;
+        reconnect.PrepareSettingsSyncForPc("pc-a");
+        reconnect.m_lastSyncedSettings=SyncedSettingsSnapshot(reconnect.m_settings);
+        reconnect.ApplyPcSettings({{"settings",{{"codec","h264"}}},{"pcRevisions",{{"codec",12}}}});
+        reconnect.m_settings.codec="av1";
+        reconnect.MarkLocalSyncedSettings();
+        reconnect.PrepareSettingsSyncForPc("pc-a");
+        const auto reconnectUpdate=reconnect.SettingsUpdateForPc();
+        recheck(reconnectUpdate.at("ackPcRevisions").value("codec",UINT64_MAX)==12,
+              "same-PC reconnect discarded the ACK baseline for an offline local edit");
+        reconnect.ApplyPcSettings({{"settings",{{"codec","h264"}}},{"pcRevisions",{{"codec",12}}}});
+        recheck(reconnect.m_settings.codec=="av1",
+              "same-PC reconnect rejected the local edit on the headset but hid its ACK from the PC");
+        reconnect.PrepareSettingsSyncForPc("pc-b");
+        recheck(reconnect.m_appliedPcRevisions.empty() && reconnect.m_localEditPcRevisions.empty(),
+              "switching PCs retained another PC's ACK or local-edit barrier");
+        App persistent;
+        persistent.PrepareSettingsSyncForPc("pc-persistent");
+        persistent.m_lastSyncedSettings=SyncedSettingsSnapshot(persistent.m_settings);
+        persistent.ApplyPcSettings({{"settings",{{"codec","h264"}}},{"pcRevisions",{{"codec",10}}}});
+        persistent.m_settings.codec="av1";
+        persistent.MarkLocalSyncedSettings();
+        persistent.SaveSettings();
+        App restarted;
+        restarted.m_settings=persistent.m_settings;
+        restarted.RestoreSettingsSyncState();
+        restarted.PrepareSettingsSyncForPc("pc-persistent");
+        restarted.ApplyPcSettings({{"settings",{{"codec","h264"}}},{"pcRevisions",{{"codec",10}}}});
+        check(restarted.m_settings.codec=="av1" && restarted.m_appliedPcRevisions.at("codec")==10 &&
+              restarted.m_localEditPcRevisions.at("codec")==10,
+              "headset restart lost persisted ACK/local-edit barriers");
+        const auto restartedUpdate=restarted.SettingsUpdateForPc();
+        recheck(restartedUpdate.at("ackPcRevisions").at("codec")==10,
+              "restarted headset hid its retained ACK from the PC");
+        {
+            App lan;
+            lan.m_settings.settingsSyncPcId="old-pc";
+            lan.m_settings.lastPc="old-last-pc";
+            lan.m_settingsSyncPcId="old-pc";
+            lan.m_haveLast=true;
+            lan.m_lastIsCloud=true;
+            lan.m_lastLan.serverId="older-pc";
+            lan.m_lastSavedSettings=lan.m_settings;
+            DiscoveredPc pc;
+            pc.name="new-pc"; pc.serverId="new-pc";
+            g_headsetSaveCalls=0;
+            g_failHeadsetSave=true;
+            lan.ConnectLan(pc);
+            recheck(lan.m_client.connectCalls==0 && lan.m_mode==Mode::Home &&
+                    lan.m_haveLast && lan.m_lastIsCloud && lan.m_lastLan.serverId=="older-pc" &&
+                    lan.m_settings.lastPc=="old-last-pc" && lan.m_settingsSyncPcId=="old-pc" &&
+                    g_headsetSaveCalls==1,
+                    "failed LAN persistence changed retry runtime state or ordinary settings");
+            g_failHeadsetSave=false;
+            lan.m_settings.saveCalls=0;
+            g_headsetSaveCalls=0;
+            g_failHeadsetSaveOnCall=2;
+            lan.ConnectLan(pc);
+            recheck(lan.m_client.connectCalls==1 && lan.m_mode==Mode::Connecting &&
+                    !lan.m_lastIsCloud && lan.m_lastLan.serverId=="new-pc" &&
+                    lan.m_settings.lastPc=="new-pc" && lan.m_settingsSyncPcId=="new-pc" &&
+                    g_headsetSaveCalls==1,
+                    "LAN connection did not commit retry state and sync preparation in one save");
+            g_failHeadsetSaveOnCall=0;
+        }
+        {
+            App cloud;
+            cloud.m_settings.settingsSyncPcId="old-pc";
+            cloud.m_settings.lastPc="old-last-pc";
+            cloud.m_settingsSyncPcId="old-pc";
+            cloud.m_haveLast=true;
+            cloud.m_lastIsCloud=false;
+            cloud.m_lastCloud.id="older-pc";
+            cloud.m_lastSavedSettings=cloud.m_settings;
+            CloudPc pc;
+            pc.id="new-pc"; pc.name="new-pc";
+            g_headsetSaveCalls=0;
+            g_failHeadsetSave=true;
+            cloud.ConnectCloud(pc);
+            recheck(cloud.m_cloud.connectCalls==0 && cloud.m_mode==Mode::Home &&
+                    cloud.m_haveLast && !cloud.m_lastIsCloud && cloud.m_lastCloud.id=="older-pc" &&
+                    cloud.m_settings.lastPc=="old-last-pc" && cloud.m_settingsSyncPcId=="old-pc" &&
+                    g_headsetSaveCalls==1,
+                    "failed Cloud persistence changed retry runtime state or ordinary settings");
+            g_failHeadsetSave=false;
+            cloud.m_settings.saveCalls=0;
+            g_headsetSaveCalls=0;
+            g_failHeadsetSaveOnCall=2;
+            cloud.ConnectCloud(pc);
+            recheck(cloud.m_cloud.connectCalls==1 && cloud.m_mode==Mode::Connecting &&
+                    cloud.m_lastIsCloud && cloud.m_lastCloud.id=="new-pc" &&
+                    cloud.m_settings.lastPc=="new-pc" && cloud.m_settingsSyncPcId=="new-pc" &&
+                    g_headsetSaveCalls==1,
+                    "Cloud connection did not commit retry state and sync preparation in one save");
+            g_failHeadsetSaveOnCall=0;
+        }
+        {
+            App invalidDiagnosis;
+            invalidDiagnosis.m_settings.settingsSyncPcId="old-pc";
+            invalidDiagnosis.m_settingsSyncPcId="old-pc";
+            invalidDiagnosis.m_lastSavedSettings=invalidDiagnosis.m_settings;
+            invalidDiagnosis.m_serverInfo={{"type","old"}};
+            bool threw=false, accepted=true;
+            try {
+                accepted=invalidDiagnosis.ApplyServerInfo({{"serverId","new-pc"},{"diagnosis",17},
+                                                           {"settings",{{"codec","hevc"}}},
+                                                           {"pcRevisions",{{"codec",5}}}});
+            } catch(const json::type_error&) { threw=true; }
+            recheck(!threw && !accepted && invalidDiagnosis.m_settingsSyncPcId=="old-pc" &&
+                    invalidDiagnosis.m_settings.settingsSyncPcId=="old-pc" &&
+                    invalidDiagnosis.m_settings.codec=="auto" && invalidDiagnosis.m_serverInfo==json({{"type","old"}}),
+                  "malformed diagnosis threw or committed after server-info persistence");
+            recheck(!invalidDiagnosis.ApplyServerInfo({{"serverId",nullptr},{"settings",{{"codec","hevc"}}}}) &&
+                    invalidDiagnosis.m_settingsSyncPcId=="old-pc" && invalidDiagnosis.m_settings.codec=="auto" &&
+                    invalidDiagnosis.m_serverInfo==json({{"type","old"}}),
+                  "present malformed serverId was treated as the current PC");
+        }
+        {
+            App reordered;
+            reordered.m_lastSavedSettings=reordered.m_settings;
+            CloudPc first, second;
+            first.id="first-pc"; first.name="first-pc";
+            second.id="second-pc"; second.name="second-pc";
+            reordered.ConnectCloud(first);
+            reordered.ConnectCloud(second);
+            recheck(reordered.m_cloud.callbacks.size()==2 && reordered.m_controlQueue.empty(),
+                    "cloud reorder fixture did not capture both pending requests");
+            ConnectTarget secondTarget;
+            secondTarget.name="second-pc";
+            reordered.m_cloud.callbacks[1](true,secondTarget,"");
+            reordered.m_cloud.callbacks[0](true,secondTarget,"");
+            reordered.m_cloud.callbacks[0](false,{},"stale failure");
+            recheck(reordered.m_controlQueue.size()==1 &&
+                    reordered.m_controlQueue.front().value("serverId",std::string())=="second-pc",
+                  "stale cloud completion replaced or disrupted the newer connection request");
+        }
+        if(!recheckFailures.empty()) {
+            for(const auto& failure:recheckFailures) std::fprintf(stderr,"FAIL: %s\n",failure.c_str());
+            return 1;
+        }
         std::puts(json{{"status","PASS"},{"r3AudioRuntime","PASS"},{"feedbackMessages",app.m_client.controls.size()},
-                       {"saves",app.saves},{"kind","production headset methods; audio/mic/client stubbed"}}.dump(2).c_str());
+                       {"saves",app.m_settings.saveCalls},{"reviewerAtomicValidation","PASS"},{"reviewerMonotonicAck","PASS"},
+                       {"reviewerWholePacketRevisions","PASS"},{"reviewerOfflineLww","PASS"},
+                       {"reviewerTopLevelAck","PASS"},{"reviewerLocalEditWins","PASS"},
+                       {"reviewerAppliedRevisionWins","PASS"},{"reviewerSnapshotExhaustion","PASS"},
+                       {"reviewerMissingRevisionBarrier","PASS"},{"reviewerRestartBarriers","PASS"},
+                       {"reviewerStreamPersistenceRollback","PASS"},{"reviewerProductionSaveSettings","PASS"},
+                       {"reviewerExhaustionFallback","PASS"},{"reviewerConnectionTransactions","PASS"},
+                       {"reviewerServerInfoTransaction","PASS"},{"reviewerServerInfoMetadata","PASS"},
+                       {"reviewerCloudReorderedCompletions","PASS"},
+                       {"kind","production headset methods; audio/mic/client/network stubbed"}}.dump(2).c_str());
         return 0;
     } catch(const std::exception& e) { std::fprintf(stderr,"FAIL: %s\n",e.what()); return 1; }
+}
+'''
+
+HEADSET_PERSISTENCE_TESTS = r'''
+#include "app/settings.h"
+#include "rc/platform.h"
+#include <fstream>
+#include <iostream>
+#include <limits>
+namespace rc { void Log(LogLevel, const char*, ...) {} }
+int main(int argc, char** argv) {
+    try {
+        if (argc != 2) return 2;
+        const std::filesystem::path root = argv[1];
+        const std::filesystem::path run = root / "run";
+        std::filesystem::remove_all(run);
+        std::filesystem::create_directories(run / "roundtrip");
+        rv::HeadsetSettings original;
+        original.SetVrScale(original.vrScale);
+        original.settingsSyncPcId = "pc-real-io";
+        original.appliedPcRevisions = {{"codec", 17}, {"streamAudio", 0}};
+        original.localEditPcRevisions = {{"codec", 17}, {"micPassthrough", 4}};
+        original.codec = "av1";
+        original.streamAudio = false;
+        const auto path = run / "roundtrip/settings.json";
+        if (!original.Save(path.string())) throw std::runtime_error("real settings Save returned false");
+        const auto loaded = rv::HeadsetSettings::Load(path.string());
+        const auto originalJson = original.ToJson();
+        const auto loadedJson = loaded.ToJson();
+        if (loaded.settingsSyncPcId != original.settingsSyncPcId ||
+            loaded.appliedPcRevisions != original.appliedPcRevisions ||
+            loaded.localEditPcRevisions != original.localEditPcRevisions || loaded.codec != "av1" ||
+            loaded.streamAudio || loadedJson != originalJson) {
+            for (auto it = originalJson.begin(); it != originalJson.end(); ++it)
+                if (!loadedJson.contains(it.key()) || loadedJson[it.key()] != it.value())
+                    std::cerr << it.key() << ": " << it.value().dump() << " != "
+                              << (loadedJson.contains(it.key()) ? loadedJson[it.key()].dump() : "<missing>") << std::endl;
+            throw std::runtime_error("real Save/Load changed settings or restart barriers");
+        }
+        auto malformed = original.ToJson();
+        malformed["appliedPcRevisions"]["future"] = std::numeric_limits<uint64_t>::max();
+        malformed["appliedPcRevisions"]["negative"] = -1;
+        malformed["appliedPcRevisions"]["string"] = "9";
+        rv::HeadsetSettings parsed;
+        parsed.FromJson(malformed);
+        if (parsed.appliedPcRevisions != original.appliedPcRevisions)
+            throw std::runtime_error("real FromJson accepted invalid restart revisions");
+        const auto blocked = run / "roundtrip/blocked.json";
+        std::ofstream(blocked) << "existing-settings";
+        std::filesystem::create_directory(blocked.string() + ".tmp");
+        if (original.Save(blocked.string())) throw std::runtime_error("real Save ignored open failure");
+        std::ifstream existing(blocked);
+        const std::string contents((std::istreambuf_iterator<char>(existing)), std::istreambuf_iterator<char>());
+        if (contents != "existing-settings") throw std::runtime_error("failed Save replaced existing settings");
+        const auto renameBlocked = run / "roundtrip/rename-blocked.json";
+        std::filesystem::create_directory(renameBlocked);
+        if (original.Save(renameBlocked.string())) throw std::runtime_error("real Save ignored rename failure");
+        if (!std::filesystem::is_directory(renameBlocked))
+            throw std::runtime_error("failed rename replaced the existing settings target");
+        std::cout << R"({"status":"PASS","productionRoundTrip":"PASS","writeFailure":"PASS","renameFailure":"PASS"})" << std::endl;
+        return 0;
+    } catch (const std::exception& e) {
+        std::cerr << "FAIL: " << e.what() << std::endl;
+        return 1;
+    }
 }
 '''
 
@@ -296,19 +1029,36 @@ json report(ClientSession& s,json settings) {
     for(auto key:kSessionSyncedKeys) if(settings.contains(key)) revisions[key]=s.m_pcKeyRevisions[key];
     return {{"type",rc::msg::kUpdateSettings},{"settings",settings},{"_pcRevisions",revisions}};
 }
-json ackReport(json settings,json acknowledgements) {
-    return {{"type",rc::msg::kUpdateSettings},{"settings",settings},{"ackPcRevisions",acknowledgements}};
+json ackReport(json settings,json acknowledgements,bool legacy=false) {
+    HeadsetAckEnvelope headset;
+    headset.m_appliedPcRevisions=acknowledgements.get<std::map<std::string,uint64_t>>();
+    static uint64_t nextRevision=0;
+    headset.m_settingsUpdateRevision=++nextRevision;
+    auto message=headset.SettingsUpdateForPc();
+    if(legacy) message.erase("settingsUpdateRevision");
+    message["settings"]=std::move(settings);
+    return message;
+}
+void setIssuedRevisions(ClientSession& session,json acknowledgements) {
+    for(auto it=acknowledgements.begin();it!=acknowledgements.end();++it) {
+        const auto revision=it.value().get<uint64_t>();
+        session.m_pcKeyRevisions[it.key()]=revision;
+        session.m_pcRevision=std::max(session.m_pcRevision,revision);
+    }
 }
 int main() {
+StartDeadlockWatchdog();
 try {
+    std::vector<std::string> recheckFailures;
+    auto recheck=[&](bool ok,const char* message) { if(!ok) recheckFailures.push_back(message); };
     ClientSession baseline;
     for(int i=0;i<20;++i) baseline.BaselineRestartVideoForProfile();
     check(baseline.vrRestarts==20,"baseline does not expose 20 restarts");
     {
         ClientSession race;
-        race.OwnSyncedSettings({{"codec","hevc"}},[]{SettingsStore::Get().Update([](Settings& s){s.codec="hevc";});});
+        race.OwnSyncedSettings({{"codec","hevc"}});
         const auto sentEarly=ackReport({{"codec","av1"}},{{"codec",0}});
-        race.OwnSyncedSettings({{"codec","h264"}},[]{SettingsStore::Get().Update([](Settings& s){s.codec="h264";});});
+        race.OwnSyncedSettings({{"codec","h264"}});
         race.ApplyClientInfo(sentEarly);
         check(race.StreamSettings().codec=="h264","send-early/arrive-late ACK snapshot overwrote newer PC codec");
         check(race.m_ownedSettings.at("codec")==json("h264"),"stale ACK snapshot stole PC codec ownership");
@@ -319,10 +1069,87 @@ try {
         check(!race.m_ownedSettings.count("codec"),"fresh ACK did not transfer codec ownership");
     }
     {
+        ClientSession local;
+        local.OwnSyncedSettings({{"codec","h264"}});
+        json delayedLocalEdit=ackReport({{"codec","av1"}},{{"codec",0}});
+        delayedLocalEdit["localEditedKeys"]=json::array({"codec"});
+        local.ApplyClientInfo(delayedLocalEdit);
+        check(local.m_ownedSettings.count("codec") && local.StreamSettings().codec=="h264",
+              "delayed local-edit marker overrode a newer PC revision");
+        const auto currentRevision=local.m_pcKeyRevisions["codec"];
+        local.ApplyClientInfo(ackReport({{"codec","av1"}},{{"codec",currentRevision}}));
+        check(!local.m_ownedSettings.count("codec") && local.StreamSettings().codec=="av1",
+              "headset edit acknowledging the current PC revision was rejected");
+        local.AdoptHeadsetOwnedSettings();
+        check(SettingsStore::Get().Snapshot().codec=="av1" &&
+              SettingsStore::Get().Snapshot().syncedSettingOwners.at("codec")=="headset",
+              "acknowledged headset edit did not transfer persistent ownership");
+    }
+    {
+        ClientSession malformedAck;
+        malformedAck.OwnSyncedSettings({{"codec","h264"}});
+        for(const json& bad:{json(1.5),json(1e300),json(-1),json(UINT64_MAX),json("8")}) {
+            json message=ackReport({{"codec","av1"}},json::object());
+            message["ackPcRevisions"]["codec"]=bad;
+            malformedAck.ApplyClientInfo(message);
+            check(malformedAck.m_ownedSettings.count("codec") && malformedAck.StreamSettings().codec=="h264",
+                  "malformed ACK stole PC ownership");
+        }
+        for(const json& bad:{json::array(),json(nullptr),json("8")}) {
+            json message=ackReport({{"codec","av1"}},json::object());
+            message["ackPcRevisions"]=bad;
+            malformedAck.ApplyClientInfo(message);
+            check(malformedAck.m_ownedSettings.count("codec") && malformedAck.StreamSettings().codec=="h264",
+                  "malformed ACK envelope bypassed PC ownership");
+        }
+    }
+    {
+        ClientSession split;
+        setIssuedRevisions(split,{{"codec",2}});
+        split.Enqueue(ackReport({{"codec","hevc"}},{{"codec",2}},true));
+        split.Enqueue(ackReport({{"codec","av1"}},{{"codec",1}},true));
+        check(!split.m_queue.empty(),"valid legacy ACK reports were rejected before coalescing");
+        const auto& atomic=split.m_queue.front();
+        check(atomic["settings"]["codec"]==json("hevc") && atomic["ackPcRevisions"]["codec"]==json(2),
+              "legacy coalescing paired an old value with a newer ACK revision");
+    }
+    {
+        ClientSession wholePacket;
+        setIssuedRevisions(wholePacket,{{"codec",1}});
+        wholePacket.ApplyClientInfo(ackReport({{"desktopFps",90}},json::object()));
+        const auto sequenceBefore=wholePacket.m_headsetSettingsUpdateRevision;
+        for(const json& bad:{json("8"),json(-1),json(UINT64_MAX)}) {
+            auto malformed=ackReport({{"codec","hevc"},{"desktopFps",120}},{{"codec",1}});
+            malformed["ackPcRevisions"]["adaptiveBitrate"]=bad;
+            malformed["settingsUpdateRevision"]=sequenceBefore+100;
+            const auto direct=malformed;
+            wholePacket.Enqueue(std::move(malformed));
+            check(wholePacket.m_queue.empty(),"malformed sibling ACK entered the send queue");
+            wholePacket.ApplyClientInfo(direct);
+            check(wholePacket.StreamSettings().codec=="auto" && wholePacket.StreamSettings().desktopFps==90 &&
+                  wholePacket.m_headsetSettingsUpdateRevision==sequenceBefore,
+                  "malformed sibling ACK partially applied or advanced the snapshot sequence");
+        }
+        auto unknown=ackReport({{"codec","hevc"}},json::object());
+        unknown["ackPcRevisions"]["futureSetting"]="bad";
+        unknown["settingsUpdateRevision"]=sequenceBefore+100;
+        wholePacket.ApplyClientInfo(unknown);
+        check(wholePacket.StreamSettings().codec=="auto" &&
+              wholePacket.m_headsetSettingsUpdateRevision==sequenceBefore,
+              "malformed unknown ACK bypassed whole-packet rejection");
+        auto recovered=ackReport({{"desktopFps",120}},json::object());
+        recovered["settingsUpdateRevision"]=sequenceBefore+1;
+        wholePacket.ApplyClientInfo(recovered);
+        check(wholePacket.StreamSettings().desktopFps==120,
+              "rejected malformed packet poisoned the next valid snapshot");
+    }
+    {
         ClientSession merge;
-        merge.Enqueue(ackReport({{"codec","hevc"}},{{"codec",1}}));
-        merge.Enqueue(ackReport({{"codec","av1"},{"adaptiveBitrate",false}},{{"codec",2},{"adaptiveBitrate",1}}));
-        merge.Enqueue(ackReport({{"desktopFps",90}},{{"desktopFps",3}}));
+        setIssuedRevisions(merge,{{"codec",2},{"adaptiveBitrate",1},{"desktopFps",3}});
+        merge.Enqueue(ackReport({{"codec","hevc"}},{{"codec",1}},true));
+        merge.Enqueue(ackReport({{"codec","av1"},{"adaptiveBitrate",false}},{{"codec",2},{"adaptiveBitrate",1}},true));
+        merge.Enqueue(ackReport({{"desktopFps",90}},{{"desktopFps",3}},true));
+        check(!merge.m_queue.empty(),"valid ACK reports were rejected before coalescing");
         check(merge.m_queue.size()==1,"ACK reports did not coalesce");
         const auto& queued=merge.m_queue.front();
         check(queued["settings"]["codec"]==json("av1") && queued["settings"]["adaptiveBitrate"]==json(false) &&
@@ -330,15 +1157,81 @@ try {
         check(queued["ackPcRevisions"]["codec"]==json(2) &&
                   queued["ackPcRevisions"]["adaptiveBitrate"]==json(1) &&
                   queued["ackPcRevisions"]["desktopFps"]==json(3),"coalesced ACK report lost a per-key send revision");
+        for(const json& bad:{json("8"),json(-1),json(UINT64_MAX)}) {
+            auto malformed=ackReport({{"codec","h264"}},{{"codec",3}},true);
+            malformed["ackPcRevisions"]["codec"]=bad;
+            merge.Enqueue(std::move(malformed));
+            check(merge.m_queue.size()==1 && merge.m_queue.front()["settings"]["codec"]==json("av1") &&
+                      merge.m_queue.front()["ackPcRevisions"]["codec"]==json(2),
+                  "malformed coalesced ACK threw or reused a previous key revision");
+        }
+    }
+    {
+        ClientSession legacyValidation;
+        legacyValidation.Enqueue(report(legacyValidation,{{"codec","av1"}}));
+        const json queuedBefore=legacyValidation.m_queue.front();
+        for(const json& bad:{json("8"),json(-1),json(UINT64_MAX),json::array(),json(nullptr)}) {
+            auto malformed=report(legacyValidation,{{"codec","hevc"}});
+            malformed["_pcRevisions"]["codec"]=bad;
+            legacyValidation.Enqueue(std::move(malformed));
+            check(legacyValidation.m_queue.size()==1 && legacyValidation.m_queue.front()==queuedBefore,
+                  "malformed legacy PC revision changed the pending settings snapshot");
+        }
+    }
+    {
+        ClientSession reordered;
+        reordered.m_pcRevision=2;
+        reordered.m_pcKeyRevisions["codec"]=2;
+        json fresh=ackReport({{"codec","av1"}},{{"codec",2}});
+        fresh["settingsUpdateRevision"]=2;
+        json stale=ackReport({{"codec","hevc"}},{{"codec",1}});
+        stale["settingsUpdateRevision"]=1;
+        reordered.Enqueue(stale);
+        reordered.Enqueue(fresh);
+        reordered.Enqueue(stale);
+        check(reordered.m_queue.size()==1,"sequenced settings reports did not coalesce");
+        const auto& queued=reordered.m_queue.front();
+        check(queued["settings"]["codec"]==json("av1") && queued["ackPcRevisions"]["codec"]==json(2) &&
+                  queued["settingsUpdateRevision"]==json(2),"stale sequenced report replaced a fresher snapshot");
+        reordered.ApplyClientInfo(queued);
+        check(reordered.StreamSettings().codec=="av1","fresh sequenced report was not applied");
+        reordered.ApplyClientInfo(stale);
+        check(reordered.StreamSettings().codec=="av1","stale sequenced report bypassed queue coalescing");
+    }
+    {
+        ClientSession sequencedValidation;
+        sequencedValidation.m_pcKeyRevisions["codec"]=7;
+        json valid=ackReport({{"codec","av1"}},{{"codec",7}});
+        valid["settingsUpdateRevision"]=1;
+        sequencedValidation.Enqueue(valid);
+        const json queuedBefore=sequencedValidation.m_queue.front();
+        json invalid=ackReport({{"codec",123}},{{"codec",7}});
+        invalid["settingsUpdateRevision"]=2;
+        sequencedValidation.Enqueue(invalid);
+        recheck(sequencedValidation.m_queue.size()==1 &&
+                sequencedValidation.m_queue.front()==queuedBefore,
+                "invalid sequenced replacement evicted the valid queued snapshot");
+        sequencedValidation.ApplyClientInfo(invalid);
+        recheck(sequencedValidation.m_headsetSettingsUpdateRevision==0,
+                "invalid synchronized value advanced the accepted snapshot sequence");
+        sequencedValidation.ApplyClientInfo(queuedBefore);
+        recheck(sequencedValidation.StreamSettings().codec=="av1",
+                "rejected sequenced replacement poisoned the valid pending snapshot");
     }
     {
         SettingsStore::Get().Update([](Settings& s) {
             s.codec="h264"; s.foveaSize=0.35f; s.foveaPeriphery=0.45f; s.adaptiveBitrate=true;
-            s.syncedSettingOwners.clear();
+            s.syncedSettingOwners.clear(); s.syncedSettingsRevision=40;
         });
+        const auto updatesBefore=SettingsStore::Get().updates;
+        SettingsStore::Get().Update([](Settings& s) {
+            ApplyPcSettingsEdit(s,json{{"codec","av1"},{"foveaSize",0.40f},{"foveatedEncoding",false}});
+        });
+        check(SettingsStore::Get().updates==updatesBefore+1,
+              "disconnected PC edit did not persist value, owner and revision atomically");
         Settings disconnected=SettingsStore::Get().Snapshot();
-        MarkPcOwnedSyncedSettings(disconnected,json{{"codec","av1"},{"foveaSize",0.40f},{"foveatedEncoding",false}});
-        disconnected.codec="av1"; disconnected.foveaSize=0.40f; disconnected.foveatedEncoding=false;
+        check(disconnected.syncedSettingsRevision==41,
+              "disconnected PC edit did not allocate a fresh revision");
         disconnected.syncedSettingOwners["adaptiveBitrate"]="headset";
         SettingsStore::Get().Update([&](Settings& s){s=disconnected;});
         check(SettingsStore::Get().Snapshot().syncedSettingOwners.at("codec")=="pc" &&
@@ -353,7 +1246,8 @@ try {
         check(reconnect.m_pcKeyRevisions["codec"]>0 && reconnect.m_pcKeyRevisions["foveaSize"]>0 &&
                   !reconnect.m_ownedSettings.count("adaptiveBitrate"),
               "fresh session did not initialize PC-only revisions");
-        reconnect.ApplyClientInfo(ackReport({{"codec","hevc"},{"foveaSize",0.65f},{"adaptiveBitrate",false}},json::object()));
+        reconnect.ApplyClientInfo(ackReport({{"codec","hevc"},{"foveaSize",0.65f},{"adaptiveBitrate",false}},
+                                            {{"codec",40},{"foveaSize",40}}));
         check(reconnect.StreamSettings().codec=="av1" && reconnect.StreamSettings().foveaSize==0.40f,
               "old hello snapshot overwrote persisted PC-owned values");
         check(!reconnect.StreamSettings().adaptiveBitrate,"genuine headset-owned key was not adopted");
@@ -361,11 +1255,168 @@ try {
         const Settings saved=SettingsStore::Get().Snapshot();
         check(saved.codec=="av1" && saved.foveaSize==0.40f && !saved.adaptiveBitrate,
               "reconnect adoption rolled back PC-owned values or dropped headset-owned value");
+        Settings roundTrip;
+        roundTrip.FromJson(saved.ToJson(false));
+        check(roundTrip.codec=="av1" && roundTrip.foveaSize==0.40f &&
+                  roundTrip.syncedSettingsRevision==41 &&
+                  roundTrip.syncedSettingRevisions.at("codec")==41 &&
+                  roundTrip.syncedSettingRevisions.at("foveaSize")==41 &&
+                  roundTrip.syncedSettingOwners.at("codec")=="pc",
+              "production settings serialization lost value, owner or revision");
         check(saved.syncedSettingOwners.at("codec")=="pc" &&
                   saved.syncedSettingOwners.at("adaptiveBitrate")=="headset",
               "reconnect did not preserve per-key persistent owners");
         check(reconnect.OwnedSettingsJson().at("codec")==json("av1"),
               "fresh session did not publish restored PC ownership");
+    }
+    {
+        Settings legacyRevisions;
+        legacyRevisions.syncedSettingsRevision=10;
+        legacyRevisions.syncedSettingOwners["codec"]="pc";
+        legacyRevisions.syncedSettingOwners["gazeFoveation"]="pc";
+        check(MigrateSyncedSettingRevisions(legacyRevisions) &&
+              legacyRevisions.syncedSettingRevisions.at("codec")==10 &&
+              legacyRevisions.syncedSettingRevisions.at("gazeFoveation")==10,
+              "legacy PC-owned keys did not receive a stable per-key revision baseline");
+        ApplyPcSettingsEdit(legacyRevisions,json{{"codec","av1"}});
+        Settings revisionRoundTrip;
+        revisionRoundTrip.FromJson(legacyRevisions.ToJson(false));
+        check(revisionRoundTrip.syncedSettingRevisions.at("codec")==11 &&
+              revisionRoundTrip.syncedSettingRevisions.at("gazeFoveation")==10,
+              "per-key revisions did not survive serialization without advancing unchanged keys");
+        Settings malformedRevisions;
+        malformedRevisions.FromJson({{"syncedSettingsRevision",12},
+            {"syncedSettingOwners",{{"codec","pc"},{"gazeFoveation","pc"}}},
+            {"syncedSettingRevisions",{{"codec",UINT64_MAX},{"gazeFoveation",-1},{"futureSetting",5}}}});
+        check(malformedRevisions.syncedSettingRevisions.at("codec")==12 &&
+              malformedRevisions.syncedSettingRevisions.at("gazeFoveation")==12 &&
+              !malformedRevisions.syncedSettingRevisions.contains("futureSetting"),
+              "malformed per-key revisions were trusted or unknown keys were persisted");
+    }
+    {
+        Settings migrated;
+        migrated.syncedSettingOwners["adaptiveBitrate"]="headset";
+        MigrateSyncedSettingOwners(migrated);
+        check(migrated.syncedSettingOwners.size()==std::size(kSessionSyncedKeys) &&
+              migrated.syncedSettingOwners.at("adaptiveBitrate")=="headset" &&
+              migrated.syncedSettingOwners.at("codec")=="headset",
+              "legacy unknown ownership did not preserve headset takeover semantics");
+        SettingsStore::Get().Update([&](Settings& s){s=migrated;});
+        ClientSession legacySession;
+        legacySession.LoadPersistedPcOwnership();
+        check(legacySession.m_ownedSettings.empty(),
+              "legacy settings without ownership evidence were forced onto the headset");
+        check(SyncedSettingsRevisionFromJson(json{{"syncedSettingsRevision",42}})==42 &&
+              SyncedSettingsRevisionFromJson(json{{"syncedSettingsRevision",UINT64_MAX}})<UINT64_MAX &&
+              SyncedSettingsRevisionFromJson(json{{"syncedSettingsRevision",UINT64_MAX-1}})==UINT64_MAX-1 &&
+              SyncedSettingsRevisionFromJson(json::object())>1'000'000'000'000ULL,
+              "legacy or exhausted settings revision epoch was not monotonic and send-safe");
+        SettingsStore::Get().Update([](Settings& s){
+            s.syncedSettingsRevision=SyncedSettingsRevisionFromJson(json::object());
+            s.syncedSettingOwners["codec"]="pc";
+        });
+        ClientSession epoch;
+        epoch.LoadPersistedPcOwnership();
+        check(epoch.m_pcRevision>5,"restored revision remained in legacy session range");
+        json legacy{{"type",rc::msg::kUpdateSettings},{"settings",{{"codec","hevc"}}},
+                    {"_pcRevisions",{{"codec",5}}}};
+        epoch.ApplyClientInfo(legacy);
+        check(epoch.m_ownedSettings.count("codec"),"legacy session revision stole restored PC ownership");
+    }
+    {
+        SettingsStore::Get().Update([](Settings& s){for(const char* key:kSessionSyncedKeys)s.syncedSettingOwners[key]="pc";});
+        ClientSession malformed;
+        malformed.LoadPersistedPcOwnership();
+        const auto owned=malformed.m_ownedSettings;
+        const auto before=malformed.StreamSettings();
+        json currentRevisions=json::object();
+        for(const char* key:kSessionSyncedKeys) currentRevisions[key]=malformed.m_pcKeyRevisions[key];
+        malformed.ApplyClientInfo(ackReport({{"codec",17},{"tenBit","false"},{"foveaSize",2.0},
+                                             {"adaptiveBitrate",false}},currentRevisions));
+        check(malformed.m_ownedSettings.count("codec") && malformed.m_ownedSettings.count("tenBit") &&
+              malformed.m_ownedSettings.count("foveaSize") &&
+              malformed.StreamSettings().codec==before.codec && malformed.StreamSettings().tenBit==before.tenBit &&
+              malformed.StreamSettings().foveaSize==before.foveaSize,
+              "malformed synchronized values changed PC ownership or session settings");
+    }
+    {
+        SettingsStore::Get().Update([](Settings& s) {
+            s.codec="h264"; s.foveatedEncoding=false; s.syncedSettingsRevision=10;
+            s.syncedSettingOwners["codec"]="pc";
+            s.syncedSettingOwners["gazeFoveation"]="pc";
+        });
+        ClientSession beforeEdit;
+        beforeEdit.LoadPersistedPcOwnership();
+        beforeEdit.OwnSyncedSettings({{"codec","av1"}});
+        check(beforeEdit.m_pcKeyRevisions["gazeFoveation"]==10,
+              "unrelated codec edit advanced the unchanged gaze revision");
+        ClientSession reconnect;
+        reconnect.LoadPersistedPcOwnership();
+        check(reconnect.m_pcKeyRevisions["codec"]==11 && reconnect.m_pcKeyRevisions["gazeFoveation"]==10,
+              "reconnect replaced per-key revisions with the unrelated global revision");
+        reconnect.ApplyClientInfo(ackReport({{"codec","hevc"},{"gazeFoveation",true}},
+                                            {{"codec",10},{"gazeFoveation",10}}));
+        check(reconnect.StreamSettings().codec=="av1" && reconnect.m_ownedSettings.count("codec"),
+              "reconnect accepted a codec ACK older than its own edit");
+        check(reconnect.StreamSettings().gazeFoveation && !reconnect.m_ownedSettings.count("gazeFoveation"),
+              "reconnect rejected a legitimate gaze edit acknowledging its unchanged revision");
+    }
+    {
+        SettingsStore::Get().Update([](Settings& s){s.codec="h264";s.foveatedEncoding=false;});
+        ClientSession wireAlias;
+        wireAlias.OwnSyncedSettings({{"gazeFoveation",true}});
+        check(wireAlias.m_settings.gazeFoveation && wireAlias.m_ownedSettings.at("gazeFoveation")==json(true) &&
+              wireAlias.m_pcKeyRevisions.at("gazeFoveation")==wireAlias.m_pcRevision &&
+              SettingsStore::Get().Snapshot().foveatedEncoding &&
+              SettingsStore::Get().Snapshot().syncedSettingOwners.at("gazeFoveation")=="pc",
+              "wire gazeFoveation alias did not normalize to PC persistence and session ownership");
+        Settings directAlias;
+        directAlias.syncedSettingsRevision=20;
+        ApplyPcSettingsEdit(directAlias,json{{"gazeFoveation",true}});
+        check(directAlias.foveatedEncoding && directAlias.syncedSettingOwners.at("gazeFoveation")=="pc" &&
+              directAlias.syncedSettingsRevision==21,
+              "direct settings edit did not normalize the wire alias before persistence");
+        Settings antiReplay;
+        antiReplay.syncedSettingsRevision=70;
+        antiReplay.codec="h264";
+        const auto applied=ApplyPcSettingsEdit(antiReplay,json{{"codec","av1"},{"syncedSettingsRevision",UINT64_MAX-1}});
+        check(antiReplay.syncedSettingsRevision==71 && applied==71,
+              "incoming settings payload reset the persisted monotonic revision");
+    }
+    {
+        ClientSession autoFovea;
+        SettingsStore::Get().Update([](Settings& s){s.foveatedEncoding=false;});
+        const auto before=SettingsStore::Get().Snapshot().syncedSettingsRevision;
+        const auto updatesBefore=SettingsStore::Get().updates;
+        autoFovea.EnableAutoFoveationLocked();
+        const auto saved=SettingsStore::Get().Snapshot();
+        check(SettingsStore::Get().updates==updatesBefore+1,
+              "auto-foveation value, owner and revision were not persisted atomically");
+        check(saved.foveatedEncoding && saved.syncedSettingOwners.at("gazeFoveation")=="pc" &&
+              saved.syncedSettingsRevision>before && autoFovea.m_settings.gazeFoveation &&
+              autoFovea.m_ownedSettings.at("gazeFoveation")==json(true) &&
+              autoFovea.m_pcKeyRevisions.at("gazeFoveation")==autoFovea.m_pcRevision,
+              "auto-foveation update split persistent/session ownership or revision state");
+        Settings exhausted;
+        exhausted.syncedSettingsRevision=UINT64_MAX-1;
+        bool revisionRejected=false;
+        try { NextSyncedSettingsRevision(exhausted); } catch(const std::overflow_error&) { revisionRejected=true; }
+        recheck(revisionRejected && exhausted.syncedSettingsRevision==UINT64_MAX-1,
+              "exhausted settings revision wrapped backwards instead of rejecting a new edit");
+        Settings rejectedEdit;
+        rejectedEdit.syncedSettingsRevision=UINT64_MAX-1;
+        rejectedEdit.codec="h264";
+        rejectedEdit.syncedSettingOwners["codec"]="headset";
+        bool editRejected=false;
+        try { ApplyPcSettingsEdit(rejectedEdit,json{{"codec","av1"}}); }
+        catch(const std::overflow_error&) { editRejected=true; }
+        recheck(editRejected && rejectedEdit.codec=="h264" &&
+              rejectedEdit.syncedSettingOwners.at("codec")=="headset",
+              "exhausted settings edit partially changed value or ownership");
+        Settings lastRevision;
+        lastRevision.syncedSettingsRevision=UINT64_MAX-2;
+        recheck(NextSyncedSettingsRevision(lastRevision)==UINT64_MAX-1,
+              "last send-safe settings revision was not issued exactly once");
     }
     ClientSession queue;
     for(int i=0;i<200;++i) {
@@ -383,7 +1434,7 @@ try {
     check(queue.hmdLogsClosed==1,"recordLogs=false did not close open hmd log handles");
     ClientSession partial;
     partial.Enqueue(report(partial,{{"codec","hevc"}}));
-    partial.OwnSyncedSettings({{"codec","av1"}},[]{SettingsStore::Get().Update([](Settings& s){s.codec="av1";});});
+    partial.OwnSyncedSettings({{"codec","av1"}});
     partial.Enqueue(report(partial,{{"adaptiveBitrate",false}}));
     check(partial.m_queue.size()==1,"partial merge failed");
     partial.ApplyClientInfo(partial.m_queue.front());
@@ -392,21 +1443,20 @@ try {
     check(!partial.StreamSettings().adaptiveBitrate,"partial merge dropped another key");
     check(partial.m_ownedSettings.contains("codec"),"stale report stole ownership");
     for(int i=0;i<40;++i) {
-        auto stale=report(partial,{{"adaptiveBitrate",true},{"streamProfile",2}});
-        partial.OwnSyncedSettings({{"adaptiveBitrate",false},{"streamProfile",0}},[]{
-            SettingsStore::Get().Update([](Settings& s){s.adaptiveBitrate=false;s.streamProfile=0;});
-        });
+        auto stale=report(partial,{{"adaptiveBitrate",true},{"streamProfile",2},{"desktopFps",60}});
+        partial.OwnSyncedSettings({{"adaptiveBitrate",false},{"streamProfile",0},{"desktopFps",90}});
         partial.ApplyClientInfo(stale);
         partial.AdoptHeadsetOwnedSettings();
         check(!SettingsStore::Get().Snapshot().adaptiveBitrate,"stale headset overwrote PC");
-        check(partial.SyncedSettingsForUi()["streamProfile"]==0,"UI differs from latest PC setting");
-        auto fresh=report(partial,{{"adaptiveBitrate",true},{"streamProfile",2}});
+        check(partial.SyncedSettingsForUi()["desktopFps"]==90,"UI differs from latest PC setting");
+        auto fresh=report(partial,{{"adaptiveBitrate",true},{"streamProfile",2},{"desktopFps",72}});
         partial.ApplyClientInfo(fresh);
         partial.AdoptHeadsetOwnedSettings();
         check(SettingsStore::Get().Snapshot().adaptiveBitrate,"headset true did not persist");
-        check(SettingsStore::Get().Snapshot().streamProfile==0,"legacy headset profile regained PC ownership");
+        check(SettingsStore::Get().Snapshot().streamProfile==1,"legacy PC profile was persisted");
         check(partial.SyncedSettingsForUi()["adaptiveBitrate"]==true,"UI differs from latest headset setting");
-        check(partial.SyncedSettingsForUi()["streamProfile"]==0,"legacy profile leaked into UI");
+        check(partial.SyncedSettingsForUi()["desktopFps"]==72,"UI differs from latest headset fps");
+        check(partial.SyncedSettingsForUi()["streamProfile"]==1,"legacy profile leaked into UI");
         check(partial.StreamSettings().streamProfile==1,"legacy profile changed session state");
         check(!partial.m_ownedSettings.contains("streamProfile"),"legacy profile retained ownership");
         check(partial.m_pcKeyRevisions["streamProfile"]==0,"legacy profile created a PC revision");
@@ -417,15 +1467,7 @@ try {
         const json changes{{"foveatedEncoding", false}, {"foveaSize", 0.35f},
                            {"foveaPeriphery", 0.45f}, {"streamAudio", false},
                            {"micPassthrough", false}};
-        pc.OwnSyncedSettings(changes, [&] {
-            SettingsStore::Get().Update([](Settings& s) {
-                s.foveatedEncoding = false;
-                s.foveaSize = 0.35f;
-                s.foveaPeriphery = 0.45f;
-                s.streamAudio = false;
-                s.micPassthrough = false;
-            });
-        });
+        pc.OwnSyncedSettings(changes);
         const auto stream = pc.StreamSettings();
         check(!stream.gazeFoveation && stream.foveaSize == 0.35f && stream.foveaPeriphery == 0.45f &&
                   !stream.streamAudio && !stream.micPassthrough,
@@ -500,15 +1542,7 @@ try {
                                        {"micPassthrough", true}});
         pc.OwnSyncedSettings({{"foveatedEncoding", false}, {"foveaSize", 0.35f},
                               {"foveaPeriphery", 0.45f}, {"streamAudio", false},
-                              {"micPassthrough", false}}, [] {
-            SettingsStore::Get().Update([](Settings& s) {
-                s.foveatedEncoding = false;
-                s.foveaSize = 0.35f;
-                s.foveaPeriphery = 0.45f;
-                s.streamAudio = false;
-                s.micPassthrough = false;
-            });
-        });
+                              {"micPassthrough", false}});
         pc.ApplyClientInfo(stale);
         check(pc.m_ownedSettings.count("gazeFoveation") && pc.m_ownedSettings.count("foveaSize") &&
                   pc.m_ownedSettings.count("foveaPeriphery") && pc.m_ownedSettings.count("streamAudio") &&
@@ -525,26 +1559,19 @@ try {
     check(!legacyOnly.m_restartVr && !legacyOnly.m_restartDesktop,"legacy profile rebuilt video");
     check(legacyOnly.m_queue.empty(),"legacy profile pushed UI");
     ClientSession concurrent;
-    auto waitingReport=report(concurrent,{{"adaptiveBitrate",true}});
-    std::promise<void> saving, reporting;
-    auto savingStarted=saving.get_future();
-    auto reportStarted=reporting.get_future();
-    auto pc=std::async(std::launch::async,[&]{
-        concurrent.OwnSyncedSettings({{"adaptiveBitrate",false}},[&]{
-            saving.set_value();
-            reportStarted.wait();
-            SettingsStore::Get().Update([](Settings& s){s.adaptiveBitrate=false;});
+    for(int i=0;i<40;++i) {
+        const auto waitingReport=report(concurrent,{{"adaptiveBitrate",true}});
+        auto pc=std::async(std::launch::async,[&]{
+            concurrent.OwnSyncedSettings({{"adaptiveBitrate",false}});
         });
-    });
-    savingStarted.wait();
-    auto headset=std::async(std::launch::async,[&]{
-        reporting.set_value();
-        concurrent.ApplyClientInfo(waitingReport);
-        concurrent.AdoptHeadsetOwnedSettings();
-    });
-    pc.get(); headset.get();
-    check(!SettingsStore::Get().Snapshot().adaptiveBitrate,"concurrent old report overwrote PC save");
-    check(concurrent.SyncedSettingsForUi()["adaptiveBitrate"]==false,"concurrent UI snapshot mismatch");
+        auto headset=std::async(std::launch::async,[&]{
+            concurrent.ApplyClientInfo(waitingReport);
+            concurrent.AdoptHeadsetOwnedSettings();
+        });
+        pc.get(); headset.get();
+        check(!SettingsStore::Get().Snapshot().adaptiveBitrate,"concurrent old report overwrote PC save");
+        check(concurrent.SyncedSettingsForUi()["adaptiveBitrate"]==false,"concurrent UI snapshot mismatch");
+    }
     ClientSession cooldown;
     cooldown.m_lastSettingsRestartNs=rc::NowNs();
     cooldown.ScheduleVideoRestart(true,false);
@@ -589,11 +1616,569 @@ try {
     cancel.Start();
     cancel.Close();
     check(std::chrono::steady_clock::now()-closing<100ms,"close waits for debounce");
-    json result={{"kind","production-method CPU harness; streams/store stubbed"},{"baselineVrRestarts",baseline.vrRestarts.load()},
+    {
+        ClientSession futureAck;
+        futureAck.OwnSyncedSettings({{"codec","hevc"}});
+        const auto poisoned=ackReport({{"codec","av1"}},{{"codec",UINT64_MAX-1}});
+        futureAck.ApplyClientInfo(poisoned);
+        recheck(futureAck.m_ownedSettings.count("codec") && futureAck.StreamSettings().codec=="hevc",
+              "unissued future ACK stole PC ownership");
+        futureAck.OwnSyncedSettings({{"codec","h264"}});
+        futureAck.ApplyClientInfo(ackReport({{"codec","av1"}},{{"codec",UINT64_MAX-1}}));
+        recheck(futureAck.m_ownedSettings.count("codec") && futureAck.StreamSettings().codec=="h264",
+              "replayed future ACK rolled back a newer PC edit");
+    }
+    {
+        const auto path=rcs::DataDir() / "settings.json";
+        std::filesystem::create_directories(path.parent_path());
+        json owners=json::object();
+        for(const char* key:kSessionSyncedKeys) owners[key]="headset";
+        owners["codec"]="pc";
+        json malformed={{"serverId","persisted-fixture"},{"pcName","Fixture"},{"codec","hevc"},
+                        {"syncedSettingsRevision",50},{"syncedSettingOwners",owners},
+                        {"syncedSettingRevisions",{{"codec","bad"}}}};
+        { std::ofstream out(path,std::ios::binary|std::ios::trunc); out<<malformed.dump(2); }
+        SettingsStore::Get().Load(false);
+        std::ifstream saved(path,std::ios::binary);
+        const json repaired=json::parse(std::istreambuf_iterator<char>(saved),std::istreambuf_iterator<char>());
+        const bool repairedRevision=repaired.at("syncedSettingRevisions").at("codec").is_number_unsigned();
+        recheck(repairedRevision,
+              "production SettingsStore::Load did not persist a repaired malformed PC revision");
+        if(repairedRevision) {
+            const auto baseline=repaired.at("syncedSettingRevisions").at("codec").get<uint64_t>();
+            SettingsStore::Get().Load(false);
+            recheck(SettingsStore::Get().Snapshot().syncedSettingRevisions.at("codec")==baseline,
+                  "repaired PC revision changed across a second production load");
+        }
+    }
+    {
+        const auto path=rcs::DataDir() / "settings.json";
+        std::filesystem::create_directories(path.parent_path());
+        json owners=json::object();
+        for(const char* key:kSessionSyncedKeys) owners[key]="headset";
+        owners["codec"]="pc";
+        const uint64_t highRevision=SyncedSettingsRevisionEpoch()+100000;
+        for(const json& global:{json(nullptr),json("bad"),json(-1),json(UINT64_MAX),json(0),json(highRevision-1)}) {
+            json persisted={{"serverId","global-revision-fixture"},{"pcName","Fixture"},{"codec","hevc"},
+                            {"syncedSettingOwners",owners},{"syncedSettingRevisions",{{"codec",highRevision}}}};
+            if(!global.is_null()) persisted["syncedSettingsRevision"]=global;
+            { std::ofstream out(path,std::ios::binary|std::ios::trunc); out<<persisted.dump(2); }
+            SettingsStore::Get().Load(false);
+            std::ifstream saved(path,std::ios::binary);
+            const json repaired=json::parse(std::istreambuf_iterator<char>(saved),std::istreambuf_iterator<char>());
+            const bool validGlobal=repaired.contains("syncedSettingsRevision") &&
+                repaired.at("syncedSettingsRevision").is_number_unsigned() &&
+                repaired.at("syncedSettingsRevision").get<uint64_t>()>=highRevision;
+            recheck(validGlobal && SettingsStore::Get().Snapshot().syncedSettingsRevision>=highRevision &&
+                    SettingsStore::Get().Snapshot().syncedSettingRevisions.at("codec")==highRevision,
+                  "production load did not persist a global revision above every per-key barrier");
+            if(validGlobal) {
+                const auto baseline=repaired.at("syncedSettingsRevision").get<uint64_t>();
+                SettingsStore::Get().Load(false);
+                recheck(SettingsStore::Get().Snapshot().syncedSettingsRevision==baseline,
+                      "reconciled global revision changed across a second production load");
+            }
+        }
+    }
+    {
+        const auto path=rcs::DataDir() / "settings.json";
+        std::filesystem::create_directories(path.parent_path());
+        json owners=json::object();
+        for(const char* key:kSessionSyncedKeys) owners[key]="headset";
+        const std::vector<json> replacementMaps={json::object(),json(nullptr),json("bad"),json::array()};
+        for(size_t variant=0;variant<replacementMaps.size();++variant) {
+            json first={{"serverId","reload-fixture"},{"pcName","Fixture"},{"codec","hevc"},
+                        {"syncedSettingsRevision",UINT64_MAX-1},{"syncedSettingOwners",owners},
+                        {"syncedSettingRevisions",{{"codec",UINT64_MAX-1}}}};
+            first["syncedSettingOwners"]["codec"]="pc";
+            { std::ofstream out(path,std::ios::binary|std::ios::trunc); out<<first.dump(2); }
+            SettingsStore::Get().Load(false);
+            recheck(SettingsStore::Get().Snapshot().syncedSettingRevisions.at("codec")==UINT64_MAX-1,
+                  "high revision fixture did not load before the replacement snapshot");
+            json replacement={{"serverId","reload-fixture"},{"pcName","Fixture"},{"codec","hevc"},
+                              {"syncedSettingsRevision",1},{"syncedSettingOwners",owners}};
+            if(variant!=0) replacement["syncedSettingRevisions"]=replacementMaps[variant];
+            { std::ofstream out(path,std::ios::binary|std::ios::trunc); out<<replacement.dump(2); }
+            SettingsStore::Get().Load(false);
+            auto reloaded=SettingsStore::Get().Snapshot();
+            recheck(!reloaded.syncedSettingRevisions.contains("codec") &&
+                    reloaded.syncedSettingOwners.at("codec")=="headset" && reloaded.syncedSettingsRevision==1,
+                  "replacement load retained stale per-key metadata from the previous snapshot");
+            bool editSucceeded=false;
+            try { ApplyPcSettingsEdit(reloaded,json{{"codec","av1"}}); editSucceeded=true; }
+            catch(const std::exception&) {}
+            recheck(editSucceeded,"stale in-memory revision exhausted a replacement settings snapshot");
+        }
+    }
+    {
+        const std::vector<std::pair<std::string,json>> malformedValues={
+            {"codec",17},{"codec",nullptr},{"codec","bogus"},{"tenBit","false"},
+            {"adaptiveBitrate",nullptr},{"desktopFps",-1},{"desktopFps",241},{"desktopFps",60.5},
+            {"gazeFoveation",1},{"foveatedEncoding",nullptr},{"foveaSize",-0.1},
+            {"foveaPeriphery",1.1},{"streamAudio","true"},{"micPassthrough",0}};
+        for(const auto& [key,value]:malformedValues) {
+            Settings baseline;
+            baseline.codec="h264"; baseline.tenBit=false; baseline.adaptiveBitrate=true;
+            baseline.desktopFps=60; baseline.foveatedEncoding=false;
+            baseline.foveaSize=0.35f; baseline.foveaPeriphery=0.45f;
+            baseline.streamAudio=false; baseline.micPassthrough=false;
+            baseline.syncedSettingsRevision=10;
+            for(const char* synced:kSessionSyncedKeys) {
+                baseline.syncedSettingOwners[synced]="headset";
+                baseline.syncedSettingRevisions[synced]=5;
+            }
+            bool rejected=false;
+            try { ApplyPcSettingsEdit(baseline,json{{key,value}}); }
+            catch(const std::invalid_argument&) { rejected=true; }
+            const std::string canonical=key=="gazeFoveation"||key=="foveatedEncoding"?"gazeFoveation":key;
+            recheck(rejected && baseline.codec=="h264" && !baseline.tenBit && baseline.adaptiveBitrate &&
+                    baseline.desktopFps==60 && !baseline.foveatedEncoding &&
+                    baseline.foveaSize==0.35f && baseline.foveaPeriphery==0.45f &&
+                    !baseline.streamAudio && !baseline.micPassthrough &&
+                    baseline.syncedSettingsRevision==10 &&
+                    baseline.syncedSettingRevisions.at(canonical)==5 &&
+                    baseline.syncedSettingOwners.at(canonical)=="headset",
+                  "malformed synchronized PC value changed state or advanced ownership/revision");
+        }
+    }
+    {
+        SettingsStore::Get().Update([](Settings& s) {
+            s.codec="h264"; s.recordLogs=false; s.syncedSettingsRevision=UINT64_MAX-1;
+            for(const char* key:kSessionSyncedKeys) {
+                s.syncedSettingOwners[key]="pc";
+                s.syncedSettingRevisions[key]=UINT64_MAX-1;
+            }
+        });
+        const auto before=SettingsStore::Get().Snapshot();
+        const auto updatesBefore=SettingsStore::Get().updates;
+        g_recordLogs=false; closeStreamerLogCalls=0;
+        UiFixture disconnected;
+        disconnected.Handle({{"type","setSettings"},{"requestId","disconnected-overflow"},
+                             {"settings",{{"codec","av1"},{"recordLogs",true}}}});
+        check(disconnected.replies.size()==1 && disconnected.replies.front().at("ok")==json(false) &&
+              disconnected.replies.front().at("requestId")=="disconnected-overflow" &&
+              disconnected.sideEffects==0 && SettingsStore::Get().updates==updatesBefore &&
+              SettingsStore::Get().Snapshot().codec==before.codec && !g_recordLogs && closeStreamerLogCalls==0,
+              "disconnected exhausted setSettings did not stop after exactly one error reply");
+        auto session=std::make_shared<ClientSession>();
+        session->LoadPersistedPcOwnership();
+        const auto sessionRevision=session->m_pcRevision;
+        const auto ownedBefore=session->m_ownedSettings;
+        UiFixture connected;
+        connected.m_server.session=session;
+        connected.Handle({{"type","setSettings"},{"requestId","connected-overflow"},
+                          {"settings",{{"codec","av1"},{"recordLogs",true}}}});
+        check(connected.replies.size()==1 && connected.replies.front().at("ok")==json(false) &&
+              connected.replies.front().at("requestId")=="connected-overflow" &&
+              connected.sideEffects==0 && SettingsStore::Get().updates==updatesBefore &&
+              session->m_pcRevision==sessionRevision && session->m_ownedSettings==ownedBefore &&
+              session->StreamSettings().codec=="h264" && session->m_queue.empty() &&
+              !g_recordLogs && closeStreamerLogCalls==0,
+              "connected exhausted setSettings did not stop after exactly one error reply");
+    }
+    {
+        ClientSession futureSequence;
+        futureSequence.m_pcKeyRevisions["codec"]=7;
+        json valid=ackReport({{"codec","av1"}},{{"codec",7}});
+        valid["settingsUpdateRevision"]=1;
+        futureSequence.Enqueue(valid);
+        const json queuedBefore=futureSequence.m_queue.front();
+        json future=ackReport({{"codec","h264"}},{{"codec",UINT64_MAX-1}});
+        future["settingsUpdateRevision"]=2;
+        futureSequence.Enqueue(future);
+        check(futureSequence.m_queue.size()==1 && futureSequence.m_queue.front()==queuedBefore,
+              "future ACK evicted a valid queued snapshot");
+        futureSequence.ApplyClientInfo(future);
+        recheck(futureSequence.m_headsetSettingsUpdateRevision==0,
+              "future ACK advanced the accepted snapshot sequence");
+        futureSequence.ApplyClientInfo(queuedBefore);
+        recheck(futureSequence.StreamSettings().codec=="av1",
+              "future ACK poisoned the valid pending snapshot");
+        auto futureAckOnly=ackReport(json::object(),{{"codec",UINT64_MAX-1}},true);
+        futureAckOnly["settingsUpdateRevision"]=3;
+        futureSequence.Enqueue(futureAckOnly);
+        recheck(futureSequence.m_queue.size()==1 && futureSequence.m_queue.front()==queuedBefore,
+              "ACK-only future revision bypassed the issued-revision bound");
+    }
+    {
+        SettingsStore::Get().Update([](Settings& s) {
+            s.codec="h264"; s.foveatedEncoding=false; s.syncedSettingsRevision=20;
+            for(const char* key:kSessionSyncedKeys) {
+                s.syncedSettingOwners[key]="pc";
+                s.syncedSettingRevisions[key]=10;
+            }
+        });
+        const auto before=SettingsStore::Get().Snapshot();
+        auto session=std::make_shared<ClientSession>();
+        session->LoadPersistedPcOwnership();
+        const auto sessionRevision=session->m_pcRevision;
+        const auto ownedBefore=session->m_ownedSettings;
+        g_recordLogs=false; closeStreamerLogCalls=0;
+        rcs::g_failSettingsWrite=true;
+        UiFixture disconnected;
+        disconnected.Handle({{"type","setSettings"},{"requestId","disconnected-write-failure"},
+                             {"settings",{{"codec","av1"},{"recordLogs",true}}}});
+        check(disconnected.replies.size()==1 && disconnected.replies.front().at("ok")==json(false) &&
+              disconnected.sideEffects==0 && SettingsStore::Get().Snapshot().ToJson(false)==before.ToJson(false) &&
+              !g_recordLogs && closeStreamerLogCalls==0,
+              "failed persistence reported success or retained the disconnected mutation");
+        UiFixture connected;
+        connected.m_server.session=session;
+        connected.Handle({{"type","setSettings"},{"requestId","connected-write-failure"},
+                          {"settings",{{"codec","av1"},{"recordLogs",true}}}});
+        check(connected.replies.size()==1 && connected.replies.front().at("ok")==json(false) &&
+              connected.sideEffects==0 && SettingsStore::Get().Snapshot().ToJson(false)==before.ToJson(false) &&
+              session->m_pcRevision==sessionRevision && session->m_ownedSettings==ownedBefore &&
+              session->StreamSettings().codec=="h264" && !g_recordLogs && closeStreamerLogCalls==0,
+              "failed persistence published connected ownership/revision or reported success");
+        rcs::g_failSettingsWrite=false;
+        UiFixture alias;
+        alias.Handle({{"type","setSettings"},{"requestId","alias-normalization"},
+                      {"settings",{{"gazeFoveation",true}}}});
+        check(alias.replies.size()==1 && alias.replies.front().at("ok")==json(true) &&
+              alias.lastChanges.contains("foveatedEncoding") && !alias.lastChanges.contains("gazeFoveation") &&
+              SettingsStore::Get().Snapshot().foveatedEncoding,
+              "wire alias was not normalized before persistence and side effects");
+    }
+    {
+        const std::vector<json> malformedContainers={json(nullptr),json(7),json("bad"),json::array()};
+        for(size_t variant=0;variant<malformedContainers.size();++variant) {
+            SettingsStore::Get().Update([](Settings& s) {
+                s.codec="h264"; s.recordLogs=false; s.syncedSettingsRevision=40;
+                s.syncedSettingOwners["codec"]="pc"; s.syncedSettingRevisions["codec"]=40;
+            });
+            const auto before=SettingsStore::Get().Snapshot();
+            const auto updatesBefore=SettingsStore::Get().updates;
+            g_recordLogs=false; closeStreamerLogCalls=0;
+            UiFixture disconnected;
+            disconnected.Handle({{"type","setSettings"},{"requestId","bad-container-disconnected"},
+                                 {"settings",malformedContainers[variant]}});
+            const std::string disconnectedMessage="non-object setSettings.settings reached disconnected persistence: variant "+std::to_string(variant);
+            recheck(disconnected.replies.size()==1 && disconnected.replies.front().at("ok")==json(false) &&
+                    disconnected.replies.front().value("error","")=="settings must be an object" &&
+                    disconnected.sideEffects==0 && SettingsStore::Get().updates==updatesBefore &&
+                    SettingsStore::Get().Snapshot().ToJson(false)==before.ToJson(false) &&
+                    !g_recordLogs && closeStreamerLogCalls==0,
+                    disconnectedMessage.c_str());
+            auto session=std::make_shared<ClientSession>();
+            session->LoadPersistedPcOwnership();
+            const auto sessionRevision=session->m_pcRevision;
+            const auto ownedBefore=session->m_ownedSettings;
+            UiFixture connected;
+            connected.m_server.session=session;
+            connected.Handle({{"type","setSettings"},{"requestId","bad-container-connected"},
+                              {"settings",malformedContainers[variant]}});
+            const std::string connectedMessage="non-object setSettings.settings reached connected session/revision side effects: variant "+std::to_string(variant);
+            recheck(connected.replies.size()==1 && connected.replies.front().at("ok")==json(false) &&
+                    connected.replies.front().value("error","")=="settings must be an object" &&
+                    connected.sideEffects==0 && SettingsStore::Get().updates==updatesBefore &&
+                    SettingsStore::Get().Snapshot().ToJson(false)==before.ToJson(false) &&
+                    session->m_pcRevision==sessionRevision && session->m_ownedSettings==ownedBefore &&
+                    session->StreamSettings().codec=="h264" && session->m_queue.empty() &&
+                    !g_recordLogs && closeStreamerLogCalls==0,
+                    connectedMessage.c_str());
+        }
+    }
+    {
+        SettingsStore::Get().Update([](Settings& s) {
+            s.trustedDevices={{"fixture","Fixture","Model",1,2,"key"}};
+        });
+        const auto before=SettingsStore::Get().Snapshot();
+        const auto updatesBefore=SettingsStore::Get().updates;
+        rcs::g_failSettingsWrite=true;
+        UiFixture failed;
+        failed.RemoveTrusted("fixture");
+        recheck(failed.replies.size()==1 && failed.replies.front().at("ok")==json(false) &&
+                failed.replies.front().value("error","")=="Failed to save settings" &&
+                SettingsStore::Get().updates==updatesBefore+1 &&
+                SettingsStore::Get().Snapshot().ToJson(false)==before.ToJson(false),
+                "removeTrusted reported success or retained a mutation after persistence failure");
+        rcs::g_failSettingsWrite=false;
+        UiFixture recovered;
+        recovered.RemoveTrusted("fixture");
+        check(recovered.replies.size()==1 && recovered.replies.front().at("ok")==json(true) &&
+              SettingsStore::Get().Snapshot().trustedDevices.empty(),
+              "removeTrusted could not commit after persistence recovered");
+    }
+    {
+        SettingsStore::Get().Update([](Settings& s) {
+            s.codec="h264"; s.syncedSettingsRevision=5;
+            s.syncedSettingOwners["codec"]="pc"; s.syncedSettingRevisions["codec"]=5;
+        });
+        ClientSession failedAdoption;
+        failedAdoption.LoadPersistedPcOwnership();
+        failedAdoption.m_ownershipNoticeNs["codec"]=123;
+        const auto beforeSettings=failedAdoption.StreamSettings();
+        const auto beforeOwned=failedAdoption.m_ownedSettings;
+        const auto beforeNotices=failedAdoption.m_ownershipNoticeNs;
+        const auto beforeStore=SettingsStore::Get().Snapshot().ToJson(false);
+        auto takeover=ackReport({{"codec","hevc"}},{{"codec",5}});
+        takeover["settingsUpdateRevision"]=1;
+        const auto uiBefore=App::Get().pushUiCalls;
+        rcs::g_failSettingsWrite=true;
+        failedAdoption.HandleMessage(takeover);
+        recheck(failedAdoption.StreamSettings().codec==beforeSettings.codec &&
+                failedAdoption.m_ownedSettings==beforeOwned &&
+                failedAdoption.m_ownershipNoticeNs==beforeNotices &&
+                failedAdoption.m_headsetSettingsUpdateRevision==0,
+                "failed headset adoption changed session settings, ownership, notices or snapshot sequence");
+        recheck(SettingsStore::Get().Snapshot().ToJson(false)==beforeStore,
+                "failed headset adoption changed persisted settings");
+        recheck(!failedAdoption.m_restartVr && !failedAdoption.m_restartDesktop &&
+                failedAdoption.m_queue.empty() && failedAdoption.sentControls==0 &&
+                App::Get().pushUiCalls==uiBefore,
+                "failed headset adoption published UI, notices, audio or video restarts");
+        rcs::g_failSettingsWrite=false;
+        failedAdoption.HandleMessage(takeover);
+        recheck(failedAdoption.StreamSettings().codec=="hevc" &&
+                !failedAdoption.m_ownedSettings.count("codec") &&
+                failedAdoption.m_headsetSettingsUpdateRevision==1 &&
+                SettingsStore::Get().Snapshot().codec=="hevc" &&
+                SettingsStore::Get().Snapshot().syncedSettingOwners.at("codec")=="headset" &&
+                failedAdoption.m_restartVr && failedAdoption.m_restartDesktop &&
+                App::Get().pushUiCalls==uiBefore+1,
+                "same snapshot could not commit after a failed adoption was rolled back");
+    }
+    {
+        ClientSession ackOnly;
+        setIssuedRevisions(ackOnly,{{"codec",5},{"desktopFps",4}});
+        ackOnly.Enqueue(ackReport({{"codec","hevc"}},{{"codec",4}},true));
+        ackOnly.Enqueue(ackReport({{"desktopFps",90}},{{"codec",5},{"desktopFps",4}},true));
+        check(!ackOnly.m_queue.empty(),"valid ACK-only reports were rejected before coalescing");
+        const json queued=ackOnly.m_queue.front();
+        recheck(!queued.at("settings").contains("codec") && queued.at("ackPcRevisions").at("codec")==json(5) &&
+                queued.at("settings").at("desktopFps")==json(90),
+                "ACK-only legacy merge attached a newer ACK to an older queued value");
+        ackOnly.ApplyClientInfo(queued);
+        recheck(ackOnly.StreamSettings().codec=="auto" && ackOnly.StreamSettings().desktopFps==90,
+                "ACK-only legacy merge applied a value that had been superseded");
+    }
+    {
+        ClientSession mixedFields;
+        setIssuedRevisions(mixedFields,{{"codec",5}});
+        auto queuedLegacy=ackReport({{"codec","hevc"}},{{"codec",4}},true);
+        queuedLegacy.erase("ackPcRevisions");
+        queuedLegacy["_pcRevisions"]=json{{"codec",4}};
+        mixedFields.Enqueue(std::move(queuedLegacy));
+        mixedFields.Enqueue(ackReport(json::object(),{{"codec",5}},true));
+        check(!mixedFields.m_queue.empty(),"valid mixed ACK fields were rejected before coalescing");
+        const json queued=mixedFields.m_queue.front();
+        recheck(queued.contains("ackPcRevisions") && !queued.contains("_pcRevisions") &&
+                queued.at("ackPcRevisions").at("codec")==json(5) && !queued.at("settings").contains("codec"),
+                "legacy and modern ACK fields mixed across queued value/revision decisions");
+    }
+    {
+        SettingsStore::Get().Update([](Settings& s) {
+            s.codec="av1";
+            s.syncedSettingsRevision=10;
+            s.syncedSettingOwners["codec"]="headset";
+            s.syncedSettingRevisions["codec"]=10;
+        });
+        ClientSession headsetOwnedReconnect;
+        headsetOwnedReconnect.LoadPersistedPcOwnership();
+        recheck(headsetOwnedReconnect.m_pcKeyRevisions["codec"]==10 &&
+                !headsetOwnedReconnect.m_ownedSettings.count("codec"),
+                "reconnect dropped the issued revision for a persisted headset-owned key");
+        headsetOwnedReconnect.ApplyClientInfo(ackReport({{"codec","av1"}},{{"codec",10}}));
+        recheck(headsetOwnedReconnect.StreamSettings().codec=="av1" &&
+                !headsetOwnedReconnect.m_ownedSettings.count("codec"),
+                "retained headset ACK caused reconnect to erase the persisted headset-owned value");
+        headsetOwnedReconnect.AdoptHeadsetOwnedSettings();
+        recheck(SettingsStore::Get().Snapshot().codec=="av1" &&
+                SettingsStore::Get().Snapshot().syncedSettingOwners.at("codec")=="headset",
+                "reconnect adoption replaced a retained headset-owned value with the session default");
+        SettingsStore::Get().Update([](Settings& s) { s.codec="av1"; });
+        ClientSession rejectedReconnect;
+        rejectedReconnect.LoadPersistedPcOwnership();
+        auto rejectedInfo=ackReport({{"codec","av1"}},json::object());
+        rejectedInfo.erase("ackPcRevisions");
+        rejectedReconnect.ApplyClientInfo(rejectedInfo);
+        rejectedReconnect.AdoptHeadsetOwnedSettings();
+        recheck(SettingsStore::Get().Snapshot().codec=="av1",
+                "rejected client.info adopted session defaults over a persisted headset-owned value");
+        SettingsStore::Get().Update([](Settings& s) { s.codec="av1"; });
+        ClientSession malformedReconnect;
+        malformedReconnect.LoadPersistedPcOwnership();
+        auto malformedInfo=ackReport({{"codec","av1"}},json::object());
+        malformedInfo["ackPcRevisions"]=json::array();
+        malformedReconnect.ApplyClientInfo(malformedInfo);
+        malformedReconnect.AdoptHeadsetOwnedSettings();
+        recheck(SettingsStore::Get().Snapshot().codec=="av1",
+                "malformed client.info adopted session defaults over a persisted headset-owned value");
+    }
+    {
+        ClientSession unissuedAck;
+        unissuedAck.m_pcRevision=10;
+        auto fabricated=ackReport(json::object(),{{"desktopFps",5}});
+        unissuedAck.Enqueue(fabricated);
+        recheck(unissuedAck.m_queue.empty(),
+                "in-range ACK for a never-issued key entered the settings queue");
+        unissuedAck.ApplyClientInfo(fabricated);
+        recheck(unissuedAck.m_headsetSettingsUpdateRevision==0,
+                "in-range ACK for a never-issued key advanced the accepted snapshot sequence");
+    }
+    {
+        ClientSession sequencedAckOnly;
+        setIssuedRevisions(sequencedAckOnly,{{"codec",6},{"desktopFps",6},{"tenBit",2}});
+        auto full=ackReport({{"codec","hevc"},{"desktopFps",90}},{{"codec",4},{"desktopFps",4}});
+        full["settingsUpdateRevision"]=1;
+        sequencedAckOnly.Enqueue(full);
+        auto emptyAckOnly=ackReport(json::object(),{{"codec",5},{"desktopFps",5},{"tenBit",1}});
+        emptyAckOnly["settingsUpdateRevision"]=2;
+        sequencedAckOnly.Enqueue(emptyAckOnly);
+        check(!sequencedAckOnly.m_queue.empty(),"sequenced ACK-only update was rejected");
+        const json afterEmpty=sequencedAckOnly.m_queue.front();
+        recheck(afterEmpty.at("settings").value("codec","")=="hevc" &&
+                afterEmpty.at("settings").value("desktopFps",0)==90 &&
+                afterEmpty.at("ackPcRevisions").value("codec",0)==5 &&
+                afterEmpty.at("ackPcRevisions").value("desktopFps",0)==5 &&
+                afterEmpty.at("ackPcRevisions").value("tenBit",0)==1 &&
+                afterEmpty.at("settingsUpdateRevision")==1,
+                "sequenced ACK-only update erased queued snapshot values or changed its sequence");
+        auto missingAckOnly=ackReport(json::object(),{{"codec",6},{"desktopFps",6},{"tenBit",2}});
+        missingAckOnly.erase("settings");
+        missingAckOnly["settingsUpdateRevision"]=3;
+        sequencedAckOnly.Enqueue(missingAckOnly);
+        const json afterMissing=sequencedAckOnly.m_queue.front();
+        recheck(afterMissing.value("settings",json::object()).value("codec","")=="hevc" &&
+                afterMissing.value("settings",json::object()).value("desktopFps",0)==90 &&
+                afterMissing.at("ackPcRevisions").value("codec",0)==6 &&
+                afterMissing.at("ackPcRevisions").value("desktopFps",0)==6 &&
+                afterMissing.at("ackPcRevisions").value("tenBit",0)==2 &&
+                afterMissing.at("settingsUpdateRevision")==1,
+                "missing-settings ACK-only update erased queued snapshot values");
+        sequencedAckOnly.ApplyClientInfo(afterMissing);
+        recheck(sequencedAckOnly.StreamSettings().codec=="hevc" &&
+                sequencedAckOnly.StreamSettings().desktopFps==90 &&
+                sequencedAckOnly.m_headsetSettingsUpdateRevision==1,
+                "ACK-only merge changed snapshot values or advanced the complete-snapshot sequence");
+    }
+    {
+        ClientSession equalSequenceAck;
+        setIssuedRevisions(equalSequenceAck,{{"codec",5}});
+        auto full=ackReport({{"codec","hevc"}},{{"codec",4}});
+        full["settingsUpdateRevision"]=10;
+        equalSequenceAck.Enqueue(full);
+        auto ack=ackReport(json::object(),{{"codec",5}});
+        ack["settingsUpdateRevision"]=10;
+        equalSequenceAck.Enqueue(ack);
+        recheck(equalSequenceAck.m_queue.size()==1 &&
+                equalSequenceAck.m_queue.front().value("settings",json::object()).value("codec","")=="hevc" &&
+                equalSequenceAck.m_queue.front().at("ackPcRevisions").at("codec")==5 &&
+                equalSequenceAck.m_queue.front().at("settingsUpdateRevision")==10,
+                "equal-sequence ACK-only update was discarded instead of merging its newer ACK");
+    }
+    {
+        ClientSession mixedSequenceAck;
+        setIssuedRevisions(mixedSequenceAck,{{"codec",5}});
+        mixedSequenceAck.Enqueue(ackReport({{"codec","hevc"}},{{"codec",4}},true));
+        auto ack=ackReport(json::object(),{{"codec",5}});
+        ack["settingsUpdateRevision"]=20;
+        mixedSequenceAck.Enqueue(ack);
+        recheck(mixedSequenceAck.m_queue.size()==1 &&
+                mixedSequenceAck.m_queue.front().value("settings",json::object()).value("codec","")=="hevc" &&
+                mixedSequenceAck.m_queue.front().at("ackPcRevisions").at("codec")==5 &&
+                !mixedSequenceAck.m_queue.front().contains("settingsUpdateRevision"),
+                "sequenced ACK-only update erased an unsequenced queued snapshot");
+    }
+    {
+        ClientSession legacyAck;
+        setIssuedRevisions(legacyAck,{{"codec",5}});
+        auto full=ackReport({{"codec","hevc"}},{{"codec",4}});
+        full["settingsUpdateRevision"]=10;
+        legacyAck.Enqueue(full);
+        legacyAck.Enqueue(ackReport(json::object(),{{"codec",5}},true));
+        recheck(legacyAck.m_queue.size()==1 &&
+                legacyAck.m_queue.front().value("settings",json::object()).value("codec","")=="hevc" &&
+                legacyAck.m_queue.front().at("ackPcRevisions").at("codec")==5 &&
+                legacyAck.m_queue.front().at("settingsUpdateRevision")==10,
+                "legacy ACK-only update erased a sequenced queued snapshot");
+    }
+    {
+        ClientSession queuedAck;
+        setIssuedRevisions(queuedAck,{{"codec",5},{"desktopFps",5}});
+        queuedAck.Enqueue(ackReport(json::object(),{{"codec",4}},true));
+        auto ack=ackReport(json::object(),{{"desktopFps",5}});
+        ack["settingsUpdateRevision"]=20;
+        queuedAck.Enqueue(ack);
+        recheck(queuedAck.m_queue.size()==1 &&
+                queuedAck.m_queue.front().value("ackPcRevisions",json::object()).value("codec",0)==4 &&
+                queuedAck.m_queue.front().value("ackPcRevisions",json::object()).value("desktopFps",0)==5,
+                "sequenced ACK-only update replaced previously merged legacy ACKs");
+    }
+    {
+        SettingsStore::Get().Update([](Settings& s) { s.l7Autoscale=true; });
+        ClientSession statsLock;
+        statsLock.m_autoscale.forceChange=true;
+        std::atomic<bool> statsDone{false};
+        std::thread statsWorker([&] {
+            statsLock.HandleMessage({{"type",rc::msg::kStats},{"stats",{{"decodeMs",25}}}});
+            statsDone=true;
+        });
+        const auto deadline=std::chrono::steady_clock::now()+2s;
+        while(!statsDone && std::chrono::steady_clock::now()<deadline)
+            std::this_thread::sleep_for(1ms);
+        if(!statsDone) {
+            std::fputs("FAIL: real kStats autoscale path deadlocked while enqueueing a profile rebuild\n",stderr);
+            std::fflush(stderr);
+            std::_Exit(70);
+        }
+        statsWorker.join();
+        {
+            std::lock_guard lock(statsLock.m_queueMutex);
+            check(!statsLock.m_queue.empty(),"real kStats autoscale path did not enqueue a profile rebuild");
+        }
+    }
+    {
+        SettingsStore::Get().Update([](Settings& s) {
+            s.l7Autoscale=false; s.encodeScalePct=100; s.qualityProfileCbr=true;
+        });
+        ClientSession cbrPersistence;
+        rc::AutoTune::Config cfg;
+        cfg.overNs=0; cfg.cooldownNs=0;
+        cbrPersistence.m_autoTune.Configure(cfg);
+        auto tick=[&] { cbrPersistence.HandleMessage({{"type",rc::msg::kStats},{"stats",json::object()}}); };
+        const auto updatesBefore=SettingsStore::Get().updates;
+        rcs::g_failSettingsWrite=true;
+        tick(); tick();
+        check(SettingsStore::Get().updates==updatesBefore+1,
+              "real RunAutoTune did not attempt the failing CBR persistence boundary");
+        check(SettingsStore::Get().Snapshot().qualityProfileCbr,
+              "failed auto-CBR persistence retained the in-memory CBR change");
+        {
+            std::lock_guard lock(cbrPersistence.m_queueMutex);
+            check(cbrPersistence.m_queue.empty(),"failed auto-CBR persistence queued a stream rebuild");
+        }
+        rcs::g_failSettingsWrite=false;
+        tick(); tick();
+        check(!SettingsStore::Get().Snapshot().qualityProfileCbr,
+              "auto-CBR could not retry after persistence recovered");
+        {
+            std::lock_guard lock(cbrPersistence.m_queueMutex);
+            check(cbrPersistence.m_queue.size()==1 && cbrPersistence.m_queue.front().at("type")=="_profile",
+                  "successful real RunAutoTune CBR change did not enqueue exactly one rebuild");
+        }
+    }
+    if(!recheckFailures.empty()) {
+        for(const auto& failure:recheckFailures) std::fprintf(stderr,"FAIL: %s\n",failure.c_str());
+        return 1;
+    }
+    json result={{"kind","production-method CPU harness; streams stubbed; SettingsStore file boundary stubbed"},{"baselineVrRestarts",baseline.vrRestarts.load()},
         {"burstVrRestarts",burst.vrRestarts.load()},{"burstDesktopRestarts",burst.desktopRestarts.load()},
         {"clicks",20},{"burstMs",std::chrono::duration_cast<std::chrono::milliseconds>(last-start).count()},
         {"drainCheckMs",std::chrono::duration_cast<std::chrono::milliseconds>(drain-last).count()},
-        {"alternatingRounds",40},{"concurrentSaveReport","PASS"},{"r4StatusOwnership","PASS"},{"round7StaticGuards","PASS"},{"pendingAfter200Edits",3},{"status","PASS"}};
+        {"alternatingRounds",40},{"concurrentSaveReport","PASS"},{"r4StatusOwnership","PASS"},{"round7StaticGuards","PASS"},{"pendingAfter200Edits",3},
+        {"reviewerAckEnvelope","PASS"},{"reviewerOwnerMigration","PASS"},{"reviewerLegacyEpoch","PASS"},
+        {"reviewerMalformedValues","PASS"},{"reviewerAutoFoveationState","PASS"},{"reviewerSerializedRevisions","PASS"},
+        {"reviewerMalformedAck","PASS"},{"reviewerHeadsetLocalEdit","PASS"},{"reviewerAtomicAutoFoveation","PASS"},
+        {"reviewerFutureAckSequence","PASS"},{"reviewerPersistenceRollback","PASS"},{"reviewerAliasBehavior","PASS"},
+        {"reviewerAtomicLegacyMerge","PASS"},{"reviewerWholePacketRevisions","PASS"},
+        {"reviewerRevisionBounds","PASS"},{"reviewerAliasNormalization","PASS"},{"reviewerRevisionInjection","PASS"},
+        {"reviewerReloadMetadata","PASS"},{"reviewerMalformedPcValues","PASS"},{"reviewerUiExhaustion","PASS"},
+        {"reviewerReconnectHeadsetRevision","PASS"},{"reviewerAckOnlyCoalescing","PASS"},
+        {"reviewerMixedAckFields","PASS"},{"reviewerRejectedClientInfo","PASS"},
+        {"reviewerSequencedValueValidation","PASS"},{"reviewerRealStatsAutoTune","PASS"},
+        {"reviewerCbrPersistenceRetry","PASS"},{"status","PASS"}};
     std::puts(result.dump(2).c_str());
     return 0;
 } catch(const std::exception& e) { std::fprintf(stderr,"FAIL: %s\n",e.what()); return 1; }
@@ -609,13 +2194,17 @@ def main():
     args.out.mkdir(parents=True, exist_ok=True)
     baseline = subprocess.check_output(["git", "-C", str(REPO), "show", "636f9a4:pc/streamer/src/session/client_session.cpp"], encoding="utf-8")
     assert 'if (type == "_profile") return RestartVideoForProfile();' in baseline
-    methods = ["void ClientSession::Enqueue(", "void ClientSession::ScheduleVideoRestart(",
-               "void ClientSession::WorkerLoop(", "void ClientSession::ApplyClientInfo(",
+    methods = ["void ClientSession::Enqueue(", "void ClientSession::EnqueueLocked(",
+               "void ClientSession::ScheduleVideoRestart(",
+               "void ClientSession::WorkerLoop(", "bool ClientSession::ApplyClientInfo(",
                "void ClientSession::LoadPersistedPcOwnership(",
-               "bool ClientSession::AdoptHeadsetOwnedSettings(", "void ClientSession::OwnSyncedSettings(",
+               "void ClientSession::EnableAutoFoveationLocked(",
+               "bool ClientSession::AdoptHeadsetOwnedSettings(",
+               "bool ClientSession::AdoptHeadsetOwnedSettingsLocked(", "void ClientSession::OwnSyncedSettings(",
                "json ClientSession::SyncedSettingsForUi(", "json ClientSession::OwnedSettingsJson(",
                "json ClientSession::StatusJson(",
                "void ClientSession::OnSettingsChanged(",
+               "int ClientSession::EffectiveProfileLocked(", "void ClientSession::RunAutoTune(",
                "void ClientSession::OnStreamProfileChanged(", "void ClientSession::RestartVideoForProfile("]
     app = (REPO / "pc/streamer/src/app.cpp").read_text(encoding="utf-8")
     settings = (REPO / "pc/streamer/src/settings.h").read_text(encoding="utf-8")
@@ -629,12 +2218,31 @@ def main():
     assert '"settings", SettingsForUi()' in block(app, "json App::StateJson()")
     set_settings = block(app, 'if (type == "setSettings")')
     assert '"settings", SettingsForUi()' in set_settings
-    assert "MarkPcOwnedSyncedSettings(s, changes);" in set_settings
+    assert "changes = NormalizePcSettingsChanges(m.value(\"settings\", json::object()));" in set_settings
+    assert "ApplySettingSideEffects(changes);" in set_settings
+    assert "ApplyPcSettingsEdit(s, changes);" in set_settings
+    assert "session->OwnSyncedSettings(changes);" in set_settings
+    assert "catch (const std::exception& e)" in set_settings
+    assert set_settings.index("catch (const std::exception& e)") < set_settings.index("ApplySettingSideEffects(changes);")
     constructor = block(CPP, "ClientSession::ClientSession(")
     assert constructor.index("LoadPersistedPcOwnership();") < constructor.index("ApplyClientInfo(initialInfo);")
+    persisted_load = block(CPP, "void ClientSession::LoadPersistedPcOwnership(")
+    assert persisted_load.index("m_settings.codec = pc.codec;") < persisted_load.index('owner->second != "pc") continue;')
     assert '{"syncedSettingOwners", syncedSettingOwners}' in block(SETTINGS_CPP, "json Settings::ToJson(")
+    assert 'j["syncedSettingRevisions"] = syncedSettingRevisions;' in block(SETTINGS_CPP, "json Settings::ToJson(")
+    assert '{"syncedSettingsRevision", syncedSettingsRevision}' in block(SETTINGS_CPP, "json Settings::ToJson(")
+    load_settings = block(SETTINGS_CPP, "void SettingsStore::Load(")
+    assert load_settings.index("ownersIncomplete =") < load_settings.index("MigrateSyncedSettingOwners(m_settings);")
+    assert "bool dirty = ownersIncomplete || revisionsIncomplete || globalRevisionIncomplete;" in load_settings
+    update_settings = block(SETTINGS_CPP, "bool SettingsStore::Update(")
+    assert "if (!SaveLocked())" in update_settings
+    assert "m_settings = std::move(before);" in update_settings
+    assert "return false;" in update_settings
+    assert "throw std::runtime_error(\"Failed to save settings\");" in set_settings
+    assert "throw std::runtime_error(\"Failed to save settings\");" in block(CPP, "void ClientSession::OwnSyncedSettings(")
     connect = block(block(CPP, "void ClientSession::HandleMessage("), "if (type == rc::msg::kClientInfo)")
-    assert connect.index("AdoptHeadsetOwnedSettings();") < connect.index("StartVr();")
+    assert connect.index("if (!ApplyClientInfo(m)) return;") < connect.index("StartVr();")
+    assert "AdoptHeadsetOwnedSettings();" not in connect
     # Privacy contract: the headset's log view must omit secrets/personal fields, and
     # every omitted key must really exist in its ToJson (a typo would silently leak).
     hmd_settings = (REPO / "headset/app/src/main/cpp/app/settings.cpp").read_text(encoding="utf-8")
@@ -643,20 +2251,95 @@ def main():
     audio_cpp = (REPO / "headset/app/src/main/cpp/media/audio.cpp").read_text(encoding="utf-8")
     assert "bool Running() const;" in audio_header
     assert audio_cpp.count("bool AudioPlayer::Running() const {") == 2
-    apply_pc = block(hmd_app, "void App::ApplyPcSettings(")
+    apply_pc = block(hmd_app, "bool App::ApplyPcSettings(")
     audio_runtime = block(hmd_app, "void App::ApplyAudioRuntimeFromSettings(")
     local_stream = block(hmd_app, "void App::ApplyStreamSettings(")
-    assert apply_pc.index("SaveSettings();") < apply_pc.index("ApplyAudioRuntimeFromSettings();")
-    assert "ApplyAudioRuntimeFromSettings();" in local_stream
+    assert apply_pc.index("if (!SaveSettings())") < apply_pc.index("ApplyAudioRuntimeFromSettings();")
+    assert "if (!SaveSettings())" in local_stream
+    assert local_stream.index("if (!SaveSettings())") < local_stream.index("VideoDecoder::SetCompatPlain")
+    assert "m_settings = m_lastSavedSettings;" in local_stream
     assert "SendControl" not in audio_runtime and "kUpdateSettings" not in audio_runtime
     assert "m_audio.Running()" in audio_runtime and "m_mic.Running()" in audio_runtime
-    assert hmd_app.count("ApplyAudioRuntimeFromSettings();") == 3
+    assert hmd_app.count("ApplyAudioRuntimeFromSettings();") == 4
     omit_match = re.search(r"for \(const char\* omit : \{([^}]*)\}\)", hmd_app)
     assert omit_match, "HeadsetSettingsForLog omit list not found in app.cpp"
     omitted = set(re.findall(r'"(\w+)"', omit_match[1]))
-    assert 's["ackPcRevisions"] = m_appliedPcRevisions;' in block(hmd_app, "json App::StreamSettingsForPc()")
-    assert 'm_appliedPcRevisions[it.key()] = uint64_t(revision);' in block(hmd_app, "void App::ApplyPcSettings(")
-    assert hmd_app.count("m_appliedPcRevisions.clear();") == 2
+    stream_settings = block(hmd_app, "json App::StreamSettingsForPc()")
+    settings_update = block(hmd_app, "json App::SettingsUpdateForPc()")
+    assert 'ackPcRevisions' not in stream_settings
+    assert '{"ackPcRevisions", m_appliedPcRevisions}' in settings_update
+    assert 'message["settingsUpdateRevision"] = m_settingsUpdateRevision;' in settings_update
+    assert "localEditedKeys" not in settings_update
+    assert hmd_app.count("if (m_settingsUpdateRevision < UINT64_MAX - 1) ++m_settingsUpdateRevision;") == 2
+    assert "MarkLocalSyncedSettings();" in local_stream
+    assert "incoming <= local->second" in apply_pc
+    assert "incoming < applied->second" in apply_pc
+    assert "rev != effectiveRevisions.end()" in apply_pc
+    assert 'if (!revisions->is_object()) return false;' in apply_pc
+    assert 'if (!validRevision) return false;' in apply_pc
+    assert "m_localEditPcRevisions.erase(local);" in apply_pc
+    assert 'info["ackPcRevisions"] = m_appliedPcRevisions;' in hmd_app
+    assert hmd_app.count("SendControl(SettingsUpdateForPc());") == 4
+    assert 'm_client.SendControl({{"type", rc::msg::kUpdateSettings}' not in hmd_app
+    assert 'applied = std::max(applied, incoming);' in apply_pc
+    assert hmd_app.count("m_appliedPcRevisions.clear();") == 1
+    reconnect_sync = block(hmd_app, "bool App::PrepareSettingsSyncForPc(")
+    restore_sync = block(hmd_app, "void App::RestoreSettingsSyncState(")
+    save_settings = block(hmd_app, "bool App::SaveSettings(")
+    assert "if (!m_settings.Save(m_settingsPath))" in save_settings
+    assert "m_settings = m_lastSavedSettings;" in save_settings
+    assert "if (serverId == m_settingsSyncPcId && !mutateSettings) return true;" in reconnect_sync
+    assert "m_localEditPcRevisions.clear();" in reconnect_sync
+    assert "if (!SaveSettings())" in reconnect_sync
+    assert "auto previousPcId = m_settingsSyncPcId;" in reconnect_sync
+    assert "auto previousApplied = m_appliedPcRevisions;" in reconnect_sync
+    assert "auto previousLocal = m_localEditPcRevisions;" in reconnect_sync
+    assert "m_settingsSyncPcId = std::move(previousPcId);" in reconnect_sync
+    assert "m_appliedPcRevisions = std::move(previousApplied);" in reconnect_sync
+    assert "m_localEditPcRevisions = std::move(previousLocal);" in reconnect_sync
+    assert "m_settingsUpdateRevision = previousRevision;" in reconnect_sync
+    assert "RestoreSettingsSyncState();" in block(hmd_app, "void App::Init(")
+    assert "m_appliedPcRevisions = m_settings.appliedPcRevisions;" in restore_sync
+    assert "m_localEditPcRevisions = m_settings.localEditPcRevisions;" in restore_sync
+    assert "m_settings.appliedPcRevisions = m_appliedPcRevisions;" in save_settings
+    assert "m_settings.localEditPcRevisions = m_localEditPcRevisions;" in save_settings
+    assert '{"settingsSyncPcId", settingsSyncPcId}' in hmd_settings
+    assert '{"appliedPcRevisions", appliedPcRevisions}' in hmd_settings
+    assert '{"localEditPcRevisions", localEditPcRevisions}' in hmd_settings
+    assert hmd_app.count("PrepareSettingsSyncForPc(") == 5
+    lan_connect = block(hmd_app, "void App::ConnectLan(")
+    assert "if (!PrepareSettingsSyncForPc(pc.serverId," in lan_connect
+    assert lan_connect.index("PrepareSettingsSyncForPc(pc.serverId,") < lan_connect.index("m_haveLast = true;")
+    assert lan_connect.index("PrepareSettingsSyncForPc(pc.serverId,") < lan_connect.index("m_client.Connect(")
+    cloud_connect = block(hmd_app, "void App::ConnectCloud(")
+    assert "if (!PrepareSettingsSyncForPc(serverId," in cloud_connect
+    assert cloud_connect.index("PrepareSettingsSyncForPc(serverId,") < cloud_connect.index("m_haveLast = true;")
+    assert cloud_connect.index("PrepareSettingsSyncForPc(serverId,") < cloud_connect.index("EnterMode(Mode::Connecting)")
+    assert cloud_connect.index("PrepareSettingsSyncForPc(serverId,") < cloud_connect.index("m_cloud.Connect(")
+    cloud_target = block(hmd_app, '} else if (type == "_cloudTarget") {')
+    assert "if (!PrepareSettingsSyncForPc(" in cloud_target
+    assert cloud_target.index("PrepareSettingsSyncForPc(") < cloud_target.index("m_client.Connect(")
+    server_info = block(hmd_app, "} else if (type == rc::msg::kServerInfo) {")
+    assert "if (!ApplyServerInfo(m)) return;" in server_info
+    applied_server_info = block(hmd_app, "bool App::ApplyServerInfo(")
+    assert "!PrepareSettingsSyncForPc(" in applied_server_info
+    assert "return ApplyPcSettings(m, false);" in applied_server_info
+    assert "if (!persist) return true;" in apply_pc
+    assert applied_server_info.index("if (!PrepareSettingsSyncForPc(") < applied_server_info.index("m_serverInfo = m;")
+    assert applied_server_info.index("if (!PrepareSettingsSyncForPc(") < applied_server_info.index("SetDiagnosis(")
+    assert applied_server_info.index("if (!PrepareSettingsSyncForPc(") < applied_server_info.index("m_hmdLogNextPumpNs =")
+    assert 'const std::string serverId = pc.id;' in cloud_connect
+    assert '[this, serverId, generation]' in cloud_connect
+    assert 'if (generation != m_cloudConnectionGeneration) return;' in cloud_connect
+    assert '{"generation", generation}' in cloud_connect
+    assert '{"serverId", serverId}' in cloud_connect
+    connect_failed = block(hmd_app, '} else if (type == "_connectFailed") {')
+    assert 'm["generation"].get<uint64_t>() != m_cloudConnectionGeneration' in connect_failed
+    assert 'm["generation"].get<uint64_t>() != m_cloudConnectionGeneration' in cloud_target
+    assert 'if (diagnosis != m.end() && !diagnosis->is_string()) return false;' in applied_server_info
+    assert '(!serverId->is_string() || serverId->get<std::string>().empty())' in applied_server_info
+    assert applied_server_info.index("diagnosis->is_string()") < applied_server_info.index("if (!PrepareSettingsSyncForPc(")
+    assert "PC settings load-time repairs could not be saved" in SETTINGS_CPP
     assert {"deviceSecret", "cloudRefreshToken", "cloudUserName", "lastPc", "lastPcAddress",
             "manualPc", "cloudServer", "vrMenuHints", "keyboard"} <= omitted
     for key in omitted:
@@ -677,11 +2360,28 @@ def main():
     assert "sig.streamActive = m_vr && m_vr->Running() && !m_vr->Paused();" in auto_tune
     assert "m_autoTune.UpdateWithEvidence(sig, in, now)" in auto_tune
     assert "if (!sig.streamActive || !rc::HasFreshSignals(sig, now)) return;" in auto_tune
-    apply_info = block(CPP, "void ClientSession::ApplyClientInfo(")
+    apply_info = block(CPP, "bool ClientSession::ApplyClientInfo(")
     assert 'IntField(s, "streamProfile"' not in apply_info
     assert 'std::string(key) == rc::synced::kStreamProfile || !s.contains(key)' in apply_info
     assert 'for (const char* key : kSessionSyncedKeys)' in apply_info
     assert 'hasAck ? "ackPcRevisions" : "_pcRevisions"' in apply_info
+    assert 'localEdited.count(key)' not in apply_info
+    assert 'settingsUpdateRevision > m_headsetSettingsUpdateRevision' in apply_info
+    assert 'm_headsetSettingsUpdateRevision = settingsUpdateRevision;' in apply_info
+    assert 'ReadPcRevision(*rev, theirs)' in apply_info
+    envelope_validator = block(CPP, "bool ValidSettingsUpdateEnvelope(")
+    assert 'if (!revisions->is_object()) return false;' in envelope_validator
+    assert 'if (!ReadPcRevision(rev.value(), parsed)) return false;' in envelope_validator
+    assert 'if (value != settings->end() && !ValidSyncedSettingValue(key, *value)) return false;' in envelope_validator
+    assert 'if (parsed > upperBound) return false;' in envelope_validator
+    assert 'if (!ValidSettingsUpdateEnvelope(m, m_pcKeyRevisions)) return false;' in apply_info
+    assert apply_info.index("if (!AdoptHeadsetOwnedSettingsLocked(settings, owned)) return false;") < apply_info.index("m_settings = std::move(settings);")
+    assert apply_info.index("m_settings = std::move(settings);") < apply_info.index("SendControl(")
+    assert 'if (!valid || theirs < m_pcKeyRevisions[key] || theirs > m_pcKeyRevisions[key]) s.erase(key);' in apply_info
+    revision_parser = block(CPP, "bool ReadPcRevision(")
+    assert 'return revision < UINT64_MAX;' in revision_parser
+    enqueue = block(CPP, "void ClientSession::EnqueueLocked(")
+    assert 'if (type == rc::msg::kUpdateSettings && !ValidSettingsUpdateEnvelope(message, m_pcKeyRevisions)) return;' in enqueue
     send_server = block(CPP, "void ClientSession::SendServerInfo(")
     assert "OwnedSettingsJson(&pcRevisions)" in send_server
     assert '{"pcRevisions", std::move(pcRevisions)}' in send_server
@@ -696,7 +2396,9 @@ def main():
     # Task 4.2c: the session synced set (kSessionSyncedKeys) dropped kStreamProfile
     # entirely, so the per-key skip shrank to the plain contains guard.
     assert 'for (const char* key : kSessionSyncedKeys)' in own
-    assert 'if (!changed.contains(key)) continue;' in own
+    assert 'ApplyPcSettingsEdit(s, normalized);' in own
+    assert 'NormalizePcSettingsChanges(changed)' in own
+    assert 'if (!normalized.contains(key)) continue;' in own
     assert 'm_pcKeyRevisions.erase(rc::synced::kStreamProfile);' not in own
     update = block(CPP, "void ClientSession::HandleMessage(")
     assert "profileChanged" not in update
@@ -795,18 +2497,100 @@ def main():
     assert "RINCAST_ASYNC_MOTION" not in config_header
     assert 'Enqueue(json{{"type", "_profile"}});' in block(CPP, "void ClientSession::OnStreamProfileChanged()")
     handler = block(block(CPP, "void ClientSession::HandleMessage("), "if (type == rc::msg::kUpdateSettings)")
+    stats_handler = block(block(CPP, "void ClientSession::HandleMessage("), "if (type == rc::msg::kStats)")
     dispatch = '''void ClientSession::HandleMessage(const json& m) {
         ++handled;
         const std::string type=m.value("type","");
         if(type=="_profile") return ScheduleVideoRestart(true,true);
         if(type=="_rebuild") return RestartVideoForProfile(m.value("vr",false),m.value("desktop",false));
-    ''' + handler + "\n}\n"
+    ''' + handler + "\n" + stats_handler + "\n}\n"
     session_keys = block(SETTINGS_HEADER, "inline constexpr const char* kSessionSyncedKeys[] =") + ";"
+    production_settings = "constexpr int kSettingsSchema=rc::kCurrentSettingsSchema;\n"
+    production_settings += block(SETTINGS_HEADER, "struct TrustedDevice {") + ";\n"
+    production_settings += block(SETTINGS_HEADER, "struct Settings {") + ";\n"
+    profile_start = SETTINGS_HEADER.index("constexpr float kQualityProfileFovea")
+    profile_end = SETTINGS_HEADER.index("constexpr int EffectiveVrBitrate(")
+    production_settings += SETTINGS_HEADER[profile_start:profile_end] + block(
+        SETTINGS_HEADER, "constexpr int EffectiveVrBitrate(") + "\n"
     source = PRELUDE.replace("// __SESSION_SYNCED_KEYS__", session_keys)
+    source = source.replace("// __PRODUCTION_SETTINGS__", "namespace rcs {\n" + production_settings + "\n}")
+    source = source.replace("// __VIDEO_SENDER_STATS__", block(VIDEO_SENDER_HEADER, "struct VideoSenderStats {") + ";")
+    source = source.replace("__SETTING_TEST_DIR__", str(args.out / "persisted-settings"))
     source += block(HEADER, "struct ClientCaps") + ";\n" + block(HEADER, "struct ClientStreamSettings") + ";\n" + CLASS
+    source += "constexpr int kStartRungForLog=1;\n" + block(CPP, "int ForcedRung(") + "\n"
+    source += block(CPP, "static double ProfileDipAtMs(") + "\n"
+    source += block(config_header, "inline rc::AutoTuneInput BuildAutoTuneInput(") + "\n"
+    source += "uint64_t SyncedSettingsRevisionFromJson(const json&);\n"
+    source += "void MigrateSyncedSettingOwners(Settings&);\n"
+    source += "bool MigrateSyncedSettingRevisions(Settings&);\n"
+    source += "void MarkPcOwnedSyncedSettings(Settings&, const json&);\n"
+    source += block(SETTINGS_CPP, "json Settings::ToJson(") + "\n"
+    source += block(SETTINGS_CPP, "void Settings::FromJson(") + "\n"
+    source += block(SETTINGS_CPP, "uint64_t SyncedSettingsRevisionEpoch(") + "\n"
+    source += block(SETTINGS_CPP, "uint64_t SyncedSettingsRevisionFromJson(") + "\n"
+    source += block(SETTINGS_CPP, "uint64_t NextSyncedSettingsRevision(") + "\n"
+    source += "json NormalizePcSettingsChanges(const json&);\n"
+    source += block(SETTINGS_CPP, "json NormalizePcSettingsChanges(") + "\n"
+    source += "bool ValidSyncedSettingValue(const char*, const json&);\n"
+    source += block(SETTINGS_CPP, "bool ValidSyncedSettingValue(") + "\n"
+    source += block(SETTINGS_CPP, "uint64_t ApplyPcSettingsEdit(") + "\n"
+    source += block(SETTINGS_CPP, "void MigrateSyncedSettingOwners(") + "\n"
+    source += block(SETTINGS_CPP, "bool MigrateSyncedSettingRevisions(") + "\n"
     source += block(SETTINGS_CPP, "void MarkPcOwnedSyncedSettings(") + "\n"
+    source += "namespace rcs {\n"
+    source += block(SETTINGS_CPP, "json PcSettingsForLog(") + "\n"
+    source += block(SETTINGS_CPP, "SettingsStore& SettingsStore::Get(") + "\n"
+    source += block(SETTINGS_CPP, "void SettingsStore::Load(") + "\n"
+    source += block(SETTINGS_CPP, "Settings SettingsStore::Snapshot(") + "\n"
+    source += block(SETTINGS_CPP, "bool SettingsStore::Update(").replace("mutate(m_settings);", "mutate(m_settings); ++updates;") + "\n"
+    source += block(SETTINGS_CPP, "bool SettingsStore::SaveLocked(") + "\n}\n"
+    source += block(CPP, "bool ReadPcRevision(") + "\n"
+    source += block(CPP, "bool ReadSettingsUpdateRevision(") + "\n"
+    source += block(CPP, "bool HasSettingsSnapshot(") + "\n"
+    source += block(CPP, "bool ValidSettingsUpdateEnvelope(") + "\n"
+    source += settings_update.replace("App::SettingsUpdateForPc", "HeadsetAckEnvelope::SettingsUpdateForPc") + "\n"
     source += "\n".join(block(CPP, name) for name in methods) + "\n" + dispatch
     source += block(baseline, "void ClientSession::RestartVideoForProfile()").replace("ClientSession::RestartVideoForProfile()", "ClientSession::BaselineRestartVideoForProfile()")
+    set_settings_start = set_settings.index("{") + 1
+    set_settings_end = set_settings.rfind("}")
+    remove_trusted = block(app, 'else if (type == "removeTrusted")')
+    remove_trusted_body = remove_trusted[remove_trusted.index("{") + 1:remove_trusted.rfind("}")]
+    remove_trusted_body = remove_trusted_body.replace('const std::string id = m.value("deviceId", "");', "", 1)
+    ui_fixture = r'''
+std::atomic<bool> g_recordLogs{false};
+int closeStreamerLogCalls=0;
+void CloseStreamerLog() { ++closeStreamerLogCalls; }
+struct UiServer {
+    std::shared_ptr<ClientSession> session;
+    std::shared_ptr<ClientSession> ActiveSession() { return session; }
+};
+struct UiFixture {
+    UiServer m_server;
+    std::vector<json> replies;
+    int sideEffects=0;
+    json lastChanges;
+    json SettingsForUi() { return SettingsStore::Get().Snapshot().ToJson(true); }
+    std::string ApplySettingSideEffects(const json& changes) { ++sideEffects; lastChanges=changes; return {}; }
+    void Handle(const json& m) {
+        const std::string requestId=m.value("requestId","");
+        auto reply=[this,requestId](json payload) {
+            payload["type"]="reply";
+            payload["requestId"]=requestId;
+            replies.push_back(std::move(payload));
+        };
+        __SET_SETTINGS_BODY__
+    }
+    void RemoveTrusted(const std::string& id) {
+        auto reply=[this](json payload) {
+            payload["type"]="reply";
+            replies.push_back(std::move(payload));
+        };
+        __REMOVE_TRUSTED_BODY__
+    }
+};
+'''.replace("__SET_SETTINGS_BODY__", set_settings[set_settings_start:set_settings_end]).replace(
+        "__REMOVE_TRUSTED_BODY__", remove_trusted_body)
+    source += ui_fixture
     source += TESTS
     cpp = args.out / "settings-harness.cpp"
     cpp.write_text(source, encoding="utf-8")
@@ -831,10 +2615,49 @@ def main():
     result = subprocess.run([str(exe)], capture_output=True, timeout=20)
     (args.out / "settings-harness-result.json").write_bytes(result.stdout)
     print((result.stdout + result.stderr).decode("utf-8", errors="replace"))
-    if result.returncode:
-        return result.returncode
-    r3_source = R3_PRELUDE + block(HEADSET_CPP, "void App::ApplyPcSettings(") + "\n"
-    r3_source += block(HEADSET_CPP, "void App::ApplyAudioRuntimeFromSettings(") + "\n" + R3_TESTS
+    # Registry/runtime/session boundaries cannot be executed safely in this CPU harness;
+    # guard their production call sites so failed persistence cannot unlock later effects.
+    malformed_guard = 'if (m.contains("settings") && !m["settings"].is_object())'
+    assert malformed_guard in set_settings, "setSettings lacks a pre-normalization object guard"
+    assert set_settings.index(malformed_guard) < set_settings.index("NormalizePcSettingsChanges(")
+    assert set_settings.index("throw std::invalid_argument") < set_settings.index("NormalizePcSettingsChanges(")
+    session_started = block(app, "void App::OnSessionStarted(")
+    session_writer = session_started.index("SettingsStore::Get().Update(")
+    assert "if (remember && !SettingsStore::Get().Update(" in session_started
+    assert 'RC_LOGW("Failed to remember trusted device; skipping connected UI and sleep state");' in session_started
+    assert session_started.index("return;", session_started.index("RC_LOGW(\"Failed to remember trusted device")) < session_started.index("PushUi(")
+    rollback_writer = effects.index("SettingsStore::Get().Update(")
+    assert "if (!SettingsStore::Get().Update(" in effects
+    assert effects.index("return", rollback_writer) < effects.index("m_cloud.Wake()")
+    assert effects.index("return", rollback_writer) < effects.index("m_oscEye.Configure(")
+    assert effects.index("return", rollback_writer) < effects.index("session->OnSettingsChanged(")
+    assert 'reply({{"ok", false}, {"error", "Failed to save settings"}})' in remove_trusted
+    assert remove_trusted.index('reply({{"ok", false}') < remove_trusted.index('reply({{"ok", true}}')
+    openxr_runtime = block(app, 'else if (type == "setOpenXrRuntime")')
+    openxr_save = openxr_runtime.index("SettingsStore::Get().Update(")
+    assert "if (!SettingsStore::Get().Update(" in openxr_runtime
+    assert openxr_save < openxr_runtime.index("openxr::SetActiveRuntime("), "OpenXR runtime changed before persistence"
+    assert "const bool restored = SettingsStore::Get().Update(" in openxr_runtime
+    assert openxr_runtime.index("const bool restored = SettingsStore::Get().Update(") < openxr_runtime.rindex('reply({{"ok", false}')
+    assert app.count("SettingsStore::Get().Update(") == 6, "new app.cpp settings writer bypassed persistence guards"
+    auto_tune_persistence = block(CPP, "void ClientSession::RunAutoTune()")
+    cbr_guard = "if (!SettingsStore::Get().Update([](Settings& s) { s.qualityProfileCbr = false; })) return;"
+    assert cbr_guard in auto_tune_persistence, "auto-CBR persistence failure still reaches stream rebuild"
+    assert auto_tune_persistence.index(cbr_guard) < auto_tune_persistence.index("if (needRebuild) EnqueueLocked(")
+    harness_failed = result.returncode
+    r3_source = R3_PRELUDE + block(HEADSET_CPP, "static json HeadsetSettingsForLog(const HeadsetSettings& s) {") + "\n"
+    r3_source += block(HEADSET_CPP, "bool App::SaveSettings() {") + "\n"
+    r3_source += block(HEADSET_CPP, "static json SyncedSettingsSnapshot(const HeadsetSettings& s) {") + "\n"
+    r3_source += block(HEADSET_CPP, "bool App::PrepareSettingsSyncForPc(") + "\n"
+    r3_source += block(HEADSET_CPP, "bool App::ApplyServerInfo(") + "\n"
+    r3_source += block(HEADSET_CPP, "void App::ConnectLan(") + "\n"
+    r3_source += block(HEADSET_CPP, "void App::ConnectCloud(") + "\n"
+    r3_source += block(HEADSET_CPP, "void App::RestoreSettingsSyncState(") + "\n"
+    r3_source += block(HEADSET_CPP, "void App::MarkLocalSyncedSettings(") + "\n"
+    r3_source += block(HEADSET_CPP, "bool App::ApplyPcSettings(") + "\n"
+    r3_source += block(HEADSET_CPP, "void App::ApplyStreamSettings(") + "\n"
+    r3_source += block(HEADSET_CPP, "void App::ApplyAudioRuntimeFromSettings(") + "\n"
+    r3_source += settings_update + "\n" + R3_TESTS
     r3_cpp = args.out / "headset-audio-harness.cpp"
     r3_cpp.write_text(r3_source, encoding="utf-8")
     r3_exe = args.out / "headset-audio-harness.exe"
@@ -846,7 +2669,25 @@ def main():
     r3_result = subprocess.run([str(r3_exe)], capture_output=True, timeout=20)
     (args.out / "headset-audio-harness-result.json").write_bytes(r3_result.stdout)
     print((r3_result.stdout + r3_result.stderr).decode("utf-8", errors="replace"))
-    return r3_result.returncode
+    persistence_root = args.out / "headset-settings-io"
+    persistence_cpp = args.out / "headset-settings-persistence.cpp"
+    persistence_cpp.write_text(HEADSET_PERSISTENCE_TESTS, encoding="utf-8")
+    persistence_exe = args.out / "headset-settings-persistence.exe"
+    persistence_env = dict(env)
+    persistence_env["INCLUDE"] += ";" + str(REPO / "headset/app/src/main/cpp")
+    persistence_built = subprocess.run(
+        [str(compiler_bin / "cl.exe"), "/nologo", "/utf-8", "/std:c++20", "/EHsc", "/O2", "/DNDEBUG",
+         str(persistence_cpp), str(REPO / "headset/app/src/main/cpp/app/settings.cpp"),
+         "/Fe:" + str(persistence_exe)], cwd=args.out, env=persistence_env, capture_output=True)
+    (args.out / "headset-settings-persistence-build.log").write_bytes(persistence_built.stdout + persistence_built.stderr)
+    if persistence_built.returncode:
+        print((persistence_built.stdout + persistence_built.stderr).decode("utf-8", errors="replace"))
+        return persistence_built.returncode
+    persistence_result = subprocess.run([str(persistence_exe), str(persistence_root)], capture_output=True, timeout=20)
+    (args.out / "headset-settings-persistence-result.json").write_bytes(persistence_result.stdout)
+    print((persistence_result.stdout + persistence_result.stderr).decode("utf-8", errors="replace"))
+    failed = harness_failed or r3_result.returncode or persistence_result.returncode
+    return failed if failed else 0
 
 
 if __name__ == "__main__":
