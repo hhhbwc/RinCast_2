@@ -19,12 +19,16 @@ namespace rv {
 bool AudioPlayer::Start(bool lowLatencyPath) {
     std::lock_guard lock(m_mutex);
     m_lowLatencyPath = lowLatencyPath;
+    m_enabled = true;
+    m_lastSeq = 0;
     return StartLocked();
 }
 
 void AudioPlayer::Stop() {
     std::lock_guard lock(m_mutex);
+    m_enabled = false;
     StopLocked();
+    m_restart = false;
 }
 
 bool AudioPlayer::Running() const {
@@ -33,7 +37,9 @@ bool AudioPlayer::Running() const {
 }
 
 bool AudioPlayer::StartLocked() {
+    if (!m_enabled) return false;
     StopLocked();
+    m_lastSeq = 0;
     if (!m_decoder.Init(rc::kAudioSampleRate, 2)) return false;
     if (m_lowLatencyPath)
         m_jitter.Configure(2, rc::kAudioSampleRate, 18, 120);
@@ -97,7 +103,8 @@ aaudio_data_callback_result_t AudioPlayer::Callback(AAudioStream*, void* user, v
 }
 
 void AudioPlayer::ErrorCallback(AAudioStream*, void* user, aaudio_result_t error) {
-    if (error == AAUDIO_ERROR_DISCONNECTED) static_cast<AudioPlayer*>(user)->m_restart = true;
+    auto* self = static_cast<AudioPlayer*>(user);
+    if (error == AAUDIO_ERROR_DISCONNECTED && self->m_enabled) self->m_restart = true;
 }
 
 #else  // PulseAudio (PipeWire on SteamOS): a thread writes 10 ms blocks; the server paces it.
@@ -127,12 +134,16 @@ pa_simple* OpenPulse(pa_stream_direction_t direction, int channels, const char* 
 bool AudioPlayer::Start(bool lowLatencyPath) {
     std::lock_guard lock(m_mutex);
     m_lowLatencyPath = lowLatencyPath;
+    m_enabled = true;
+    m_lastSeq = 0;
     return StartLocked();
 }
 
 void AudioPlayer::Stop() {
     std::lock_guard lock(m_mutex);
+    m_enabled = false;
     StopLocked();
+    m_restart = false;
 }
 
 bool AudioPlayer::Running() const {
@@ -141,7 +152,9 @@ bool AudioPlayer::Running() const {
 }
 
 bool AudioPlayer::StartLocked() {
+    if (!m_enabled) return false;
     StopLocked();
+    m_lastSeq = 0;
     if (!m_decoder.Init(rc::kAudioSampleRate, 2)) return false;
     if (m_lowLatencyPath)
         m_jitter.Configure(2, rc::kAudioSampleRate, 18, 120);
@@ -174,7 +187,7 @@ void AudioPlayer::Run() {
         int error = 0;
         if (pa_simple_write(static_cast<pa_simple*>(m_stream), out, sizeof(out), &error) < 0) {
             RC_LOGW("PulseAudio: playback stopped: %s", pa_strerror(error));
-            m_restart = true;  // reopened with the next packet
+            if (m_enabled) m_restart = true;
             break;
         }
     }
@@ -190,8 +203,9 @@ void AudioPlayer::PushPacket(const uint8_t* data, size_t size) {
     std::memcpy(&h, data, sizeof(h));
     int16_t pcm[5760 * 2];
     std::lock_guard lock(m_mutex);
+    if (!m_enabled) return;
     if (m_restart.exchange(false)) {
-        StartLocked();  // device change (e.g. headphones plugged in)
+        if (!StartLocked()) return;
     }
     // Too late (a newer packet was already played): playing it now would scramble the
     // sound. A big jump back means the PC restarted its stream.

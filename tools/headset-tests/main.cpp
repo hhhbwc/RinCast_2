@@ -5,11 +5,13 @@
 //   headset/app/src/main/cpp/app/strings.cpp
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -18,6 +20,8 @@
 #include "app/strings.h"
 #include "gfx/math.h"
 #include "media/video_decoder.h"
+#include "platform/jni_bridge.h"
+#include "net/cloud.h"
 #include "net/stream_client.h"
 #include "rc/connection.h"
 #include "rc/crypto.h"
@@ -28,7 +32,69 @@
 #include "rc/video_transport.h"
 #include "xr/thumbstick_deadzone.h"
 
+namespace {
+
+std::mutex g_cloudHttpMutex;
+std::condition_variable g_cloudHttpCv;
+std::atomic<int> g_cloudHttpMode{0};
+std::atomic<int> g_cloudConnectCalls{0};
+std::atomic<int> g_cloudLogoutCalls{0};
+std::atomic<int> g_cloudRefreshCalls{0};
+bool g_cloudHttpReleased = false;
+
+void ResetCloudHttp(int mode) {
+    std::lock_guard lock(g_cloudHttpMutex);
+    g_cloudHttpMode = mode;
+    g_cloudConnectCalls = 0;
+    g_cloudLogoutCalls = 0;
+    g_cloudRefreshCalls = 0;
+    g_cloudHttpReleased = false;
+}
+
+void ReleaseCloudHttp() {
+    {
+        std::lock_guard lock(g_cloudHttpMutex);
+        g_cloudHttpReleased = true;
+    }
+    g_cloudHttpCv.notify_all();
+}
+
+}  // namespace
+
 namespace rv {
+
+std::string Platform::DeviceId() { return "headset-test"; }
+std::string Platform::DeviceModel() { return "Headset Test"; }
+
+HttpResult Platform::Http(const std::string& method, const std::string& url, const std::string&, const std::string&,
+                          int) {
+    const int mode = g_cloudHttpMode.load();
+    if (url.find("/auth/refresh") != std::string::npos) {
+        ++g_cloudRefreshCalls;
+        return mode == 3 ? HttpResult{401, R"({"message":"expired"})"}
+                         : HttpResult{200, R"({"accessToken":"access","refreshToken":"refresh","expiresIn":3600})"};
+    }
+    if (url.find("/pcs") != std::string::npos) return {200, R"({"pcs":[]})"};
+    if (url.find("/auth/logout") != std::string::npos) {
+        ++g_cloudLogoutCalls;
+        g_cloudHttpCv.notify_all();
+        if (mode == 2) {
+            std::unique_lock lock(g_cloudHttpMutex);
+            g_cloudHttpCv.wait(lock, [] { return g_cloudHttpReleased; });
+        }
+        return {200, R"({})"};
+    }
+    if (url.find("/connect") != std::string::npos && method == "POST") {
+        ++g_cloudConnectCalls;
+        g_cloudHttpCv.notify_all();
+        if (mode == 1) {
+            std::unique_lock lock(g_cloudHttpMutex);
+            g_cloudHttpCv.wait(lock, [] { return g_cloudHttpReleased; });
+        }
+        return {200, R"({"pcName":"CloudPC","sessionId":"session","connectSecret":"secret","relayToken":"token","rendezvous":{"host":"127.0.0.1","port":9000}})"};
+    }
+    return {200, R"({})"};
+}
 
 // Minimal non-common stubs so VideoDecoder::Submit / LastGoodFrame / AverageDecodeMs
 // from production video_decoder_common.cpp compile and run offline without MediaCodec.
@@ -732,6 +798,79 @@ void TestStreamClientConcurrencyAndLoopback() {
     std::printf("headset StreamClient: proof rejection, loopback stream, and 150 concurrent ResetStream races ok\n");
 }
 
+void TestCloudRequestLifetime() {
+    const auto waitFor = [](const std::atomic<int>& counter, int expected) {
+        const int64_t deadline = rc::NowNs() + 2'000'000'000LL;
+        while (counter.load() < expected && rc::NowNs() < deadline) rc::SleepMs(2);
+        return counter.load() >= expected;
+    };
+
+    ResetCloudHttp(1);
+    std::atomic<int> completions{0};
+    {
+        rv::Cloud cloud;
+        cloud.Start("https://cloud.test", "refresh", "Tester", [](const std::string&, const std::string&) {});
+        CHECK(waitFor(g_cloudRefreshCalls, 1));
+        rc::SleepMs(20);
+        const auto done = [&](bool, rv::ConnectTarget, std::string) { ++completions; };
+        cloud.Connect("pc-1", "CloudPC", done);
+        CHECK(waitFor(g_cloudConnectCalls, 1));
+        cloud.Connect("pc-2", "CloudPC", done);
+        cloud.Connect("pc-3", "CloudPC", done);
+        std::atomic<bool> stopped{false};
+        std::thread stopper([&] {
+            cloud.Stop();
+            stopped = true;
+        });
+        rc::SleepMs(50);
+        CHECK(!stopped.load());
+        ReleaseCloudHttp();
+        stopper.join();
+        CHECK(stopped.load());
+        CHECK(completions.load() == 0);
+        CHECK(g_cloudConnectCalls.load() == 1);
+        cloud.Stop();
+    }
+
+    ResetCloudHttp(2);
+    {
+        rv::Cloud cloud;
+        cloud.Start("https://cloud.test", "refresh", "Tester", [](const std::string&, const std::string&) {});
+        cloud.SignOut();
+        CHECK(waitFor(g_cloudLogoutCalls, 1));
+        std::atomic<bool> stopped{false};
+        std::thread stopper([&] {
+            cloud.Stop();
+            stopped = true;
+        });
+        rc::SleepMs(50);
+        CHECK(!stopped.load());
+        ReleaseCloudHttp();
+        stopper.join();
+        CHECK(stopped.load());
+    }
+
+    ResetCloudHttp(3);
+    {
+        rv::Cloud cloud;
+        cloud.Start("https://cloud.test", "refresh", "Tester", [](const std::string&, const std::string&) {});
+        cloud.Connect("pc-1", "CloudPC", [](bool, rv::ConnectTarget, std::string) {});
+        CHECK(waitFor(g_cloudLogoutCalls, 1));
+        std::atomic<bool> stopped{false};
+        std::thread stopper([&] {
+            cloud.Stop();
+            stopped = true;
+        });
+        const int64_t deadline = rc::NowNs() + 2'000'000'000LL;
+        while (!stopped.load() && rc::NowNs() < deadline) rc::SleepMs(2);
+        const bool finished = stopped.load();
+        CHECK(finished);
+        stopper.join();
+    }
+    ResetCloudHttp(0);
+    std::printf("headset Cloud: queued cancellation, blocked join, and worker-side logout ok\n");
+}
+
 }  // namespace
 
 int main() {
@@ -742,6 +881,7 @@ int main() {
     TestVideoDecoderSubmitChain();
     TestDecodedCropBounds();
     TestDecoderGeometryLifecycle();
+    TestCloudRequestLifetime();
     TestStreamClientConcurrencyAndLoopback();
     if (g_failures) {
         std::printf("FAILED: %d check(s)\n", g_failures);

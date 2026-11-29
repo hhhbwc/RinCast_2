@@ -3,6 +3,8 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
+#include <deque>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -48,12 +50,23 @@ class Cloud {
     std::vector<CloudPc> Pcs();
 
    private:
+    using Request = std::function<void()>;
+
     void Run();
+    void RequestLoop();
+    void StopLocked();
+    void EnqueueRequest(Request request);
     bool EnsureAccess();
     json Api(const std::string& method, const std::string& path, const json& body, int* status = nullptr,
              int timeoutMs = 15000);
 
     std::thread m_thread;
+    std::thread m_requestThread;
+    std::mutex m_lifecycleMutex;
+    std::mutex m_requestMutex;
+    std::condition_variable m_requestCv;
+    std::deque<Request> m_requests;
+    bool m_stopping = true;
     std::atomic<bool> m_running{false};
     std::atomic<bool> m_refreshNow{true};
     std::atomic<bool> m_signInRequested{false};

@@ -176,6 +176,7 @@ target_link_libraries(remote-e2e PRIVATE rincast-core winhttp crypt32)
 # Offline tests compiling real headset C++ files (StreamClient, VideoDecoder::Submit, HeadsetSettings, strings).
 add_executable(rincast-headset-tests ../tools/headset-tests/main.cpp
   ../headset/app/src/main/cpp/net/stream_client.cpp
+  ../headset/app/src/main/cpp/net/cloud.cpp
   ../headset/app/src/main/cpp/media/video_decoder_common.cpp
   ../headset/app/src/main/cpp/app/settings.cpp
   ../headset/app/src/main/cpp/app/strings.cpp)

@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "encoder.h"
+#include "encode_time_budget.h"
 #include "nvenc/nvEncodeAPI.h"
 #include "rc/fovea_qp.h"
 #include "rc/fps_ladder.h"
@@ -131,6 +132,9 @@ class NvencEncoder final : public VideoEncoder {
         const GUID autoPreset = config.desktop ? NV_ENC_PRESET_P4_GUID
                                                : (isModernRtx ? NV_ENC_PRESET_P3_GUID : NV_ENC_PRESET_P1_GUID);
         const GUID preset = config.preset > 0 && config.preset <= 7 ? *kPresets[config.preset] : autoPreset;
+        for (int i = 1; i <= 7; ++i) {
+            if (preset == *kPresets[i]) m_config.preset = i;
+        }
 
         const NV_ENC_TUNING_INFO autoTuning = config.desktop ? NV_ENC_TUNING_INFO_LOW_LATENCY
                                                              : (isModernRtx ? NV_ENC_TUNING_INFO_LOW_LATENCY
@@ -455,6 +459,36 @@ class NvencEncoder final : public VideoEncoder {
     void SetBitrate(uint32_t kbps) override {
         // 与下一帧的新鲜 fps 观测合并，避免同一帧先改码率、再改 fps 的两次 API 调用。
         m_requestedKbps = kbps;
+    }
+
+    bool LowerPreset() override {
+        if (!m_encoder) return false;
+        const int previous = m_config.preset;
+        const int next = NextLowerPreset(previous);
+        if (next == previous) return false;
+        static const GUID presets[] = {
+            NV_ENC_PRESET_P1_GUID, NV_ENC_PRESET_P2_GUID, NV_ENC_PRESET_P3_GUID,
+            NV_ENC_PRESET_P4_GUID, NV_ENC_PRESET_P5_GUID, NV_ENC_PRESET_P6_GUID,
+            NV_ENC_PRESET_P7_GUID,
+        };
+        auto candidateInit = m_init;
+        candidateInit.presetGUID = presets[next - 1];
+        candidateInit.encodeConfig = &m_encodeConfig;
+        NV_ENC_RECONFIGURE_PARAMS re{};
+        re.version = NV_ENC_RECONFIGURE_PARAMS_VER;
+        re.reInitEncodeParams = candidateInit;
+        const int64_t start = rc::NowNs();
+        const NVENCSTATUS status = NvencLib::Get().api.nvEncReconfigureEncoder(m_encoder, &re);
+        if (status != NV_ENC_SUCCESS) {
+            RC_LOGW("NVENC: preset P%d -> P%d reconfigure rejected (%d): %s",
+                    previous, next, int(status), NvencLib::Get().api.nvEncGetLastErrorString(m_encoder));
+            return false;
+        }
+        m_init = candidateInit;
+        m_init.encodeConfig = &m_encodeConfig;
+        m_config.preset = next;
+        RC_LOGI("NVENC: preset lowered P%d -> P%d in %.1f ms", previous, next, rc::NsToMs(rc::NowNs() - start));
+        return true;
     }
 
     bool SetProfile(rc::StreamProfile profile) override {

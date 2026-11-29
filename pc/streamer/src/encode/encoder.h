@@ -105,6 +105,8 @@ class VideoEncoder {
     // this backend cannot apply the profile in place; the caller keeps streaming and
     // reports the refusal. A later internal rebuild still uses the caller's live profile.
     virtual bool SetProfile(rc::StreamProfile /*profile*/) { return false; }
+    virtual bool LowerPreset() { return false; }
+    virtual int Preset() const { return m_config.preset; }
     virtual const char* Name() const = 0;
     // The QP the last finished 5 s window actually ran at, -1 when unknown. Lets the
     // UI show "was the ceiling spent, and at what quality" without opening logs.

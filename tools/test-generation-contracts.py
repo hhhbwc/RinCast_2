@@ -25,6 +25,10 @@ DECODER_V4L2 = "headset/app/src/main/cpp/media/video_decoder_v4l2.cpp"
 DECODER_COMMON = "headset/app/src/main/cpp/media/video_decoder_common.cpp"
 SKY = "headset/app/src/main/cpp/gfx/sky.cpp"
 STREAM = "headset/app/src/main/cpp/net/stream_client.cpp"
+AUDIO = "headset/app/src/main/cpp/media/audio.cpp"
+AUDIO_H = "headset/app/src/main/cpp/media/audio.h"
+CLOUD = "headset/app/src/main/cpp/net/cloud.cpp"
+NVENC = "pc/streamer/src/encode/nvenc_encoder.cpp"
 GENERATION = "shared/include/rc/frame_generation.h"
 POLICY = "shared/include/rc/link_policy.h"
 TOKENS = re.compile(r'R"(?P<raw>[\s\S]*?)\)"|"(?:\\.|[^"\\])*"|(?<![\w])\'(?:\\.|[^\'\\])*\'|//[^\n]*|/\*[\s\S]*?\*/|[{}]')
@@ -485,6 +489,8 @@ def audit(scene, app, xr, xrh, vr, mailbox, decoder, sky, stream, generation, po
             "Decoder: no per-frame error probing on the normal import path")
 
     disconnect = compact(block(app, "void App::DisconnectNow("))
+    require("m_retryUntil=0;" in disconnect and "++m_cloudConnectionGeneration;" in disconnect,
+            "DisconnectNow: clear stale reconnect state alongside the connection generation")
     require("std::erase_if(m_monitorLayers" in disconnect and
             "returnm_xr.DestroySwapchain(entry.second);" in disconnect,
             "DisconnectNow: retain monitor swapchains whose release is outstanding")
@@ -548,6 +554,12 @@ def audit(scene, app, xr, xrh, vr, mailbox, decoder, sky, stream, generation, po
     require("replacement->Init(entry.decoder->Codec(),entry.decoder->Width(),entry.decoder->Height(),entry.decoder->Fps())" in recover and
             "m_client.ResetStream(id);" in recover and "m_client.RequestKeyframe(id);" in recover,
             "Decoder recovery: rebuild with the same format, reset transport and request a keyframe")
+    failed_init = section(recover, "if(!replacement->Init(", "std::shared_ptr<VideoDecoder>decoder=std::move(replacement);")
+    require("continue;" in failed_init and
+            "m_decoders[id]=decoder;" not in failed_init and
+            "m_client.ResetStream(id);" not in failed_init and
+            "m_client.RequestKeyframe(id);" not in failed_init,
+            "Decoder recovery: failed replacement Init retains the old decoder and skips stream reset/keyframe")
     vr_recover = section(recover, "m_client.RequestKeyframe(id);", "}else{")
     require("if(id==rc::kVrStreamId){" in vr_recover and
             "m_scene.ClearExternal();" in vr_recover and
@@ -996,6 +1008,62 @@ def self_test(scene, app, xr, xrh, vr, mailbox, decoder, sky, stream, generation
     print(f"PASS: {len(foveator_mutations)} injected Foveator regressions were rejected")
 
 
+def audit_lifecycle(app, audio, audio_h, cloud, nvenc, vr):
+    errors = []
+
+    def section(body, start, end=None):
+        first = body.find(start)
+        if first < 0:
+            return ""
+        if end is None:
+            return body[first:]
+        last = body.find(end, first + len(start))
+        return body[first:] if last < 0 else body[first:last]
+
+    def require(condition, message):
+        if not condition:
+            errors.append(message)
+
+    ac = compact(audio)
+    start = section(ac, "boolAudioPlayer::Start(", "voidAudioPlayer::Stop(")
+    stop = section(ac, "voidAudioPlayer::Stop(", "boolAudioPlayer::Running(")
+    start_locked = section(ac, "boolAudioPlayer::StartLocked(", "voidAudioPlayer::StopLocked(")
+    push = section(ac, "voidAudioPlayer::PushPacket(", "intAudioPlayer::BufferedMs(")
+    require("m_enabled=true;" in start and "m_lastSeq=0;" in start and start.index("m_lastSeq=0;") < start.index("returnStartLocked();"),
+            "Audio Start: reset sequence state for every new playback session")
+    require(ac.count("m_lastSeq=0;") >= 4,
+            "Audio: both platform Start and restart paths reset m_lastSeq")
+    require("m_enabled=false;" in stop and stop.index("m_enabled=false;") < stop.index("m_restart=false;"),
+            "Audio Stop: disable playback and clear pending restart")
+    require("if(!m_enabled)returnfalse;" in start_locked and "if(!m_enabled)return;" in push,
+            "Audio recovery: packets and restarts cannot revive disabled playback")
+    require("std::atomic<bool>m_enabled" in compact(audio_h), "Audio playback-enabled state must be thread-safe")
+
+    cc = compact(cloud)
+    require(".detach()" not in cc, "Cloud requests must never detach from App lifetime")
+    stop_locked = section(cc, "voidCloud::StopLocked(", "voidCloud::EnqueueRequest(")
+    require("m_stopping=true;" in stop_locked and "m_requests.clear();" in stop_locked and
+            "if(m_thread.joinable())m_thread.join();" in stop_locked and
+            "if(m_requestThread.joinable())m_requestThread.join();" in stop_locked and
+            stop_locked.index("m_stopping=true;") < stop_locked.index("m_thread.join();"),
+            "Cloud Stop: cancel queued work and join both workers before returning")
+    destructor = section(compact(app), "App::~App()", "voidApp::Initialize(")
+    require(destructor.startswith("App::~App(){m_cloud.Stop();"),
+            "App destructor: stop Cloud before any App member is destroyed")
+
+    nc = compact(nvenc)
+    lower = section(nc, "boolLowerPreset()override", "boolSetProfile(")
+    require("NextLowerPreset(previous)" in lower and "nvEncReconfigureEncoder" in lower and
+            "if(status!=NV_ENC_SUCCESS)" in lower,
+            "NVENC preset lowering: one-way ladder with transactional reconfigure")
+    vc = compact(vr)
+    require("rcs::Median(presetEncodeMs)" in vc and "rcs::PresetLatencyGate" in vc and
+            "5'000'000'000LL" in vc and "encoder->LowerPreset()" in vc and
+            "rebuildingencoderonceatP" in vc,
+            "VR encoder: two 5-second full-encode p50 windows drive reconfigure/rebuild fallback")
+    return errors
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--self-test", action="store_true")
@@ -1017,8 +1085,13 @@ def main():
     stream = (REPO / STREAM).read_text(encoding="utf-8")
     generation = (REPO / GENERATION).read_text(encoding="utf-8")
     policy = (REPO / POLICY).read_text(encoding="utf-8")
+    audio = (REPO / AUDIO).read_text(encoding="utf-8")
+    audio_h = (REPO / AUDIO_H).read_text(encoding="utf-8")
+    cloud = (REPO / CLOUD).read_text(encoding="utf-8")
+    nvenc = (REPO / NVENC).read_text(encoding="utf-8")
     sources = [scene, app, xr, xrh, vr, mailbox, decoder, sky, stream, generation, policy]
     errors = audit(*sources) + audit_estimator(estimator) + audit_foveator(foveator)
+    errors += audit_lifecycle(app, audio, audio_h, cloud, nvenc, vr)
     if errors:
         for error in errors:
             print(f"FAIL: {error}")
