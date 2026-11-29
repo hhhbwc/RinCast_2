@@ -31,10 +31,11 @@ def main():
 
     problems = []
     if not args.apk.exists():
+        # Tool CLI convention: exit 2 = SKIP/BLOCKED (run-offline-gates honors it).
         print(f"APK-SKIP: {args.apk} does not exist (build it first: assembleStandardDebug)")
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps({"status": "SKIP", "apk": str(args.apk)}, indent=2), encoding="utf-8")
-        return 0
+        return 2
 
     version = (REPO / "VERSION").read_text(encoding="utf-8").strip()
     with zipfile.ZipFile(args.apk) as apk:
