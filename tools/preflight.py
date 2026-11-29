@@ -76,6 +76,11 @@ def check_firewall(report):
 
 def check_ports(report):
     r = sh("netstat -ano -p UDP")
+    if r.returncode != 0:
+        report.append({"check": "ports", "status": "FAIL",
+                       "detail": f"netstat failed with exit {r.returncode}: {r.stderr.strip()[:200]}",
+                       "hint": "Repair the system networking tools before trusting port availability"})
+        return
     busy = [p for p in ("38710", "38711", "9945") if re.search(rf"[:.]{p}\s", r.stdout)]
     if busy:
         report.append({"check": "ports", "status": "WARN", "detail": f"occupied: {', '.join(busy)}",

@@ -1,25 +1,127 @@
 #!/usr/bin/env python3
-"""Offline APK integrity gate: check a built RinCast APK without a device.
-
-Verifies, purely from the ZIP:
-  - lib/arm64-v8a/librincast.so is present (the native lib actually linked in)
-  - assets/ carries the licenses directory
-  - the binary AndroidManifest declares INTERNET + the OpenXR action intent and
-    carries the expected versionName / package name (UTF-16LE string-pool scan)
-Read-only: the APK is only opened, never modified.
-"""
+"""Offline APK integrity gate using Android AXML and LLVM ELF readers."""
 import argparse
 import json
+import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import zipfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 
 
-def utf16le_needles(values):
-    return {v: v.encode("utf-16-le") for v in values}
+def find_tool(name, sdk, relative):
+    local = shutil.which(name)
+    if local:
+        return local
+    candidates = sdk.glob(relative)
+    found = sorted((p for p in candidates if p.is_file()), reverse=True)
+    return str(found[0]) if found else None
+
+
+def write_result(path, status, apk, version, problems, **extra):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"status": status, "apk": str(apk), "version": version,
+                                "problems": problems, **extra}, indent=2), encoding="utf-8")
+
+
+def parse_xmltree(tree):
+    nodes, stack = [], []
+    for line in tree.splitlines():
+        element = re.match(r"^(\s*)E:\s+([\w.-]+)", line)
+        if element:
+            indent, name = len(element.group(1)), element.group(2)
+            while stack and stack[-1]["indent"] >= indent:
+                stack.pop()
+            node = {"name": name, "parent": stack[-1] if stack else None,
+                    "attrs": {}, "children": [], "indent": indent}
+            if stack:
+                stack[-1]["children"].append(node)
+            nodes.append(node)
+            stack.append(node)
+            continue
+        attr = re.match(r'^\s*A:\s+(?:https?://schemas\.android\.com/apk/res/android:)?([\w:.-]+)(?:\([^)]*\))?=(?:"([^"]*)"|(\S+))', line)
+        if attr and stack:
+            stack[-1]["attrs"][attr.group(1).removeprefix("android:")] = attr.group(2) if attr.group(2) is not None else attr.group(3)
+    return nodes
+
+
+def inspect_apk(apk_path, version, aapt2, readelf):
+    problems = []
+    with tempfile.TemporaryDirectory(prefix="rincast-apk-") as tmp, zipfile.ZipFile(apk_path) as apk:
+        names = set(apk.namelist())
+        lib_name = "lib/arm64-v8a/librincast.so"
+        if lib_name not in names:
+            problems.append(f"{lib_name} missing")
+        if not any(n.startswith("assets/licenses/") for n in names):
+            problems.append("assets/licenses/ missing")
+        if "AndroidManifest.xml" not in names:
+            problems.append("AndroidManifest.xml missing")
+        else:
+            proc = subprocess.run([aapt2, "dump", "xmltree", str(apk_path), "--file", "AndroidManifest.xml"],
+                                  capture_output=True, encoding="utf-8", errors="replace", timeout=60)
+            if proc.returncode:
+                problems.append("AndroidManifest: aapt2 rejected the binary XML: " +
+                                (proc.stderr.strip() or proc.stdout.strip())[:500])
+            else:
+                nodes = parse_xmltree(proc.stdout)
+                manifest = next((n for n in nodes if n["name"] == "manifest" and n["parent"] is None), None)
+                if manifest is None:
+                    problems.append("AndroidManifest: root manifest element missing")
+                else:
+                    if manifest["attrs"].get("package") != "app.rincast.vr":
+                        problems.append("AndroidManifest: package must be app.rincast.vr")
+                    if manifest["attrs"].get("versionName") != version:
+                        problems.append(f"AndroidManifest: versionName must be {version}")
+                application = None if manifest is None else next(
+                    (n for n in manifest["children"] if n["name"] == "application"), None)
+                if manifest is not None and application is None:
+                    problems.append("AndroidManifest: application element missing")
+                permissions = {n["attrs"].get("name") for n in nodes
+                               if n["name"] == "uses-permission" and n["parent"] is manifest}
+                for permission in ("android.permission.INTERNET", "android.permission.RECORD_AUDIO"):
+                    if permission not in permissions:
+                        problems.append(f"AndroidManifest: permission {permission} missing")
+                main_activity = next((n for n in nodes if n["name"] == "activity"
+                                      and n["attrs"].get("name") == "app.rincast.vr.MainActivity"
+                                      and n["attrs"].get("exported") == "true"
+                                      and n["parent"] is application), None)
+                launch_filters = [] if main_activity is None else [
+                    n for n in main_activity["children"] if n["name"] == "intent-filter"]
+                required_categories = {"android.intent.category.LAUNCHER", "com.oculus.intent.category.VR",
+                                        "com.htc.intent.category.VRAPP",
+                                        "org.khronos.openxr.intent.category.IMMERSIVE_HMD"}
+                valid_launcher = any(
+                    "android.intent.action.MAIN" in {c["attrs"].get("name") for c in f["children"] if c["name"] == "action"}
+                    and required_categories <= {c["attrs"].get("name") for c in f["children"] if c["name"] == "category"}
+                    for f in launch_filters)
+                if main_activity is None:
+                    problems.append("AndroidManifest: exported MainActivity missing")
+                if not valid_launcher:
+                    problems.append("AndroidManifest: one MAIN intent-filter must include LAUNCHER, Quest, HTC and OpenXR categories")
+        if lib_name in names:
+            native = Path(tmp) / "librincast.so"
+            native.write_bytes(apk.read(lib_name))
+            proc = subprocess.run([readelf, "-h", "-d", str(native)], capture_output=True,
+                                  encoding="utf-8", errors="replace", timeout=60)
+            if proc.returncode:
+                problems.append("librincast.so: llvm-readelf rejected the ELF: " +
+                                (proc.stderr.strip() or proc.stdout.strip())[:500])
+            else:
+                elf = proc.stdout
+                if not re.search(r"Class:\s+ELF64", elf) or not re.search(r"Machine:\s+AArch64", elf):
+                    problems.append("librincast.so: expected an ELF64 AArch64 binary")
+                if not re.search(r"Type:\s+DYN", elf):
+                    problems.append("librincast.so: expected an Android shared object (DYN)")
+                needed = set(re.findall(r"\(NEEDED\).*?\[([^\]]+)\]", elf))
+                for dependency in ("liblog.so", "libandroid.so", "libEGL.so", "libGLESv3.so", "libmediandk.so"):
+                    if dependency not in needed:
+                        problems.append(f"librincast.so: dynamic dependency {dependency} missing")
+    return problems
 
 
 def main():
@@ -28,46 +130,34 @@ def main():
                         default=REPO / "headset/app/build/outputs/apk/standard/debug/app-standard-debug.apk")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
-
-    problems = []
+    version = (REPO / "VERSION").read_text(encoding="utf-8").strip()
     if not args.apk.exists():
-        # Tool CLI convention: exit 2 = SKIP/BLOCKED (run-offline-gates honors it).
-        print(f"APK-SKIP: {args.apk} does not exist (build it first: assembleStandardDebug)")
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(json.dumps({"status": "SKIP", "apk": str(args.apk)}, indent=2), encoding="utf-8")
+        message = f"{args.apk} does not exist (build it first: assembleStandardDebug)"
+        print("APK-SKIP:", message)
+        write_result(args.out, "SKIP", args.apk, version, [message])
         return 2
 
-    version = (REPO / "VERSION").read_text(encoding="utf-8").strip()
-    with zipfile.ZipFile(args.apk) as apk:
-        names = set(apk.namelist())
-        if "lib/arm64-v8a/librincast.so" not in names:
-            problems.append("lib/arm64-v8a/librincast.so missing")
-        if not any(n.startswith("assets/licenses/") for n in names):
-            problems.append("assets/licenses/ missing")
+    sdk = Path(os.environ.get("ANDROID_HOME", r"C:/Android/Sdk"))
+    aapt2 = find_tool("aapt2", sdk, "build-tools/*/aapt2.exe")
+    readelf = find_tool("llvm-readelf", sdk, "ndk/*/toolchains/llvm/prebuilt/*/bin/llvm-readelf.exe")
+    missing = [name for name, tool in (("aapt2", aapt2), ("llvm-readelf", readelf)) if not tool]
+    if missing:
+        message = "required Android SDK tools missing: " + ", ".join(missing) + f" (ANDROID_HOME={sdk})"
+        print("APK-SKIP:", message)
+        write_result(args.out, "SKIP", args.apk, version, [message])
+        return 2
 
-        manifest = apk.read("AndroidManifest.xml")
-        needles = utf16le_needles(["android.permission.INTERNET",
-                                   "android.permission.RECORD_AUDIO",
-                                   "android.intent.action.MAIN",
-                                   "android.intent.category.LAUNCHER",
-                                   "com.oculus.intent.category.VR",   # Meta/Quest; PICO accepts this one too
-                                   "com.htc.intent.category.VRAPP",   # HTC/Vive
-                                   "org.khronos.openxr.intent.category.IMMERSIVE_HMD",
-                                   "app.rincast.vr",
-                                   version])
-        for text, needle in needles.items():
-            if needle not in manifest:
-                problems.append(f"AndroidManifest: {text!r} not found")
-
-    result = {"status": "FAIL" if problems else "PASS", "apk": str(args.apk),
-              "version": version, "problems": problems}
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(json.dumps(result, indent=2), encoding="utf-8")
+    try:
+        problems = inspect_apk(args.apk, version, aapt2, readelf)
+    except (OSError, zipfile.BadZipFile, KeyError, subprocess.SubprocessError) as exc:
+        problems = [f"APK inspection failed: {exc}"]
+    write_result(args.out, "FAIL" if problems else "PASS", args.apk, version, problems,
+                 aapt2=aapt2, llvmReadelf=readelf)
+    for problem in problems:
+        print("APK-PROBLEM:", problem)
     if problems:
-        for p in problems:
-            print("APK-PROBLEM:", p)
         return 1
-    print(f"APK integrity ok ({args.apk.name}, version {version})")
+    print(f"APK integrity ok ({args.apk.name}, version {version}; AXML + ELF64 AArch64 verified)")
     return 0
 
 

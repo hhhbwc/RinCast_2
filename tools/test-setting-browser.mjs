@@ -18,10 +18,15 @@ const browserExe = process.env.RINCAST_TEST_BROWSER || 'C:/Program Files/Google/
 // prove old JS can render a page whose control was removed - so the one line that touches
 // the deleted node is blanked in the served copy. Resurrecting the node instead would put
 // a control the product just deleted back into the page for every future reader.
-const baseline = execFileSync('git', ['-C', repo, 'show', '636f9a4:pc/streamer/ui/app.js'])
-  .toString('utf8')
-  .replace('$("#profileNote").textContent = t(`video.profileNote${profile}`);',
-           '/* A86: #profileNote is gone with the tier slider */');
+let baseline = null;
+try {
+  baseline = execFileSync('git', ['-C', repo, 'show', '636f9a4:pc/streamer/ui/app.js'], { stdio: ['ignore', 'pipe', 'pipe'] })
+    .toString('utf8')
+    .replace('$("#profileNote").textContent = t(`video.profileNote${profile}`);',
+             '/* A86: #profileNote is gone with the tier slider */');
+} catch {
+  console.log('SKIP: historical browser baseline 636f9a4 unavailable; candidate checks still run');
+}
 let useBaseline = false;
 const allowed = new Map([['/', ['index.html', 'text/html']], ['/index.html', ['index.html', 'text/html']], ['/app.js', ['app.js', 'text/javascript']], ['/i18n.js', ['i18n.js', 'text/javascript']], ['/app.css', ['app.css', 'text/css']]]);
 const server = createServer((req, res) => {
@@ -235,7 +240,10 @@ try {
     writeFileSync(join(out, name + '.png'), Buffer.from(data, 'base64'));
   }
 
-  for (const old of [true, false]) {
+  if (baseline === null) {
+    results.push({ test: 'baseline_20_real_clicks', status: 'SKIP', reason: 'historical commit 636f9a4 unavailable (shallow clone or missing history)' });
+  }
+  for (const old of baseline === null ? [false] : [true, false]) {
     await fresh(old);
     await js('__bridge.auto=false');
     const start = performance.now();

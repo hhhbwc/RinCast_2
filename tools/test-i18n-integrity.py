@@ -15,7 +15,104 @@ Requirements:
 import json
 import os
 import re
+import struct
 import sys
+import zlib
+
+
+def strip_comments(text):
+    out = []
+    i = 0
+    quote = None
+    while i < len(text):
+        c = text[i]
+        if quote:
+            out.append(c)
+            if c == "\\" and i + 1 < len(text):
+                i += 1
+                out.append(text[i])
+            elif c == quote:
+                quote = None
+            i += 1
+        elif c in "\"'`":
+            quote = c
+            out.append(c)
+            i += 1
+        elif text.startswith("//", i):
+            end = text.find("\n", i + 2)
+            i = len(text) if end < 0 else end
+        elif text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            if end < 0:
+                raise ValueError("unterminated block comment")
+            out.append(" ")
+            i = end + 2
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+def decode_grayscale_png(data):
+    if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise ValueError("not a PNG")
+    pos, chunks, width, height = 8, [], None, None
+    while pos < len(data):
+        if pos + 12 > len(data):
+            raise ValueError("truncated PNG chunk")
+        size = struct.unpack_from(">I", data, pos)[0]
+        kind = data[pos + 4:pos + 8]
+        end = pos + 12 + size
+        if end > len(data):
+            raise ValueError("truncated PNG payload")
+        payload = data[pos + 8:pos + 8 + size]
+        crc = struct.unpack_from(">I", data, pos + 8 + size)[0]
+        if zlib.crc32(kind + payload) & 0xffffffff != crc:
+            raise ValueError(f"bad PNG CRC in {kind!r}")
+        if kind == b"IHDR":
+            width, height, depth, color, compression, filtering, interlace = struct.unpack(">IIBBBBB", payload)
+            if not width or not height or depth != 8 or color != 0 or compression or filtering or interlace:
+                raise ValueError("expected a non-interlaced 8-bit grayscale PNG with positive dimensions")
+        elif kind == b"IDAT":
+            chunks.append(payload)
+        elif kind == b"IEND":
+            break
+        pos = end
+    if width is None:
+        raise ValueError("PNG has no IHDR")
+    raw = zlib.decompress(b"".join(chunks))
+    stride = width
+    expected = height * (stride + 1)
+    if len(raw) != expected:
+        raise ValueError(f"decoded PNG size {len(raw)} != expected {expected}")
+    previous = bytearray(stride)
+    ink = 0
+    for y in range(height):
+        start = y * (stride + 1)
+        mode, row = raw[start], bytearray(raw[start + 1:start + 1 + stride])
+        for x in range(stride):
+            left = row[x - 1] if x else 0
+            above = previous[x]
+            upper_left = previous[x - 1] if x else 0
+            if mode == 1:
+                row[x] = (row[x] + left) & 255
+            elif mode == 2:
+                row[x] = (row[x] + above) & 255
+            elif mode == 3:
+                row[x] = (row[x] + ((left + above) // 2)) & 255
+            elif mode == 4:
+                p = left + above - upper_left
+                distances = (abs(p - left), abs(p - above), abs(p - upper_left))
+                predictor = (left, above, upper_left)[distances.index(min(distances))]
+                row[x] = (row[x] + predictor) & 255
+            elif mode != 0:
+                raise ValueError(f"unsupported PNG row filter {mode}")
+            ink += row[x] != 0
+        previous = row
+    if not ink:
+        raise ValueError("decoded PNG contains no non-empty pixels")
+    return width, height, ink
+
 
 def parse_js_dict(body_text):
     # Matches "key": "value" where value can have escaped quotes
@@ -38,7 +135,7 @@ def main():
     # ---------------- 1. PC i18n.js ----------------
     pc_path = os.path.join(repo_root, "pc", "streamer", "ui", "i18n.js")
     with open(pc_path, "r", encoding="utf-8") as f:
-        pc_text = f.read()
+        pc_text = strip_comments(f.read())
 
     langs = ["en", "zh-CN", "zh-TW", "de", "es", "fr", "ja"]
     pc_tables = {}
@@ -85,7 +182,7 @@ def main():
     # ---------------- 2. Headset strings.cpp ----------------
     hmd_path = os.path.join(repo_root, "headset", "app", "src", "main", "cpp", "app", "strings.cpp")
     with open(hmd_path, "r", encoding="utf-8") as f:
-        hmd_text = f.read()
+        hmd_text = strip_comments(f.read())
 
     hmd_tables = {}
     hmd_langs = ["kEn", "kZhCN", "kZhTW", "kDe", "kEs", "kFr", "kJa"]
@@ -162,6 +259,16 @@ def main():
             print("Baked atlas coverage: 100% of strings.cpp non-ASCII baked")
     except (json.JSONDecodeError, OSError) as e:
         errors.append(f"Headset text.json: unreadable ({e}) - re-run tools/assetbaker")
+
+    png_path = os.path.join(repo_root, "headset", "app", "src", "main", "assets", "ui", "text.png")
+    try:
+        with open(png_path, "rb") as f:
+            width, height, ink = decode_grayscale_png(f.read())
+        if width <= 0 or height <= 0 or ink <= 0:
+            errors.append("Headset text.png: expected positive dimensions and non-empty pixels")
+        print(f"Headset text.png: {width}x{height}, {ink} non-empty grayscale pixels")
+    except (OSError, ValueError, zlib.error, struct.error) as e:
+        errors.append(f"Headset text.png: invalid or unreadable ({e}) - re-run tools/assetbaker")
 
     # ---------------- 5. Mojibake guard (lost-encoding detector) ----------------
     # Translated strings must never carry U+FFFD or runs of literal '?' - both are what a
