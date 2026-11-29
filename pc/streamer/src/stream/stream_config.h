@@ -149,25 +149,26 @@ inline VrStreamBuild BuildVrStreamConfig(const Settings& pc, const ClientStreamS
         if (reqFovea <= 0.05f) cfg.foveaSize = QualityProfileFoveaFor(cfg.foveaSize);
         const float reqPeriphery = st.foveaPeriphery > 0.01f ? st.foveaPeriphery : pc.foveaPeriphery;
         const float autoPeriphery = Foveator::AutoPeriphery(cfg.foveaSize, cfg.fps, maxFpsAtMaxRes);
-        // Task 4.2b: the decode budget caps the periphery band only when the device
-        // actually has a decode wall (requested fps above what the probe sustains) - a
-        // constrained device tightens to the budget solve, an unconstrained one respects
-        // the manual slider up to kFoveaPeripheryMax. The foveated frame is never scaled
-        // either: L7's decode-pressure relief is expressed as periphery tightening (the
-        // budget already follows the device probe), so gaze foveation survives autoscale
-        // dips and a scaled frame can still never carry a fovea layout.
-        const bool decodeWall = maxFpsAtMaxRes != 0 && cfg.fps > float(maxFpsAtMaxRes) * 1.03f;
-        const float budgetCap = decodeWall ? autoPeriphery : rc::bounds::kFoveaPeripheryMax;
-        float periphery = std::clamp(std::min(reqPeriphery > 0.05f ? reqPeriphery : autoPeriphery, budgetCap),
-                                     rc::bounds::kFoveaPeripheryMin, rc::bounds::kFoveaPeripheryMax);
-        // L7 depth feeds the band: an autoscale dip to 85/67/50% walks the periphery from
-        // its resolved density toward the floor (15/33/50% of the way there), so the decode
-        // budget gets its relief without dropping the 1:1 center or the fovea layout.
-        periphery -= (1.0f - std::clamp(cfg.encodeScale, 0.0f, 1.0f)) * (periphery - rc::bounds::kFoveaPeripheryMin);
-        periphery = std::clamp(periphery, rc::bounds::kFoveaPeripheryMin, rc::bounds::kFoveaPeripheryMax);
-        cfg.foveaPeripheryRequested = reqPeriphery > 0.05f ? reqPeriphery : autoPeriphery;
-        cfg.foveaPeriphery = periphery;
+        const float sReq = std::clamp(reqPeriphery > 0.05f ? reqPeriphery : autoPeriphery,
+                                      rc::bounds::kFoveaPeripheryMin, rc::bounds::kFoveaPeripheryMax);
+        // Task 4.2/P1: the buffer never collapses with small fovea params. The decode
+        // probe sets a per-axis floor for the buffer share (0.8 headroom on
+        // maxFpsAtMaxRes - the same budget AutoPeriphery solves): a smaller clear region
+        // keeps the center 1:1 while the periphery regains density from the leftover
+        // budget, instead of the whole frame shrinking (the on-device 1040x1040
+        // incident). Above the floor the requested params run as asked (decode risk
+        // accepted; AutoTune profile-down still protects), and without a probe the
+        // params run unconstrained. The warp and the headset inverse both key on
+        // (fovea, periphery), and cfg carries the resolved pair, so every consumer
+        // stays on one density model.
+        const float budgetFrac = maxFpsAtMaxRes != 0
+            ? std::clamp(0.80f * float(maxFpsAtMaxRes) / std::max(cfg.fps, 1.0f), cfg.foveaSize, 1.0f)
+            : cfg.foveaSize + (1.0f - cfg.foveaSize) * sReq;
+        const float frac = std::max(cfg.foveaSize + (1.0f - cfg.foveaSize) * sReq, budgetFrac);
+        const float periphery = std::clamp((frac - cfg.foveaSize) / std::max(1.0f - cfg.foveaSize, 1e-4f),
+                                           rc::bounds::kFoveaPeripheryMin, 1.0f);
         cfg.encodeScale = 1.0f;
+        cfg.foveaPeriphery = periphery;
         cfg.foveatedEyeWidth = Foveator::EncodedSize(cfg.eyeWidth, cfg.foveaSize, periphery);
         cfg.foveatedEyeHeight = Foveator::EncodedSize(cfg.eyeHeight, cfg.foveaSize, periphery);
         codedEyeW = cfg.foveatedEyeWidth;
