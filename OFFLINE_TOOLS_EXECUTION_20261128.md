@@ -140,3 +140,12 @@
 - **A12 §1.3 重写**：旧断言"scale < 1.0 → 无 squeeze"改为"scale 钉死 + 布局用 config 自身解析的 periphery（3 参 EncodedSize）"；扫描全产品 0 失败。行为注记：新 96 档使 117/116 fps 的落点从 90 变 96（线速超配 1.30 → 1.22，更优）。
 - **验证**：core-tests 全绿（A12 扫描 0 fail + case 2 改写后 PASS）、streamer-tests 全绿、`--full` 23/23。
 - **待真机**：条目 4.2 全链路的用户体验验证（中心锐度 A/B + decodeMs 进预算）——设备就绪即可测。
+
+## 13. 最终交付（2026-11-29 深夜，含全部审查修复轮）
+
+| 产物 | SHA-256 | 说明 |
+|---|---|---|
+| `dist\RinCast-2.0.0-Setup.exe`（3,566,249 B） | `20a68ccc2cf67efdb725f51d0c9e2b62e5f6f5e42bf9f3e861add06138e23466` | **最终交付版**：含 A12/L7 + budgetFrac 修复（c7cac7a）+ 设置同步（8c2f678）+ 全部审查修复。此前 `4568e97d…`/`14388077…`/`644d5888…` 均过时 |
+| `headset/.../app-standard-debug.apk` | `0a8df68f…` | 含 Task 4.2 + 字库修复；本轮 PC-only 改动后重编确认无漂移。设备上 01:16:29 版**缺 §7 头显回填**——需重装此新 APK 后 §7 同步才完整生效 |
+
+分支 HEAD = `be1ecc1`（settings-sync 测试期望）+ 后续 docs；`main`/tag/远端未动。**待真机 A/B**：中心锐度、decodeMs 进预算、L7 收紧（重建闪断属正常）、`外围清晰度` 显示、断连不回弹、PC UI 即时刷新。
