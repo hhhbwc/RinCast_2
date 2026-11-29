@@ -1003,7 +1003,8 @@ void ClientSession::ApplyClientInfo(const json& m) {
         m_settings.streamAudio = BoolField(s, "streamAudio", m_settings.streamAudio);
         m_settings.micPassthrough = BoolField(s, "micPassthrough", m_settings.micPassthrough);
         // 头显改了某个可同步项（值与 PC 推过去的不一样）→ 这一项的所有权归它，PC 不再推。
-        for (const char* key : rc::synced::kAll) {
+        // §7 根因 1: the extended set adds the foveation/fovea/audio keys the UIs share.
+        for (const char* key : kSessionSyncedKeys) {
             if (std::string(key) == rc::synced::kStreamProfile || !s.contains(key)) continue;
             auto it = m_ownedSettings.find(key);
             if (it == m_ownedSettings.end()) continue;
@@ -1118,6 +1119,15 @@ void ClientSession::SendServerInfo() {
     SendControl(info);
 }
 
+// §7 根因 1: the session-level synced set - rc::synced::kAll (protocol/legacy) plus the
+// foveation/fovea/audio keys both UIs share. Keys ride the existing settings JSON
+// channel; old headsets ignore unknown keys, so this is protocol-free extension.
+constexpr const char* kSessionSyncedKeys[] = {
+    rc::synced::kCodec,    rc::synced::kTenBit,       rc::synced::kAdaptiveBitrate,
+    rc::synced::kDesktopFps, "gazeFoveation",         "foveaSize",
+    "foveaPeriphery",      "streamAudio",             "micPassthrough",
+};
+
 // The synced settings the PC still owns, as a json object for server.info.
 json ClientSession::OwnedSettingsJson() {
     std::lock_guard lock(m_mutex);
@@ -1133,10 +1143,16 @@ void ClientSession::OwnSyncedSettings(const json& changed, const std::function<v
     const Settings s = SettingsStore::Get().Snapshot();
     const json values = s.ToJson(true);
     ++m_pcRevision;
-    for (const char* key : rc::synced::kAll) {
-        if (std::string(key) == rc::synced::kStreamProfile || !changed.contains(key)) continue;
+    // §7 根因 1: the extended set adds the foveation/fovea/audio keys the UIs share.
+    for (const char* key : kSessionSyncedKeys) {
+        if (!changed.contains(key)) continue;
         m_ownedSettings[key] = values[key];
         m_pcKeyRevisions[key] = m_pcRevision;
+    }
+    // The combined gaze-foveation switch maps to the PC's foveatedEncoding field.
+    if (changed.contains("gazeFoveation")) {
+        m_ownedSettings["gazeFoveation"] = values["foveatedEncoding"];
+        m_settings.gazeFoveation = s.foveatedEncoding;
     }
     if (changed.contains(rc::synced::kCodec)) m_settings.codec = s.codec;
     if (changed.contains(rc::synced::kTenBit)) m_settings.tenBit = s.tenBit;
