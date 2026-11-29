@@ -212,6 +212,11 @@ function updateRangeLabel(el) {
   el.setAttribute("aria-valuetext", text);
   el.style.setProperty("--fill", `${((el.value - el.min) / (el.max - el.min)) * 100}%`);
 }
+function renderRangeValue(el, value) {
+  if (document.activeElement === el) return;
+  el.value = String(value);
+  updateRangeLabel(el);
+}
 // A setting that failed says so next to itself. One that worked just stays as you left it.
 function settingError(el, text) {
   const host = el.closest(".check, .bar, .options") || el;
@@ -804,9 +809,10 @@ function renderDependents() {
   streamNote.hidden = !liveBits.length;
   if (fromHeadset) {
     const brInput = $("#vrBitrateBar input");
-    const lo = Number(brInput.min) || 10;
-    const hi = Number(brInput.max) || 500;
-    brInput.style.setProperty("--fill", `${((session.headsetBitrateMbps - lo) / (hi - lo)) * 100}%`);
+    renderRangeValue(brInput, session.headsetBitrateMbps);
+    brInput.setAttribute("aria-valuetext", $("#vrBitrateBar output").textContent);
+  } else {
+    renderRangeValue($("#vrBitrateBar input"), state.settings.vrBitrateMbps);
   }
   const codec = session?.headsetCodec && session.headsetCodec !== "auto" ? session.headsetCodec : "";
   const chosen = [fromHeadset && t("video.overrideBitrate", { mbps: session.headsetBitrateMbps }), codec && { hevc: "HEVC", av1: "AV1", h264: "H.264" }[codec]].filter(Boolean);
@@ -847,12 +853,18 @@ function renderDependents() {
   $("#foveatedRow input").checked = !!state.settings.foveatedEncoding;
   setOff($("#foveatedRow"), !nvenc);
   const foveaEffective = !!state.session?.headsetFoveaEffective;
-  const hFoveaSize = foveaEffective ? Number(state.session?.headsetFoveaSize || 0) : 0;
-  const hFoveaPeriph = foveaEffective ? Number(state.session?.headsetFoveaPeriphery || 0) : 0;
+  const hFoveaSize = foveaEffective && session?.headsetOwnsFoveaSize ? Number(session.headsetFoveaSize || 0) : 0;
+  const hFoveaPeriph = foveaEffective && session?.headsetOwnsFoveaPeriphery ? Number(session.headsetFoveaPeriphery || 0) : 0;
   const hFoveaBadge = $("#foveaHeadsetControl");
   if (hFoveaBadge) hFoveaBadge.hidden = !(hFoveaSize > 0.01 || hFoveaPeriph > 0.01);
   setOff($("#foveaSizeBar"), hFoveaSize > 0.01);
   setOff($("#foveaPeripheryBar"), hFoveaPeriph > 0.01);
+  const sizeInput = $("#foveaSizeBar input");
+  const peripheryInput = $("#foveaPeripheryBar input");
+  if (hFoveaSize > 0.01) renderRangeValue(sizeInput, hFoveaSize);
+  else renderRangeValue(sizeInput, Number(state.settings.foveaSize) > 0.01 ? state.settings.foveaSize : Number(sizeInput.dataset.autoFloor));
+  if (hFoveaPeriph > 0.01) renderRangeValue(peripheryInput, hFoveaPeriph);
+  else renderRangeValue(peripheryInput, Number(state.settings.foveaPeriphery) > 0.01 ? state.settings.foveaPeriphery : Number(peripheryInput.dataset.autoFloor));
   renderOscEyeStatus();
   // Two-pass is the user's own switch. A profile no longer forces it on (the old
   // Best-picture behaviour surprised users who had left it off), so the checkbox
