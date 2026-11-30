@@ -77,9 +77,16 @@ bool ReadOscString(const uint8_t* data, size_t len, size_t& offset, std::string&
     return true;
 }
 
+float SanitizeOffset(float v) { return std::isfinite(v) ? std::clamp(v, -20.0f, 20.0f) : 0.0f; }
+float SanitizeGain(float v) { return std::isfinite(v) ? std::clamp(v, 0.2f, 3.0f) : 1.0f; }
+
 bool PitchYawToVec(float pitchDeg, float yawDeg, bool invertX, bool invertY,
                    float offsetX, float offsetY, float gainX, float gainY, float out[3]) {
     if (!std::isfinite(pitchDeg) || !std::isfinite(yawDeg)) return false;
+    offsetX = SanitizeOffset(offsetX);
+    offsetY = SanitizeOffset(offsetY);
+    gainX = SanitizeGain(gainX);
+    gainY = SanitizeGain(gainY);
     const float adjYaw = (yawDeg + offsetX) * gainX;
     const float adjPitch = (pitchDeg + offsetY) * gainY;
     float yDeg = std::clamp(adjYaw, -55.0f, 55.0f);
@@ -100,8 +107,14 @@ bool PitchYawToVec(float pitchDeg, float yawDeg, bool invertX, bool invertY,
 
 bool NormalizeGazeVec(float x, float y, float z, bool invertX, bool invertY, float out[3]) {
     if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) return false;
+    // Scale-first normalization avoids squared-norm overflow on large finite OSC components.
+    const float maxAbs = std::max({std::fabs(x), std::fabs(y), std::fabs(z)});
+    if (!(maxAbs > 1e-4f)) return false;
+    x /= maxAbs;
+    y /= maxAbs;
+    z /= maxAbs;
     const float len = std::sqrt(x * x + y * y + z * z);
-    if (!(len > 1e-4f)) return false;
+    if (!(len > 0.0f) || !std::isfinite(len)) return false;
     x /= len;
     y /= len;
     z /= len;
@@ -117,6 +130,10 @@ bool NormalizeGazeVec(float x, float y, float z, bool invertX, bool invertY, flo
 
 bool CalibrateGazeVec(float x, float y, float z, bool invertX, bool invertY,
                       float offsetX, float offsetY, float gainX, float gainY, float out[3]) {
+    offsetX = SanitizeOffset(offsetX);
+    offsetY = SanitizeOffset(offsetY);
+    gainX = SanitizeGain(gainX);
+    gainY = SanitizeGain(gainY);
     if (offsetX == 0.0f && offsetY == 0.0f && gainX == 1.0f && gainY == 1.0f) {
         return NormalizeGazeVec(x, y, z, invertX, invertY, out);
     }
@@ -147,6 +164,10 @@ bool TangentAnglesToVec(float yawDeg, float pitchDeg, bool invertX, bool invertY
         std::fabs(pitchDeg) >= 89.0f) {
         return false;
     }
+    offsetX = SanitizeOffset(offsetX);
+    offsetY = SanitizeOffset(offsetY);
+    gainX = SanitizeGain(gainX);
+    gainY = SanitizeGain(gainY);
     const float adjYaw = (yawDeg + offsetX) * gainX;
     const float adjPitch = (pitchDeg + offsetY) * gainY;
     const float yd = std::clamp(invertX ? -adjYaw : adjYaw, -55.0f, 55.0f) * kDegToRad;
@@ -405,10 +426,10 @@ void OscEyeReceiver::Configure(bool enabled, uint16_t port, bool invertX, bool i
     std::lock_guard lifecycleLock(m_lifecycleMutex);
     m_invertX.store(invertX, std::memory_order_relaxed);
     m_invertY.store(invertY, std::memory_order_relaxed);
-    m_offsetX.store(offsetX, std::memory_order_relaxed);
-    m_offsetY.store(offsetY, std::memory_order_relaxed);
-    m_gainX.store(gainX, std::memory_order_relaxed);
-    m_gainY.store(gainY, std::memory_order_relaxed);
+    m_offsetX.store(SanitizeOffset(offsetX), std::memory_order_relaxed);
+    m_offsetY.store(SanitizeOffset(offsetY), std::memory_order_relaxed);
+    m_gainX.store(SanitizeGain(gainX), std::memory_order_relaxed);
+    m_gainY.store(SanitizeGain(gainY), std::memory_order_relaxed);
     if (enabled == m_enabled && (!enabled || port == m_port)) return;
 
     StopLocked();

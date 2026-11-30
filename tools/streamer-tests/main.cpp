@@ -2327,6 +2327,27 @@ void TestOscEyeReceiverAndSettings() {
         CHECK(rcs::OscEyeReceiver::ParsePacket(ptZeroSecond.data(), ptZeroSecond.size(), false, false, zeroSequenceState, g, lastAddr, nx, ny, updated));
         CHECK(updated && g.gaze[0][0] < -0.3f && g.gaze[0][1] < -0.2f);
     }
+
+    // 5. Large finite gaze vectors (scale-first normalization) & non-finite calibration guards
+    {
+        rcs::OscEyeParserState state;
+        rc::GazePayload g{};
+        std::string lastAddr;
+        float nx = 0.0f, ny = 0.0f;
+        bool updated = false;
+        auto hugeVec = BuildOscMsg("/tracking/eye/CenterVec", ",fff", {1.0e25f, 0.0f, -2.0e25f});
+        CHECK(rcs::OscEyeReceiver::ParsePacket(hugeVec.data(), hugeVec.size(), false, false, state, g, lastAddr, nx, ny, updated));
+        CHECK(updated && std::isfinite(g.gaze[0][0]) && std::isfinite(g.gaze[0][2]));
+        CHECK(g.gaze[0][0] > 0.40f && g.gaze[0][0] < 0.50f && g.gaze[0][2] < -0.85f);
+
+        // Non-finite offset/gain must fall back safely instead of poisoning gaze output.
+        auto pyMsg = BuildOscMsg("/tracking/eye/CenterPitchYaw", ",ff", {0.0f, 15.0f});
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        const float inf = std::numeric_limits<float>::infinity();
+        CHECK(rcs::OscEyeReceiver::ParsePacket(pyMsg.data(), pyMsg.size(), false, false, state, g, lastAddr, nx, ny, updated,
+                                               qnan, inf, qnan, -inf));
+        CHECK(updated && std::isfinite(g.gaze[0][0]) && g.gaze[0][0] > 0.2f && g.gaze[0][2] < -0.9f);
+    }
     std::printf("streamer OSC eye receiver (OSC 1.0, #bundle, blink hold, malformed guards, port clamp): ok\n");
 }
 
