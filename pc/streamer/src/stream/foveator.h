@@ -24,8 +24,10 @@ class Foveator {
     static constexpr float kFixedFoveaSize = 0.60f;
     // The squeezed eye size for a full one: the fovea, and the rest at periphery density.
     static uint32_t EncodedSize(uint32_t full, float fovea, float periphery = 0.50f) {
-        const double size = full * (fovea + (1.0 - fovea) * periphery);
-        return std::max<uint32_t>(64, uint32_t(std::lround(size / 16)) * 16);
+        const double f = std::isfinite(fovea) ? std::clamp(double(fovea), 0.05, 1.0) : double(kFoveaSize);
+        const double p = std::isfinite(periphery) ? std::clamp(double(periphery), double(rc::bounds::kFoveaPeripheryMin), 1.0) : 0.50;
+        const double size = double(full) * (f + (1.0 - f) * p);
+        return std::max<uint32_t>(64, uint32_t(std::lround(size / 16.0)) * 16);
     }
 
     // Task 4.2: When periphery density is Auto (0), keep 0.50 if maxFpsAtMaxRes meets
@@ -35,12 +37,14 @@ class Foveator {
     // keeping strict 1:1 fovea center density.
     static float AutoPeriphery(float fovea, float requestedFps, uint32_t maxFpsAtMaxRes) {
         constexpr float kDefaultPeriphery = 0.50f;
-        if (maxFpsAtMaxRes == 0 || requestedFps <= 0.0f || requestedFps <= float(maxFpsAtMaxRes) * 1.03f)
+        if (!std::isfinite(fovea) || !std::isfinite(requestedFps) || maxFpsAtMaxRes == 0 || requestedFps <= 0.0f ||
+            requestedFps <= float(maxFpsAtMaxRes) * 1.03f)
             return kDefaultPeriphery;
+        const float safeFovea = std::clamp(fovea, 0.05f, 0.95f);
         const float areaRatio = std::clamp((0.80f * float(maxFpsAtMaxRes)) / requestedFps, 0.05f, 1.0f);
         const float targetScale = std::sqrt(areaRatio);
-        const float oneMinusF = std::max(1e-3f, 1.0f - fovea);
-        const float solved = (targetScale - fovea) / oneMinusF;
+        const float oneMinusF = std::max(1e-3f, 1.0f - safeFovea);
+        const float solved = (targetScale - safeFovea) / oneMinusF;
         return std::clamp(solved, rc::bounds::kFoveaPeripheryMin, kDefaultPeriphery);
     }
 

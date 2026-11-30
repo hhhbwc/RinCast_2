@@ -172,4 +172,75 @@ inline bool BuildNvencDynamicQpMap(uint32_t width, uint32_t height, uint32_t blo
     return true;
 }
 
+// 2D One-Euro adaptive low-pass filter for normalized UV gaze coordinates.
+// Rejects non-finite inputs without poisoning filter state and resets lastSpeed on dt jumps.
+struct OneEuroFilter2D {
+    float x = 0.5f, y = 0.5f;
+    float dx = 0.0f, dy = 0.0f;
+    float lastSpeed = 0.0f;
+    int64_t lastNs = 0;
+    bool initialized = false;
+
+    void Reset() {
+        initialized = false;
+        dx = dy = 0.0f;
+        lastSpeed = 0.0f;
+        lastNs = 0;
+    }
+
+    void Filter(float inX, float inY, int64_t nowNs, float minCutoffHz, float beta, float dCutoffHz,
+                float& outX, float& outY) {
+        if (!std::isfinite(inX) || !std::isfinite(inY)) {
+            outX = x;
+            outY = y;
+            lastSpeed = 0.0f;
+            return;
+        }
+        if (!initialized) {
+            x = inX;
+            y = inY;
+            dx = dy = 0.0f;
+            lastSpeed = 0.0f;
+            lastNs = nowNs;
+            initialized = true;
+            outX = x;
+            outY = y;
+            return;
+        }
+        const float dt = float(double(nowNs - lastNs) / 1e9);
+        lastNs = nowNs;
+        if (!std::isfinite(dt) || dt <= 0.0001f || dt > 0.5f) {
+            x = inX;
+            y = inY;
+            dx = dy = 0.0f;
+            lastSpeed = 0.0f;
+            outX = x;
+            outY = y;
+            return;
+        }
+        auto alpha = [](float rate, float cutoff) {
+            const float safeCutoff = std::isfinite(cutoff) && cutoff > 1e-3f ? cutoff : 1.0f;
+            const float tau = 1.0f / (2.0f * 3.14159265f * safeCutoff);
+            return 1.0f / (1.0f + tau * rate);
+        };
+        const float safeMinCutoff = std::isfinite(minCutoffHz) && minCutoffHz > 1e-3f ? minCutoffHz : 0.7f;
+        const float safeBeta = std::isfinite(beta) && beta >= 0.0f ? beta : 0.0f;
+        const float rate = 1.0f / dt;
+        const float alphaD = alpha(rate, dCutoffHz);
+        const float curDx = (inX - x) / dt;
+        const float curDy = (inY - y) / dt;
+        dx = alphaD * curDx + (1.0f - alphaD) * dx;
+        dy = alphaD * curDy + (1.0f - alphaD) * dy;
+        const float speed = std::hypot(dx, dy);
+        lastSpeed = std::isfinite(speed) ? speed : 0.0f;
+
+        const float cutoff = safeMinCutoff + safeBeta * lastSpeed;
+        const float alphaPos = alpha(rate, cutoff);
+        x = alphaPos * inX + (1.0f - alphaPos) * x;
+        y = alphaPos * inY + (1.0f - alphaPos) * y;
+        outX = x;
+        outY = y;
+    }
+};
+
 }  // namespace rc

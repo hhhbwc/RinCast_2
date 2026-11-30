@@ -764,6 +764,18 @@ void TestRealGpuFoveatorAndColorConverter() {
     const uint32_t fovEyeW = rcs::Foveator::EncodedSize(eyeW, 0.45f);
     const uint32_t fovEyeH = rcs::Foveator::EncodedSize(eyeH, 0.45f);
     CHECK(fovEyeW > 0 && fovEyeW < eyeW);
+    {
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        const float inf = std::numeric_limits<float>::infinity();
+        CHECK(rcs::Foveator::EncodedSize(eyeW, qnan, inf) == fovEyeW);
+        CHECK(rcs::Foveator::EncodedSize(eyeW, 0.45f, qnan) == fovEyeW);
+        const float apNan = rcs::Foveator::AutoPeriphery(qnan, 90.0f, 45);
+        CHECK(std::isfinite(apNan) && std::fabs(apNan - 0.50f) < 1e-6f);
+        const float apFpsNan = rcs::Foveator::AutoPeriphery(0.45f, qnan, 45);
+        CHECK(std::isfinite(apFpsNan) && std::fabs(apFpsNan - 0.50f) < 1e-6f);
+        const float apTight = rcs::Foveator::AutoPeriphery(0.45f, 90.0f, 45);
+        CHECK(std::isfinite(apTight) && apTight >= rc::bounds::kFoveaPeripheryMin && apTight <= 0.50f);
+    }
     CHECK(fov.Init(dev.Get(), eyeW, eyeH, fovEyeW, fovEyeH, 0.45f));
     const float starts[2][2] = {{0.275f, 0.275f}, {0.275f, 0.275f}};
     CHECK(fov.Squeeze(ctx.Get(), srcTex.Get(), starts));
