@@ -3307,6 +3307,28 @@ static void TestFoveaQpDelta() {
                                          std::numeric_limits<float>::infinity(), 0.50f, 80000, qp, bw, bh));
         for (int8_t v : qp) CHECK(v >= -51 && v <= 51);
     }
+
+    // OneEuroFilter2D: finite smoothing, dt-jump resets lastSpeed, non-finite inputs do not poison state.
+    {
+        rc::OneEuroFilter2D f;
+        float ox = 0.0f, oy = 0.0f;
+        const int64_t stepNs = 11'111'111LL;  // ~90 Hz
+        f.Filter(0.25f, 0.25f, 1'000'000'000LL, 0.7f, 12.0f, 1.5f, ox, oy);
+        CHECK(std::fabs(ox - 0.25f) < 1e-6f && std::fabs(oy - 0.25f) < 1e-6f && f.lastSpeed == 0.0f);
+        // Large saccade move raises lastSpeed > 1.5 UV/s.
+        f.Filter(0.55f, 0.25f, 1'000'000'000LL + stepNs, 0.7f, 12.0f, 1.5f, ox, oy);
+        CHECK(std::isfinite(ox) && std::isfinite(oy) && f.lastSpeed > 1.5f);
+        // Pause (> 0.5 s gap) must snap to new target AND reset stale lastSpeed to 0.
+        f.Filter(0.40f, 0.40f, 2'000'000'000LL, 0.7f, 12.0f, 1.5f, ox, oy);
+        CHECK(std::fabs(ox - 0.40f) < 1e-6f && std::fabs(oy - 0.40f) < 1e-6f && f.lastSpeed == 0.0f);
+        // Non-finite inputs must be ignored without poisoning filter state.
+        f.Filter(std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(),
+                 2'000'000'000LL + stepNs, 0.7f, 12.0f, 1.5f, ox, oy);
+        CHECK(std::fabs(ox - 0.40f) < 1e-6f && std::fabs(oy - 0.40f) < 1e-6f && f.lastSpeed == 0.0f);
+        // Degenerate cutoff/beta parameters must still produce finite output.
+        f.Filter(0.42f, 0.42f, 2'000'000'000LL + 2 * stepNs, 0.0f, -1.0f, 0.0f, ox, oy);
+        CHECK(std::isfinite(ox) && std::isfinite(oy) && ox >= 0.40f && ox <= 0.42f);
+    }
 }
 
 static void TestQueueGuard() {
