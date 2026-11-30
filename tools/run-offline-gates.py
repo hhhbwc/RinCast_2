@@ -35,6 +35,7 @@ PY_GATES = [
     "test-i18n-integrity",
     "test-thumbstick-contracts",
     "test-shader-coordinate-pixels",
+    "test-image-effect-contracts",
     "triage",
 ]
 # Per-gate extra args; gates not listed run bare. "--out" writes its report into gate-out/.
@@ -42,6 +43,7 @@ GATE_ARGS = {
     "test-bounds-sync": ["--out"],
     "test-setting-sync": ["--out"],
     "test-shader-coordinate-pixels": ["--out"],
+    "test-image-effect-contracts": ["--selftest", "--out"],
     "triage": ["--selftest"],
 }
 NODE_CHECKS = ["app.js", "i18n.js"]

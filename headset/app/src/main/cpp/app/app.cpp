@@ -3081,7 +3081,10 @@ void App::LatchVideo(const FrameState& frame, bool late) {
             }
             const VideoFoveation* foveation = m_vrFoveated ? &m_vrFoveation : nullptr;
             TimeVrDraw(true);
-            const float effectiveSharpen = (!m_vrUpscaled && !m_xr.LayerSettings() && (m_stats.mbps == 0 || m_stats.mbps >= 35))
+            // GLSL CAS / SGSR1 uSharpen handles continuous 0..1 sharpening on all runtimes
+            // (including upscaled GSR and XR_FB_composition_layer_settings) so slider magnitude
+            // is never silently dropped.
+            const float effectiveSharpen = (m_stats.mbps == 0 || m_stats.mbps >= 35)
                                                ? std::clamp(m_settings.vrSharpen, 0.0f, 1.0f)
                                                : 0.0f;
             const float effectiveVibrance = std::clamp(m_settings.vrVibrance, 0.0f, 0.5f);
@@ -3884,13 +3887,9 @@ void App::BuildLayers(const FrameState& frame) {
         m_vrLayer.space = m_xr.AppSpace();
         m_vrLayer.viewCount = 2;
         m_vrLayer.views = m_vrViews;
-        // Sharpening shows up compression artifacts, so only with bits to spare.
-        if (m_xr.LayerSettings() && m_stats.mbps >= 40 && m_settings.vrSharpen > 0.001f) {
-            XrCompositionLayerSettingsFB s{XR_TYPE_COMPOSITION_LAYER_SETTINGS_FB};
-            s.layerFlags = XR_COMPOSITION_LAYER_SETTINGS_NORMAL_SHARPENING_BIT_FB;
-            m_layerSettings.push_back(s);
-            m_vrLayer.next = &m_layerSettings.back();
-        }
+        // Sharpening is applied continuously in GLSL (CAS or SGSR1 uSharpen) rather than fixed
+        // XR_COMPOSITION_LAYER_SETTINGS_NORMAL_SHARPENING_BIT_FB to preserve slider granularity
+        // and avoid double-sharpening on Quest/FB runtimes.
         m_underlays.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&m_vrLayer));
     }
 
