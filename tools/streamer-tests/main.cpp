@@ -797,6 +797,27 @@ void TestRealGpuFoveatorAndColorConverter() {
     CHECK(rightSeam[0] == 0 && rightSeam[1] == 255 && rightSeam[2] == 0);
     ctx->Unmap(fovStaging.Get(), 0);
 
+    // Non-finite / out-of-range foveaStart must be clamped safely without cross-eye bleed or crash,
+    // and Init must reject zero dimensions or non-finite fovea.
+    {
+        rcs::Foveator badFov;
+        CHECK(!badFov.Init(dev.Get(), 0, eyeH, fovEyeW, fovEyeH, 0.45f));
+        CHECK(!badFov.Init(dev.Get(), eyeW, eyeH, fovEyeW, fovEyeH, std::numeric_limits<float>::quiet_NaN()));
+        CHECK(!badFov.Squeeze(ctx.Get(), srcTex.Get(), starts));
+        const float badStarts[2][2] = {{std::numeric_limits<float>::quiet_NaN(), -5.0f},
+                                       {std::numeric_limits<float>::infinity(), 9.0f}};
+        CHECK(fov.Squeeze(ctx.Get(), srcTex.Get(), badStarts));
+        ctx->CopyResource(fovStaging.Get(), fov.Output());
+        D3D11_MAPPED_SUBRESOURCE badMap{};
+        CHECK(SUCCEEDED(ctx->Map(fovStaging.Get(), 0, D3D11_MAP_READ, 0, &badMap)));
+        const auto* badRow = static_cast<const uint8_t*>(badMap.pData) + size_t(fovEyeH / 2) * badMap.RowPitch;
+        const uint8_t* badLeftSeam = badRow + size_t(fovEyeW - 1) * 4;
+        const uint8_t* badRightSeam = badRow + size_t(fovEyeW) * 4;
+        CHECK(badLeftSeam[0] == 128 && badLeftSeam[1] == 128 && badLeftSeam[2] == 128);
+        CHECK(badRightSeam[0] == 0 && badRightSeam[1] == 255 && badRightSeam[2] == 0);
+        ctx->Unmap(fovStaging.Get(), 0);
+    }
+
     auto verifyColorConvert = [&](bool tenBit) {
         rcs::ColorConverter conv;
         const uint32_t cw = fovEyeW * 2, ch = fovEyeH;

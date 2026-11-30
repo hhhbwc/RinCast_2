@@ -73,11 +73,6 @@ struct Params {
 bool Foveator::Init(ID3D11Device* device, uint32_t eyeWidth, uint32_t eyeHeight, uint32_t encodedEyeWidth,
                     uint32_t encodedEyeHeight, float fovea, bool tenBit) {
     m_device = device;
-    m_fovea = fovea;
-    m_eyeWidth = eyeWidth;
-    m_eyeHeight = eyeHeight;
-    m_encodedWidth = encodedEyeWidth;
-    m_encodedHeight = encodedEyeHeight;
     m_output.Reset();
     m_rtv.Reset();
     m_vs.Reset();
@@ -86,6 +81,16 @@ bool Foveator::Init(ID3D11Device* device, uint32_t eyeWidth, uint32_t eyeHeight,
     m_params.Reset();
     m_lastInput = nullptr;
     m_inputSrv.Reset();
+    if (!device || eyeWidth == 0 || eyeHeight == 0 || encodedEyeWidth == 0 || encodedEyeHeight == 0 ||
+        !std::isfinite(fovea)) {
+        m_eyeWidth = m_eyeHeight = m_encodedWidth = m_encodedHeight = 0;
+        return false;
+    }
+    m_fovea = std::clamp(fovea, 0.0f, 1.0f);
+    m_eyeWidth = eyeWidth;
+    m_eyeHeight = eyeHeight;
+    m_encodedWidth = encodedEyeWidth;
+    m_encodedHeight = encodedEyeHeight;
     D3D11_TEXTURE2D_DESC td{};
     td.Width = encodedEyeWidth * 2;
     td.Height = encodedEyeHeight;
@@ -116,6 +121,10 @@ bool Foveator::Init(ID3D11Device* device, uint32_t eyeWidth, uint32_t eyeHeight,
 }
 
 bool Foveator::Squeeze(ID3D11DeviceContext* ctx, ID3D11Texture2D* frame, const float foveaStart[2][2]) {
+    if (!ctx || !frame || !m_device || !m_rtv || !m_params || !m_vs || !m_ps || !m_sampler || !m_eyeWidth ||
+        !m_eyeHeight || !m_encodedWidth || !m_encodedHeight) {
+        return false;
+    }
     if (frame != m_lastInput) {
         m_inputSrv.Reset();
         m_lastInput = nullptr;
@@ -141,8 +150,14 @@ bool Foveator::Squeeze(ID3D11DeviceContext* ctx, ID3D11Texture2D* frame, const f
         m_lastInput = frame;
     }
     const float F = m_fovea;
+    const float maxStart = std::max(0.0f, 1.0f - F);
     Params p{};
-    std::memcpy(p.start, foveaStart, sizeof(float) * 4);
+    for (int eye = 0; eye < 2; eye++) {
+        for (int axis = 0; axis < 2; axis++) {
+            const float v = foveaStart ? foveaStart[eye][axis] : maxStart * 0.5f;
+            p.start[eye * 2 + axis] = std::isfinite(v) ? std::clamp(v, 0.0f, maxStart) : maxStart * 0.5f;
+        }
+    }
     p.layout[0] = F;
     const float oneMinusF = std::max(1e-4f, 1.0f - F);
     p.layout[1] = std::clamp(m_eyeWidth ? (float(m_encodedWidth) / m_eyeWidth - F) / oneMinusF : 1.0f, 1e-3f, 1.0f);
