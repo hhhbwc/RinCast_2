@@ -6,7 +6,9 @@
 #include <aaudio/AAudio.h>
 #endif
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <thread>
 #include <functional>
 #include <mutex>
@@ -24,7 +26,7 @@ class AudioPlayer {
     bool Running() const;
     // AudioPacketHeader + Opus payload from the network thread.
     void PushPacket(const uint8_t* data, size_t size);
-    void SetVolume(float v) { m_volume = v; }
+    void SetVolume(float v) { m_volume = std::isfinite(v) ? std::clamp(v, 0.f, 1.f) : 1.f; }
     int BufferedMs();
 
    private:
@@ -60,7 +62,7 @@ class MicCapture {
     void PollRestart();
     void ScheduleRestart() { m_restart.store(true); }
     void SetMuted(bool m) { m_muted = m; }
-    void SetGain(float g) { m_gain = g; }  // the microphone volume setting, 0 .. 2
+    void SetGain(float g) { m_gain = std::isfinite(g) ? std::clamp(g, 0.f, 2.f) : 1.f; }  // microphone volume, 0 .. 2
 
    private:
     // Converts what the microphone delivers to 48 kHz mono and sends it in 10 ms packets.

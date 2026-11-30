@@ -93,10 +93,12 @@ void AudioPlayer::StopLocked() {
 }
 
 aaudio_data_callback_result_t AudioPlayer::Callback(AAudioStream*, void* user, void* audio, int32_t frames) {
+    if (!user || !audio || frames <= 0) return AAUDIO_CALLBACK_RESULT_CONTINUE;
     auto* self = static_cast<AudioPlayer*>(user);
     auto* out = static_cast<int16_t*>(audio);
     self->m_jitter.Pop(out, frames);
-    const float v = self->m_volume;
+    const float rawV = self->m_volume.load();
+    const float v = std::isfinite(rawV) ? std::clamp(rawV, 0.f, 1.f) : 1.f;
     if (v < 0.999f)
         for (int i = 0; i < frames * 2; i++) out[i] = int16_t(out[i] * v);
     return AAUDIO_CALLBACK_RESULT_CONTINUE;
@@ -364,8 +366,8 @@ void MicCapture::PollRestart() {
 }
 
 void MicCapture::OnSamples(const void* audio, int32_t frames) {
+    if (m_muted || !audio || frames <= 0 || m_channels <= 0 || m_rate <= 0) return;
     const auto* in = static_cast<const int16_t*>(audio);
-    if (m_muted) return;
     const int ch = m_channels;
     if (m_rate == int(rc::kAudioSampleRate) && ch == 1 && !m_float) {
         m_pending.insert(m_pending.end(), in, in + frames);
@@ -377,7 +379,12 @@ void MicCapture::OnSamples(const void* audio, int32_t frames) {
             int sum = 0;
             for (int c = 0; c < ch; c++) {
                 const size_t k = size_t(i) * ch + c;
-                sum += m_float ? int(std::clamp(static_cast<const float*>(audio)[k], -1.f, 1.f) * 32767.f) : in[k];
+                if (m_float) {
+                    const float s = static_cast<const float*>(audio)[k];
+                    sum += int((std::isfinite(s) ? std::clamp(s, -1.f, 1.f) : 0.f) * 32767.f);
+                } else {
+                    sum += in[k];
+                }
             }
             const int16_t cur = int16_t(sum / ch);
             while (m_resamplePos < 1.0) {
@@ -426,7 +433,8 @@ void MicCapture::OnSamples(const void* audio, int32_t frames) {
             const float t = (rms - closeThresh) / std::max(1e-5f, openThresh - closeThresh);
             targetGate = 0.06f + 0.94f * t;
         }
-        const float userGain = m_gain.load();
+        const float rawGain = m_gain.load();
+        const float userGain = std::isfinite(rawGain) ? std::clamp(rawGain, 0.f, 2.f) : 1.f;
         const float smoothCoeff = targetGate > m_gateGain ? 0.55f : 0.15f;  // fast attack, smooth release
         for (int i = 0; i < kFrame; i++) {
             // Per-sample linear ramp across the 10 ms frame prevents clicks.
