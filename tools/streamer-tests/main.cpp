@@ -2423,6 +2423,36 @@ void TestPresetLatencyBudget() {
     std::printf("streamer NVENC preset threshold and hysteresis: ok\n");
 }
 
+// Verify MfEncoder rejects null/zero/uninitialized inputs and clamps extreme bitrates.
+// Guards against null-pointer crashes and 32-bit rate wrap in the MF fallback path.
+// Called by main() in rincast-streamer-tests.
+void TestMfEncoderBounds() {
+    auto enc = rcs::CreateMfEncoder();
+    CHECK(enc != nullptr);
+    if (!enc) return;
+    rcs::EncoderConfig cfg{};
+    cfg.width = 1280;
+    cfg.height = 720;
+    cfg.fps = 72.0f;
+    CHECK(!enc->Init(nullptr, cfg));
+
+    ComPtr<ID3D11DeviceContext> ctx;
+    auto dev = CreateHardwareOrWarpDevice(ctx);
+    if (dev) {
+        rcs::EncoderConfig zeroW = cfg;
+        zeroW.width = 0;
+        CHECK(!enc->Init(dev.Get(), zeroW));
+        rcs::EncoderConfig zeroH = cfg;
+        zeroH.height = 0;
+        CHECK(!enc->Init(dev.Get(), zeroH));
+    }
+    rcs::EncodedFrame out;
+    CHECK(!enc->Encode(nullptr, false, out));
+    enc->SetBitrate(10'000'000u);
+    CHECK(enc->Config().bitrateKbps <= 4'000'000u);
+    std::printf("streamer MF encoder boundary guards: ok\n");
+}
+
 }  // namespace
 
 int main() {
@@ -2444,6 +2474,7 @@ int main() {
     TestSlicedEncodingConfigAndNvencIdr();
     TestPresetLatencyBudget();
     TestOscEyeReceiverAndSettings();
+    TestMfEncoderBounds();
     CoUninitialize();
 
     std::error_code ec;
