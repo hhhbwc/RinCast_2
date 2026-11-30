@@ -870,6 +870,21 @@ void TestRealGpuFoveatorAndColorConverter() {
     verifyColorConvert(false);  // NV12
     verifyColorConvert(true);   // P010
 
+    // ColorConverter boundary guards: null device/context/input, zero/odd dimensions, uninitialized Convert.
+    {
+        rcs::ColorConverter badConv;
+        CHECK(!badConv.Init(nullptr, 64, 64, false));
+        CHECK(!badConv.Init(dev.Get(), 0, 64, false));
+        CHECK(!badConv.Init(dev.Get(), 64, 0, false));
+        CHECK(!badConv.Init(dev.Get(), 63, 64, false));
+        CHECK(!badConv.Init(dev.Get(), 64, 65, true));
+        CHECK(!badConv.Convert(ctx.Get(), fov.Output()));
+        rcs::ColorConverter okConv;
+        CHECK(okConv.Init(dev.Get(), fovEyeW * 2, fovEyeH, false));
+        CHECK(!okConv.Convert(nullptr, fov.Output()));
+        CHECK(!okConv.Convert(ctx.Get(), nullptr));
+    }
+
     // Task 4.2: D3D11 proof that asymmetric-FOV unsnapped fovea introduces subpixel bilinear blur on 1px checkerboard,
     // while SnapFoveaOriginToEvenPixels eliminates bilinear softening and preserves exact 2x2 chroma phase parity.
     {

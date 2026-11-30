@@ -51,12 +51,10 @@ float2 psUV(V i) : SV_Target {
 )";
 
 bool ColorConverter::Init(ID3D11Device* device, UINT width, UINT height, bool tenBit, bool isStereo) {
-    // A47: a failed re-Init (resolution change / device loss) must not leave half
-    // of the old object graph alive beside freshly created objects. Reset every
-    // member up front so any FAILED return below leaves a single clean state.
+    // Reset all resources up front so any early failure leaves a clean uninitialized state.
     m_device = device;
-    m_width = width;
-    m_height = height;
+    m_width = 0;
+    m_height = 0;
     m_tenBit = tenBit;
     m_yuv.Reset();
     m_rtvY.Reset();
@@ -69,6 +67,9 @@ bool ColorConverter::Init(ID3D11Device* device, UINT width, UINT height, bool te
     m_params.Reset();
     m_inputSrv.Reset();
     m_lastInput = nullptr;
+    if (!device || width < 2 || height < 2 || (width & 1u) != 0 || (height & 1u) != 0) return false;
+    m_width = width;
+    m_height = height;
 
     D3D11_TEXTURE2D_DESC td{};
     td.Width = width;
@@ -126,6 +127,10 @@ bool ColorConverter::Init(ID3D11Device* device, UINT width, UINT height, bool te
 }
 
 bool ColorConverter::Convert(ID3D11DeviceContext* ctx, ID3D11Texture2D* rgb) {
+    if (!ctx || !rgb || !m_device || !m_rtvY || !m_rtvUV || !m_vs || !m_psY || !m_psUV || !m_sampler || !m_raster ||
+        !m_params || m_width < 2 || m_height < 2) {
+        return false;
+    }
     // NOTE (A47): the upstream VR capture surface is a fixed 2-3 texture swapchain,
     // so a live texture is never freed/reallocated at the same address while it is
     // still the current input. A true ABA (new texture reusing an old address) would
