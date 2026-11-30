@@ -122,7 +122,9 @@ class EndpointVolume {
         if (FAILED(m_volume->GetMute(&mute)) || FAILED(m_volume->GetMasterVolumeLevelScalar(&scalar)) ||
             FAILED(m_volume->GetMasterVolumeLevel(&db)))
             return;
-        m_target = mute || scalar <= 0.f ? 0.f : std::min(1.f, std::pow(10.f, db / 20.f));
+        if (!std::isfinite(scalar) || !std::isfinite(db)) return;
+        const float linear = std::pow(10.f, db / 20.f);
+        m_target = mute || scalar <= 0.f || !std::isfinite(linear) ? 0.f : std::clamp(linear, 0.f, 1.f);
     }
 
    private:
@@ -244,7 +246,8 @@ struct FormatReader {
 };
 
 inline int16_t ToS16(float v) {
-    v = std::fmax(-1.f, std::fmin(1.f, v));
+    if (!std::isfinite(v)) return 0;
+    v = std::clamp(v, -1.f, 1.f);
     return int16_t(std::lround(v * 32767.f));
 }
 
@@ -455,8 +458,17 @@ void AudioStreamer::Run() {
         }
         FormatReader reader;
         reader.Init(mix);
-        const double ratio = double(mix->nSamplesPerSec) / rc::kAudioSampleRate;
+        const UINT sampleRate = mix->nSamplesPerSec;
         const UINT blockAlign = mix->nBlockAlign;
+        const UINT minBlockAlign = UINT(reader.channels) * UINT(reader.bits / 8);
+        if (sampleRate == 0 || reader.channels == 0 || blockAlign == 0 || blockAlign < minBlockAlign) {
+            RC_LOGW("Audio loopback invalid mix format (rate=%u ch=%u bits=%u align=%u)", sampleRate,
+                    unsigned(reader.channels), unsigned(reader.bits), blockAlign);
+            CoTaskMemFree(mix);
+            rc::SleepMs(1000);
+            continue;
+        }
+        const double ratio = double(sampleRate) / rc::kAudioSampleRate;
         HRESULT hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 200000, 0, mix, nullptr);
         CoTaskMemFree(mix);
         ComPtr<IAudioCaptureClient> capture;
@@ -490,7 +502,7 @@ void AudioStreamer::Run() {
                 UINT32 frames = 0;
                 DWORD flags = 0;
                 if (FAILED(capture->GetBuffer(&data, &frames, &flags, nullptr, nullptr))) break;
-                const bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
+                const bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || !data;
                 volume.Update();
                 // Linear resampling to 48 kHz.
                 for (UINT32 i = 0; i < frames; i++) {
@@ -519,7 +531,7 @@ void AudioStreamer::Run() {
                 h.sequence = ++seq;
                 h.timestampNs = uint64_t(rc::NowNs());
                 const int n = encoder.Encode(pcm.data(), kFrame, packet, sizeof(packet) - 64);
-                if (n > 0) m_connection->Send2(rc::PacketType::Audio, &h, sizeof(h), packet, size_t(n));
+                if (n > 0 && m_connection) m_connection->Send2(rc::PacketType::Audio, &h, sizeof(h), packet, size_t(n));
                 pcm.erase(pcm.begin(), pcm.begin() + kFrame * 2);
             }
         }
@@ -598,6 +610,11 @@ void MicPlayer::Run() {
             continue;
         }
         HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!event) {
+            CoTaskMemFree(mix);
+            rc::SleepMs(1000);
+            continue;
+        }
         const auto* m = reinterpret_cast<const uint8_t*>(mix);
         const std::vector<uint8_t> format(m, m + sizeof(WAVEFORMATEX) + mix->cbSize);
         HRESULT hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 100000, 0, mix, nullptr);
@@ -609,10 +626,12 @@ void MicPlayer::Run() {
         const UINT channels = wf->nChannels;
         const UINT rate = wf->nSamplesPerSec;
         const UINT blockAlign = wf->nBlockAlign;
+        const UINT minBlockAlign = channels * UINT(fmt.bits / 8);
         ComPtr<IAudioRenderClient> render;
         UINT32 bufferFrames = 0;
-        if (FAILED(hr) || !client || FAILED(client->GetService(IID_PPV_ARGS(&render))) ||
-            FAILED(client->GetBufferSize(&bufferFrames))) {
+        if (FAILED(hr) || !client || rate == 0 || channels == 0 || blockAlign == 0 || blockAlign < minBlockAlign ||
+            FAILED(client->GetService(IID_PPV_ARGS(&render))) || FAILED(client->GetBufferSize(&bufferFrames)) ||
+            bufferFrames == 0) {
             CloseHandle(event);
             rc::SleepMs(1000);
             continue;
@@ -634,10 +653,14 @@ void MicPlayer::Run() {
             if (WaitForSingleObject(event, 200) != WAIT_OBJECT_0) continue;
             UINT32 padding = 0;
             if (FAILED(client->GetCurrentPadding(&padding))) break;
+            if (padding >= bufferFrames) continue;
             const UINT32 frames = bufferFrames - padding;
-            if (!frames) continue;
             BYTE* out = nullptr;
             if (FAILED(render->GetBuffer(frames, &out))) break;
+            if (!out) {
+                render->ReleaseBuffer(frames, AUDCLNT_BUFFERFLAGS_SILENT);
+                continue;
+            }
             level.Update();
             for (UINT32 i = 0; i < frames; i++) {
                 while (pos >= 1.0) {
@@ -649,14 +672,15 @@ void MicPlayer::Run() {
                     cur = block[blockPos++];
                     pos -= 1.0;
                 }
-                const float v = (prev + (cur - prev) * float(pos)) / 32768.f * level.Next();
+                const float rawV = (prev + (cur - prev) * float(pos)) / 32768.f * level.Next();
+                const float v = std::isfinite(rawV) ? std::clamp(rawV, -1.f, 1.f) : 0.f;
                 pos += step;
                 uint8_t* frame = out + size_t(i) * blockAlign;
                 // GetBuffer hands back uninitialized memory: formats we don't convert (24-bit)
                 // play silence instead of whatever was in the render buffer.
                 std::memset(frame, 0, blockAlign);
                 for (UINT c = 0; c < channels; c++) {
-                    if (fmt.isFloat)
+                    if (fmt.isFloat && fmt.bits == 32)
                         reinterpret_cast<float*>(frame)[c] = v;
                     else if (fmt.bits == 16)
                         reinterpret_cast<int16_t*>(frame)[c] = ToS16(v);

@@ -41,9 +41,10 @@ GUID Subtype(rc::VideoCodec codec) {
 }
 
 LUID DeviceLuid(ID3D11Device* device) {
+    DXGI_ADAPTER_DESC desc{};
+    if (!device) return desc.AdapterLuid;
     ComPtr<IDXGIDevice> dxgi;
     ComPtr<IDXGIAdapter> adapter;
-    DXGI_ADAPTER_DESC desc{};
     if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&dxgi))) && SUCCEEDED(dxgi->GetAdapter(&adapter)))
         adapter->GetDesc(&desc);
     return desc.AdapterLuid;
@@ -89,8 +90,20 @@ class MfEncoder final : public VideoEncoder {
     const char* Name() const override { return "MediaFoundation"; }
 
     bool Init(ID3D11Device* device, const EncoderConfig& config) override {
+        m_transform.Reset();
+        m_events.Reset();
+        m_codecApi.Reset();
+        m_deviceManager.Reset();
+        m_needInput = 0;
+        m_gotOutput = false;
+        m_timestamp = 0;
+        if (!device || config.width == 0 || config.height == 0) {
+            RC_LOGE("MF: invalid device or dimensions (%ux%u)", config.width, config.height);
+            return false;
+        }
         m_config = config;
-        m_transform = FindEncoder(device, config.codec, config.tenBit);
+        if (!std::isfinite(m_config.fps) || m_config.fps <= 0.0f) m_config.fps = 72.0f;
+        m_transform = FindEncoder(device, m_config.codec, m_config.tenBit);
         if (!m_transform) {
             RC_LOGE("MF: no hardware %s encoder", CodecName(config.codec));
             return false;
@@ -119,9 +132,9 @@ class MfEncoder final : public VideoEncoder {
         }
 
         if (m_codecApi) {
-            // The rate numbers come from the shared pure derivation (encoder.h,
-            // TASK-COMBO-SWEEP-2026-11-21): same expressions the offline sweep checks.
-            const MfEncoderParams rate = DeriveMfParams(config);
+            // The rate numbers come from the shared pure derivation (encoder.h):
+            // same expressions the offline sweep checks.
+            const MfEncoderParams rate = DeriveMfParams(m_config);
             SetCodecValue(CODECAPI_AVLowLatencyMode, VARIANT_TRUE, VT_BOOL);
             SetCodecValue(CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_CBR, VT_UI4);
             SetCodecValue(CODECAPI_AVEncCommonMeanBitRate, rate.meanBitRate, VT_UI4);
@@ -133,31 +146,31 @@ class MfEncoder final : public VideoEncoder {
         }
 
         ComPtr<IMFMediaType> outType;
-        MFCreateMediaType(&outType);
+        if (FAILED(MFCreateMediaType(&outType)) || !outType) return false;
         outType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-        outType->SetGUID(MF_MT_SUBTYPE, Subtype(config.codec));
-        const MfEncoderParams rate = DeriveMfParams(config);
+        outType->SetGUID(MF_MT_SUBTYPE, Subtype(m_config.codec));
+        const MfEncoderParams rate = DeriveMfParams(m_config);
         outType->SetUINT32(MF_MT_AVG_BITRATE, rate.meanBitRate);
-        MFSetAttributeSize(outType.Get(), MF_MT_FRAME_SIZE, config.width, config.height);
+        MFSetAttributeSize(outType.Get(), MF_MT_FRAME_SIZE, m_config.width, m_config.height);
         MFSetAttributeRatio(outType.Get(), MF_MT_FRAME_RATE, rate.frameRateNum, 1000);
         outType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
         outType->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
         outType->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
         outType->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
         outType->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
-        if (config.codec == rc::VideoCodec::H264) outType->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High);
-        if (config.codec == rc::VideoCodec::HEVC)
-            outType->SetUINT32(MF_MT_MPEG2_PROFILE, config.tenBit ? eAVEncH265VProfile_Main_420_10 : eAVEncH265VProfile_Main_420_8);
+        if (m_config.codec == rc::VideoCodec::H264) outType->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High);
+        if (m_config.codec == rc::VideoCodec::HEVC)
+            outType->SetUINT32(MF_MT_MPEG2_PROFILE, m_config.tenBit ? eAVEncH265VProfile_Main_420_10 : eAVEncH265VProfile_Main_420_8);
         HRESULT hr = m_transform->SetOutputType(0, outType.Get(), 0);
         if (FAILED(hr)) {
             RC_LOGE("MF: SetOutputType failed %s", HResultString(hr).c_str());
             return false;
         }
         ComPtr<IMFMediaType> inType;
-        MFCreateMediaType(&inType);
+        if (FAILED(MFCreateMediaType(&inType)) || !inType) return false;
         inType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-        inType->SetGUID(MF_MT_SUBTYPE, config.tenBit ? MFVideoFormat_P010 : MFVideoFormat_NV12);
-        MFSetAttributeSize(inType.Get(), MF_MT_FRAME_SIZE, config.width, config.height);
+        inType->SetGUID(MF_MT_SUBTYPE, m_config.tenBit ? MFVideoFormat_P010 : MFVideoFormat_NV12);
+        MFSetAttributeSize(inType.Get(), MF_MT_FRAME_SIZE, m_config.width, m_config.height);
         MFSetAttributeRatio(inType.Get(), MF_MT_FRAME_RATE, rate.frameRateNum, 1000);
         inType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
         hr = m_transform->SetInputType(0, inType.Get(), 0);
@@ -168,23 +181,24 @@ class MfEncoder final : public VideoEncoder {
         MFT_OUTPUT_STREAM_INFO info{};
         m_transform->GetOutputStreamInfo(0, &info);
         m_providesSamples = (info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)) != 0;
-        m_outputBufferSize = std::max<DWORD>(info.cbSize, config.width * config.height);
+        m_outputBufferSize = std::max<DWORD>(info.cbSize, m_config.width * m_config.height);
 
         m_transform->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
         m_transform->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
-        m_frameDuration = int64_t(10'000'000.0 / config.fps);
-        RC_LOGI("MediaFoundation %s %ux%u @%.0f fps, %u kbps", CodecName(config.codec), config.width, config.height,
-                config.fps, config.bitrateKbps);
+        m_frameDuration = int64_t(10'000'000.0 / double(m_config.fps));
+        RC_LOGI("MediaFoundation %s %ux%u @%.0f fps, %u kbps", CodecName(m_config.codec), m_config.width, m_config.height,
+                m_config.fps, m_config.bitrateKbps);
         return true;
     }
 
     bool Encode(ID3D11Texture2D* input, bool forceKeyframe, EncodedFrame& out) override {
+        if (!input || !m_transform || !m_events) return false;
         if (forceKeyframe && m_codecApi) SetCodecValue(CODECAPI_AVEncVideoForceKeyFrame, 1, VT_UI4);
 
         ComPtr<IMFMediaBuffer> buffer;
-        if (FAILED(MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), input, 0, FALSE, &buffer))) return false;
+        if (FAILED(MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), input, 0, FALSE, &buffer)) || !buffer) return false;
         ComPtr<IMFSample> sample;
-        MFCreateSample(&sample);
+        if (FAILED(MFCreateSample(&sample)) || !sample) return false;
         sample->AddBuffer(buffer.Get());
         sample->SetSampleTime(m_timestamp);
         sample->SetSampleDuration(m_frameDuration);
@@ -206,8 +220,12 @@ class MfEncoder final : public VideoEncoder {
     }
 
     void SetBitrate(uint32_t kbps) override {
-        m_config.bitrateKbps = kbps;
-        if (m_codecApi) SetCodecValue(CODECAPI_AVEncCommonMeanBitRate, kbps * 1000, VT_UI4);
+        m_config.bitrateKbps = std::min<uint32_t>(kbps, 4'000'000u);
+        if (m_codecApi) {
+            const MfEncoderParams rate = DeriveMfParams(m_config);
+            SetCodecValue(CODECAPI_AVEncCommonMeanBitRate, rate.meanBitRate, VT_UI4);
+            SetCodecValue(CODECAPI_AVEncCommonBufferSize, rate.bufferSize, VT_UI4);
+        }
     }
 
    private:
@@ -250,8 +268,8 @@ class MfEncoder final : public VideoEncoder {
         ComPtr<IMFSample> provided;
         if (!m_providesSamples) {
             ComPtr<IMFMediaBuffer> buf;
-            MFCreateMemoryBuffer(m_outputBufferSize, &buf);
-            MFCreateSample(&provided);
+            if (FAILED(MFCreateMemoryBuffer(m_outputBufferSize, &buf)) || !buf) return false;
+            if (FAILED(MFCreateSample(&provided)) || !provided) return false;
             provided->AddBuffer(buf.Get());
             output.pSample = provided.Get();
         }
