@@ -3279,6 +3279,34 @@ static void TestFoveaQpDelta() {
         CHECK(roi[size_t(12) * bw + 12] == 10u);
         CHECK(roi[0] == 2u);
     }
+
+    // NVENC dynamic delta-QP map: HEVC & AV1 scaling, bitrate ladder, and NaN/Inf guards.
+    {
+        std::vector<int8_t> qp;
+        uint32_t bw = 0, bh = 0;
+        const float start[2][2] = {{0.30f, 0.30f}, {0.30f, 0.30f}};
+        CHECK(rc::BuildNvencDynamicQpMap(3072, 1536, 32, false, start, 0.40f, 0.50f, 0.50f, 80000, qp, bw, bh));
+        CHECK(bw == 96 && bh == 48 && qp.size() == size_t(bw) * bh);
+        CHECK(qp[size_t(24) * bw + 24] == -2);
+        CHECK(qp[0] == 5);
+        // AV1 multiplies delta-QP by 4 (-8 / +20).
+        CHECK(rc::BuildNvencDynamicQpMap(3072, 1536, 32, true, start, 0.40f, 0.50f, 0.50f, 80000, qp, bw, bh));
+        CHECK(qp[size_t(24) * bw + 24] == -8);
+        CHECK(qp[0] == 20);
+        // 100..160 Mbps: -1 / +3 (HEVC).
+        CHECK(rc::BuildNvencDynamicQpMap(3072, 1536, 32, false, start, 0.40f, 0.50f, 0.50f, 130000, qp, bw, bh));
+        CHECK(qp[size_t(24) * bw + 24] == -1);
+        CHECK(qp[0] == 3);
+        // >160 Mbps: all zeros to prevent dark-gradient banding.
+        CHECK(rc::BuildNvencDynamicQpMap(3072, 1536, 32, false, start, 0.40f, 0.50f, 0.50f, 180000, qp, bw, bh));
+        for (int8_t v : qp) CHECK(v == 0);
+        // Non-finite gaze / density inputs fall back safely without NaN poisoning.
+        const float nanStart[2][2] = {{std::numeric_limits<float>::quiet_NaN(), 0.30f},
+                                      {0.30f, -std::numeric_limits<float>::infinity()}};
+        CHECK(rc::BuildNvencDynamicQpMap(1280, 720, 32, false, nanStart, std::numeric_limits<float>::quiet_NaN(),
+                                         std::numeric_limits<float>::infinity(), 0.50f, 80000, qp, bw, bh));
+        for (int8_t v : qp) CHECK(v >= -51 && v <= 51);
+    }
 }
 
 static void TestQueueGuard() {
