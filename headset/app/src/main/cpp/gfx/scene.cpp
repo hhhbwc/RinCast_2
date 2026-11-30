@@ -302,6 +302,7 @@ static const char* kBlitExtGsrFs = R"(
 uniform samplerExternalOES uTex;
 uniform vec4 uCrop;
 uniform vec2 uInvTexSize;
+uniform float uSharpen;
 in vec2 vUv;
 out vec4 oColor;
 float gsrTap(int ix, int iy, int iMin, int iMax, int jMin, int jMax) {
@@ -311,6 +312,7 @@ float gsrTap(int ix, int iy, int iMin, int iMax, int jMin, int jMax) {
 void main() {
     const float edgeThreshold = 8.0 / 255.0;
     const float edgeSharpness = 2.0;
+    float sharpenScale = clamp(uSharpen, 0.0, 1.0) * 2.0;
     vec2 fullUv = vec2(vUv.x, 1.0 - vUv.y);
     float eye = step(0.5, fullUv.x);
     vec2 uv = Foveate(fullUv, eye);
@@ -338,7 +340,7 @@ void main() {
         fLo = clamp(uCrop.xy + eLo * uCrop.zw, eyeLo, eyeHi);
         fHi = clamp(uCrop.xy + eHi * uCrop.zw, eyeLo, eyeHi);
     }
-    if (foveaWeight > 0.001 && uInvTexSize.x > 0.0 && uInvTexSize.y > 0.0) {
+    if (sharpenScale > 0.001 && foveaWeight > 0.001 && uInvTexSize.x > 0.0 && uInvTexSize.y > 0.0) {
         highp vec2 bufSize = 1.0 / uInvTexSize;
         highp float seamX = uCrop.x + 0.5 * uCrop.z;
         int iCrop0 = max(0, int(floor(uCrop.x * bufSize.x + 0.01)));
@@ -398,7 +400,7 @@ void main() {
             float maxY = max(max(ly, lz), max(rx, rw));
             float minY = min(min(ly, lz), min(rx, rw));
             finalY = clamp(edgeSharpness * finalY, minY, maxY);
-            float deltaY = clamp(finalY - c, -23.0 / 255.0, 23.0 / 255.0) * foveaWeight;
+            float deltaY = clamp(finalY - c, -23.0 / 255.0, 23.0 / 255.0) * sharpenScale * foveaWeight;
             col = clamp(col + deltaY, 0.0, 1.0);
         }
     }
@@ -433,6 +435,7 @@ uniform highp vec4 uViewport;  // 1/width, 1/height, width, height
 uniform int uFoveated;
 uniform highp vec4 uFoveaStart;
 uniform highp float uFoveaSize;
+uniform float uSharpen;
 uniform mediump sampler2D uTex;
 in highp vec2 vUv;
 out vec4 oColor;
@@ -452,6 +455,7 @@ void main() {
     const int mode = 1;
     const float edgeThreshold = 8.0 / 255.0;
     const float edgeSharpness = 2.0;
+    float sharpenScale = clamp(uSharpen, 0.0, 1.0) * 2.0;
     vec4 color;
     color.xyz = textureLod(uTex, vUv, 0.0).xyz;
     highp vec2 imgCoord = (vUv * uViewport.zw) + vec2(-0.5, 0.5);
@@ -468,9 +472,9 @@ void main() {
         highp vec2 dIn = min(p - a, (a + vec2(uFoveaSize)) - p);
         foveaWeight = smoothstep(0.0, 0.015, min(dIn.x, dIn.y));
     }
-    vec4 left = foveaWeight > 0.001 ? GatherEye(coord, eye) : vec4(color[mode]);
+    vec4 left = (sharpenScale > 0.001 && foveaWeight > 0.001) ? GatherEye(coord, eye) : vec4(color[mode]);
     float edgeVote = abs(left.z - left.y) + abs(color[mode] - left.y) + abs(color[mode] - left.z);
-    if (foveaWeight > 0.001 && edgeVote > edgeThreshold) {
+    if (sharpenScale > 0.001 && foveaWeight > 0.001 && edgeVote > edgeThreshold) {
         coord.x += uViewport.x;
         vec4 right = GatherEye(coord + vec2(uViewport.x, 0.0), eye);
         vec4 upDown;
@@ -500,7 +504,7 @@ void main() {
         float maxY = max(max(left.y, left.z), max(right.x, right.w));
         float minY = min(min(left.y, left.z), min(right.x, right.w));
         finalY = clamp(edgeSharpness * finalY, minY, maxY);
-        float deltaY = clamp(finalY - color.w, -23.0 / 255.0, 23.0 / 255.0) * foveaWeight;
+        float deltaY = clamp(finalY - color.w, -23.0 / 255.0, 23.0 / 255.0) * sharpenScale * foveaWeight;
         color.xyz = clamp(color.xyz + deltaY, 0.0, 1.0);
     }
     highp vec3 g = ColorGrade(color.xyz);
@@ -839,6 +843,7 @@ void SceneRenderer::BlitExternalUpscaled(GLuint dstFbo, GLuint texture, int dstW
     const float tw = srcW > 0 ? float(srcW) : float(dstW);
     const float th = srcH > 0 ? float(srcH) : float(dstH);
     glUniform2f(m_blitExtGsr.Uniform("uInvTexSize"), tw > 0 ? 1.0f / tw : 0.0f, th > 0 ? 1.0f / th : 0.0f);
+    glUniform1f(m_blitExtGsr.Uniform("uSharpen"), m_vrSharpen);
     glUniform1f(m_blitExtGsr.Uniform("uVibrance"), m_vrVibrance);
     glUniform1f(m_blitExtGsr.Uniform("uDarkGamma"), m_vrDarkGamma);
     glActiveTexture(GL_TEXTURE0);
@@ -909,6 +914,7 @@ void SceneRenderer::DrawKeptUpscaled(GLuint dstFbo, int dstW, int dstH) {
                     m_keptFoveation.start[1][0], m_keptFoveation.start[1][1]);
         glUniform1f(m_gsr.Uniform("uFoveaSize"), m_keptFoveation.size);
     }
+    glUniform1f(m_gsr.Uniform("uSharpen"), m_vrSharpen);
     glUniform1f(m_gsr.Uniform("uVibrance"), m_vrVibrance);
     glUniform1f(m_gsr.Uniform("uDarkGamma"), m_vrDarkGamma);
     glActiveTexture(GL_TEXTURE0);

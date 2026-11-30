@@ -862,6 +862,9 @@ def main() -> int:
         external_program = runner.compile(vertex, external_fragment)
         blit_ext_program = runner.compile(vertex, blit_ext_fragment)
         runner.set4f(gsr_program, "uRect", (0.0, 0.0, 1.0, 1.0))
+        runner.set1f(gsr_program, "uSharpen", 0.5)
+        runner.set1f(gsr_program, "uVibrance", 0.0)
+        runner.set1f(gsr_program, "uDarkGamma", 0.0)
         # w16 (power of two) is the pixel-exact fixture: uViewport=1/16 is exact, so the
         # double/float coordinate chains agree and it cleanly distinguishes g.w from g.z.
         # Non-power-of-two widths are covered by solid fixtures (cross-eye isolation) and
@@ -928,6 +931,7 @@ def main() -> int:
         runner.set1i(blit_ext_gsr_program, "uFoveated", 0)
         runner.set1i(blit_ext_gsr_program, "uFoveaDebug", 0)
         runner.set1i(blit_ext_gsr_program, "uTex", 0)
+        runner.set1f(blit_ext_gsr_program, "uSharpen", 0.5)
         runner.set1f(blit_ext_gsr_program, "uVibrance", 0.0)
         runner.set1f(blit_ext_gsr_program, "uDarkGamma", 0.0)
         for width, gradient in ((16, False), (16, True), (52, False)):
