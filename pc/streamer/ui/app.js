@@ -858,11 +858,10 @@ function renderDependents() {
   // clickable on every profile.
   const tunable = ["nvenc", "amf"].includes(state.system.encoder.backend);
   setOff($("#aqRow"), !tunable);
-  // Dynamic QP Map remains available whenever NVENC is present, including alongside
+  // Dynamic QP/ROI Map remains available on both NVENC and AMF, including alongside
   // headset geometric foveation and external eye tracking.
-  const nvenc = state.system.encoder.backend === "nvenc";
   $("#foveatedRow input").checked = !!state.settings.foveatedEncoding;
-  setOff($("#foveatedRow"), !nvenc);
+  setOff($("#foveatedRow"), !tunable);
   const foveaEffective = !!state.session?.headsetFoveaEffective;
   const hFoveaSize = foveaEffective && session?.headsetOwnsFoveaSize ? Number(session.headsetFoveaSize || 0) : 0;
   const hFoveaPeriph = foveaEffective && session?.headsetOwnsFoveaPeriphery ? Number(session.headsetFoveaPeriphery || 0) : 0;
