@@ -3251,6 +3251,34 @@ static void TestFoveaQpDelta() {
     // An infinite tangent is not the same thing: atan(inf) is a real 90 degrees, so it
     // arrives here as a finite angle and earns the full offset.
     CHECK(rc::FoveaQpDelta(std::atan(std::numeric_limits<float>::infinity()) * 57.2958f, 6) == 6);
+
+    // AMF ROI map (0..10 importance): bitrate-adaptive ladder, block grid & NaN guards.
+    {
+        std::vector<uint32_t> roi;
+        uint32_t bw = 0, bh = 0;
+        const float start[2][2] = {{0.30f, 0.30f}, {0.30f, 0.30f}};
+        CHECK(rc::BuildAmfDynamicRoiMap(3072, 1536, 64, start, 0.40f, 0.50f, 0.50f, 80000, roi, bw, bh));
+        CHECK(bw == 48 && bh == 24 && roi.size() == size_t(bw) * bh);
+        // Center of left eye (bx=12, by=12) gets peak importance 10; corner (0, 0) drops to 2.
+        CHECK(roi[size_t(12) * bw + 12] == 10u);
+        CHECK(roi[0] == 2u);
+        // 100..160 Mbps: milder 8 / 4 ladder.
+        CHECK(rc::BuildAmfDynamicRoiMap(3072, 1536, 64, start, 0.40f, 0.50f, 0.50f, 130000, roi, bw, bh));
+        CHECK(roi[size_t(12) * bw + 12] == 8u);
+        CHECK(roi[0] == 4u);
+        // >160 Mbps: disabled to avoid dark-gradient banding.
+        CHECK(!rc::BuildAmfDynamicRoiMap(3072, 1536, 64, start, 0.40f, 0.50f, 0.50f, 180000, roi, bw, bh));
+        // Non-finite gaze coordinates fall back cleanly without poisoning the map.
+        const float nanStart[2][2] = {{std::numeric_limits<float>::quiet_NaN(), 0.30f}, {0.30f, std::numeric_limits<float>::infinity()}};
+        CHECK(rc::BuildAmfDynamicRoiMap(1280, 720, 16, nanStart, 0.40f, 0.50f, 0.50f, 80000, roi, bw, bh));
+        CHECK(bw == 80 && bh == 45);
+        for (uint32_t v : roi) CHECK(v <= 10u);
+        // Static lens-center AMF ROI map.
+        const float fov[2][4] = {{1.0f, 1.0f, 1.0f, 1.0f}, {1.0f, 1.0f, 1.0f, 1.0f}};
+        CHECK(rc::BuildAmfStaticRoiMap(3072, 1536, 64, fov, roi, bw, bh));
+        CHECK(roi[size_t(12) * bw + 12] == 10u);
+        CHECK(roi[0] == 2u);
+    }
 }
 
 static void TestQueueGuard() {

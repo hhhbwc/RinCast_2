@@ -1,4 +1,5 @@
 // AMD AMF encoder (runtime amfrt64.dll ships with the Radeon driver).
+#include <cstring>
 #include <thread>
 
 #include "amf/include/components/VideoEncoderAV1.h"
@@ -6,6 +7,7 @@
 #include "amf/include/components/VideoEncoderVCE.h"
 #include "amf/include/core/Factory.h"
 #include "encoder.h"
+#include "rc/fovea_qp.h"
 #include "rc/platform.h"
 
 namespace rcs {
@@ -184,8 +186,17 @@ class AmfEncoder final : public VideoEncoder {
             RC_LOGE("AMF: encoder init failed (%d)", int(res));
             return false;
         }
-        RC_LOGI("AMF %s %ux%u @%.0f fps, %u kbps%s%s", CodecName(config.codec), config.width, config.height, config.fps,
-                config.bitrateKbps, aq ? ", AQ" : "", twoPass ? ", two-pass" : "");
+        m_foveated = config.foveated && !config.desktop;
+        m_roiSupported = m_foveated;
+        m_roiActive = false;
+        m_roiBlockSize = config.codec == rc::VideoCodec::H264 ? 16u : 64u;
+        m_roiSurface = nullptr;
+        m_roiBw = m_roiBh = 0;
+        m_dynFoveaValid = false;
+        std::memset(m_fov, 0, sizeof(m_fov));
+        RC_LOGI("AMF %s %ux%u @%.0f fps, %u kbps%s%s%s", CodecName(config.codec), config.width, config.height,
+                config.fps, config.bitrateKbps, aq ? ", AQ" : "", twoPass ? ", two-pass" : "",
+                m_foveated ? ", ROI foveation" : "");
         return true;
     }
 
@@ -210,6 +221,15 @@ class AmfEncoder final : public VideoEncoder {
                                          AMF_VIDEO_ENCODER_AV1_FORCE_FRAME_TYPE_KEY);
                     surface->SetProperty(AMF_VIDEO_ENCODER_AV1_FORCE_INSERT_SEQUENCE_HEADER, true);
                     break;
+            }
+        }
+        if (m_foveated && m_roiSupported && m_roiActive && m_roiSurface) {
+            const wchar_t* roiProp = m_config.codec == rc::VideoCodec::H264   ? AMF_VIDEO_ENCODER_ROI_DATA
+                                     : m_config.codec == rc::VideoCodec::HEVC ? AMF_VIDEO_ENCODER_HEVC_ROI_DATA
+                                                                              : AMF_VIDEO_ENCODER_AV1_ROI_DATA;
+            if (surface->SetProperty(roiProp, amf::AMFInterfacePtr(m_roiSurface)) != AMF_OK) {
+                RC_LOGW("AMF: %ls not supported by this driver; disabling ROI foveation", roiProp);
+                m_roiSupported = false;
             }
         }
         m_frames++;
@@ -289,14 +309,92 @@ class AmfEncoder final : public VideoEncoder {
         }
     }
 
+    void SetFoveation(const float fovTan[2][4]) override {
+        if (!m_foveated || !m_roiSupported || std::memcmp(fovTan, m_fov, sizeof(m_fov)) == 0) return;
+        std::memcpy(m_fov, fovTan, sizeof(m_fov));
+        m_dynFoveaValid = false;
+        uint32_t bw = 0, bh = 0;
+        if (!rc::BuildAmfStaticRoiMap(m_config.width, m_config.height, m_roiBlockSize, fovTan, m_roiValues, bw, bh)) {
+            m_roiActive = false;
+            return;
+        }
+        m_roiActive = UploadRoiSurface(bw, bh);
+    }
+
+    void SetDynamicFoveation(const float foveaStart[2][2], float foveaSize, float densityX, float densityY,
+                             uint32_t bitrateKbps) override {
+        if (!m_foveated || !m_roiSupported || m_config.width == 0 || m_config.height == 0) return;
+        const int tier = bitrateKbps <= 100000 ? 2 : (bitrateKbps <= 160000 ? 1 : 0);
+        if (m_dynFoveaValid && std::memcmp(foveaStart, m_dynFoveaStart, sizeof(m_dynFoveaStart)) == 0 &&
+            m_dynFoveaSize == foveaSize && m_dynDensityX == densityX && m_dynDensityY == densityY &&
+            m_dynBitrateTier == tier) {
+            return;
+        }
+        m_dynFoveaValid = true;
+        std::memcpy(m_dynFoveaStart, foveaStart, sizeof(m_dynFoveaStart));
+        m_dynFoveaSize = foveaSize;
+        m_dynDensityX = densityX;
+        m_dynDensityY = densityY;
+        m_dynBitrateTier = tier;
+
+        uint32_t bw = 0, bh = 0;
+        if (!rc::BuildAmfDynamicRoiMap(m_config.width, m_config.height, m_roiBlockSize, foveaStart, foveaSize,
+                                       densityX, densityY, bitrateKbps, m_roiValues, bw, bh)) {
+            m_roiActive = false;
+            return;
+        }
+        m_roiActive = UploadRoiSurface(bw, bh);
+    }
+
    private:
     static constexpr int kQueryTimeoutMs = 100;
 
     // One frame of VBV (two for desktop content, for sudden full-screen changes).
     int64_t Vbv(int64_t bps) const { return int64_t(double(bps) / m_config.fps) * (m_config.desktop ? 2 : 1); }
 
+    bool UploadRoiSurface(uint32_t bw, uint32_t bh) {
+        if (!m_context || bw == 0 || bh == 0) return false;
+        if (!m_roiSurface || m_roiBw != bw || m_roiBh != bh) {
+            m_roiSurface = nullptr;
+            if (m_context->AllocSurface(amf::AMF_MEMORY_HOST, amf::AMF_SURFACE_GRAY32, int32_t(bw), int32_t(bh),
+                                        &m_roiSurface) != AMF_OK ||
+                !m_roiSurface) {
+                RC_LOGW("AMF: failed to allocate %ux%u GRAY32 ROI surface; disabling ROI foveation", bw, bh);
+                m_roiSupported = false;
+                return false;
+            }
+            m_roiBw = bw;
+            m_roiBh = bh;
+        }
+        amf::AMFPlane* plane = m_roiSurface->GetPlaneAt(0);
+        if (!plane || !plane->GetNative()) return false;
+        auto* base = static_cast<uint8_t*>(plane->GetNative());
+        const int32_t hPitch = plane->GetHPitch();
+        const int32_t offX = plane->GetOffsetX();
+        const int32_t offY = plane->GetOffsetY();
+        for (uint32_t by = 0; by < bh; by++) {
+            auto* row = reinterpret_cast<uint32_t*>(base + (offY + int32_t(by)) * hPitch) + offX;
+            std::memcpy(row, &m_roiValues[size_t(by) * bw], size_t(bw) * sizeof(uint32_t));
+        }
+        return true;
+    }
+
     amf::AMFContextPtr m_context;
     amf::AMFComponentPtr m_encoder;
+    amf::AMFSurfacePtr m_roiSurface;
+    std::vector<uint32_t> m_roiValues;
+    uint32_t m_roiBlockSize = 64;
+    uint32_t m_roiBw = 0, m_roiBh = 0;
+    bool m_foveated = false;
+    bool m_roiSupported = false;
+    bool m_roiActive = false;
+    float m_fov[2][4]{};
+    bool m_dynFoveaValid = false;
+    float m_dynFoveaStart[2][2]{};
+    float m_dynFoveaSize = 0.0f;
+    float m_dynDensityX = 0.0f;
+    float m_dynDensityY = 0.0f;
+    int m_dynBitrateTier = -1;
     uint64_t m_frames = 0;
 };
 
