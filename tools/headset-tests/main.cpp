@@ -299,7 +299,30 @@ void TestPicoLegacyPoseMath() {
     CHECK(std::fabs(blk[4] - 1.f) < 1e-5f && std::fabs(blk[5] - 2.f) < 1e-5f && std::fabs(blk[6] - 3.f) < 1e-5f);
     CHECK(blk[10] == 0.f);
 
-    std::printf("pico_legacy_pose: handedness/grip/velocity/projection/ipd invariants ok\n");
+    // Controller input normalization & haptic pulse clamping.
+    const int keysCenter[11] = {128, 128, 0, 0, 1, 0, 1, 0, 0, 0, 85};
+    pl::ControllerInput cin{};
+    pl::NormalizeControllerInput(keysCenter, cin);
+    CHECK(std::fabs(cin.joyX) < 1e-5f && std::fabs(cin.joyY) < 1e-5f);
+    CHECK(cin.joyClick && !cin.menu && cin.primary && !cin.secondary);
+    CHECK(cin.battery == 85 && cin.trigger == 0.f && cin.grip == 0.f);
+
+    const int keysFull[11] = {255, 0, 1, 0, 0, 1, 0, 1, 255, 128, 150};
+    pl::NormalizeControllerInput(keysFull, cin);
+    CHECK(std::fabs(cin.joyX - 1.f) < 1e-5f && cin.joyY < -0.99f);
+    CHECK(std::fabs(cin.trigger - 1.f) < 1e-5f && std::fabs(cin.grip - 128.f / 255.f) < 1e-4f);
+    CHECK(cin.battery == 100 && cin.menu && cin.secondary);
+
+    float hAmp = 0.f;
+    int hMs = 0;
+    CHECK(!pl::ClampHapticPulse(0.f, 0.1f, hAmp, hMs));
+    CHECK(!pl::ClampHapticPulse(std::numeric_limits<float>::quiet_NaN(), 0.1f, hAmp, hMs));
+    CHECK(pl::ClampHapticPulse(2.0f, 0.001f, hAmp, hMs));
+    CHECK(std::fabs(hAmp - 1.0f) < 1e-5f && hMs == 12);
+    CHECK(pl::ClampHapticPulse(0.5f, 5.0f, hAmp, hMs));
+    CHECK(std::fabs(hAmp - 0.5f) < 1e-5f && hMs == 1000);
+
+    std::printf("pico_legacy_pose: handedness/grip/velocity/projection/ipd/input invariants ok\n");
 }
 
 void TestHeadsetMathBounds() {
