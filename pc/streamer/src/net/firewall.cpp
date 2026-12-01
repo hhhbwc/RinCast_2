@@ -20,10 +20,8 @@ namespace {
 constexpr wchar_t kUsbRule[] = L"RinCast Streamer (USB cable)";
 
 std::string Narrow(const wchar_t* w) {
-    if (!w) return {};
-    char buf[512];
-    WideCharToMultiByte(CP_UTF8, 0, w, -1, buf, sizeof(buf), nullptr, nullptr);
-    return buf;
+    if (!w || !*w) return {};
+    return rcs::Narrow(std::wstring(w));
 }
 
 std::string Lower(std::string s) {
@@ -58,14 +56,15 @@ std::map<std::string, NLM_NETWORK_CATEGORY> NetworkCategories() {
 // The interfaces a rule is limited to, or none for a rule that applies to all of them.
 std::vector<std::string> RuleInterfaces(INetFwRule* rule) {
     std::vector<std::string> out;
+    if (!rule) return out;
     VARIANT v;
     VariantInit(&v);
     if (FAILED(rule->get_Interfaces(&v))) return out;
-    if ((v.vt & VT_ARRAY) && v.parray) {
+    if ((v.vt & VT_ARRAY) && v.parray && v.parray->cDims == 1) {
         VARIANT* items = nullptr;
-        if (SUCCEEDED(SafeArrayAccessData(v.parray, reinterpret_cast<void**>(&items)))) {
+        if (SUCCEEDED(SafeArrayAccessData(v.parray, reinterpret_cast<void**>(&items))) && items) {
             for (ULONG i = 0; i < v.parray->rgsabound[0].cElements; i++)
-                if (items[i].vt == VT_BSTR) out.push_back(Narrow(items[i].bstrVal));
+                if (items[i].vt == VT_BSTR && items[i].bstrVal) out.push_back(Narrow(items[i].bstrVal));
             SafeArrayUnaccessData(v.parray);
         }
     }
@@ -222,8 +221,8 @@ bool Set(const std::wstring& exe, bool allowPublic) {
 
 bool AllowUsbAdapter(const std::wstring& exe, const std::string& adapter) {
     if (adapter.empty()) return false;
-    wchar_t name[256];
-    MultiByteToWideChar(CP_UTF8, 0, adapter.c_str(), -1, name, 256);
+    const std::wstring name = rcs::Widen(adapter);
+    if (name.empty()) return false;
     return RunScript(std::wstring(kKeepUsb) + L"$usb += " + Quote(name) + L"; " + AddUsbRule(exe));
 }
 

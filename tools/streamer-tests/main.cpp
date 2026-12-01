@@ -2684,6 +2684,35 @@ void TestGpuAndQuadRendererBounds() {
     std::printf("streamer GPU CompileShader & QuadRenderer bounds guards: ok\n");
 }
 
+// Verifies util.cpp UTF-8 conversion, Base64 null/padding guards, ReadFileBytes, and IsProcessRunning null checks.
+// Prevents null-pointer dereferences, negative tellg() allocations, and empty-blob DPAPI calls.
+// Called by main() in rincast-streamer-tests.
+void TestUtilBoundsAndBase64() {
+    CHECK(rcs::Widen("").empty());
+    CHECK(rcs::Narrow(L"").empty());
+    const std::string utf8 = "RinCast-\xE6\xB5\x8B\xE8\xAF\x95-123";
+    CHECK(rcs::Narrow(rcs::Widen(utf8)) == utf8);
+
+    CHECK(rcs::Base64Encode(nullptr, 16).empty());
+    CHECK(rcs::Base64Encode("abc", 0).empty());
+    const std::string payload = "hello\0world!";
+    const std::string enc = rcs::Base64Encode(payload.data(), payload.size());
+    const auto dec = rcs::Base64Decode(enc);
+    CHECK(dec.size() == payload.size() && std::memcmp(dec.data(), payload.data(), payload.size()) == 0);
+    CHECK(rcs::Base64Decode("!!!===").empty());
+    CHECK(rcs::UnprotectString("!!!").empty());
+
+    const auto emptyPath = rcs::DataDir() / "empty-probe.bin";
+    CHECK(rcs::WriteFileAtomic(emptyPath, ""));
+    std::vector<uint8_t> bytes = {1, 2, 3};
+    CHECK(rcs::ReadFileBytes(emptyPath, bytes) && bytes.empty());
+    CHECK(!rcs::ReadFileBytes(rcs::DataDir() / "nonexistent-probe.bin", bytes));
+
+    CHECK(!rcs::IsProcessRunning(nullptr));
+    CHECK(!rcs::IsProcessRunning(L""));
+    std::printf("streamer util UTF-8, Base64, file & process bounds guards: ok\n");
+}
+
 }  // namespace
 
 int main() {
@@ -2712,6 +2741,7 @@ int main() {
     TestGameLibraryAndMonitorGuards();
     TestDesktopCaptureCursorBounds();
     TestGpuAndQuadRendererBounds();
+    TestUtilBoundsAndBase64();
     CoUninitialize();
 
     std::error_code ec;
