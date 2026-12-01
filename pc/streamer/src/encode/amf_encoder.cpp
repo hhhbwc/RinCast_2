@@ -1,5 +1,7 @@
 // AMD AMF encoder (runtime amfrt64.dll ships with the Radeon driver).
+#include <atomic>
 #include <cstring>
+#include <limits>
 #include <thread>
 
 #include "amf/include/components/VideoEncoderAV1.h"
@@ -38,6 +40,27 @@ const wchar_t* ComponentId(rc::VideoCodec codec) {
         case rc::VideoCodec::AV1: return AMFVideoEncoder_AV1;
     }
     return AMFVideoEncoder_HEVC;
+}
+
+const wchar_t* RoiPropertyName(rc::VideoCodec codec) {
+    switch (codec) {
+        case rc::VideoCodec::H264: return AMF_VIDEO_ENCODER_ROI_DATA;
+        case rc::VideoCodec::HEVC: return AMF_VIDEO_ENCODER_HEVC_ROI_DATA;
+        case rc::VideoCodec::AV1: return AMF_VIDEO_ENCODER_AV1_ROI_DATA;
+    }
+    return AMF_VIDEO_ENCODER_HEVC_ROI_DATA;
+}
+
+// Process-level circuit breaker per codec so an older Radeon driver that rejects ROI
+// during SubmitInput does not trigger an encoder-reset loop if AmfEncoder is rebuilt.
+std::atomic<bool>& RoiDisabledForCodec(rc::VideoCodec codec) {
+    static std::atomic<bool> disabled[3]{{false}, {false}, {false}};
+    switch (codec) {
+        case rc::VideoCodec::H264: return disabled[0];
+        case rc::VideoCodec::HEVC: return disabled[1];
+        case rc::VideoCodec::AV1: return disabled[2];
+    }
+    return disabled[1];
 }
 
 class AmfEncoder final : public VideoEncoder {
@@ -187,16 +210,17 @@ class AmfEncoder final : public VideoEncoder {
             return false;
         }
         m_foveated = config.foveated && !config.desktop;
-        m_roiSupported = m_foveated;
+        m_roiSupported = m_foveated && !RoiDisabledForCodec(config.codec).load(std::memory_order_relaxed);
         m_roiActive = false;
         m_roiBlockSize = config.codec == rc::VideoCodec::H264 ? 16u : 64u;
-        m_roiSurface = nullptr;
+        for (auto& s : m_roiPool) s = nullptr;
+        m_roiSlot = kRoiPoolSize - 1;
         m_roiBw = m_roiBh = 0;
         m_dynFoveaValid = false;
         std::memset(m_fov, 0, sizeof(m_fov));
         RC_LOGI("AMF %s %ux%u @%.0f fps, %u kbps%s%s%s", CodecName(config.codec), config.width, config.height,
                 config.fps, config.bitrateKbps, aq ? ", AQ" : "", twoPass ? ", two-pass" : "",
-                m_foveated ? ", ROI foveation" : "");
+                m_roiSupported ? ", ROI foveation" : "");
         return true;
     }
 
@@ -204,36 +228,30 @@ class AmfEncoder final : public VideoEncoder {
         amf::AMFSurfacePtr surface;
         if (m_context->CreateSurfaceFromDX11Native(input, &surface, nullptr) != AMF_OK) return false;
         const bool requestedKeyframe = forceKeyframe || m_frames == 0;
-        if (requestedKeyframe) {
-            switch (m_config.codec) {
-                case rc::VideoCodec::H264:
-                    surface->SetProperty(AMF_VIDEO_ENCODER_FORCE_PICTURE_TYPE, AMF_VIDEO_ENCODER_PICTURE_TYPE_IDR);
-                    surface->SetProperty(AMF_VIDEO_ENCODER_INSERT_SPS, true);
-                    surface->SetProperty(AMF_VIDEO_ENCODER_INSERT_PPS, true);
-                    break;
-                case rc::VideoCodec::HEVC:
-                    surface->SetProperty(AMF_VIDEO_ENCODER_HEVC_FORCE_PICTURE_TYPE,
-                                         AMF_VIDEO_ENCODER_HEVC_PICTURE_TYPE_IDR);
-                    surface->SetProperty(AMF_VIDEO_ENCODER_HEVC_INSERT_HEADER, true);
-                    break;
-                case rc::VideoCodec::AV1:
-                    surface->SetProperty(AMF_VIDEO_ENCODER_AV1_FORCE_FRAME_TYPE,
-                                         AMF_VIDEO_ENCODER_AV1_FORCE_FRAME_TYPE_KEY);
-                    surface->SetProperty(AMF_VIDEO_ENCODER_AV1_FORCE_INSERT_SEQUENCE_HEADER, true);
-                    break;
-            }
-        }
-        if (m_foveated && m_roiSupported && m_roiActive && m_roiSurface) {
-            const wchar_t* roiProp = m_config.codec == rc::VideoCodec::H264   ? AMF_VIDEO_ENCODER_ROI_DATA
-                                     : m_config.codec == rc::VideoCodec::HEVC ? AMF_VIDEO_ENCODER_HEVC_ROI_DATA
-                                                                              : AMF_VIDEO_ENCODER_AV1_ROI_DATA;
-            if (surface->SetProperty(roiProp, amf::AMFInterfacePtr(m_roiSurface)) != AMF_OK) {
+        if (requestedKeyframe) ApplyKeyframeProperties(surface);
+        bool attachedRoi = false;
+        const wchar_t* roiProp = RoiPropertyName(m_config.codec);
+        if (m_foveated && m_roiSupported && m_roiActive && m_roiPool[m_roiSlot]) {
+            if (surface->SetProperty(roiProp, amf::AMFInterfacePtr(m_roiPool[m_roiSlot])) != AMF_OK) {
                 RC_LOGW("AMF: %ls not supported by this driver; disabling ROI foveation", roiProp);
-                m_roiSupported = false;
+                DisableRoi(true);
+            } else {
+                attachedRoi = true;
             }
         }
         m_frames++;
         AMF_RESULT res = m_encoder->SubmitInput(surface);
+        if (attachedRoi && res != AMF_OK && res != AMF_NEED_MORE_INPUT) {
+            // Older Radeon drivers often accept SetProperty on the host surface and only fail
+            // SubmitInput; trip the circuit breaker and retry this frame without ROI.
+            RC_LOGW("AMF: SubmitInput failed with %ls (%d); disabling ROI foveation and retrying frame",
+                    roiProp, int(res));
+            DisableRoi(true);
+            surface = nullptr;
+            if (m_context->CreateSurfaceFromDX11Native(input, &surface, nullptr) != AMF_OK) return false;
+            if (requestedKeyframe) ApplyKeyframeProperties(surface);
+            res = m_encoder->SubmitInput(surface);
+        }
         if (res != AMF_OK && res != AMF_NEED_MORE_INPUT) {
             RC_LOGW("AMF: SubmitInput failed (%d)", int(res));
             return false;
@@ -310,7 +328,8 @@ class AmfEncoder final : public VideoEncoder {
     }
 
     void SetFoveation(const float fovTan[2][4]) override {
-        if (!m_foveated || !m_roiSupported || std::memcmp(fovTan, m_fov, sizeof(m_fov)) == 0) return;
+        if (!m_foveated || !m_roiSupported || (!m_dynFoveaValid && std::memcmp(fovTan, m_fov, sizeof(m_fov)) == 0))
+            return;
         std::memcpy(m_fov, fovTan, sizeof(m_fov));
         m_dynFoveaValid = false;
         uint32_t bw = 0, bh = 0;
@@ -348,40 +367,77 @@ class AmfEncoder final : public VideoEncoder {
 
    private:
     static constexpr int kQueryTimeoutMs = 100;
+    static constexpr size_t kRoiPoolSize = 3;
 
     // One frame of VBV (two for desktop content, for sudden full-screen changes).
     int64_t Vbv(int64_t bps) const { return int64_t(double(bps) / m_config.fps) * (m_config.desktop ? 2 : 1); }
 
+    void ApplyKeyframeProperties(const amf::AMFSurfacePtr& surface) const {
+        switch (m_config.codec) {
+            case rc::VideoCodec::H264:
+                surface->SetProperty(AMF_VIDEO_ENCODER_FORCE_PICTURE_TYPE, AMF_VIDEO_ENCODER_PICTURE_TYPE_IDR);
+                surface->SetProperty(AMF_VIDEO_ENCODER_INSERT_SPS, true);
+                surface->SetProperty(AMF_VIDEO_ENCODER_INSERT_PPS, true);
+                break;
+            case rc::VideoCodec::HEVC:
+                surface->SetProperty(AMF_VIDEO_ENCODER_HEVC_FORCE_PICTURE_TYPE,
+                                     AMF_VIDEO_ENCODER_HEVC_PICTURE_TYPE_IDR);
+                surface->SetProperty(AMF_VIDEO_ENCODER_HEVC_INSERT_HEADER, true);
+                break;
+            case rc::VideoCodec::AV1:
+                surface->SetProperty(AMF_VIDEO_ENCODER_AV1_FORCE_FRAME_TYPE,
+                                     AMF_VIDEO_ENCODER_AV1_FORCE_FRAME_TYPE_KEY);
+                surface->SetProperty(AMF_VIDEO_ENCODER_AV1_FORCE_INSERT_SEQUENCE_HEADER, true);
+                break;
+        }
+    }
+
+    void DisableRoi(bool persistForCodec) {
+        if (persistForCodec) RoiDisabledForCodec(m_config.codec).store(true, std::memory_order_relaxed);
+        m_roiSupported = false;
+        m_roiActive = false;
+        for (auto& s : m_roiPool) s = nullptr;
+    }
+
     bool UploadRoiSurface(uint32_t bw, uint32_t bh) {
         if (!m_context || bw == 0 || bh == 0) return false;
-        if (!m_roiSurface || m_roiBw != bw || m_roiBh != bh) {
-            m_roiSurface = nullptr;
-            if (m_context->AllocSurface(amf::AMF_MEMORY_HOST, amf::AMF_SURFACE_GRAY32, int32_t(bw), int32_t(bh),
-                                        &m_roiSurface) != AMF_OK ||
-                !m_roiSurface) {
-                RC_LOGW("AMF: failed to allocate %ux%u GRAY32 ROI surface; disabling ROI foveation", bw, bh);
-                m_roiSupported = false;
-                return false;
-            }
+        if (bw > uint32_t(INT32_MAX) / sizeof(uint32_t) || bh > uint32_t(INT32_MAX)) return false;
+        if (m_roiValues.size() < size_t(bw) * bh) return false;
+        if (m_roiBw != bw || m_roiBh != bh) {
+            for (auto& s : m_roiPool) s = nullptr;
             m_roiBw = bw;
             m_roiBh = bh;
         }
-        amf::AMFPlane* plane = m_roiSurface->GetPlaneAt(0);
+        const size_t nextSlot = (m_roiSlot + 1) % kRoiPoolSize;
+        if (!m_roiPool[nextSlot]) {
+            if (m_context->AllocSurface(amf::AMF_MEMORY_HOST, amf::AMF_SURFACE_GRAY32, int32_t(bw), int32_t(bh),
+                                        &m_roiPool[nextSlot]) != AMF_OK ||
+                !m_roiPool[nextSlot]) {
+                RC_LOGW("AMF: failed to allocate %ux%u GRAY32 ROI surface; disabling ROI foveation", bw, bh);
+                DisableRoi(false);
+                return false;
+            }
+        }
+        amf::AMFPlane* plane = m_roiPool[nextSlot]->GetPlaneAt(0);
         if (!plane || !plane->GetNative()) return false;
-        auto* base = static_cast<uint8_t*>(plane->GetNative());
         const int32_t hPitch = plane->GetHPitch();
         const int32_t offX = plane->GetOffsetX();
         const int32_t offY = plane->GetOffsetY();
+        if (offX < 0 || offY < 0 || (int64_t(offX) + int64_t(bw)) * int64_t(sizeof(uint32_t)) > int64_t(hPitch))
+            return false;
+        auto* base = static_cast<uint8_t*>(plane->GetNative());
         for (uint32_t by = 0; by < bh; by++) {
-            auto* row = reinterpret_cast<uint32_t*>(base + (offY + int32_t(by)) * hPitch) + offX;
+            auto* row = reinterpret_cast<uint32_t*>(base + (size_t(offY) + by) * size_t(hPitch)) + offX;
             std::memcpy(row, &m_roiValues[size_t(by) * bw], size_t(bw) * sizeof(uint32_t));
         }
+        m_roiSlot = nextSlot;
         return true;
     }
 
     amf::AMFContextPtr m_context;
     amf::AMFComponentPtr m_encoder;
-    amf::AMFSurfacePtr m_roiSurface;
+    amf::AMFSurfacePtr m_roiPool[kRoiPoolSize];
+    size_t m_roiSlot = kRoiPoolSize - 1;
     std::vector<uint32_t> m_roiValues;
     uint32_t m_roiBlockSize = 64;
     uint32_t m_roiBw = 0, m_roiBh = 0;

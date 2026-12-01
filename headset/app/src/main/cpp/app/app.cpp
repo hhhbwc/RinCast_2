@@ -3084,11 +3084,15 @@ void App::LatchVideo(const FrameState& frame, bool late) {
             // GLSL CAS / SGSR1 uSharpen handles continuous 0..1 sharpening on all runtimes
             // (including upscaled GSR and XR_FB_composition_layer_settings) so slider magnitude
             // is never silently dropped.
+            const float rawSharpen =
+                std::isfinite(m_settings.vrSharpen) ? std::clamp(m_settings.vrSharpen, 0.0f, 1.0f) : 0.0f;
             const float effectiveSharpen = (m_stats.mbps == 0 || m_stats.mbps >= 35)
-                                               ? std::clamp(m_settings.vrSharpen, 0.0f, 1.0f)
+                                               ? rawSharpen
                                                : 0.0f;
-            const float effectiveVibrance = std::clamp(m_settings.vrVibrance, 0.0f, 0.5f);
-            const float effectiveDarkGamma = std::clamp(m_settings.vrDarkGamma, 0.0f, 0.35f);
+            const float effectiveVibrance =
+                std::isfinite(m_settings.vrVibrance) ? std::clamp(m_settings.vrVibrance, 0.0f, 0.5f) : 0.0f;
+            const float effectiveDarkGamma =
+                std::isfinite(m_settings.vrDarkGamma) ? std::clamp(m_settings.vrDarkGamma, 0.0f, 0.35f) : 0.0f;
             m_scene.SetVrImageAdjust(effectiveSharpen, effectiveVibrance, effectiveDarkGamma);
             m_scene.SetFoveaDebug(m_forceFoveaDebug == 1 || (m_forceFoveaDebug == 2 && m_settings.foveaDebug));
             if (m_vrUpscaled) {

@@ -40,6 +40,7 @@ std::atomic<int> g_cloudHttpMode{0};
 std::atomic<int> g_cloudConnectCalls{0};
 std::atomic<int> g_cloudLogoutCalls{0};
 std::atomic<int> g_cloudRefreshCalls{0};
+std::atomic<int> g_cloudPcsCalls{0};
 bool g_cloudHttpReleased = false;
 
 void ResetCloudHttp(int mode) {
@@ -48,6 +49,7 @@ void ResetCloudHttp(int mode) {
     g_cloudConnectCalls = 0;
     g_cloudLogoutCalls = 0;
     g_cloudRefreshCalls = 0;
+    g_cloudPcsCalls = 0;
     g_cloudHttpReleased = false;
 }
 
@@ -74,20 +76,29 @@ HttpResult Platform::Http(const std::string& method, const std::string& url, con
         if (mode == 3) return HttpResult{401, R"({"message":"expired"})"};
         if (mode == 4)
             return HttpResult{200, R"({"accessToken":"access","refreshToken":"refresh","expiresIn":"bad","user":123})"};
+        if (mode == 5)
+            return HttpResult{200, R"({"accessToken":"access","refreshToken":"refresh","expiresIn":0})"};
+        if (mode == 6)
+            return HttpResult{200, R"({"accessToken":"","refreshToken":"refresh","expiresIn":3600})"};
+        if (mode == 7)
+            return HttpResult{200, R"({"accessToken":123,"refreshToken":"refresh","expiresIn":3600})"};
         return HttpResult{200, R"({"accessToken":"access","refreshToken":"refresh","expiresIn":3600})"};
     }
     if (url.find("/pcs") != std::string::npos) {
+        ++g_cloudPcsCalls;
         if (mode == 4)
             return {200, R"({"pcs":[null,42,{"id":"pc-ok","name":"GoodPC","gpu":99,"online":"yes","busy":false}]})"};
         return {200, R"({"pcs":[]})"};
     }
     if (url.find("/device/code") != std::string::npos) {
-        if (mode == 4)
+        if (mode == 4 || mode == 6 || mode == 7)
             return {200, R"({"deviceCode":"dev","userCode":"1234","verificationUri":99,"interval":"fast","expiresIn":-999})"};
         return {200, R"({})"};
     }
     if (url.find("/device/token") != std::string::npos) {
         if (mode == 4) return {400, R"({"error":123})"};
+        if (mode == 6) return {200, R"({"accessToken":"","refreshToken":"refresh","expiresIn":3600})"};
+        if (mode == 7) return {200, R"({"accessToken":123,"refreshToken":"refresh","expiresIn":3600})"};
         return {200, R"({})"};
     }
     if (url.find("/auth/logout") != std::string::npos) {
@@ -895,6 +906,10 @@ void TestCloudMalformedJsonResponses() {
     CHECK(rv::ClampCloudLifetimeSec(-100, 60, 31'536'000) == 60);
     CHECK(rv::ClampCloudLifetimeSec(999'999'999'999LL, 60, 31'536'000) == 31'536'000);
     CHECK(rv::ClampCloudLifetimeSec(3600, 60, 31'536'000) == 3600);
+    CHECK(rv::ComputeCloudAccessWindowSec(0) >= 60);
+    CHECK(rv::ComputeCloudAccessWindowSec(-10) >= 60);
+    CHECK(rv::ComputeCloudAccessWindowSec(30) >= 60);
+    CHECK(rv::ComputeCloudAccessWindowSec(3600) == 3540);
 
     ResetCloudHttp(4);
     std::atomic<bool> connectDone{false};
@@ -925,6 +940,54 @@ void TestCloudMalformedJsonResponses() {
         while (cloud.State() != rv::Cloud::SignInState::WaitingForApproval && rc::NowNs() < sDeadline) rc::SleepMs(10);
         CHECK(cloud.State() == rv::Cloud::SignInState::WaitingForApproval);
         CHECK(cloud.UserCode() == "1234");
+        cloud.Stop();
+    }
+
+    // expiresIn == 0 must not trigger a 0-second refresh storm across consecutive requests.
+    ResetCloudHttp(5);
+    {
+        rv::Cloud cloud;
+        cloud.Start("https://cloud.test", "refresh", "Tester", [](const std::string&, const std::string&) {});
+        const int64_t readyDeadline = rc::NowNs() + 2'000'000'000LL;
+        while (g_cloudPcsCalls.load() < 1 && rc::NowNs() < readyDeadline) rc::SleepMs(10);
+        CHECK(g_cloudPcsCalls.load() >= 1);
+        std::atomic<int> doneCount{0};
+        for (int i = 0; i < 2; i++) {
+            cloud.Connect("pc-ok", "GoodPC", [&](bool ok, rv::ConnectTarget, std::string) {
+                if (ok) ++doneCount;
+            });
+        }
+        const int64_t deadline = rc::NowNs() + 2'000'000'000LL;
+        while (doneCount.load() < 2 && rc::NowNs() < deadline) rc::SleepMs(10);
+        CHECK(doneCount.load() == 2);
+        CHECK(g_cloudRefreshCalls.load() == 1);
+        cloud.Stop();
+    }
+
+    // HTTP 200 with empty or non-string accessToken must fail refresh and fail device sign-in.
+    for (int badMode : {6, 7}) {
+        ResetCloudHttp(badMode);
+        rv::Cloud cloud;
+        std::atomic<bool> persisted{false};
+        cloud.Start("https://cloud.test", "refresh", "Tester",
+                    [&](const std::string&, const std::string&) { persisted = true; });
+        std::atomic<bool> badDone{false};
+        std::atomic<bool> badOk{true};
+        cloud.Connect("pc-ok", "GoodPC", [&](bool ok, rv::ConnectTarget, std::string) {
+            badOk = ok;
+            badDone = true;
+        });
+        const int64_t cDeadline = rc::NowNs() + 2'000'000'000LL;
+        while (!badDone.load() && rc::NowNs() < cDeadline) rc::SleepMs(5);
+        CHECK(badDone.load());
+        CHECK(!badOk.load());
+        CHECK(!persisted.load());
+
+        cloud.BeginSignIn();
+        const int64_t errDeadline = rc::NowNs() + 2'000'000'000LL;
+        while (cloud.State() != rv::Cloud::SignInState::Error && rc::NowNs() < errDeadline) rc::SleepMs(10);
+        CHECK(cloud.State() == rv::Cloud::SignInState::Error);
+        CHECK(!persisted.load());
         cloud.Stop();
     }
     ResetCloudHttp(0);

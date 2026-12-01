@@ -9616,6 +9616,89 @@ static void TestDeriveMfParams() {
     std::printf("A47 DeriveMfParams: bytes/frame 100Mbps@72=173611 (desktop=347222), fps=0 finite, 59.94->59940\n");
 }
 
+// Verifies null-pointer guards and field-length/control-char bounds in discovery and handshake parsers.
+// Prevents UB on null buffers and oversized/control-char LAN broadcast fields from polluting caches.
+// Called by main() in rincast-core-tests.
+void TestDiscoveryAndHandshakeBounds() {
+    CHECK(ParseDiscoveryType(nullptr, 64) == 0);
+    CHECK(ParseDiscoveryType(nullptr, 0) == 0);
+    DiscoveryProbe probe;
+    probe.deviceId = "keep";
+    CHECK(!ParseProbe(nullptr, 64, probe));
+    CHECK(probe.deviceId == "keep");
+
+    DiscoveryAnnounce ann;
+    ann.serverId = "keep";
+    CHECK(!ParseAnnounce(nullptr, 64, ann));
+    CHECK(ann.serverId == "keep");
+
+    CHECK(!IsHandshakeDatagram(nullptr, 64));
+    HandshakePacket hp;
+    hp.sessionId = 42;
+    CHECK(!ParseHandshake(nullptr, 64, hp));
+    CHECK(hp.sessionId == 42);
+
+    // Oversized display/metadata strings in Announce must be clamped without failing valid discovery.
+    DiscoveryAnnounce big;
+    big.serverId = std::string(128, 's');
+    big.name = std::string(300, 'n');
+    big.gpu = std::string(500, 'g');
+    big.streamPort = kStreamPort;
+    auto bigBytes = BuildAnnounce(big);
+    DiscoveryAnnounce parsed;
+    CHECK(ParseAnnounce(bigBytes.data(), bigBytes.size(), parsed));
+    CHECK(parsed.serverId.size() == 128);
+    CHECK(parsed.name.size() == 128);
+    CHECK(parsed.gpu.size() == 256);
+
+    // UTF-8 multi-byte boundary safety: 126 ASCII bytes + 3-byte Chinese char ('中' = E4 B8 AD)
+    // places byte 128 inside the 3-byte character; clamping must back off to 126 bytes so json::dump succeeds.
+    const std::string utf8Boundary = std::string(126, 'a') + "\xE4\xB8\xAD" + "tail";
+    DiscoveryAnnounce utfAnn;
+    utfAnn.serverId = "srv-utf8";
+    utfAnn.name = utf8Boundary;
+    utfAnn.streamPort = kStreamPort;
+    auto utfAnnBytes = BuildAnnounce(utfAnn);
+    DiscoveryAnnounce parsedUtfAnn;
+    CHECK(ParseAnnounce(utfAnnBytes.data(), utfAnnBytes.size(), parsedUtfAnn));
+    CHECK(parsedUtfAnn.name.size() == 126);
+    const std::string dumpedAnn = nlohmann::json{{"name", parsedUtfAnn.name}}.dump();
+    CHECK(dumpedAnn == std::string("{\"name\":\"") + std::string(126, 'a') + "\"}");
+
+    DiscoveryProbe utfProbe;
+    utfProbe.deviceId = "dev-utf8";
+    utfProbe.deviceName = utf8Boundary;
+    auto utfProbeBytes = BuildProbe(utfProbe);
+    DiscoveryProbe parsedUtfProbe;
+    CHECK(ParseProbe(utfProbeBytes.data(), utfProbeBytes.size(), parsedUtfProbe));
+    CHECK(parsedUtfProbe.deviceName.size() == 126);
+    const std::string dumpedProbe = nlohmann::json{{"deviceName", parsedUtfProbe.deviceName}}.dump();
+    CHECK(dumpedProbe == std::string("{\"deviceName\":\"") + std::string(126, 'a') + "\"}");
+
+    // Oversized serverId (>128 bytes) and control characters beyond byte 128 must be rejected without clobbering output.
+    DiscoveryAnnounce tooLongId = big;
+    tooLongId.serverId = std::string(129, 's');
+    auto tooLongIdBytes = BuildAnnounce(tooLongId);
+    DiscoveryAnnounce keepAnn;
+    keepAnn.serverId = "untouched";
+    CHECK(!ParseAnnounce(tooLongIdBytes.data(), tooLongIdBytes.size(), keepAnn));
+    CHECK(keepAnn.serverId == "untouched");
+
+    DiscoveryAnnounce tailCtrlId = big;
+    tailCtrlId.serverId = std::string(128, 's') + "\x01";
+    auto tailCtrlIdBytes = BuildAnnounce(tailCtrlId);
+    CHECK(!ParseAnnounce(tailCtrlIdBytes.data(), tailCtrlIdBytes.size(), keepAnn));
+    CHECK(keepAnn.serverId == "untouched");
+
+    // Control character in serverId must be rejected without clobbering output.
+    DiscoveryAnnounce badId = big;
+    badId.serverId = "srv\x01" "bad";
+    auto badIdBytes = BuildAnnounce(badId);
+    CHECK(!ParseAnnounce(badIdBytes.data(), badIdBytes.size(), keepAnn));
+    CHECK(keepAnn.serverId == "untouched");
+    std::printf("discovery & handshake null/field-length bounds: ok\n");
+}
+
 int main() {
     setvbuf(stdout, nullptr, _IONBF, 0);
     TestLinkLocalDiscovery();
@@ -9752,6 +9835,7 @@ int main() {
     TestSessionDisconnectReconnect();
     TestFecDeterministic();
     TestHandshakeHardening();  // A44 (TASK-HANDSHAKE-HARDEN-2026-11-22)
+    TestDiscoveryAndHandshakeBounds();
     TestHandshakeAndTransport();
     if (g_failures) std::printf("%d FAILURES\n", g_failures);
     else if (g_skips) std::printf("ALL TESTS PASSED (%d skipped)\n", g_skips);

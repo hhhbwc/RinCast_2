@@ -18,7 +18,7 @@ json HttpResponse::Json() const {
 HttpResponse HttpRequest(const std::string& method, const std::string& url, const std::string& body,
                          const std::string& bearer, int timeoutMs, const std::string& extraHeaders) {
     HttpResponse res;
-    if (!IsValidHttpToken(method) || HasHeaderInjection(bearer) || url.empty()) return res;
+    if (!IsValidHttpToken(method) || HasHeaderInjection(bearer) || !IsSafeHttpUrl(url)) return res;
     std::wstring wurl = Widen(url);
     URL_COMPONENTS uc{sizeof(uc)};
     wchar_t host[256] = {}, path[2048] = {};

@@ -2520,6 +2520,12 @@ void TestHttpValidationGuards() {
     CHECK(rcs::HasHeaderInjection("tok\nbar"));
     CHECK(rcs::HasHeaderInjection(std::string("tok\0bar", 7)));
 
+    CHECK(rcs::IsSafeHttpUrl("https://api.rincast.invalid/v1/pcs"));
+    CHECK(!rcs::IsSafeHttpUrl(""));
+    CHECK(!rcs::IsSafeHttpUrl("http://127.0.0.1:8080/path\r\nX-Evil: 1"));
+    CHECK(!rcs::IsSafeHttpUrl("http://127.0.0.1:8080/path\n"));
+    CHECK(!rcs::IsSafeHttpUrl(std::string("http://127.0.0.1:8080/path\0evil", 31)));
+
     CHECK(rcs::ClampHttpTimeoutMs(0) == 15000);
     CHECK(rcs::ClampHttpTimeoutMs(-500) == 15000);
     CHECK(rcs::ClampHttpTimeoutMs(10) == 100);

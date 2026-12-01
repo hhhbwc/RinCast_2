@@ -102,7 +102,7 @@ class MfEncoder final : public VideoEncoder {
             return false;
         }
         m_config = config;
-        if (!std::isfinite(m_config.fps) || m_config.fps <= 0.0f) m_config.fps = 72.0f;
+        if (!std::isfinite(m_config.fps) || m_config.fps <= 0.0f) m_config.fps = 60.0f;
         m_transform = FindEncoder(device, m_config.codec, m_config.tenBit);
         if (!m_transform) {
             RC_LOGE("MF: no hardware %s encoder", CodecName(config.codec));

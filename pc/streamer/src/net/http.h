@@ -35,6 +35,13 @@ inline bool HasHeaderInjection(const std::string& s) {
     return false;
 }
 
+// Returns true if a URL is non-empty and free of CR, LF, or NUL bytes.
+// Prevents caller- or LAN-supplied URLs from injecting headers or truncating WinHttpCrackUrl input.
+// Called by HttpRequest() in http.cpp and unit-tested by rincast-streamer-tests.
+inline bool IsSafeHttpUrl(const std::string& url) {
+    return !url.empty() && !HasHeaderInjection(url);
+}
+
 // Clamps a WinHTTP timeout in milliseconds into [100, 120000], defaulting non-positive values to 15000.
 // Prevents 0 or negative timeouts from turning into infinite WinHTTP waits that stall shutdown.
 // Called by HttpRequest() in http.cpp and unit-tested by rincast-streamer-tests.

@@ -541,8 +541,9 @@ class NvencEncoder final : public VideoEncoder {
     }
 
     void SetFoveation(const float fovTan[2][4]) override {
-        if (!m_foveated || std::memcmp(fovTan, m_fov, sizeof(m_fov)) == 0) return;
+        if (!m_foveated || (!m_dynFoveaValid && std::memcmp(fovTan, m_fov, sizeof(m_fov)) == 0)) return;
         std::memcpy(m_fov, fovTan, sizeof(m_fov));
+        m_dynFoveaValid = false;
         // QP offset per block from the angle to the eye's optical axis: full quality
         // within ~25 degrees (the sharp part of the lens), ramping to +kMaxDelta (about
         // half the bits; AV1 counts in finer quantizer steps) at 50 degrees and beyond.

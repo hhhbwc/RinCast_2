@@ -24,6 +24,13 @@ inline int64_t ClampCloudLifetimeSec(int64_t rawSec, int64_t minSec, int64_t max
     return std::clamp(rawSec, minSec, maxSec);
 }
 
+// Computes the effective access-token validity window in seconds (clamped to >= 60 s after subtracting
+// the 60 s early-refresh margin). Prevents expiresIn <= 60 from causing 0 s expiry refresh storms.
+// Called by Cloud::EnsureAccess()/Run() in cloud.cpp and unit-tested by rincast-headset-tests.
+inline int64_t ComputeCloudAccessWindowSec(int64_t rawExpiresInSec) {
+    return ClampCloudLifetimeSec(rawExpiresInSec, 120, 31'536'000) - 60;
+}
+
 struct CloudPc {
     std::string id;
     std::string name;
