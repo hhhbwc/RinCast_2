@@ -71,10 +71,25 @@ HttpResult Platform::Http(const std::string& method, const std::string& url, con
     const int mode = g_cloudHttpMode.load();
     if (url.find("/auth/refresh") != std::string::npos) {
         ++g_cloudRefreshCalls;
-        return mode == 3 ? HttpResult{401, R"({"message":"expired"})"}
-                         : HttpResult{200, R"({"accessToken":"access","refreshToken":"refresh","expiresIn":3600})"};
+        if (mode == 3) return HttpResult{401, R"({"message":"expired"})"};
+        if (mode == 4)
+            return HttpResult{200, R"({"accessToken":"access","refreshToken":"refresh","expiresIn":"bad","user":123})"};
+        return HttpResult{200, R"({"accessToken":"access","refreshToken":"refresh","expiresIn":3600})"};
     }
-    if (url.find("/pcs") != std::string::npos) return {200, R"({"pcs":[]})"};
+    if (url.find("/pcs") != std::string::npos) {
+        if (mode == 4)
+            return {200, R"({"pcs":[null,42,{"id":"pc-ok","name":"GoodPC","gpu":99,"online":"yes","busy":false}]})"};
+        return {200, R"({"pcs":[]})"};
+    }
+    if (url.find("/device/code") != std::string::npos) {
+        if (mode == 4)
+            return {200, R"({"deviceCode":"dev","userCode":"1234","verificationUri":99,"interval":"fast","expiresIn":-999})"};
+        return {200, R"({})"};
+    }
+    if (url.find("/device/token") != std::string::npos) {
+        if (mode == 4) return {400, R"({"error":123})"};
+        return {200, R"({})"};
+    }
     if (url.find("/auth/logout") != std::string::npos) {
         ++g_cloudLogoutCalls;
         g_cloudHttpCv.notify_all();
@@ -91,6 +106,8 @@ HttpResult Platform::Http(const std::string& method, const std::string& url, con
             std::unique_lock lock(g_cloudHttpMutex);
             g_cloudHttpCv.wait(lock, [] { return g_cloudHttpReleased; });
         }
+        if (mode == 4)
+            return {200, R"({"pcName":123,"sessionId":"s","connectSecret":"c","relayToken":"t","rendezvous":{"host":"127.0.0.1","port":99999},"pcLocalAddrs":"bad"})"};
         return {200, R"({"pcName":"CloudPC","sessionId":"session","connectSecret":"secret","relayToken":"token","rendezvous":{"host":"127.0.0.1","port":9000}})"};
     }
     return {200, R"({})"};
@@ -871,6 +888,49 @@ void TestCloudRequestLifetime() {
     std::printf("headset Cloud: queued cancellation, blocked join, and worker-side logout ok\n");
 }
 
+// Verifies rv::Cloud survives type-mismatched JSON fields, out-of-range expiresIn, and invalid rendezvous ports.
+// Prevents background Cloud threads from calling std::terminate on malformed server responses.
+// Called by main() in rincast-headset-tests.
+void TestCloudMalformedJsonResponses() {
+    CHECK(rv::ClampCloudLifetimeSec(-100, 60, 31'536'000) == 60);
+    CHECK(rv::ClampCloudLifetimeSec(999'999'999'999LL, 60, 31'536'000) == 31'536'000);
+    CHECK(rv::ClampCloudLifetimeSec(3600, 60, 31'536'000) == 3600);
+
+    ResetCloudHttp(4);
+    std::atomic<bool> connectDone{false};
+    std::atomic<bool> connectOk{true};
+    {
+        rv::Cloud cloud;
+        cloud.Start("https://cloud.test", "refresh", "Tester", [](const std::string&, const std::string&) {});
+        const int64_t deadline = rc::NowNs() + 2'000'000'000LL;
+        while (cloud.Pcs().empty() && rc::NowNs() < deadline) rc::SleepMs(10);
+        const auto pcs = cloud.Pcs();
+        CHECK(pcs.size() == 1);
+        if (pcs.size() == 1) {
+            CHECK(pcs[0].id == "pc-ok");
+            CHECK(pcs[0].name == "GoodPC");
+            CHECK(pcs[0].gpu.empty());
+            CHECK(!pcs[0].online);
+        }
+        cloud.Connect("pc-ok", "GoodPC", [&](bool ok, rv::ConnectTarget, std::string) {
+            connectOk = ok;
+            connectDone = true;
+        });
+        const int64_t cDeadline = rc::NowNs() + 2'000'000'000LL;
+        while (!connectDone.load() && rc::NowNs() < cDeadline) rc::SleepMs(5);
+        CHECK(connectDone.load());
+        CHECK(!connectOk.load());
+        cloud.BeginSignIn();
+        const int64_t sDeadline = rc::NowNs() + 1'500'000'000LL;
+        while (cloud.State() != rv::Cloud::SignInState::WaitingForApproval && rc::NowNs() < sDeadline) rc::SleepMs(10);
+        CHECK(cloud.State() == rv::Cloud::SignInState::WaitingForApproval);
+        CHECK(cloud.UserCode() == "1234");
+        cloud.Stop();
+    }
+    ResetCloudHttp(0);
+    std::printf("headset Cloud: malformed JSON, expiresIn clamping, and port bounds ok\n");
+}
+
 }  // namespace
 
 int main() {
@@ -882,6 +942,7 @@ int main() {
     TestDecodedCropBounds();
     TestDecoderGeometryLifecycle();
     TestCloudRequestLifetime();
+    TestCloudMalformedJsonResponses();
     TestStreamClientConcurrencyAndLoopback();
     if (g_failures) {
         std::printf("FAILED: %d check(s)\n", g_failures);
