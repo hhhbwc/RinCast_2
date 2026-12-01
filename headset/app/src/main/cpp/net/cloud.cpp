@@ -220,14 +220,21 @@ bool Cloud::EnsureAccess() {
         return false;
     }
     if (status != 200) return false;
+    const std::string access = JsonStr(r, "accessToken");
+    if (access.empty()) {
+        std::lock_guard lock(m_mutex);
+        m_access.clear();
+        m_accessExpiry = 0;
+        return false;
+    }
     std::string newRefresh, name;
     std::function<void(const std::string&, const std::string&)> persist;
     {
         std::lock_guard lock(m_mutex);
-        m_access = JsonStr(r, "accessToken");
+        m_access = access;
         m_refresh = JsonStr(r, "refreshToken", m_refresh);
-        const int64_t safeSec = ClampCloudLifetimeSec(JsonInt64(r, "expiresIn", 3600), 60, 31'536'000);
-        m_accessExpiry = rc::NowNs() + (safeSec - 60) * 1'000'000'000LL;
+        const int64_t windowSec = ComputeCloudAccessWindowSec(JsonInt64(r, "expiresIn", 3600));
+        m_accessExpiry = rc::NowNs() + windowSec * 1'000'000'000LL;
         const json user = JsonObj(r, "user");
         if (!user.empty()) m_userName = JsonStr(user, "name", m_userName);
         newRefresh = m_refresh;
@@ -284,14 +291,21 @@ void Cloud::Run() {
             int status = 0;
             const json r = Api("POST", "/device/token", json{{"deviceCode", deviceCode}}, &status);
             if (status == 200) {
+                const std::string access = JsonStr(r, "accessToken");
+                if (access.empty()) {
+                    std::lock_guard lock(m_mutex);
+                    m_error = "Sign-in response was missing an access token.";
+                    m_state = SignInState::Error;
+                    continue;
+                }
                 std::string refresh, name;
                 std::function<void(const std::string&, const std::string&)> persist;
                 {
                     std::lock_guard lock(m_mutex);
-                    m_access = JsonStr(r, "accessToken");
+                    m_access = access;
                     m_refresh = JsonStr(r, "refreshToken");
-                    const int64_t safeSec = ClampCloudLifetimeSec(JsonInt64(r, "expiresIn", 3600), 60, 31'536'000);
-                    m_accessExpiry = now + (safeSec - 60) * 1'000'000'000LL;
+                    const int64_t windowSec = ComputeCloudAccessWindowSec(JsonInt64(r, "expiresIn", 3600));
+                    m_accessExpiry = now + windowSec * 1'000'000'000LL;
                     const json user = JsonObj(r, "user");
                     m_userName = JsonStr(user, "name");
                     m_deviceCode.clear();

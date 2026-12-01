@@ -29,7 +29,7 @@ std::vector<uint8_t> BuildHandshake(const HandshakePacket& packet) {
 }
 
 bool IsHandshakeDatagram(const uint8_t* data, size_t size) {
-    if (size < sizeof(PacketHeader)) return false;
+    if (!data || size < sizeof(PacketHeader)) return false;
     PacketHeader header;
     std::memcpy(&header, data, sizeof(header));
     if (header.version != uint8_t(kProtocolVersion)) return false;  // keep in sync with ParseHandshake
@@ -39,7 +39,7 @@ bool IsHandshakeDatagram(const uint8_t* data, size_t size) {
 }
 
 bool ParseHandshake(const uint8_t* data, size_t size, HandshakePacket& out) {
-    if (size < sizeof(PacketHeader)) return false;
+    if (!data || size < sizeof(PacketHeader)) return false;
     PacketHeader header;
     std::memcpy(&header, data, sizeof(header));
     if (header.version != uint8_t(kProtocolVersion) || (header.flags & kFlagEncrypted)) return false;

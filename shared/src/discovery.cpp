@@ -31,8 +31,37 @@ std::vector<uint8_t> BuildAnnounce(const DiscoveryAnnounce& a) {
     return Build(DiscoveryType::Announce, j.dump());
 }
 
+// Truncates a LAN discovery string field to <= maxLen bytes on a valid UTF-8 codepoint boundary.
+// Prevents unauthenticated broadcast datagrams from injecting oversized strings or invalid UTF-8
+// byte sequences that would cause nlohmann::json::dump() to throw type_error.316.
+// Called by ParseProbe() and ParseAnnounce() in discovery.cpp.
+static void ClampDiscoveryField(std::string& s, size_t maxLen) {
+    if (s.size() <= maxLen) return;
+    size_t len = maxLen;
+    size_t pos = len;
+    while (pos > 0 && (static_cast<unsigned char>(s[pos - 1]) & 0xC0) == 0x80) {
+        --pos;
+    }
+    if (pos == 0) {
+        len = 0;
+    } else {
+        const unsigned char lead = static_cast<unsigned char>(s[pos - 1]);
+        size_t seqLen = 0;
+        if ((lead & 0x80) == 0x00) seqLen = 1;
+        else if ((lead & 0xE0) == 0xC0) seqLen = 2;
+        else if ((lead & 0xF0) == 0xE0) seqLen = 3;
+        else if ((lead & 0xF8) == 0xF0) seqLen = 4;
+        if (seqLen == 0 || (pos - 1) + seqLen > len) {
+            len = pos - 1;
+        } else {
+            len = (pos - 1) + seqLen;
+        }
+    }
+    s.resize(len);
+}
+
 uint8_t ParseDiscoveryType(const uint8_t* data, size_t size) {
-    if (size < sizeof(DiscoveryHeader)) return 0;
+    if (!data || size < sizeof(DiscoveryHeader)) return 0;
     DiscoveryHeader h;
     std::memcpy(&h, data, sizeof(h));
     if (h.magic != kDiscoveryMagic || h.protocolVersion != kProtocolVersion) return 0;
@@ -40,6 +69,7 @@ uint8_t ParseDiscoveryType(const uint8_t* data, size_t size) {
 }
 
 static bool Body(const uint8_t* data, size_t size, json& out) {
+    if (!data || size < sizeof(DiscoveryHeader)) return false;
     try {
         out = json::parse(reinterpret_cast<const char*>(data) + sizeof(DiscoveryHeader),
                           reinterpret_cast<const char*>(data) + size);
@@ -64,6 +94,8 @@ bool ParseProbe(const uint8_t* data, size_t size, DiscoveryProbe& out) {
     } catch (...) {
         return false;
     }
+    ClampDiscoveryField(parsed.deviceId, 128);
+    ClampDiscoveryField(parsed.deviceName, 128);
     out = std::move(parsed);
     return true;
 }
@@ -91,7 +123,15 @@ bool ParseAnnounce(const uint8_t* data, size_t size, DiscoveryAnnounce& out) {
     } catch (...) {
         return false;
     }
-    if (parsed.serverId.empty()) return false;
+    if (parsed.serverId.empty() || parsed.serverId.size() > 128) return false;
+    for (unsigned char c : parsed.serverId) {
+        if (c < 0x20 || c == 0x7F) return false;
+    }
+    ClampDiscoveryField(parsed.name, 128);
+    ClampDiscoveryField(parsed.version, 64);
+    ClampDiscoveryField(parsed.os, 128);
+    ClampDiscoveryField(parsed.gpu, 256);
+    ClampDiscoveryField(parsed.accountName, 128);
     out = std::move(parsed);
     return true;
 }
