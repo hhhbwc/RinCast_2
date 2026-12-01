@@ -5,6 +5,13 @@ plugins {
 def repoRoot = rootProject.file("..").canonicalFile
 def appVersion = new File(repoRoot, "VERSION").text.trim()
 def (versionMajor, versionMinor, versionPatch) = appVersion.tokenize(".")*.toInteger()
+def gitShortSha = ""
+try {
+    def p = ["git", "-C", repoRoot.path, "rev-parse", "--short", "HEAD"].execute()
+    p.waitFor()
+    if (p.exitValue() == 0) gitShortSha = p.text.trim()
+} catch (Exception ignored) {}
+def fullVersionName = gitShortSha ? "${appVersion} (${gitShortSha})" : appVersion
 
 // Keeps the build machine's paths out of the native libraries.
 def filePrefixMap = "-ffile-prefix-map=${repoRoot.path.replace('\\', '/')}=.".toString()
@@ -22,7 +29,7 @@ android {
         applicationId "app.rincast.vr"
         targetSdk 32           // Meta Horizon Store requirement for Quest apps
         versionCode versionMajor * 10000 + versionMinor * 100 + versionPatch
-        versionName appVersion
+        versionName fullVersionName
         externalNativeBuild {
             cmake {
                 arguments "-DANDROID_STL=c++_shared"

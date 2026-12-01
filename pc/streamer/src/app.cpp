@@ -116,7 +116,7 @@ bool App::Init() {
         OpenStreamerLogLocked(true);
     }
     rc::SetLogSink(FileLogSink);
-    RC_LOGI("RinCast Streamer %s starting on %s", Version().c_str(), WindowsVersion().c_str());
+    RC_LOGI("RinCast Streamer %s (%s) starting on %s", Version().c_str(), RINCAST_BUILD_ID, WindowsVersion().c_str());
     RC_LOGI("PC settings loaded: %s", PcSettingsForLog(settings).dump().c_str());
     if (!settings.recordLogs) RC_LOGI("Diagnostic log recording is disabled in settings");
     SetStartWithWindows(settings.startWithWindows);

@@ -86,7 +86,16 @@ add_library(rincast SHARED
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${RC_ROOT}/VERSION")
 file(READ "${RC_ROOT}/VERSION" RINCAST_VERSION)
 string(STRIP "${RINCAST_VERSION}" RINCAST_VERSION)
-target_compile_definitions(rincast PRIVATE RINCAST_VERSION_STRING="${RINCAST_VERSION}")
+execute_process(
+  COMMAND git -C "${RC_ROOT}" rev-parse --short HEAD
+  OUTPUT_VARIABLE RINCAST_BUILD_ID
+  OUTPUT_STRIP_TRAILING_WHITESPACE
+  ERROR_QUIET
+)
+if(NOT RINCAST_BUILD_ID)
+  set(RINCAST_BUILD_ID "nogit")
+endif()
+target_compile_definitions(rincast PRIVATE RINCAST_VERSION_STRING="${RINCAST_VERSION}" RINCAST_BUILD_ID="${RINCAST_BUILD_ID}")
 # Expose the neo2 flavor to C++ so pico_legacy_backend.* compile only there.
 if(RINCAST_PICO_LEGACY)
   target_compile_definitions(rincast PRIVATE RINCAST_PICO_LEGACY=1)
