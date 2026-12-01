@@ -56,8 +56,26 @@ static void OnAppCmd(android_app* app, int32_t cmd) {
     auto* self = static_cast<App*>(app->userData);
     (void)self;
     switch (cmd) {
-        case APP_CMD_RESUME: RC_LOGI("onResume"); break;
-        case APP_CMD_PAUSE: RC_LOGI("onPause"); break;
+#ifdef RINCAST_PICO_LEGACY
+        case APP_CMD_INIT_WINDOW:
+            if (self && app->window) self->OnLegacyWindowInit(app->window);
+            break;
+        case APP_CMD_TERM_WINDOW:
+            if (self) self->OnLegacyWindowTerm();
+            break;
+#endif
+        case APP_CMD_RESUME:
+            RC_LOGI("onResume");
+#ifdef RINCAST_PICO_LEGACY
+            if (self) self->OnLegacyForeground(true);
+#endif
+            break;
+        case APP_CMD_PAUSE:
+            RC_LOGI("onPause");
+#ifdef RINCAST_PICO_LEGACY
+            if (self) self->OnLegacyForeground(false);
+#endif
+            break;
         case APP_CMD_DESTROY: RC_LOGI("onDestroy"); break;
         default: break;
     }
@@ -648,7 +666,7 @@ void App::SendHello() {
     // (The display description is also sent in client.info once connected.)
 }
 
-static json HelloJson(XrContext& xr, const Headset& headset, const json& settings, const FrameState* frame) {
+static json HelloJson(XrBackendType& xr, const Headset& headset, const json& settings, const FrameState* frame) {
     json fov = json::array();
     float ipd = 0.063f;
     if (frame) {
@@ -874,7 +892,11 @@ void App::UpdateScreenShape(float previousDistance) {
         Window* w = m_windows.Find("monitor-" + std::to_string(id));
         if (!w) continue;
         w->curveRadius = m_settings.curvature > 0.02f ? distance / std::max(0.05f, m_settings.curvature) : 0.f;
+#ifdef RINCAST_PICO_LEGACY
+        w->layerBacked = false;
+#else
         w->layerBacked = m_settings.sharpLayers && (w->curveRadius == 0 || m_xr.CylinderLayers());
+#endif
         if (distance != previousDistance) {
             // Slide along the line from the head, so the arrangement keeps its shape.
             const Vec3 from = w->pose.position - m_head.position;
@@ -1851,7 +1873,11 @@ void App::LayoutMonitors(bool force) {
         if (!w) continue;
         w->widthM = widths[i];
         w->curveRadius = m_settings.curvature > 0.02f ? distance / std::max(0.05f, m_settings.curvature) : 0.f;
+#ifdef RINCAST_PICO_LEGACY
+        w->layerBacked = false;
+#else
         w->layerBacked = m_settings.sharpLayers && (w->curveRadius == 0 || m_xr.CylinderLayers());
+#endif
         w->pose = WindowManager::PlaceInFront(m_head, distance, centre / distance * 180.f / kPi, 0.05f);
     }
     if (Window* dock = m_windows.Find("dock")) {
@@ -1955,12 +1981,26 @@ void App::Frame() {
     const bool statsShown = stats && (stats->visible || stats->appear > 0.01f);
     const bool statsLayer = vrClear && statsShown && stats->visible && stats->appear > 0.98f;
     UpdateStatsLayer(stats, statsLayer, dt);
+#ifdef RINCAST_PICO_LEGACY
+    // Legacy PVR SDK has no OpenXR compositor layers: every frame composites VR + UI into the eye FBOs.
+    const bool uiLayer = true;
+#else
     const bool uiLayer = !(vrClear && (!statsShown || statsLayer));
+#endif
     m_keyboard.SetVisible(IsVisible("keyboard"));
     m_keyboard.SetDirectVk(m_client.GetState() == StreamClient::State::Connected && m_mode == Mode::Desktop);
     if (Window* kbw = m_windows.Find("keyboard"); kbw && kbw->visible) m_keyboard.Size(*kbw);
     m_windows.RenderCanvases(dt, m_time);
     UpdateUiLayers();
+#ifdef RINCAST_PICO_LEGACY
+    m_lateLatchNs = rc::NowNs();
+    LatchVideo(frame, true);
+    {
+        const double lead = double(m_xr.ToMonotonicNs(frame.predictedDisplayTime) - m_lateLatchNs);
+        if (lead > 0 && lead < 1e8) m_latchLeadNs = m_latchLeadNs > 0 ? m_latchLeadNs * 0.95 + lead * 0.05 : lead;
+    }
+    if (m_mode == Mode::Vr && m_settings.frameGeneration && !m_vrLatched) GenerateFrame(frame);
+#endif
     if (frame.shouldRender && frame.viewsValid && uiLayer) {
         RenderEyes(frame, dt);
         // The GPU starts on the eye images now instead of when the frame is handed in, so the
@@ -1968,6 +2008,7 @@ void App::Frame() {
         glFlush();
     }
     SteerVrTiming(frame);
+#ifndef RINCAST_PICO_LEGACY
     // Late latch: the game's picture is picked up here and nowhere earlier, as the last thing
     // before the frame is handed in, and frames decoded while we rendered still make it into
     // this frame's compositor layers (VR stream, monitor layers) instead of waiting a whole
@@ -1990,6 +2031,7 @@ void App::Frame() {
     // A decoded frame earns a fresh budget for the empty display slots that follow it.
     // DecideFrameGeneration spends that budget only when a moved frame can actually be drawn.
     if (m_mode == Mode::Vr && m_settings.frameGeneration && !m_vrLatched) GenerateFrame(frame);
+#endif
     if (frame.viewsValid) {
         BuildLayers(frame);
     } else {
@@ -3707,6 +3749,24 @@ void App::RenderEyes(const FrameState& frame, float dt) {
         glClearColor(0, 0, 0, 0);
         glClearDepthf(1.f);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+#ifdef RINCAST_PICO_LEGACY
+        // Single-layer composite fallback: blit the eye's half of the VR stream into the
+        // bound eye FBO before drawing any Sky/UI/lasers on top.
+        if (inVr && m_vrHasFrame && !m_vrSwapchain.fbos.empty() && m_vrSwapchain.fbos[0] &&
+            m_vrSwapchain.width >= 2 && m_vrSwapchain.height > 0) {
+            GLint eyeFbo = 0;
+            glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &eyeFbo);
+            const int halfW = m_vrSwapchain.width / 2;
+            const int srcX0 = eye * halfW;
+            const int srcX1 = srcX0 + halfW;
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, m_vrSwapchain.fbos[0]);
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(eyeFbo));
+            glBlitFramebuffer(srcX0, 0, srcX1, m_vrSwapchain.height, 0, 0, m_xr.EyeWidth(), m_xr.EyeHeight(),
+                              GL_COLOR_BUFFER_BIT, GL_LINEAR);
+            glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(eyeFbo));
+            glViewport(0, 0, m_xr.EyeWidth(), m_xr.EyeHeight());
+        }
+#endif
         const EyeView& v = frame.eyes[eye];
         const Mat4 viewProj = v.projection * v.view;
 
@@ -3743,6 +3803,13 @@ void App::RenderEyes(const FrameState& frame, float dt) {
 }
 
 void App::UpdateStatsLayer(Window* stats, bool active, float dt) {
+#ifdef RINCAST_PICO_LEGACY
+    if (stats) stats->canvasLayer = false;
+    m_statsLayerActive = false;
+    (void)active;
+    (void)dt;
+    return;
+#endif
     if (stats) stats->canvasLayer = active && m_statsLayer.handle;
     m_statsLayerActive = active && m_statsLayer.handle && m_statsDrawnNs;
     if (!active) {
@@ -3779,6 +3846,9 @@ void App::UpdateStatsLayer(Window* stats, bool active, float dt) {
 }
 
 void App::UpdateUiLayers() {
+#ifdef RINCAST_PICO_LEGACY
+    return;
+#endif
     // The headset composes up to 16 layers; the game, monitors, the overlay, passthrough and
     // the eye images come first.
     constexpr int kMaxUiLayers = 6;

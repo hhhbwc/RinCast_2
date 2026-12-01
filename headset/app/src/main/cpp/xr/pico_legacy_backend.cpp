@@ -170,6 +170,28 @@ void PicoLegacyBackend::DetachWindowSurface() {
     m_windowSurface = EGL_NO_SURFACE;
 }
 
+void PicoLegacyBackend::SetForeground(bool foreground) {
+    if (!m_androidApp || !m_androidApp->activity || !m_androidApp->activity->vm) return;
+    JNIEnv* env = nullptr;
+    const bool attached = (m_androidApp->activity->vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK) &&
+                          (m_androidApp->activity->vm->AttachCurrentThread(&env, nullptr) == JNI_OK);
+    if (env) {
+        jclass bridge = env->FindClass("app/rincast/vr/PicoControllerBridge");
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            bridge = nullptr;
+        }
+        if (bridge) {
+            if (jmethodID id = env->GetStaticMethodID(bridge, "setForeground", "(Z)V")) {
+                env->CallStaticVoidMethod(bridge, id, foreground ? JNI_TRUE : JNI_FALSE);
+                if (env->ExceptionCheck()) env->ExceptionClear();
+            }
+            env->DeleteLocalRef(bridge);
+        }
+    }
+    if (attached) m_androidApp->activity->vm->DetachCurrentThread();
+}
+
 bool PicoLegacyBackend::Init(android_app* app, const std::vector<const char*>& extensions) {
     (void)extensions;
     m_androidApp = app;
@@ -334,6 +356,7 @@ bool PicoLegacyBackend::BeginFrame(FrameState& frame) {
     frame.headValid = true;
     frame.shouldRender = true;
     frame.predictedDisplayTime = static_cast<XrTime>(rc::NowNs() - m_epochNs);
+    frame.period = int64_t(1'000'000'000.0 / double(pico_legacy::kNeo2RefreshHz));
 
     float ipd = pico_legacy::kNeo2DefaultIpdM;
     if (auto getIpd = Resolve<PvrGetIpdFn>("Pvr_GetIPD")) {
@@ -365,6 +388,7 @@ bool PicoLegacyBackend::BeginFrame(FrameState& frame) {
         frame.eyes[eye].pose = pico_legacy::ComputeEyePose(frame.head, eye, ipd);
         frame.eyes[eye].view = Mat4::FromPose(frame.eyes[eye].pose.Inverse());
         frame.eyes[eye].projection = proj;
+        frame.eyes[eye].fov = {-halfFovX, halfFovX, halfFovY, -halfFovY};
         m_lastEyePoses[eye] = frame.eyes[eye].pose;
         m_lastGoodQuats[eye] = frame.eyes[eye].pose.orientation;
     }
@@ -466,6 +490,7 @@ bool PicoLegacyBackend::CreateSwapchain(int width, int height, int64_t format, i
     if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) return fail("incomplete FBO");
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 
+    out.handle = static_cast<XrSwapchain>(tex);
     out.width = width;
     out.height = height;
     out.images.push_back(tex);
@@ -522,6 +547,45 @@ bool PicoLegacyBackend::LocateSpace(XrSpace space, XrTime time, Pose& pose, Vec3
     if (linVel) *linVel = Vec3{};
     if (angVel) *angVel = snap.angVel;
     return true;
+}
+
+bool PicoLegacyBackend::GetControllerInput(int hand, pico_legacy::ControllerInput& out) const {
+    if (hand < 0 || hand > 1) return false;
+    std::array<int, 11> keys{};
+    {
+        std::lock_guard lock(g_ctrlMutex);
+        const ControllerSnapshot& snap = g_controllers[hand];
+        if (!snap.connected) return false;
+        keys = snap.keys;
+    }
+    pico_legacy::NormalizeControllerInput(keys.data(), out);
+    return true;
+}
+
+void PicoLegacyBackend::TriggerHaptic(int hand, float amplitude, float durationSec) {
+    if (hand < 0 || hand > 1) return;
+    float clampedAmp = 0.f;
+    int durationMs = 0;
+    if (!pico_legacy::ClampHapticPulse(amplitude, durationSec, clampedAmp, durationMs)) return;
+    if (!m_androidApp || !m_androidApp->activity || !m_androidApp->activity->vm) return;
+    JNIEnv* env = nullptr;
+    const bool attached = (m_androidApp->activity->vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK) &&
+                          (m_androidApp->activity->vm->AttachCurrentThread(&env, nullptr) == JNI_OK);
+    if (env) {
+        jclass bridge = env->FindClass("app/rincast/vr/PicoControllerBridge");
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            bridge = nullptr;
+        }
+        if (bridge) {
+            if (jmethodID id = env->GetStaticMethodID(bridge, "vibrate", "(IFI)V")) {
+                env->CallStaticVoidMethod(bridge, id, jint(hand), jfloat(clampedAmp), jint(durationMs));
+                if (env->ExceptionCheck()) env->ExceptionClear();
+            }
+            env->DeleteLocalRef(bridge);
+        }
+    }
+    if (attached) m_androidApp->activity->vm->DetachCurrentThread();
 }
 
 bool PicoLegacyBackend::SetEyeTrackingEnabled(bool enable) {

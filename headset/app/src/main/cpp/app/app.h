@@ -27,6 +27,9 @@
 #include "../headsets/headset.h"
 #include "../keyboard/keyboard.h"
 #include "../xr/xr_context.h"
+#ifdef RINCAST_PICO_LEGACY
+#include "../xr/pico_legacy_backend.h"
+#endif
 #include "../xr/xr_input.h"
 #include "../xr/thumbstick_deadzone.h"
 #include "rc/frame_generation.h"
@@ -39,6 +42,12 @@
 struct android_app;
 
 namespace rv {
+
+#ifdef RINCAST_PICO_LEGACY
+using XrBackendType = PicoLegacyBackend;
+#else
+using XrBackendType = XrContext;
+#endif
 
 enum class Mode { Home, Connecting, Desktop, LaunchingVr, Vr };
 
@@ -101,7 +110,12 @@ class App {
     Discovery& Lan() { return m_discovery; }
     Cloud& Account() { return m_cloud; }
     StreamClient& Client() { return m_client; }
-    XrContext& Xr() { return m_xr; }
+    XrBackendType& Xr() { return m_xr; }
+#ifdef RINCAST_PICO_LEGACY
+    void OnLegacyWindowInit(ANativeWindow* w) { m_xr.AttachWindowSurface(w); }
+    void OnLegacyWindowTerm() { m_xr.DetachWindowSurface(); }
+    void OnLegacyForeground(bool fg) { m_xr.SetForeground(fg); }
+#endif
     Headset& Device() { return *m_headset; }
     XrInput& Input() { return m_input; }
     void StartStickCalibration();
@@ -219,7 +233,7 @@ class App {
     HeadsetSettings m_lastSavedSettings;
     std::string m_settingsPath;
 
-    XrContext m_xr;
+    XrBackendType m_xr;
     XrInput m_input;
     std::unique_ptr<Headset> m_headset;
     bool m_facePermissionAsked = false;

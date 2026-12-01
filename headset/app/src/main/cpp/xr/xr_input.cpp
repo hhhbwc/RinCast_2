@@ -239,6 +239,16 @@ bool XrInput::Init(XrContext& xr, const std::vector<ControllerProfile>& profiles
     return true;
 }
 
+#ifdef RINCAST_PICO_LEGACY
+bool XrInput::Init(PicoLegacyBackend& xr, const std::vector<ControllerProfile>& profiles) {
+    (void)profiles;
+    m_xr = nullptr;
+    m_legacy = &xr;
+    RC_LOGI("Neo 2: XrInput bound to PicoLegacyBackend (CV controller bridge)");
+    return true;
+}
+#endif
+
 bool XrInput::CreateHandTrackers() {
     for (int i = 0; i < 2 && m_createTracker; i++) {
         if (m_trackers[i]) continue;
@@ -267,6 +277,27 @@ static float GetFloat(XrSession s, XrAction a, XrPath sub) {
 }
 
 void XrInput::Update(XrTime time) {
+#ifdef RINCAST_PICO_LEGACY
+    if (m_legacy) {
+        for (int i = 0; i < 2; i++) {
+            HandInput& h = m_hands[i];
+            h = HandInput{};
+            pico_legacy::ControllerInput cin{};
+            if (!m_legacy->GetControllerInput(i, cin)) continue;
+            h.active = true;
+            h.trigger = cin.trigger;
+            h.squeeze = cin.grip;
+            h.thumbstickActive = true;
+            h.thumbstick = {cin.joyX, cin.joyY};
+            h.thumbstickClick = cin.joyClick;
+            h.primary = cin.primary;
+            h.secondary = cin.secondary;
+            h.menu = cin.menu;
+        }
+        Locate(time, m_hands);
+        return;
+    }
+#endif
     XrActiveActionSet active{m_set, XR_NULL_PATH};
     XrActionsSyncInfo si{XR_TYPE_ACTIONS_SYNC_INFO};
     si.countActiveActionSets = 1;
@@ -312,6 +343,12 @@ void XrInput::Update(XrTime time) {
 }
 
 bool XrInput::LocateGaze(XrTime time, float direction[3]) const {
+#ifdef RINCAST_PICO_LEGACY
+    if (m_legacy) {
+        (void)time;
+        return m_legacy->LocateGaze(direction);
+    }
+#endif
     if (!m_gazeSpace) return false;
     XrSpaceLocation l{XR_TYPE_SPACE_LOCATION};
     const XrSpaceLocationFlags need = XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT;
@@ -324,6 +361,18 @@ bool XrInput::LocateGaze(XrTime time, float direction[3]) const {
 }
 
 void XrInput::Locate(XrTime time, HandInput hands[2]) {
+#ifdef RINCAST_PICO_LEGACY
+    if (m_legacy) {
+        for (int i = 0; i < 2; i++) {
+            HandInput& h = hands[i];
+            const XrSpace token = static_cast<XrSpace>(i + 1);
+            h.gripValid = m_legacy->LocateSpace(token, time, h.grip, &h.gripLinearVelocity, &h.gripAngularVelocity);
+            h.aim = h.grip;
+            h.aimValid = h.gripValid;
+        }
+        return;
+    }
+#endif
     for (int i = 0; i < 2; i++) {
         HandInput& h = hands[i];
         h.aimValid = m_xr->LocateSpace(m_aimSpace[i], time, h.aim);
@@ -460,6 +509,13 @@ void XrInput::SetSimultaneous(bool on) {
 }
 
 void XrInput::Vibrate(int hand, float amplitude, float durationS, float frequency) {
+#ifdef RINCAST_PICO_LEGACY
+    if (m_legacy) {
+        (void)frequency;
+        m_legacy->TriggerHaptic(hand, amplitude, durationS);
+        return;
+    }
+#endif
     XrHapticVibration v{XR_TYPE_HAPTIC_VIBRATION};
     v.amplitude = amplitude;
     v.duration = XrDuration(durationS * 1e9);

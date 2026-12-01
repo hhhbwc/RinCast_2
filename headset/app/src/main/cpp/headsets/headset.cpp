@@ -9,6 +9,9 @@
 
 #include "pico/pico_extensions.h"
 #include "rc/platform.h"
+#ifdef RINCAST_PICO_LEGACY
+#include "../xr/pico_legacy_backend.h"
+#endif
 
 namespace rv {
 
@@ -82,5 +85,49 @@ std::unique_ptr<Headset> Headset::Create(XrContext& xr) {
     RC_LOGI("Unknown OpenXR runtime \"%s\": plain OpenXR only", xr.RuntimeName().c_str());
     return std::make_unique<Headset>();
 }
+
+#ifdef RINCAST_PICO_LEGACY
+namespace {
+class PicoNeo2Headset final : public Headset {
+   public:
+    const char* Family() const override { return "PICO"; }
+    const char* SettingsName() const override { return "PICO settings"; }
+    bool PanelSize(uint32_t& width, uint32_t& height) const override {
+        width = pico_legacy::kNeo2EyeWidth;
+        height = pico_legacy::kNeo2EyeHeight;
+        return true;
+    }
+    bool GazeSupported(const PicoLegacyBackend& xr) const override { return xr.GazeSupported(); }
+    bool ReadGaze(PicoLegacyBackend& xr, XrTime, rc::GazePayload& out) override {
+        if (!xr.GazeSupported()) return false;
+        if (!xr.SetEyeTrackingEnabled(true)) return false;
+        float dir[3]{};
+        if (!xr.LocateGaze(dir)) return false;
+        out = {};
+        out.flags = rc::kGazeLeftValid | rc::kGazeRightValid;
+        for (int e = 0; e < 2; ++e) {
+            out.gaze[e][0] = dir[0];
+            out.gaze[e][1] = dir[1];
+            out.gaze[e][2] = dir[2];
+        }
+        return true;
+    }
+    std::vector<std::string> GazePermissions() const override {
+        return {"com.picovr.permission.EYE_TRACKING"};
+    }
+};
+}  // namespace
+
+void Headset::FullResolution(const PicoLegacyBackend& xr, uint32_t& width, uint32_t& height) const {
+    if (PanelSize(width, height)) return;
+    width = xr.RecommendedWidth();
+    height = xr.RecommendedHeight();
+}
+
+std::unique_ptr<Headset> Headset::Create(PicoLegacyBackend&) {
+    RC_LOGI("Neo 2: using PicoNeo2Headset (legacy PVR backend)");
+    return std::make_unique<PicoNeo2Headset>();
+}
+#endif
 
 }  // namespace rv
