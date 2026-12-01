@@ -58,7 +58,7 @@ struct HeadsetSettings {
     bool sharpLayers = true;            // monitors as compositor layers
     float screenDistance = 1.35f;
     bool desktopInput = true;           // send pointer and click events to PC monitors
-    bool usePcKeyboard = true;          // prefer Windows touch keyboard over built-in 3D keyboard
+    bool usePcKeyboard = false;         // prefer Windows touch keyboard over built-in 3D keyboard
 
     // Audio
     bool streamAudio = true;
