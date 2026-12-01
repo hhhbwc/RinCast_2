@@ -98,6 +98,78 @@ if ((Test-Path $InstallDir) -and -not (Test-Path $sentinel) -and
 $versionFile = Join-Path $source 'VERSION'
 $version = if (Test-Path $versionFile) { (Get-Content $versionFile -TotalCount 1).Trim() } else { '0.0.0' }
 
+function Assert-AdminOnlyPathAcl([string]$path, [switch]$WalkParents) {
+    $trustedSids = @(
+        'S-1-5-18',                                                              # NT AUTHORITY\SYSTEM
+        'S-1-5-32-544',                                                          # BUILTIN\Administrators
+        'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'         # NT SERVICE\TrustedInstaller
+    )
+    $writeMask = [System.Security.AccessControl.FileSystemRights](
+        [int][System.Security.AccessControl.FileSystemRights]::Write -bor
+        [int][System.Security.AccessControl.FileSystemRights]::Modify -bor
+        [int][System.Security.AccessControl.FileSystemRights]::FullControl -bor
+        [int][System.Security.AccessControl.FileSystemRights]::CreateFiles -bor
+        [int][System.Security.AccessControl.FileSystemRights]::AppendData -bor
+        [int][System.Security.AccessControl.FileSystemRights]::WriteData -bor
+        [int][System.Security.AccessControl.FileSystemRights]::ChangePermissions -bor
+        [int][System.Security.AccessControl.FileSystemRights]::TakeOwnership
+    )
+    $checkOne = {
+        param([string]$target)
+        $acl = Get-Acl -LiteralPath $target -ErrorAction Stop
+        $ownerSid = $null
+        try {
+            $ownerSid = ([System.Security.Principal.NTAccount]$acl.Owner).Translate([System.Security.Principal.SecurityIdentifier]).Value
+        } catch {
+            try { $ownerSid = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value } catch {}
+        }
+        if (-not $ownerSid -or ($trustedSids -notcontains $ownerSid)) {
+            throw "Refusing to install LocalSystem service in '$target' (owner is '$($acl.Owner)', not Administrators/SYSTEM). Please install to '$env:ProgramFiles\RinCast'."
+        }
+        foreach ($rule in $acl.Access) {
+            if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) { continue }
+            $sid = $null
+            try {
+                $sid = $rule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value
+            } catch { continue }
+            if (($trustedSids -notcontains $sid) -and (([int]$rule.FileSystemRights -band [int]$writeMask) -ne 0)) {
+                throw "Refusing to install LocalSystem service in '$target' (writable by $($rule.IdentityReference)). Please install to '$env:ProgramFiles\RinCast'."
+            }
+        }
+    }
+
+    $cur = $path.TrimEnd('\')
+    if (-not $WalkParents) {
+        if (Test-Path -LiteralPath $cur) { & $checkOne $cur }
+        return
+    }
+    # Walk up to the first existing directory, then validate every directory up to drive root.
+    while ($cur -and -not (Test-Path -LiteralPath $cur)) {
+        $parent = Split-Path -Parent $cur
+        if (-not $parent -or $parent -eq $cur) { break }
+        $cur = $parent.TrimEnd('\')
+    }
+    $root = [IO.Path]::GetPathRoot($path).TrimEnd('\')
+    while ($cur) {
+        $probe = if ($cur -eq $root) { "$root\" } else { $cur }
+        if (Test-Path -LiteralPath $probe) { & $checkOne $probe }
+        if ($cur -ieq $root) { break }
+        $parent = Split-Path -Parent $cur
+        if (-not $parent -or $parent -eq $cur) { break }
+        $cur = $parent.TrimEnd('\')
+    }
+}
+
+# Pre-flight ACL check BEFORE stopping services or copying any files.
+if ($isAdmin -and (Test-Path (Join-Path $source 'RinCast Service.exe'))) {
+    Assert-AdminOnlyPathAcl $InstallDir -WalkParents
+}
+
+# Remember any legacy per-user install location so we can clean up the old program folder after upgrade.
+$legacyUserUn = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\RinCast'
+$legacyInstallDir = (Get-ItemProperty $legacyUserUn -ErrorAction SilentlyContinue).InstallLocation
+if ($legacyInstallDir) { $legacyInstallDir = $legacyInstallDir.TrimEnd('\') }
+
 # 1. Files -------------------------------------------------------------------
 Step "Copying files to $InstallDir"
 if ($isAdmin) {
@@ -305,37 +377,13 @@ $null = Invoke-Guarded 'Registering the uninstall entry' {
     }
 }
 
-function Assert-AdminOnlyServiceAcl([string]$path) {
-    $acl = Get-Acl -LiteralPath $path -ErrorAction Stop
-    $writeMask = [System.Security.AccessControl.FileSystemRights](
-        [int][System.Security.AccessControl.FileSystemRights]::Write -bor
-        [int][System.Security.AccessControl.FileSystemRights]::Modify -bor
-        [int][System.Security.AccessControl.FileSystemRights]::FullControl -bor
-        [int][System.Security.AccessControl.FileSystemRights]::CreateFiles -bor
-        [int][System.Security.AccessControl.FileSystemRights]::AppendData -bor
-        [int][System.Security.AccessControl.FileSystemRights]::WriteData -bor
-        [int][System.Security.AccessControl.FileSystemRights]::ChangePermissions -bor
-        [int][System.Security.AccessControl.FileSystemRights]::TakeOwnership
-    )
-    $untrustedSids = @('S-1-1-0', 'S-1-5-11', 'S-1-5-32-545') # Everyone, Authenticated Users, BUILTIN\Users
-    foreach ($rule in $acl.Access) {
-        if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) { continue }
-        try {
-            $sid = $rule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value
-        } catch { continue }
-        if ($untrustedSids -contains $sid -and (([int]$rule.FileSystemRights -band [int]$writeMask) -ne 0)) {
-            throw "Refusing to register LocalSystem service from user-writable path '$path' (writable by $($rule.IdentityReference)). Install to '$env:ProgramFiles\RinCast'."
-        }
-    }
-}
-
 $serviceExe = Join-Path $InstallDir 'RinCast Service.exe'
 $captureExe = Join-Path $InstallDir 'RinCast Capture.exe'
 if ($isAdmin -and (Test-Path $serviceExe)) {
     Step 'Registering RinCast background service'
-    Assert-AdminOnlyServiceAcl $InstallDir
-    Assert-AdminOnlyServiceAcl $serviceExe
-    if (Test-Path $captureExe) { Assert-AdminOnlyServiceAcl $captureExe }
+    Assert-AdminOnlyPathAcl $InstallDir
+    Assert-AdminOnlyPathAcl $serviceExe
+    if (Test-Path $captureExe) { Assert-AdminOnlyPathAcl $captureExe }
     $null = Invoke-Guarded 'Registering RinCast background service' {
         & $serviceExe --install
         if ($LASTEXITCODE -ne 0) { throw "RinCast Service --install exited with code $LASTEXITCODE" }
@@ -343,6 +391,21 @@ if ($isAdmin -and (Test-Path $serviceExe)) {
             & $serviceExe --start
             if ($LASTEXITCODE -ne 0) { throw "RinCast Service --start exited with code $LASTEXITCODE" }
         }
+    }
+}
+
+# Clean up legacy per-user program folder after successful upgrade to Program Files (user settings in %LOCALAPPDATA%\RinCast are preserved).
+if ($isAdmin -and $legacyInstallDir -and ($legacyInstallDir -ine $InstallDir)) {
+    $legacySentinel = Join-Path $legacyInstallDir $sentinelName
+    if (Test-Path -LiteralPath $legacySentinel) {
+        try {
+            Remove-Item -LiteralPath $legacyInstallDir -Recurse -Force -ErrorAction Stop
+            Remove-Item -Path $legacyUserUn -Recurse -Force -ErrorAction SilentlyContinue
+        } catch {
+            Warn "Old version remains at $legacyInstallDir; please remove it manually ($($_.Exception.Message))."
+        }
+    } else {
+        Warn "Old version remains at $legacyInstallDir (no installer marker); please remove it manually."
     }
 }
 

@@ -766,10 +766,30 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
                               GetTokenInformation(tok, TokenElevation, &el, sizeof(el), &sz) && el.TokenIsElevated;
         if (tok) CloseHandle(tok);
         if (!elevated && !has(L"--no-elevate")) {
+            auto quoteArg = [](const std::wstring& s) {
+                std::wstring out = L"\"";
+                size_t bs = 0;
+                for (wchar_t c : s) {
+                    if (c == L'\\') {
+                        ++bs;
+                    } else if (c == L'"') {
+                        out.append(bs * 2 + 1, L'\\');
+                        out += L'"';
+                        bs = 0;
+                    } else {
+                        out.append(bs, L'\\');
+                        out += c;
+                        bs = 0;
+                    }
+                }
+                out.append(bs * 2, L'\\');
+                out += L'"';
+                return out;
+            };
             std::wstring params;
             for (const auto& a : args) {
                 if (!params.empty()) params += L' ';
-                params += L"\"" + a + L"\"";
+                params += quoteArg(a);
             }
             const fs::path selfExe = SelfPath();
             SHELLEXECUTEINFOW sei{sizeof(sei)};
@@ -778,7 +798,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
             sei.lpFile = selfExe.c_str();
             sei.lpParameters = params.c_str();
             sei.nShow = SW_SHOWNORMAL;
-            if (!ShellExecuteExW(&sei)) return 1;
+            if (!ShellExecuteExW(&sei)) {
+                if (!has(L"--quiet")) {
+                    MessageBoxW(nullptr,
+                                L"Administrator permission is required to install or remove RinCast.",
+                                L"RinCast Setup", MB_ICONWARNING);
+                }
+                return 1;
+            }
             if (has(L"--quiet") && sei.hProcess) {
                 WaitForSingleObject(sei.hProcess, INFINITE);
                 DWORD code = 0;
@@ -805,7 +832,17 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     g.updating = g.mode == Mode::Install && !installedAt.empty();
     wchar_t progFiles[MAX_PATH]{};
     SHGetFolderPathW(nullptr, CSIDL_PROGRAM_FILES, nullptr, 0, progFiles);
-    g.options.dir = !installedAt.empty() ? installedAt : (fs::path(progFiles) / L"RinCast").wstring();
+    const std::wstring defaultProgDir = (fs::path(progFiles) / L"RinCast").wstring();
+    auto isUnderProgramFiles = [&](const std::wstring& p) {
+        if (p.empty() || !progFiles[0]) return false;
+        const std::wstring pf = std::wstring(progFiles) + L"\\";
+        return p.size() >= pf.size() && _wcsnicmp(p.c_str(), pf.c_str(), pf.size()) == 0;
+    };
+    // Legacy 2.0/2.1.x installs lived in user-writable %LOCALAPPDATA%\Programs\RinCast;
+    // migrate them to %ProgramFiles%\RinCast during upgrade so RinCastService never runs from a user-writable path.
+    g.options.dir = (g.mode == Mode::Install && !isUnderProgramFiles(installedAt))
+                        ? defaultProgDir
+                        : (!installedAt.empty() ? installedAt : defaultProgDir);
     if (!value(L"--dir").empty()) g.options.dir = value(L"--dir");
     g.options.allowPublic = has(L"--allow-public");
     g.options.keepSettings = has(L"--keep-settings");
