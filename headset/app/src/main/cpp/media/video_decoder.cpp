@@ -107,19 +107,32 @@ DecoderCaps VideoDecoder::Capabilities() {
         char device[PROP_VALUE_MAX] = {};
         __system_property_get("ro.product.device", device);
         const bool quest1 = !strcmp(device, "monterey");
-        caps.maxWidth = quest1 ? 4096 : 8192;
-        caps.maxHeight = quest1 ? 2160 : 4096;
+        const bool neo2 = !strcmp(device, "PICOA7B10") || !strncmp(device, "A7B10", 5);
+        if (neo2) {
+            // Verified from Neo 2 PUI 4.1.3 /vendor/etc/media_codecs.xml (SD845 OMX).
+            caps.hevc10 = false;
+            caps.maxWidth = 4096;
+            caps.maxHeight = 2304;
+        } else {
+            caps.maxWidth = quest1 ? 4096 : 8192;
+            caps.maxHeight = quest1 ? 2160 : 4096;
+        }
     }
 
     // ROUND18 L3: report a frame-rate ceiling for devices where we MEASURED a
-    // decode wall (our own PICO 4: HEVC 2688x2688 topped out near 45 fps). This is
-    // a hint, not a hard cap; the PC only warns. Unknown devices stay at 0 = no
-    // report. Detection reuses the same props the XR loader uses (PHOENIX/A8110).
+    // decode wall (our own PICO 4: HEVC 2688x2688 topped out near 45 fps; Neo 2
+    // SD845 OMX caps at 2,073,600 macroblocks/s = 64 fps at 3840x2160). This is
+    // a hint, not a hard cap; the PC only warns / adjusts auto periphery.
     char model[PROP_VALUE_MAX] = {};
+    char deviceProp[PROP_VALUE_MAX] = {};
     __system_property_get("ro.product.model", model);
+    __system_property_get("ro.product.device", deviceProp);
     const bool pico4 = !strcmp(model, "Phoenix") || !strcmp(model, "A8110") || !strcmp(model, "A8110 Pro") ||
                        !strncmp(model, "PICO 4", 6);
+    const bool picoNeo2 = !strcmp(deviceProp, "PICOA7B10") || !strncmp(model, "Pico Neo 2", 10) ||
+                          !strncmp(model, "PICO Neo 2", 10);
     if (pico4) caps.maxFpsAtMaxRes = 45;
+    else if (picoNeo2) caps.maxFpsAtMaxRes = 60;
     RC_LOGI("Decoder caps: %dx%d, max fps at max res %d", caps.maxWidth, caps.maxHeight, caps.maxFpsAtMaxRes);
     return caps;
 }

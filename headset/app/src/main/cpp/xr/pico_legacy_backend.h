@@ -20,12 +20,15 @@
 #include "xr_context.h"       // complete FrameState / XrSwapchainGl (used by value)
 #include "pico_legacy_pose.h"
 
+#include <EGL/egl.h>
 #include <dlfcn.h>
 
 #include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
+
+struct ANativeWindow;
 
 namespace rv {
 
@@ -72,8 +75,8 @@ class PicoLegacyBackend : public IXrBackend {
     std::vector<float> RefreshRates() const override { return {pico_legacy::kNeo2RefreshHz, 72.f}; }
     void SetRefreshRate(float hz) override;
     void KeepRefreshRate() override {}
-    uint32_t RecommendedWidth() const override { return pico_legacy::kNeo2EyeWidth; }
-    uint32_t RecommendedHeight() const override { return pico_legacy::kNeo2EyeHeight; }
+    uint32_t RecommendedWidth() const override { return pico_legacy::kNeo2RecommendedEyeSize; }
+    uint32_t RecommendedHeight() const override { return pico_legacy::kNeo2RecommendedEyeSize; }
     bool CylinderLayers() const override { return false; }  // no compositor layers on legacy PVR
     bool LayerSettings() const override { return false; }
     bool PassthroughActive() const override { return false; }  // Neo 2 has no colour passthrough
@@ -96,12 +99,25 @@ class PicoLegacyBackend : public IXrBackend {
     bool LocateGaze(float direction[3]) const;
     bool GetControllerInput(int hand, pico_legacy::ControllerInput& out) const;
     void TriggerHaptic(int hand, float amplitude, float durationSec);
+    // Window surface lifecycle for the SDK's DIATW warp thread (EV_InitRenderThread / EV_Pause / EV_Resume).
+    bool AttachWindowSurface(ANativeWindow* window);
+    void DetachWindowSurface();
 
    private:
+    bool InitEgl();
+    void ShutdownEgl();
+
     // dlsym-resolved SDK entry points; all verified present in libPvr_UnitySDK.so
     // (see PICO_NEO2_PHASE1_RESEARCH_20261201.md §1). Never guessed.
     void* m_sdk = nullptr;
     android_app* m_androidApp = nullptr;
+    EGLDisplay m_eglDisplay = EGL_NO_DISPLAY;
+    EGLConfig m_eglConfig = nullptr;
+    EGLContext m_eglContext = EGL_NO_CONTEXT;
+    EGLContext m_warpContext = EGL_NO_CONTEXT;
+    EGLSurface m_pbuffer = EGL_NO_SURFACE;
+    EGLSurface m_windowSurface = EGL_NO_SURFACE;
+    bool m_warpInited = false;
     bool m_running = false;
     bool m_mounted = true;
     bool m_preferStage = false;

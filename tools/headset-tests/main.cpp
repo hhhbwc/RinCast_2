@@ -209,9 +209,11 @@ bool QuatIsFiniteUnit(const rv::Quat& q) {
 void TestPicoLegacyPoseMath() {
     namespace pl = rv::pico_legacy;
 
-    // Panel constants must match the device spec (3840x2160 total, 1920x2160 per eye @ 75 Hz).
+    // Panel constants must match the device spec (3840x2160 total, 1920x2160 per eye @ 75 Hz)
+    // and svrapi_config.txt recommended eye buffer (1440x1440).
     CHECK(pl::kNeo2EyeWidth == 1920);
     CHECK(pl::kNeo2EyeHeight == 2160);
+    CHECK(pl::kNeo2RecommendedEyeSize == 1440);
     CHECK(std::fabs(pl::kNeo2RefreshHz - 75.f) < 1e-6f);
 
     // Euler round-trips and normalization.

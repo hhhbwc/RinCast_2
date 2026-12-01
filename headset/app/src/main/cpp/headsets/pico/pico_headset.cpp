@@ -21,8 +21,14 @@ class PicoHeadset : public Headset {
     const char* SettingsName() const override { return Tr("device.pico.settings"); }
 
     bool PanelSize(uint32_t& width, uint32_t& height) const override {
-        // The Neo3; the PICO 4 (Pro, Enterprise) and 4 Ultra share their panels.
+        // Neo 2 / Neo 2 Eye (3840x2160 total, 1920x2160 per eye), Neo3, and PICO 4 / 4 Ultra.
         const std::string model = SystemProperty("ro.product.model");
+        const std::string device = SystemProperty("ro.product.device");
+        if (model.find("Neo 2") != std::string::npos || model.find("Neo2") != std::string::npos ||
+            device == "PICOA7B10" || model.find("A7B10") != std::string::npos) {
+            width = 1920, height = 2160;
+            return true;
+        }
         if (model.find("Neo3") != std::string::npos || model.find("Neo 3") != std::string::npos) {
             width = 1832, height = 1920;
             return true;
