@@ -122,7 +122,6 @@ listeners.push((msg) => {
       break;
     case "inputState":
       if (state) state.system.inputBlocked = msg.blocked;
-      renderElevate();
       break;
     case "firewall":
       if (state) state.system.firewall = msg.firewall;
@@ -1038,20 +1037,6 @@ $("#restartSteamVR").onclick = async () => {
   if (await confirmAction(t("confirm.restartSteamvr.title"), t("confirm.restartSteamvr.text"), t("confirm.restartSteamvr.action"))) { send({ type: "restartSteamVR" }); toast(t("toast.restartSteamvr")); }
 };
 $("#openLogs").onclick = () => send({ type: "openLogs" });
-function renderElevate() {
-  const sys = state && state.system;
-  $("#elevateRow").hidden = !sys || !!sys.elevated;
-  const blocked = !!(sys && sys.inputBlocked);
-  const note = $("#elevateNote");
-  note.textContent = blocked ? t("video.elevateBlocked") : t("video.elevateHint");
-  note.classList.toggle("warn", blocked);
-}
-$("#elevateBtn").onclick = async () => {
-  const yes = await confirmAction(t("video.elevate"), t("video.elevateConfirm"), t("video.elevate"), false);
-  if (!yes) return;
-  const r = await request({ type: "restartElevated" });
-  if (!r.ok && r.error !== "cancelled") showError(t("video.elevateFailed"));
-};
 
 function renderDevices() {
   const list = $("#devices");
@@ -1189,7 +1174,6 @@ function renderAll() {
   renderDependents();
   renderAudio();
   renderVr();
-  renderElevate();
   renderDevices();
   renderAccount();
   renderRail();
@@ -1223,7 +1207,6 @@ function mock(msg) {
     if (msg.type === "setSettings") Object.assign(base.settings, msg.settings);
     base.settings._revision = (base.settings._revision || 0) + 1;
     if (msg.type === "getState") receive(structuredClone({ ...base, requestId: msg.requestId }));
-    else if (msg.type === "restartElevated") receive({ type: "reply", requestId: msg.requestId, ok: false, error: "cancelled" });
     else if (msg.requestId) receive({ type: "reply", requestId: msg.requestId, ok: true, settings: structuredClone(base.settings) });
   }, 30);
   if (!mock.timer && base.session) {

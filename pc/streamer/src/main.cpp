@@ -30,7 +30,7 @@ constexpr UINT WM_APP_UI = WM_APP + 1;
 constexpr UINT WM_APP_TRAY = WM_APP + 2;
 constexpr UINT WM_APP_SHOW = WM_APP + 3;
 constexpr UINT kTrayId = 1;
-constexpr UINT kCmdOpen = 100, kCmdDisconnect = 101, kCmdQuit = 102, kCmdElevate = 103;
+constexpr UINT kCmdOpen = 100, kCmdDisconnect = 101, kCmdQuit = 102;
 const wchar_t* kWindowClass = L"RinCastStreamerWindow";
 
 HWND g_hwnd = nullptr;
@@ -83,7 +83,6 @@ ShellLang ShellUiLang() {
 struct ShellText {
     const wchar_t* open;
     const wchar_t* disconnect;
-    const wchar_t* elevate;
     const wchar_t* quit;
     const wchar_t* balloonTitle;
     const wchar_t* balloonBody;
@@ -93,22 +92,22 @@ struct ShellText {
 ShellText ShellStrings() {
     switch (ShellUiLang()) {
         case ShellLang::ZhCn:
-            return {L"打开 RinCast", L"断开头显连接", L"以管理员身份重启", L"退出",
+            return {L"打开 RinCast", L"断开头显连接", L"退出",
                     L"RinCast 仍在运行", L"头显可随时连接；从托盘图标退出。",
                     L"RinCast 需要 Microsoft Edge WebView2 运行时。\n请从 https://go.microsoft.com/fwlink/p/?LinkId=2124703 安装。",
                     L"RinCast 无法启动网络服务。是否有另一个实例正在运行？"};
         case ShellLang::ZhTw:
-            return {L"開啟 RinCast", L"中斷頭顯連線", L"以系統管理員身分重新啟動", L"結束",
+            return {L"開啟 RinCast", L"中斷頭顯連線", L"結束",
                     L"RinCast 仍在執行", L"頭顯可隨時連線；從系統匣圖示結束。",
                     L"RinCast 需要 Microsoft Edge WebView2 執行階段。\n請從 https://go.microsoft.com/fwlink/p/?LinkId=2124703 安裝。",
                     L"RinCast 無法啟動網路服務。是否有另一個執行個體正在執行？"};
         case ShellLang::Ja:
-            return {L"RinCast を開く", L"ヘッドセットを切断", L"管理者として再起動", L"終了",
+            return {L"RinCast を開く", L"ヘッドセットを切断", L"終了",
                     L"RinCast は実行中です", L"ヘッドセットはいつでも接続できます。終了はタスクトレイのアイコンから。",
                     L"RinCast には Microsoft Edge WebView2 Runtime が必要です。\nhttps://go.microsoft.com/fwlink/p/?LinkId=2124703 からインストールしてください。",
                     L"RinCast はネットワーク サービスを開始できませんでした。別のコピーが実行されていませんか？"};
         default:
-            return {L"Open RinCast", L"Disconnect headset", L"Restart as administrator", L"Quit",
+            return {L"Open RinCast", L"Disconnect headset", L"Quit",
                     L"RinCast is still running", L"Your headset can connect at any time. Quit from the tray icon.",
                     L"RinCast needs the Microsoft Edge WebView2 Runtime.\n"
                     L"Install it from https://go.microsoft.com/fwlink/p/?LinkId=2124703",
@@ -273,7 +272,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     const ShellText sh = ShellStrings();
                     AppendMenuW(menu, MF_STRING, kCmdOpen, sh.open);
                     if (App::Get().Server().ActiveSession()) AppendMenuW(menu, MF_STRING, kCmdDisconnect, sh.disconnect);
-                    if (!IsElevated()) AppendMenuW(menu, MF_STRING, kCmdElevate, sh.elevate);
                     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
                     AppendMenuW(menu, MF_STRING, kCmdQuit, sh.quit);
                     POINT pt;
@@ -289,7 +287,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             switch (LOWORD(wp)) {
                 case kCmdOpen: ShowMainWindow(); break;
                 case kCmdDisconnect: App::Get().HandleUiMessage(R"({"type":"disconnect"})"); break;
-                case kCmdElevate: App::Get().HandleUiMessage(R"({"type":"restartElevated"})"); break;
                 case kCmdQuit:
                     g_quitting = true;
                     DestroyWindow(hwnd);

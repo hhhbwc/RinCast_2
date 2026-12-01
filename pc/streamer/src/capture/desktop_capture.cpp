@@ -47,6 +47,7 @@ void DesktopCapture::Shutdown() {
 
 bool DesktopCapture::CreateDuplication() {
     m_dup.Reset();
+    SwitchThreadToInputDesktop();
     ComPtr<IDXGIDevice> dxgiDevice;
     ComPtr<IDXGIAdapter> adapter;
     if (!m_device || FAILED(m_device.As(&dxgiDevice)) || !dxgiDevice ||

@@ -1,4 +1,5 @@
 #include "input_injector.h"
+#include "util.h"
 
 #include <objbase.h>
 #include <shellapi.h>
@@ -31,7 +32,19 @@ bool IsExtended(unsigned short vk) {
 std::atomic<bool> g_blocked{false};
 
 void Send(INPUT* inputs, UINT count) {
-    const UINT sent = SendInput(count, inputs, sizeof(INPUT));
+    static thread_local ULONGLONG lastCheckMs = 0;
+    const ULONGLONG nowMs = GetTickCount64();
+    if (nowMs - lastCheckMs >= 100) {
+        lastCheckMs = nowMs;
+        SwitchThreadToInputDesktop();
+    }
+    UINT sent = SendInput(count, inputs, sizeof(INPUT));
+    if (sent == 0) {
+        lastCheckMs = nowMs;
+        if (SwitchThreadToInputDesktop()) {
+            sent = SendInput(count, inputs, sizeof(INPUT));
+        }
+    }
     g_blocked.store(sent == 0, std::memory_order_relaxed);
 }
 
