@@ -324,6 +324,14 @@ void TestPicoLegacyPoseMath() {
     CHECK(pl::ClampHapticPulse(0.5f, 5.0f, hAmp, hMs));
     CHECK(std::fabs(hAmp - 0.5f) < 1e-5f && hMs == 1000);
 
+    // Linear velocity finite-difference & bounds.
+    const rv::Vec3 lv = pl::ComputeLinearVelocity({0.f, 0.f, 0.f}, {0.1f, -0.2f, 0.f}, 20'000'000LL);
+    CHECK(std::fabs(lv.x - 5.f) < 1e-4f && std::fabs(lv.y + 10.f) < 1e-4f && std::fabs(lv.z) < 1e-4f);
+    const rv::Vec3 lvZero = pl::ComputeLinearVelocity({0.f, 0.f, 0.f}, {1.f, 0.f, 0.f}, 500'000LL);
+    CHECK(lvZero.x == 0.f && lvZero.y == 0.f && lvZero.z == 0.f);
+    const rv::Vec3 lvClamped = pl::ComputeLinearVelocity({0.f, 0.f, 0.f}, {10.f, 0.f, 0.f}, 10'000'000LL);
+    CHECK(std::fabs(lvClamped.x - 20.f) < 1e-4f);
+
     std::printf("pico_legacy_pose: handedness/grip/velocity/projection/ipd/input invariants ok\n");
 }
 
