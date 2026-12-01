@@ -6,6 +6,9 @@
 #include "../headsets/headset.h"
 #include "rc/protocol.h"
 #include "xr_context.h"
+#ifdef RINCAST_PICO_LEGACY
+#include "pico_legacy_backend.h"
+#endif
 
 namespace rv {
 
@@ -35,12 +38,18 @@ struct HandInput {
 class XrInput {
    public:
     bool Init(XrContext& xr, const std::vector<ControllerProfile>& profiles);
+#ifdef RINCAST_PICO_LEGACY
+    bool Init(PicoLegacyBackend& xr, const std::vector<ControllerProfile>& profiles);
+#endif
     // Sync actions and locate poses at `time` (pass a future time for prediction).
     void Update(XrTime time);
     // Locate grip poses at another time (used for the stream's predicted poses).
     void Locate(XrTime time, HandInput hands[2]);
     // One controller's grip at `time`, from any thread (XrContext::LocateSpace locks).
     bool LocateGrip(int hand, XrTime time, Pose& pose, Vec3* linVel, Vec3* angVel) const {
+#ifdef RINCAST_PICO_LEGACY
+        if (m_legacy) return m_legacy->LocateSpace(static_cast<XrSpace>(hand + 1), time, pose, linVel, angVel);
+#endif
         return m_gripSpace[hand] && m_xr->LocateSpace(m_gripSpace[hand], time, pose, linVel, angVel);
     }
     const HandInput& Hand(int i) const { return m_hands[i]; }
@@ -53,13 +62,21 @@ class XrInput {
     void Vibrate(int hand, float amplitude, float durationS, float frequency = XR_FREQUENCY_UNSPECIFIED);
     // Where the eyes look (XR_EXT_eye_gaze_interaction): one direction for both, in the head's
     // space (-z ahead). False while they aren't tracked, or the permission is missing.
-    bool GazeSupported() const { return m_gazeSpace != XR_NULL_HANDLE; }
+    bool GazeSupported() const {
+#ifdef RINCAST_PICO_LEGACY
+        if (m_legacy) return m_legacy->GazeSupported();
+#endif
+        return m_gazeSpace != XR_NULL_HANDLE;
+    }
     bool LocateGaze(XrTime time, float direction[3]) const;
 
    private:
     void UpdateHandTracking(XrTime time);
 
     XrContext* m_xr = nullptr;
+#ifdef RINCAST_PICO_LEGACY
+    PicoLegacyBackend* m_legacy = nullptr;
+#endif
     XrActionSet m_set = XR_NULL_HANDLE;
     XrPath m_handPath[2] = {};
     XrAction m_aimPose = XR_NULL_HANDLE, m_gripPose = XR_NULL_HANDLE;

@@ -13,6 +13,10 @@
 
 namespace rv {
 
+#ifdef RINCAST_PICO_LEGACY
+class PicoLegacyBackend;
+#endif
+
 // An interaction profile the app suggests bindings for.
 struct ControllerProfile {
     const char* path;
@@ -86,6 +90,18 @@ class Headset {
     // Asked for the first time the feature is turned on.
     virtual std::vector<std::string> BodyPermissions() const { return {}; }
     virtual std::vector<std::string> FacePermissions() const { return {}; }
+
+#ifdef RINCAST_PICO_LEGACY
+    static std::unique_ptr<Headset> Create(PicoLegacyBackend& xr);
+    void FullResolution(const PicoLegacyBackend& xr, uint32_t& width, uint32_t& height) const;
+    virtual bool BodySupported(const PicoLegacyBackend&) const { return false; }
+    virtual bool LocateBody(PicoLegacyBackend&, XrTime, rc::BodyTrackingPayload&) { return false; }
+    virtual void RunBodyAction(PicoLegacyBackend&) {}
+    virtual bool FaceSupported(const PicoLegacyBackend&) const { return false; }
+    virtual bool ReadFace(PicoLegacyBackend&, XrTime, rc::FaceTrackingPayload&) { return false; }
+    virtual bool GazeSupported(const PicoLegacyBackend&) const { return false; }
+    virtual bool ReadGaze(PicoLegacyBackend&, XrTime, rc::GazePayload&) { return false; }
+#endif
 };
 
 // An Android system property ("ro.product.device"); empty elsewhere.

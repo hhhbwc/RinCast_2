@@ -99,9 +99,19 @@ class PicoLegacyBackend : public IXrBackend {
     bool LocateGaze(float direction[3]) const;
     bool GetControllerInput(int hand, pico_legacy::ControllerInput& out) const;
     void TriggerHaptic(int hand, float amplitude, float durationSec);
-    // Window surface lifecycle for the SDK's DIATW warp thread (EV_InitRenderThread / EV_Pause / EV_Resume).
+    // Window surface & foreground lifecycle for the SDK's DIATW warp thread and CV controller bridge.
     bool AttachWindowSurface(ANativeWindow* window);
     void DetachWindowSurface();
+    void SetForeground(bool foreground);
+
+    // ---- XrContext API compatibility shims for App / screens.cpp -----------
+    void SetCompatPlainOpenXr(bool) {}
+    bool IsCompatPlainOpenXr() const { return false; }
+    bool HasExtension(const char*) const { return false; }
+    bool PassthroughSupported() const { return false; }
+    bool HandTracking() const { return false; }
+    int EyeWidth() const { return m_eyes[0].width > 0 ? m_eyes[0].width : int(pico_legacy::kNeo2RecommendedEyeSize); }
+    int EyeHeight() const { return m_eyes[0].height > 0 ? m_eyes[0].height : int(pico_legacy::kNeo2RecommendedEyeSize); }
 
    private:
     bool InitEgl();
