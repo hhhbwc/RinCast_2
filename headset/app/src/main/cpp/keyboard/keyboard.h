@@ -128,6 +128,7 @@ class Keyboard {
     void ModsUsed();
     bool ShiftHeld() const;
     bool DirectVkActive() const;
+    void ReleaseDirectShift();
     void Flash(const std::string& msg, float secs = 2.5f);
     void Sound(bool big);
 
@@ -204,6 +205,9 @@ class Keyboard {
     float m_msgUntil = 0;
     bool m_visible = false;
     bool m_directVk = true;
+    // DirectVk Shift gesture (product decision): single tap sends VK_SHIFT down+up to toggle
+    // Windows IME CN/EN rather than latching Shift for the next letter; hold Shift + tap with
+    // the other hand types uppercase/symbols, double-tap toggles Caps Lock.
     bool m_directShiftDown = false;
     float m_now = 0;
 

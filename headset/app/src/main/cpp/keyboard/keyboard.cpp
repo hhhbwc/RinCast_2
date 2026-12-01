@@ -96,16 +96,19 @@ void Keyboard::Save() {
     if (m_out.saved) m_out.saved();
 }
 
+void Keyboard::ReleaseDirectShift() {
+    if (!m_directShiftDown) return;
+    if (m_out.key) m_out.key(VK_SHIFT, false);
+    m_directShiftDown = false;
+}
+
 void Keyboard::SetVisible(bool visible) {
     if (visible == m_visible) return;
     m_visible = visible;
     m_clicks.SetOpen(visible && m_conf.sound != "off");
     if (!visible) {
         for (int s = 0; s < 2; s++) Release(s, m_now);
-        if (m_directShiftDown) {
-            if (m_out.key) m_out.key(VK_SHIFT, false);
-            m_directShiftDown = false;
-        }
+        ReleaseDirectShift();
         m_repeat.reset();
     }
 }
@@ -114,10 +117,7 @@ void Keyboard::SetDirectVk(bool on) {
     if (m_directVk == on) return;
     m_directVk = on;
     m_layoutKey.clear();
-    if (!on && m_directShiftDown) {
-        if (m_out.key) m_out.key(VK_SHIFT, false);
-        m_directShiftDown = false;
-    }
+    if (!on) ReleaseDirectShift();
 }
 
 bool Keyboard::DirectVkActive() const {
@@ -513,6 +513,7 @@ void Keyboard::DrawKeys(UiRenderer& R) {
         }
         if (!k.np.empty() && !m_st.numlock) label = k.nplabel.empty() ? k.label : k.nplabel;
         if (k.act == "shift" && capsOnShift && !lang.kana) label = "Caps";
+        else if (k.act == "shift" && DirectVkActive() && !lang.kana) label = "中/EN";
         const float cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
         const Color text = Pal("text");
         if (fnOn) {  // Fn is on: what this key does now
@@ -738,10 +739,7 @@ void Keyboard::Size(Window& w) {
             s.hover = s.held = s.ehold = s.flick = -1;
             s.swipe.reset();
         }
-        if (m_directShiftDown) {
-            if (m_out.key) m_out.key(VK_SHIFT, false);
-            m_directShiftDown = false;
-        }
+        ReleaseDirectShift();
         m_repeat.reset();
         m_shiftLock.reset();
         Layout();
@@ -854,8 +852,7 @@ void Keyboard::Release(int sl, float now) {
     s.ehold = -1;
     if (s.held >= 0 && s.held < int(m_items.size()) && m_items[s.held].k.act == "shift") {
         if (m_directShiftDown) {
-            if (m_out.key) m_out.key(VK_SHIFT, false);
-            m_directShiftDown = false;
+            ReleaseDirectShift();
             m_shiftTyped = false;
             m_st.shift = false;
         } else if (m_shiftTyped) {
@@ -916,7 +913,7 @@ void Keyboard::Timers(float now) {
                     if (m_st.shift && !ShiftHeld()) m_st.shift = false;
                 }
             } else {
-                Press(k);
+                Press(k, true);
             }
             if (m_repeat && r && r->next <= now) r->next = now + 0.05f;
         } else {
@@ -949,6 +946,22 @@ void Keyboard::Timers(float now) {
         if (m_slots[sl.slot].held == sl.item && m_slots[sl.slot].hover == sl.item && m_st.shift && !m_st.caps && !m_shiftTyped) {
             m_st.caps = true;  // Shift held: Caps Lock
             m_st.shift = false;
+            ReleaseDirectShift();
+        }
+    }
+    // A held Shift must be released if the finger is gone (tracking loss, layout swap, focus loss).
+    if (m_directShiftDown) {
+        bool stillHeld = false;
+        for (const Slot& s : m_slots) {
+            if (s.held >= 0 && s.held < int(m_items.size()) && m_items[s.held].k.act == "shift") {
+                stillHeld = true;
+                break;
+            }
+        }
+        if (!stillHeld) {
+            ReleaseDirectShift();
+            m_st.shift = false;
+            m_shiftTyped = false;
         }
     }
 }
@@ -1000,6 +1013,7 @@ std::string Keyboard::HeldVariant(const Key& k, const std::string& typed) const 
 }
 
 std::string Keyboard::RepeatText(const Key& k) const {
+    if (DirectVkActive()) return "";
     const Lang& lang = Data::Get().Language(m_st.lang);
     if (m_st.ctrl || m_st.altm || lang.romaji || !lang.ime.empty()) return "";  // (a held key presses again instead)
     return CharFor(k);
