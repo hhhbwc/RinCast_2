@@ -433,7 +433,7 @@ void RestoreDefaults() {
                 if (r.previous[role].empty() || DefaultId(e.Get(), EDataFlow(flow), ERole(role)) != r.ours) continue;
                 const HRESULT hr = policy->SetDefaultEndpoint(r.previous[role].c_str(), ERole(role));
                 if (FAILED(hr))
-                    RC_LOGW("Audio: couldn't restore the previous default device (0x%08lx)", unsigned long(hr));
+                    RC_LOGW("Audio: couldn't restore the previous default device (0x%08lx)", static_cast<unsigned long>(hr));
             }
         }
         return true;

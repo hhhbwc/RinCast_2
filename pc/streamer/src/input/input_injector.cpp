@@ -1,4 +1,5 @@
 #include "input_injector.h"
+#include "rc/platform.h"
 #include "util.h"
 
 #include <objbase.h>

@@ -2707,7 +2707,8 @@ void TestUtilBoundsAndBase64() {
     const auto dec = rcs::Base64Decode(enc);
     CHECK(dec.size() == payload.size() && std::memcmp(dec.data(), payload.data(), payload.size()) == 0);
     CHECK(rcs::Base64Decode("!!!===").empty());
-    CHECK(rcs::UnprotectString("!!!").empty());
+    CHECK(!rcs::UnprotectString("!!!").has_value());
+    CHECK(rcs::UnprotectString("").has_value() && rcs::UnprotectString("")->empty());
 
     const auto emptyPath = rcs::DataDir() / "empty-probe.bin";
     CHECK(rcs::WriteFileAtomic(emptyPath, ""));
