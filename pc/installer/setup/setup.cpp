@@ -40,8 +40,16 @@ constexpr wchar_t kDownloadUrl[] = L"https://rincast.com/#download";
 
 std::wstring Widen(const std::string& s) {
     if (s.empty()) return {};
-    std::wstring w(MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), nullptr, 0), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), w.data(), int(w.size()));
+    int len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), int(s.size()), nullptr, 0);
+    UINT cp = CP_UTF8;
+    if (len == 0) {
+        // Windows PowerShell 5.1 writes localized error messages in the system ANSI/OEM codepage (e.g. GBK).
+        cp = CP_ACP;
+        len = MultiByteToWideChar(cp, 0, s.data(), int(s.size()), nullptr, 0);
+        if (len == 0) return {};
+    }
+    std::wstring w(size_t(len), L'\0');
+    MultiByteToWideChar(cp, cp == CP_UTF8 ? MB_ERR_INVALID_CHARS : 0, s.data(), int(s.size()), w.data(), len);
     return w;
 }
 
