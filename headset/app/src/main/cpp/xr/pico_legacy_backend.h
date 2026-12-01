@@ -1,0 +1,119 @@
+// PICO Neo 2 / Neo 2 Eye backend — pre-OpenXR legacy PVR SDK.
+//
+// STATUS (no Neo 2 device available): this is a COMPILE-READY SKELETON, not a
+// field-ready runtime. The session/frame/timing contract is implemented and the
+// verified pose conversions (pico_legacy_pose.h) are wired in, but the paths
+// that can only be validated on hardware are explicit no-ops with TODO(DEVICE):
+//   * creating the GL swapchains / eye FBOs that feed PVR_CameraEndFrame,
+//   * the single-layer composite fallback (Sky + desktop + UI into the eye FBO),
+//   * ATW mesh setup / distortion (built at init, needs the real warp thread),
+//   * CV controller service binding (Java side, onResume/onPause).
+//
+// App still holds XrContext by value on every flavor. Switching App::Frame to
+// dispatch through IXrBackend is the final device-phase step: it cannot be
+// verified offline (129 call sites, no runtime to run them against).
+#pragma once
+
+#ifdef RINCAST_PICO_LEGACY
+
+#include "ixr_backend.h"
+#include "xr_context.h"       // complete FrameState / XrSwapchainGl (used by value)
+#include "pico_legacy_pose.h"
+
+#include <dlfcn.h>
+
+#include <array>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace rv {
+
+class PicoLegacyBackend : public IXrBackend {
+   public:
+    PicoLegacyBackend();
+    ~PicoLegacyBackend() override;
+
+    // ---- session lifecycle -------------------------------------------------
+    bool Init(android_app* app, const std::vector<const char*>& extensions) override;
+    bool StartSession(bool preferStage, bool velocitiesFromPoses) override;
+    void Shutdown() override;
+    bool PollEvents() override;
+    bool Running() const override { return m_running; }
+    bool Visible() const override { return m_running; }
+    bool Focused() const override { return m_running; }
+    const std::string& RuntimeName() const override { return m_runtimeName; }
+
+    // ---- frame loop --------------------------------------------------------
+    bool BeginFrame(FrameState& frame) override;
+    bool BindEye(int eye) override;
+    void EndFrame(const FrameState& frame,
+                  const std::vector<const XrCompositionLayerBaseHeader*>& underlays,
+                  bool projectionHasAlpha,
+                  const std::vector<const XrCompositionLayerBaseHeader*>& overlays,
+                  bool eyeLayer = true, int displayDeltaFrames = 0) override;
+
+    // ---- swapchains --------------------------------------------------------
+    bool CreateSwapchain(int width, int height, int64_t format, int arraySize, bool withDepth,
+                         XrSwapchainGl& out, int mipCount = 1, const char* role = "swapchain") override;
+    bool DestroySwapchain(XrSwapchainGl& sc) override;
+    GLuint AcquireImage(XrSwapchainGl& sc) override;
+    bool ReleaseImage(XrSwapchainGl& sc) override;
+    bool IsSrgbSwapchain() const override { return true; }
+    int64_t ColorSwapchainFormat() const override;
+    uint32_t SwapchainImages() const override { return 1; }
+
+    // ---- timing ------------------------------------------------------------
+    int64_t ToMonotonicNs(XrTime t) const override;
+    XrTime FromMonotonicNs(int64_t ns) const override;
+
+    // ---- display / capabilities -------------------------------------------
+    float RefreshRate() const override { return pico_legacy::kNeo2RefreshHz; }
+    std::vector<float> RefreshRates() const override { return {pico_legacy::kNeo2RefreshHz, 72.f}; }
+    void SetRefreshRate(float hz) override;
+    void KeepRefreshRate() override {}
+    uint32_t RecommendedWidth() const override { return pico_legacy::kNeo2EyeWidth; }
+    uint32_t RecommendedHeight() const override { return pico_legacy::kNeo2EyeHeight; }
+    bool CylinderLayers() const override { return false; }  // no compositor layers on legacy PVR
+    bool LayerSettings() const override { return false; }
+    bool PassthroughActive() const override { return false; }  // Neo 2 has no colour passthrough
+    void SetPassthrough(bool enable) override {}
+    bool HeadsetMounted() const override { return m_mounted; }
+    int SpaceGeneration() const override { return m_spaceGeneration; }
+
+    // ---- spaces ------------------------------------------------------------
+    // Opaque hand/space tokens; only PicoLegacyBackend::LocateSpace interprets them.
+    XrSpace AppSpace() const override { return static_cast<XrSpace>(1); }
+    XrSpace ViewSpace() const override { return static_cast<XrSpace>(2); }
+    void SetPreferStage(bool stage) override { m_preferStage = stage; }
+    bool LocateSpace(XrSpace space, XrTime time, Pose& pose, Vec3* linVel = nullptr,
+                     Vec3* angVel = nullptr) override;
+
+    // ---- Neo 2 Eye gaze (optional, additive) ------------------------------
+    bool GazeSupported() const { return m_eyeSupported; }
+    // Returns the combined gaze direction in head space (-z ahead), or false.
+    bool LocateGaze(float direction[3]) const;
+
+   private:
+    // dlsym-resolved SDK entry points; all verified present in libPvr_UnitySDK.so
+    // (see PICO_NEO2_PHASE1_RESEARCH_20261201.md §1). Never guessed.
+    void* m_sdk = nullptr;
+    bool m_running = false;
+    bool m_mounted = true;
+    bool m_preferStage = false;
+    bool m_eyeSupported = false;
+    int m_spaceGeneration = 0;
+    std::string m_runtimeName = "PICO Neo 2 (legacy PVR)";
+    int64_t m_epochNs = 0;          // monotonic anchor for ToMonotonicNs
+    int m_boundEye = -1;
+    std::array<XrSwapchainGl, 2> m_eyes;
+
+    template <typename Fn>
+    Fn Resolve(const char* name) const {
+        return m_sdk ? reinterpret_cast<Fn>(dlsym(m_sdk, name)) : nullptr;
+    }
+};
+
+}  // namespace rv
+
+#endif  // RINCAST_PICO_LEGACY

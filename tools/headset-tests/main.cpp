@@ -31,6 +31,7 @@
 #include "rc/socket.h"
 #include "rc/video_transport.h"
 #include "xr/thumbstick_deadzone.h"
+#include "xr/pico_legacy_pose.h"
 
 namespace {
 
@@ -200,6 +201,89 @@ bool QuatIsFiniteUnit(const rv::Quat& q) {
     if (!std::isfinite(q.x) || !std::isfinite(q.y) || !std::isfinite(q.z) || !std::isfinite(q.w)) return false;
     const float length = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
     return std::fabs(length - 1.f) <= 1e-5f;
+}
+
+// PICO Neo 2 legacy backend pose conversions — pure math transcribed from the
+// reference implementation. Verifies the deterministic invariants offline; the
+// CALIBRATE-tagged angle offsets still need real-hardware confirmation.
+void TestPicoLegacyPoseMath() {
+    namespace pl = rv::pico_legacy;
+
+    // Panel constants must match the device spec (2048x2160 @ 75 Hz).
+    CHECK(pl::kNeo2EyeWidth == 2048);
+    CHECK(pl::kNeo2EyeHeight == 2160);
+    CHECK(std::fabs(pl::kNeo2RefreshHz - 75.f) < 1e-6f);
+
+    // Euler round-trips and normalization.
+    const rv::Quat e = pl::EulerXYZ(10.f, -34.f, 0.f);
+    CHECK(QuatIsFiniteUnit(e));
+    CHECK(QuatIsFiniteUnit(pl::EulerXYZ(0.f, 0.f, 0.f)));
+
+    // Handedness flip (-x,-y,z,w): an identity raw pose with zero calibration
+    // offsets must stay identity; with defaults it's a pure rotation and unit.
+    pl::ControllerCalibration zero{};
+    zero.yawOutDeg = zero.rotXDeg = zero.rotYDeg = zero.rotZDeg = 0.f;
+    zero.gripSideMm = zero.gripUpMm = zero.gripBackMm = 0.f;
+    const rv::Quat id{0.f, 0.f, 0.f, 1.f};
+    CHECK(QuatIsFiniteUnit(pl::ConvertControllerOrientation(id, 0, zero)));
+    const rv::Quat identityOut = pl::ConvertControllerOrientation(id, 0, zero);
+    CHECK(std::fabs(identityOut.w - 1.f) < 1e-5f);
+
+    // Per-hand mirroring: yaw out must be opposite sign left vs right, so the
+    // two converted orientations differ; both stay finite/unit.
+    const rv::Quat left = pl::ConvertControllerOrientation(id, 0);
+    const rv::Quat right = pl::ConvertControllerOrientation(id, 1);
+    CHECK(QuatIsFiniteUnit(left));
+    CHECK(QuatIsFiniteUnit(right));
+    CHECK(!(std::fabs(left.x - right.x) < 1e-5f && std::fabs(left.y - right.y) < 1e-5f &&
+            std::fabs(left.z - right.z) < 1e-5f));
+
+    // A non-unit raw quaternion is normalized by the conversion (SDK rejects
+    // non-unit poses → "frame from past").
+    const rv::Quat nonUnit{0.1f, 0.2f, 0.3f, 2.0f};
+    CHECK(QuatIsFiniteUnit(pl::ConvertControllerOrientation(nonUnit, 0)));
+
+    // Position: mm→m scaling with zero grip offset and identity orientation.
+    const rv::Vec3 mm{1000.f, 2000.f, -1500.f};
+    const rv::Vec3 pos = pl::ConvertControllerPosition(mm, id, 0, zero);
+    CHECK(VectorNear(pos, {1.f, 2.f, -1.5f}));
+
+    // Grip offset is mirrored in X between hands (right-hand controllers are
+    // physical mirrors), rotates with the controller frame, and is in metres.
+    pl::ControllerCalibration grip{};
+    grip.gripSideMm = 10.f;
+    grip.gripUpMm = grip.gripBackMm = 0.f;
+    const rv::Vec3 gl = pl::ConvertControllerPosition({0, 0, 0}, id, 0, grip);
+    const rv::Vec3 gr = pl::ConvertControllerPosition({0, 0, 0}, id, 1, grip);
+    CHECK(gl.x > 0.f);
+    CHECK(gr.x < 0.f);
+    CHECK(std::fabs(gl.x - 0.01f) < 1e-5f);
+
+    // Grip offset swings with orientation: rotating 90° about Y maps a +Z
+    // (back/toward wrist) grip into -X under a -90° yaw. Just assert it moves
+    // and stays finite for a non-trivial orientation.
+    const rv::Quat turned = rv::Quat::Yaw(rv::kPi * 0.5f);
+    pl::ControllerCalibration back{};
+    back.gripSideMm = back.gripUpMm = 0.f;
+    back.gripBackMm = 40.f;
+    const rv::Vec3 swung = pl::ConvertControllerPosition({0, 0, 0}, turned, 0, back);
+    CHECK(std::isfinite(swung.x) && std::isfinite(swung.y) && std::isfinite(swung.z));
+    CHECK(std::fabs(swung.x - 0.04f) < 1e-4f || std::fabs(swung.z - 0.04f) < 1e-4f);
+
+    // Angular velocity: (-wx,-wy,wz) flip plus prediction scale.
+    pl::ControllerCalibration pred{};
+    pred.predict = 0.5f;
+    const rv::Vec3 omega = pl::ConvertAngularVelocity({2.f, -4.f, 6.f}, pred);
+    CHECK(VectorNear(omega, {-1.f, 2.f, 3.f}));
+
+    // FovToProjection matches the direct Mat4::Projection used by the OpenXR path.
+    pl::EyeFov fov{-0.5f, 0.6f, 0.7f, -0.4f};
+    const rv::Mat4 fromFov = pl::FovToProjection(fov);
+    const rv::Mat4 direct = rv::Mat4::Projection(std::tan(-0.5f), std::tan(0.6f), std::tan(0.7f),
+                                                 std::tan(-0.4f), 0.05f, 500.f);
+    CHECK(MatrixNear(fromFov, direct));
+
+    std::printf("pico_legacy_pose: handedness/grip/velocity/projection invariants ok\n");
 }
 
 void TestHeadsetMathBounds() {
@@ -1035,6 +1119,7 @@ void TestStreamClientParsingAndBounds() {
 }  // namespace
 
 int main() {
+    TestPicoLegacyPoseMath();
     TestStringsAndLocales();
     TestThumbstickDeadzone();
     TestHeadsetSettings();

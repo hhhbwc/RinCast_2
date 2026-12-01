@@ -17,6 +17,8 @@
 #include "../gfx/gl.h"
 #include "../gfx/math.h"
 
+#include "ixr_backend.h"  // IXrBackend: the runtime seam (see the header for why it's inert)
+
 struct android_app;
 
 namespace rv {
@@ -33,6 +35,8 @@ inline XrPosef ToXr(const Pose& p) {
 }
 
 // A swapchain with one FBO (+ shared depth) per image.
+// NOTE: the offline gate (test-generation-contracts.py) asserts on this struct's
+// `role` field living here — keep the definition in this header.
 struct XrSwapchainGl {
     XrSwapchain handle = XR_NULL_HANDLE;
     int width = 0, height = 0;
@@ -61,77 +65,78 @@ struct FrameState {
     bool headValid = false;
 };
 
-class XrContext {
+class XrContext : public IXrBackend {
    public:
     // In two steps, so the headset's family is known before the session starts: `extensions`
     // are turned on where the runtime has them.
-    bool Init(android_app* app, const std::vector<const char*>& extensions);
+    bool Init(android_app* app, const std::vector<const char*>& extensions) override;
     // The stage first instead of the local floor; velocities from poses rather than the runtime's.
-    bool StartSession(bool preferStage, bool velocitiesFromPoses);
-    void Shutdown();
-    const std::string& RuntimeName() const { return m_runtimeName; }
+    bool StartSession(bool preferStage, bool velocitiesFromPoses) override;
+    void Shutdown() override;
+    const std::string& RuntimeName() const override { return m_runtimeName; }
     void SetCompatPlainOpenXr(bool v) { m_compatPlainOpenXr = v; }
     bool IsCompatPlainOpenXr() const { return m_compatPlainOpenXr; }
 
     // Returns false if the app should exit.
-    bool PollEvents();
-    bool Running() const { return m_running; }
-    bool Focused() const { return m_state == XR_SESSION_STATE_FOCUSED; }
-    bool Visible() const { return m_state == XR_SESSION_STATE_VISIBLE || m_state == XR_SESSION_STATE_FOCUSED; }
+    bool PollEvents() override;
+    bool Running() const override { return m_running; }
+    bool Focused() const override { return m_state == XR_SESSION_STATE_FOCUSED; }
+    bool Visible() const override { return m_state == XR_SESSION_STATE_VISIBLE || m_state == XR_SESSION_STATE_FOCUSED; }
 
-    bool BeginFrame(FrameState& frame);
+    bool BeginFrame(FrameState& frame) override;
     // Renders into the eye swapchain image; returns its FBO bound.
-    bool BindEye(int eye);
+    bool BindEye(int eye) override;
     void EndFrame(const FrameState& frame, const std::vector<const XrCompositionLayerBaseHeader*>& underlays,
                   bool projectionHasAlpha, const std::vector<const XrCompositionLayerBaseHeader*>& overlays,
-                  bool eyeLayer = true, int displayDeltaFrames = 0);
+                  bool eyeLayer = true, int displayDeltaFrames = 0) override;
 
     bool CreateSwapchain(int width, int height, int64_t format, int arraySize, bool withDepth, XrSwapchainGl& out,
-                         int mipCount = 1, const char* role = "swapchain");
-    bool DestroySwapchain(XrSwapchainGl& sc);
-    GLuint AcquireImage(XrSwapchainGl& sc);   // returns FBO
-    bool ReleaseImage(XrSwapchainGl& sc);
-    bool IsSrgbSwapchain() const { return m_srgbSwapchain; }
-    int64_t ColorSwapchainFormat() const { return m_colorSwapchainFormat; }
+                         int mipCount = 1, const char* role = "swapchain") override;
+    bool DestroySwapchain(XrSwapchainGl& sc) override;
+    GLuint AcquireImage(XrSwapchainGl& sc) override;  // returns FBO
+    bool ReleaseImage(XrSwapchainGl& sc) override;
+    bool IsSrgbSwapchain() const override { return m_srgbSwapchain; }
+    int64_t ColorSwapchainFormat() const override { return m_colorSwapchainFormat; }
     // ROUND18 L8-TELEM: image count of the swapchain CreateSwapchain made last (the VR stream's
     // queue depth, when read right after its swapchain is built).
-    uint32_t SwapchainImages() const { return m_swapchainImages; }
+    uint32_t SwapchainImages() const override { return m_swapchainImages; }
 
-    bool LocateSpace(XrSpace space, XrTime time, Pose& pose, Vec3* linVel = nullptr, Vec3* angVel = nullptr);
+    bool LocateSpace(XrSpace space, XrTime time, Pose& pose, Vec3* linVel = nullptr,
+                     Vec3* angVel = nullptr) override;
 
     // Display refresh rate (XR_FB_display_refresh_rate)
-    std::vector<float> RefreshRates() const { return m_refreshRates; }
-    float RefreshRate() const;
-    void SetRefreshRate(float hz);
-    void KeepRefreshRate();  // once a frame: asks again while the display isn't at the rate asked for
+    std::vector<float> RefreshRates() const override { return m_refreshRates; }
+    float RefreshRate() const override;
+    void SetRefreshRate(float hz) override;
+    void KeepRefreshRate() override;  // once a frame: asks again while the display isn't at the rate asked for
 
     // Passthrough (XR_FB_passthrough)
     bool PassthroughSupported() const { return m_passthrough != XR_NULL_HANDLE || m_alphaBlend; }
-    void SetPassthrough(bool enable);
+    void SetPassthrough(bool enable) override;
     // The lowest CPU and GPU levels the headset scales up from as needed (see the .cpp).
     void SetPerformanceLevels();
-    bool PassthroughActive() const { return m_passthroughActive; }
+    bool PassthroughActive() const override { return m_passthroughActive; }
 
     XrInstance Instance() const { return m_instance; }
     XrSession Session() const { return m_session; }
-    XrSpace AppSpace() const { return m_appSpace; }
+    XrSpace AppSpace() const override { return m_appSpace; }
     // The stage rather than the local floor, when the runtime has one. Between frames only.
-    void SetPreferStage(bool stage);
-    XrSpace ViewSpace() const { return m_viewSpace; }
+    void SetPreferStage(bool stage) override;
+    XrSpace ViewSpace() const override { return m_viewSpace; }
     XrSystemId System() const { return m_system; }
     int EyeWidth() const { return m_eyes[0].width; }
     int EyeHeight() const { return m_eyes[0].height; }
-    uint32_t RecommendedWidth() const { return m_recommendedWidth; }
-    uint32_t RecommendedHeight() const { return m_recommendedHeight; }
+    uint32_t RecommendedWidth() const override { return m_recommendedWidth; }
+    uint32_t RecommendedHeight() const override { return m_recommendedHeight; }
     bool HasExtension(const char* name) const;
-    bool CylinderLayers() const { return m_cylinder; }
-    bool LayerSettings() const { return m_layerSettings; }
+    bool CylinderLayers() const override { return m_cylinder; }
+    bool LayerSettings() const override { return m_layerSettings; }
     bool HandTracking() const { return m_handTracking; }
     // Recentering / boundary changes: incremented whenever the app space moves.
-    int SpaceGeneration() const { return m_spaceGeneration; }
-    int64_t ToMonotonicNs(XrTime t) const;
-    XrTime FromMonotonicNs(int64_t ns) const;
-    bool HeadsetMounted() const { return m_mounted; }
+    int SpaceGeneration() const override { return m_spaceGeneration; }
+    int64_t ToMonotonicNs(XrTime t) const override;
+    XrTime FromMonotonicNs(int64_t ns) const override;
+    bool HeadsetMounted() const override { return m_mounted; }
 
    private:
     bool InitEgl();

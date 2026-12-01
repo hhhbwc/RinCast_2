@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- PICO Neo 2 / Neo 2 Eye (Android 8.1, no OpenXR runtime). Merged over main:
+     drop the OpenXR-only metadata/queries and declare the legacy PVR VR mode. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- No OpenXR runtime on Neo 2: the broker service does not exist. -->
+    <queries tools:node="remove" />
+    <uses-permission android:name="org.khronos.openxr.permission.OPENXR" tools:node="remove" />
+    <uses-permission android:name="org.khronos.openxr.permission.OPENXR_SYSTEM" tools:node="remove" />
+    <uses-feature android:name="android.software.xr.api.openxr" tools:node="remove" />
+
+    <application>
+        <!-- Android XR Full Space mode has no meaning on Neo 2. -->
+        <property android:name="android.window.PROPERTY_XR_ACTIVITY_START_MODE" tools:node="remove" />
+        <uses-native-library android:name="libopenxr.google.so" android:required="false" tools:node="remove" />
+
+        <!-- Meta Quest metadata is meaningless here. -->
+        <meta-data android:name="com.oculus.supportedDevices" tools:node="remove" />
+        <meta-data android:name="com.oculus.intent.category.VR" tools:node="remove" />
+
+        <!-- PICO OpenXR bindings: Neo 2 predates them. -->
+        <meta-data android:name="pvr.sdk.version" tools:node="remove" />
+        <meta-data android:name="pxr.sdk.version_code" tools:node="remove" />
+        <meta-data android:name="handtracking" tools:node="remove" />
+        <meta-data android:name="picovr.software.eye_tracking" tools:node="remove" />
+        <meta-data android:name="picovr.software.face_tracking" tools:node="remove" />
+        <meta-data android:name="PICO.swift.feature" tools:node="remove" />
+
+        <!-- Legacy PVR SDK: tell PUI to run us in stereo VR mode. -->
+        <meta-data android:name="pvr.app.type" android:value="vr" tools:replace="android:value" />
+        <meta-data android:name="pvr.display.orientation" android:value="180" tools:replace="android:value" />
+        <meta-data android:name="com.pvr.hmd.trackingmode" android:value="6dof" />
+        <meta-data android:name="com.pvr.instructionset" android:value="32" />
+        <meta-data android:name="isPUI" android:value="0" />
+        <meta-data android:name="enable_entitlementcheck" android:value="0" />
+
+        <!-- Full replacement so the Quest/HTC/OpenXR intent categories are not
+             merged in: the Neo 2 has none of those runtimes. -->
+        <activity
+            android:name=".MainActivity"
+            android:configChanges="density|keyboard|keyboardHidden|navigation|orientation|screenLayout|screenSize|uiMode"
+            android:excludeFromRecents="false"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:resizeableActivity="false"
+            android:screenOrientation="landscape"
+            tools:node="replace">
+            <meta-data android:name="android.app.lib_name" android:value="rincast" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
