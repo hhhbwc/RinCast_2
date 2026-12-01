@@ -38,9 +38,20 @@ if ($running) {
     $running | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
 }
 
+$audioRestoreFailed = $false
 $streamer = Join-Path $installDir 'RinCast Streamer.exe'
 if (Test-Path $streamer) {
-    Start-Process $streamer -ArgumentList '--restore-audio-defaults' -Wait -ErrorAction SilentlyContinue
+    try {
+        if ($isAdmin) {
+            $p = Start-Process -FilePath $streamer -ArgumentList '--restore-audio-defaults' -Wait -PassThru -ErrorAction Stop
+        } else {
+            $p = Start-Process -FilePath $streamer -ArgumentList '--restore-audio-defaults' -Verb RunAs -Wait -PassThru -ErrorAction Stop
+        }
+        if ($p -and $p.ExitCode -ne 0) { $audioRestoreFailed = $true }
+    } catch {
+        $audioRestoreFailed = $true
+        Write-Warning "Failed to restore default audio devices: $($_.Exception.Message)"
+    }
 }
 
 if ($isAdmin) {
@@ -89,9 +100,13 @@ if ($isAdmin) {
 }
 
 if (-not $KeepSettings) {
-    Remove-Item (Join-Path $env:LOCALAPPDATA 'RinCast') -Recurse -Force -ErrorAction SilentlyContinue
-    if ($isAdmin) {
-        Remove-Item (Join-Path $env:ProgramData 'RinCast') -Recurse -Force -ErrorAction SilentlyContinue
+    if ($audioRestoreFailed) {
+        Write-Warning "Keeping RinCast data directories so replaced-audio-defaults.txt is preserved: $(Join-Path $env:LOCALAPPDATA 'RinCast') / $(Join-Path $env:ProgramData 'RinCast')"
+    } else {
+        Remove-Item (Join-Path $env:LOCALAPPDATA 'RinCast') -Recurse -Force -ErrorAction SilentlyContinue
+        if ($isAdmin) {
+            Remove-Item (Join-Path $env:ProgramData 'RinCast') -Recurse -Force -ErrorAction SilentlyContinue
+        }
     }
 }
 

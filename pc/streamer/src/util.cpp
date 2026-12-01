@@ -38,24 +38,16 @@ std::string Narrow(const std::wstring& s) {
 namespace {
 std::atomic<bool> g_serviceChildMode{false};
 
-void MigrateUserDataToProgramData(const std::filesystem::path& programDataDir) {
-    std::error_code ec;
-    if (std::filesystem::exists(programDataDir / L"settings.json", ec)) return;
-    const DWORD sessionId = WTSGetActiveConsoleSessionId();
-    if (sessionId == 0xFFFFFFFF) return;
-    HANDLE userToken = nullptr;
-    if (!WTSQueryUserToken(sessionId, &userToken) || !userToken) return;
-    PWSTR userLocal = nullptr;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, userToken, &userLocal)) && userLocal) {
-        const std::filesystem::path oldDir = std::filesystem::path(userLocal) / L"RinCast";
-        CoTaskMemFree(userLocal);
-        const std::filesystem::path oldSettings = oldDir / L"settings.json";
-        if (std::filesystem::exists(oldSettings, ec)) {
-            std::filesystem::copy_file(oldSettings, programDataDir / L"settings.json",
-                                       std::filesystem::copy_options::skip_existing, ec);
-        }
+std::filesystem::path ProgramDataDirPath() {
+    PWSTR path = nullptr;
+    std::filesystem::path p;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_ProgramData, 0, nullptr, &path)) && path) {
+        p = std::filesystem::path(path) / L"RinCast";
+        CoTaskMemFree(path);
+    } else {
+        p = std::filesystem::path(L"C:\\ProgramData\\RinCast");
     }
-    CloseHandle(userToken);
+    return p;
 }
 }  // namespace
 
@@ -75,6 +67,89 @@ bool IsRunningAsSystem() {
     return IsWellKnownSid(tu->User.Sid, WinLocalSystemSid) != FALSE;
 }
 
+MigrationStatus TryMigrateUserDataToProgramData() {
+    const std::filesystem::path programDataDir = ProgramDataDirPath();
+    std::error_code ec;
+    std::filesystem::create_directories(programDataDir, ec);
+    const std::filesystem::path okMarker = programDataDir / L"migrated.ok";
+    const std::filesystem::path statusMarker = programDataDir / L"migrated.status";
+    if (std::filesystem::exists(okMarker, ec)) return MigrationStatus::Done;
+
+    const DWORD sessionId = WTSGetActiveConsoleSessionId();
+    if (sessionId == 0xFFFFFFFF) {
+        WriteFileAtomic(statusMarker, "skipped-no-user\n");
+        return MigrationStatus::SkippedNoUser;
+    }
+    HANDLE userToken = nullptr;
+    if (!WTSQueryUserToken(sessionId, &userToken) || !userToken) {
+        WriteFileAtomic(statusMarker, "skipped-no-user\n");
+        return MigrationStatus::SkippedNoUser;
+    }
+
+    std::filesystem::path oldSettings;
+    PWSTR userLocal = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, userToken, &userLocal)) && userLocal) {
+        oldSettings = std::filesystem::path(userLocal) / L"RinCast" / L"settings.json";
+        CoTaskMemFree(userLocal);
+    }
+    CloseHandle(userToken);
+
+    if (oldSettings.empty() || !std::filesystem::exists(oldSettings, ec)) {
+        WriteFileAtomic(okMarker, "done-no-source\n");
+        WriteFileAtomic(statusMarker, "done\n");
+        return MigrationStatus::Done;
+    }
+
+    const std::filesystem::path dstSettings = programDataDir / L"settings.json";
+    if (std::filesystem::exists(dstSettings, ec)) {
+        // Allow overwriting only if target is an uninitialized/default file (empty serverId).
+        std::vector<uint8_t> existingBytes;
+        if (ReadFileBytes(dstSettings, existingBytes)) {
+            try {
+                const json existing = json::parse(existingBytes.begin(), existingBytes.end());
+                if (existing.is_object() && existing.contains("serverId") && existing["serverId"].is_string() &&
+                    !existing["serverId"].get<std::string>().empty()) {
+                    WriteFileAtomic(okMarker, "done-existing\n");
+                    WriteFileAtomic(statusMarker, "done\n");
+                    return MigrationStatus::Done;
+                }
+            } catch (...) {
+            }
+        }
+    }
+
+    // Preserve an untouched backup before mutating DPAPI-protected fields.
+    std::filesystem::copy_file(oldSettings, programDataDir / L"settings.json.migrated",
+                               std::filesystem::copy_options::overwrite_existing, ec);
+    std::vector<uint8_t> srcBytes;
+    if (!ReadFileBytes(oldSettings, srcBytes)) {
+        WriteFileAtomic(statusMarker, "failed\n");
+        return MigrationStatus::Failed;
+    }
+    try {
+        json j = json::parse(srcBytes.begin(), srcBytes.end());
+        if (j.is_object() && j.contains("cloudRefreshTokenProtected") &&
+            j["cloudRefreshTokenProtected"].is_string()) {
+            const std::string enc = j["cloudRefreshTokenProtected"].get<std::string>();
+            if (!enc.empty() && !UnprotectString(enc).has_value()) {
+                j["cloudRefreshTokenProtected"] = "";
+                j["needsReauth"] = true;
+            }
+        }
+        if (!WriteFileAtomic(dstSettings, j.dump(2))) {
+            WriteFileAtomic(statusMarker, "failed\n");
+            return MigrationStatus::Failed;
+        }
+    } catch (...) {
+        WriteFileAtomic(statusMarker, "failed\n");
+        return MigrationStatus::Failed;
+    }
+
+    WriteFileAtomic(okMarker, "done\n");
+    WriteFileAtomic(statusMarker, "done\n");
+    return MigrationStatus::Done;
+}
+
 std::filesystem::path DataDir() {
     static const std::filesystem::path dir = [] {
         wchar_t custom[MAX_PATH]{};
@@ -83,17 +158,7 @@ std::filesystem::path DataDir() {
         if (customLen > 0 && customLen < MAX_PATH) {
             p = std::filesystem::path(custom);
         } else if (IsServiceChildMode() || IsRunningAsSystem()) {
-            PWSTR path = nullptr;
-            if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_ProgramData, 0, nullptr, &path))) {
-                p = std::filesystem::path(path) / L"RinCast";
-                CoTaskMemFree(path);
-            } else {
-                p = std::filesystem::path(L"C:\\ProgramData\\RinCast");
-            }
-            std::error_code ec;
-            std::filesystem::create_directories(p, ec);
-            MigrateUserDataToProgramData(p);
-            return p;
+            p = ProgramDataDirPath();
         } else {
             PWSTR path = nullptr;
             if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &path))) {
@@ -188,13 +253,14 @@ std::string ProtectString(const std::string& plain) {
     return b64;
 }
 
-std::string UnprotectString(const std::string& b64) {
-    if (b64.empty()) return {};
+std::optional<std::string> UnprotectString(const std::string& b64) {
+    if (b64.empty()) return std::string{};
     auto bytes = Base64Decode(b64);
-    if (bytes.empty()) return {};
+    if (bytes.empty()) return std::nullopt;
     DATA_BLOB in{DWORD(bytes.size()), bytes.data()};
     DATA_BLOB out{};
-    if (!CryptUnprotectData(&in, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out)) return {};
+    if (!CryptUnprotectData(&in, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out))
+        return std::nullopt;
     std::string plain(reinterpret_cast<char*>(out.pbData), out.cbData);
     SecureZeroMemory(out.pbData, out.cbData);
     LocalFree(out.pbData);
