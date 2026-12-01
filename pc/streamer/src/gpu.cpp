@@ -61,6 +61,7 @@ ComPtr<ID3D11Device> CreateDevice(IDXGIAdapter* adapter, ComPtr<ID3D11DeviceCont
 }
 
 ComPtr<ID3DBlob> CompileShader(const char* source, const char* entry, const char* target) {
+    if (!source || !entry || !target) return nullptr;
     ComPtr<ID3DBlob> blob, errors;
     const HRESULT hr = D3DCompile(source, strlen(source), nullptr, nullptr, nullptr, entry, target,
                                   D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &errors);
@@ -90,6 +91,14 @@ float4 ps(V i) : SV_Target { return tex.Sample(samp, i.uv); }
 )";
 
 bool QuadRenderer::Init(ID3D11Device* device) {
+    m_vs.Reset();
+    m_ps.Reset();
+    m_cb.Reset();
+    m_linear.Reset();
+    m_blendAlpha.Reset();
+    m_blendInvert.Reset();
+    m_raster.Reset();
+    if (!device) return false;
     auto vs = CompileShader(kQuadShader, "vs", "vs_5_0");
     auto ps = CompileShader(kQuadShader, "ps", "ps_5_0");
     if (!vs || !ps) return false;
@@ -132,12 +141,17 @@ bool QuadRenderer::Init(ID3D11Device* device) {
     rd.ScissorEnable = FALSE;
     rd.DepthClipEnable = TRUE;
     device->CreateRasterizerState(&rd, &m_raster);
-    return m_vs && m_ps && m_cb;
+    return m_vs && m_ps && m_cb && m_linear && m_blendAlpha && m_blendInvert && m_raster;
 }
 
 void QuadRenderer::Draw(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* srv, ID3D11RenderTargetView* rtv,
                         UINT rtWidth, UINT rtHeight, float dstX, float dstY, float dstW, float dstH, Blend blend,
                         int uvRotation, float uvX, float uvY, float uvW, float uvH) {
+    if (!ctx || !srv || !rtv || rtWidth == 0 || rtHeight == 0 || !m_vs || !m_ps || !m_cb || !m_linear || !m_raster ||
+        !std::isfinite(dstX) || !std::isfinite(dstY) || !std::isfinite(dstW) || !std::isfinite(dstH) ||
+        !std::isfinite(uvX) || !std::isfinite(uvY) || !std::isfinite(uvW) || !std::isfinite(uvH)) {
+        return;
+    }
     D3D11_MAPPED_SUBRESOURCE mapped;
     if (FAILED(ctx->Map(m_cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return;
     auto* c = static_cast<Constants*>(mapped.pData);

@@ -2618,6 +2618,72 @@ void TestDesktopCaptureCursorBounds() {
     std::printf("streamer DesktopCapture cursor-shape bounds guards: ok\n");
 }
 
+// Verifies CompileShader null guards and QuadRenderer Init/Draw boundary handling on a real D3D11 device.
+// Prevents null dereferences, zero-size render-target division by zero, and NaN constant-buffer uploads.
+// Called by main() in rincast-streamer-tests.
+void TestGpuAndQuadRendererBounds() {
+    CHECK(rcs::CompileShader(nullptr, "vs", "vs_5_0") == nullptr);
+    CHECK(rcs::CompileShader("float4 ps():SV_Target{return 0;}", nullptr, "ps_5_0") == nullptr);
+    CHECK(rcs::CompileShader("float4 ps():SV_Target{return 0;}", "ps", nullptr) == nullptr);
+
+    rcs::QuadRenderer uninit;
+    CHECK(!uninit.Init(nullptr));
+    uninit.Draw(nullptr, nullptr, nullptr, 0, 0, 0, 0, 10, 10);
+
+    ComPtr<ID3D11DeviceContext> ctx;
+    auto dev = CreateHardwareOrWarpDevice(ctx);
+    CHECK(dev != nullptr);
+    if (!dev) return;
+
+    rcs::QuadRenderer quad;
+    CHECK(quad.Init(dev.Get()));
+
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = 4;
+    td.Height = 4;
+    td.MipLevels = td.ArraySize = td.SampleDesc.Count = 1;
+    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    uint32_t srcPx[16];
+    for (uint32_t& p : srcPx) p = 0xFF336699u;
+    D3D11_SUBRESOURCE_DATA init{srcPx, 4 * 4, 0};
+    ComPtr<ID3D11Texture2D> srcTex;
+    ComPtr<ID3D11ShaderResourceView> srv;
+    CHECK(SUCCEEDED(dev->CreateTexture2D(&td, &init, &srcTex)));
+    CHECK(SUCCEEDED(dev->CreateShaderResourceView(srcTex.Get(), nullptr, &srv)));
+
+    td.BindFlags = D3D11_BIND_RENDER_TARGET;
+    ComPtr<ID3D11Texture2D> rtTex;
+    ComPtr<ID3D11RenderTargetView> rtv;
+    CHECK(SUCCEEDED(dev->CreateTexture2D(&td, nullptr, &rtTex)));
+    CHECK(SUCCEEDED(dev->CreateRenderTargetView(rtTex.Get(), nullptr, &rtv)));
+    const float black[4] = {0, 0, 0, 1};
+    ctx->ClearRenderTargetView(rtv.Get(), black);
+
+    // Degenerate / non-finite calls must no-op safely without crashing.
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    quad.Draw(ctx.Get(), srv.Get(), rtv.Get(), 0, 4, 0, 0, 4, 4);
+    quad.Draw(ctx.Get(), srv.Get(), rtv.Get(), 4, 0, 0, 0, 4, 4);
+    quad.Draw(ctx.Get(), srv.Get(), rtv.Get(), 4, 4, qnan, 0, 4, 4);
+    quad.Draw(nullptr, srv.Get(), rtv.Get(), 4, 4, 0, 0, 4, 4);
+
+    // Valid draw fills render target with source color.
+    quad.Draw(ctx.Get(), srv.Get(), rtv.Get(), 4, 4, 0, 0, 4, 4);
+    td.Usage = D3D11_USAGE_STAGING;
+    td.BindFlags = 0;
+    td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    ComPtr<ID3D11Texture2D> staging;
+    CHECK(SUCCEEDED(dev->CreateTexture2D(&td, nullptr, &staging)));
+    ctx->CopyResource(staging.Get(), rtTex.Get());
+    D3D11_MAPPED_SUBRESOURCE map{};
+    CHECK(SUCCEEDED(ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &map)));
+    const auto* row = static_cast<const uint8_t*>(map.pData);
+    CHECK(row[0] == 0x99 && row[1] == 0x66 && row[2] == 0x33 && row[3] == 0xFF);
+    ctx->Unmap(staging.Get(), 0);
+    std::printf("streamer GPU CompileShader & QuadRenderer bounds guards: ok\n");
+}
+
 }  // namespace
 
 int main() {
@@ -2645,6 +2711,7 @@ int main() {
     TestPortMapperParsingGuards();
     TestGameLibraryAndMonitorGuards();
     TestDesktopCaptureCursorBounds();
+    TestGpuAndQuadRendererBounds();
     CoUninitialize();
 
     std::error_code ec;
