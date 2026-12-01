@@ -836,6 +836,13 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
                 validLayers.push_back({i, pose});
             }
         }
+        if (validLayers.empty()) {
+            LogEvery5s("Frame dropped: no submitted layer had a valid driver swap texture");
+            if (dstMutex) dstMutex->ReleaseSync(0);
+            g_shared->bridge.AbandonSlot(slot);
+            if (syncMutex) syncMutex->ReleaseSync(0);
+            return;
+        }
         std::deque<rcvr::TrackingSnapshot> historyCopy;
         rcvr::TrackingSnapshot fallbackTracking;
         {
@@ -853,6 +860,7 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
             const D3D11_VIEWPORT vp{float(eye * dd.Width / 2), 0, float(dd.Width / 2), float(dd.Height), 0, 1};
             const vr::HmdMatrix34_t& targetPose =
                 (textures[target.targetIdx][eye] != nullptr) ? layers[target.targetIdx][eye].mHmdPose : target.targetPose;
+            bool drewAny = false;
             for (size_t i = 0; i < layers.size(); i++) {
                 if (!textures[i][eye]) continue;
                 float reproj[9];
@@ -861,8 +869,9 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
                     reprojEnabled = rcvr::ComputeLayerReproj(layers[i][eye].mHmdPose, targetPose, reproj);
                     if (reprojEnabled) reprojCount++;
                 }
-                DrawLayer(textures[i][eye].Get(), layers[i][eye].bounds, dst, vp, i > 0,
+                DrawLayer(textures[i][eye].Get(), layers[i][eye].bounds, dst, vp, drewAny,
                           fovTan[eye], reproj, reprojEnabled);
+                drewAny = true;
             }
         }
         if (layers.size() > 1 && reprojCount > 0) {
@@ -879,10 +888,11 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
         if (syncMutex) syncMutex->ReleaseSync(0);
 
         // The size the game's eye images come in, for streaming at SteamVR's resolution.
-        if (textures[0][0]) {
+        const size_t sizeIdx = textures[0][0] ? 0 : target.targetIdx;
+        if (sizeIdx < textures.size() && textures[sizeIdx][0]) {
             D3D11_TEXTURE2D_DESC sd;
-            textures[0][0]->GetDesc(&sd);
-            const vr::VRTextureBounds_t& b = layers[0][0].bounds;
+            textures[sizeIdx][0]->GetDesc(&sd);
+            const vr::VRTextureBounds_t& b = layers[sizeIdx][0].bounds;
             s->renderedEyeWidth = LONG(sd.Width * std::fabs(b.uMax - b.uMin) + 0.5f);
             s->renderedEyeHeight = LONG(sd.Height * std::fabs(b.vMax - b.vMin) + 0.5f);
         }
@@ -1013,6 +1023,8 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
         D3DCompile(kBlitShader, strlen(kBlitShader), nullptr, nullptr, nullptr, "ps", "ps_5_0", 0, 0, &ps, &err);
         if (!vs || !ps) {
             Log("Shader compile failed");
+            m_device.Reset();
+            m_ctx.Reset();
             return;
         }
         m_device->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &m_vs);
