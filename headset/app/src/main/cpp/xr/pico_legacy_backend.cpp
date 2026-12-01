@@ -69,13 +69,20 @@ using PvrGetEyeDataFn = bool (*)(int*, int*, int*, float*, float*, float*, float
                                  float*, float*, float*, float*, float*, float*, float*, float*, float*,
                                  float*, float*, float*, float*, float*, float*, float*, int*);
 using PvrGetEyeIpdFn = bool (*)(float*);
+using PvrGetPsensorStateFn = int (*)();
+using PvrGetFloorHeightFn = float (*)();
+using PvrSetPerfLevelFn = int (*)(int);
+using PvrGetHmdTempFn = float (*)();
+using PvrGetFractionalVsyncFn = double (*)();
 
 constexpr int kTrackingPosition = 0x2;
 constexpr int kTrackingEye = 0x4;
 constexpr int kOriginFloor = 1;  // SteamVR standing universe expects a floor origin
+constexpr int kOriginStage = 2;
 constexpr int kEvInitRenderThread = 1024;
 constexpr int kEvPause = 1025;
 constexpr int kEvResume = 1026;
+constexpr const char* kSymFractionalVsync = "_ZN3PVR18GetFractionalVsyncEv";
 
 }  // namespace
 
@@ -285,27 +292,35 @@ bool PicoLegacyBackend::Init(android_app* app, const std::vector<const char*>& e
 
     float initIpd = 0.f;
     if (auto getIpd = Resolve<PvrGetIpdFn>("Pvr_GetIPD")) initIpd = getIpd();
+    const float floorH = Resolve<PvrGetFloorHeightFn>("Pvr_GetFloorHeight")
+                             ? Resolve<PvrGetFloorHeightFn>("Pvr_GetFloorHeight")()
+                             : -1.f;
+    const int psensor = Resolve<PvrGetPsensorStateFn>("Pvr_GetPsensorState")
+                            ? Resolve<PvrGetPsensorStateFn>("Pvr_GetPsensorState")()
+                            : -1;
     const auto* f0 = Resolve<const float*>("fEyeTextureFov0");
     const auto* f1 = Resolve<const float*>("fEyeTextureFov1");
     const char* glRenderer = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
     const char* glVersion = reinterpret_cast<const char*>(glGetString(GL_VERSION));
     RC_LOGI("Neo 2 probe: model=\"%s\" dev=\"%s\" build=\"%s\" android=%s(sdk=%s) gl=\"%s\" (%s) "
-            "trackMode=0x%x eye=%s ipd=%.4f sdkFov=(%.1f,%.1f) syms[camEnd=%d pose=%d warp=%d re=%d eyeFn=%d]",
+            "trackMode=0x%x eye=%s ipd=%.4f floorH=%.3f psensor=%d sdkFov=(%.1f,%.1f) "
+            "syms[camEnd=%d pose=%d warp=%d re=%d eyeFn=%d vsync=%d]",
             ReadSysProp("ro.product.model").c_str(), ReadSysProp("ro.product.device").c_str(),
             ReadSysProp("ro.build.display.id").c_str(), ReadSysProp("ro.build.version.release").c_str(),
             ReadSysProp("ro.build.version.sdk").c_str(), glRenderer ? glRenderer : "?",
-            glVersion ? glVersion : "?", trackingMode, m_eyeSupported ? "yes" : "no", initIpd,
+            glVersion ? glVersion : "?", trackingMode, m_eyeSupported ? "yes" : "no", initIpd, floorH, psensor,
             f0 ? *f0 : -1.f, f1 ? *f1 : -1.f, Resolve<PvrCameraEndFrameFn>("PVR_CameraEndFrame") != nullptr,
             Resolve<PvrChangeRenderPoseFn>("PVR_ChangeRenderPose") != nullptr,
             Resolve<PvrTimeWarpFn>("PVR_TimeWarpEvent") != nullptr,
             Resolve<GetRenderEventFuncFn>("GetRenderEventFunc") != nullptr,
-            Resolve<PvrGetEyeDataFn>("Pvr_GetEyeTrackingData") != nullptr);
+            Resolve<PvrGetEyeDataFn>("Pvr_GetEyeTrackingData") != nullptr,
+            Resolve<PvrGetFractionalVsyncFn>(kSymFractionalVsync) != nullptr);
     return true;
 }
 
 bool PicoLegacyBackend::StartSession(bool preferStage, bool velocitiesFromPoses) {
     (void)velocitiesFromPoses;
-    m_preferStage = preferStage;
+    SetPreferStage(preferStage);
     const int eyeDim = int(pico_legacy::kNeo2RecommendedEyeSize);
     for (int eye = 0; eye < 2; ++eye) {
         if (m_eyes[eye].fbos.empty() &&
@@ -315,6 +330,8 @@ bool PicoLegacyBackend::StartSession(bool preferStage, bool velocitiesFromPoses)
             return false;
         }
     }
+    if (auto setCpu = Resolve<PvrSetPerfLevelFn>("PVR_SetCpuLevel")) setCpu(2);
+    if (auto setGpu = Resolve<PvrSetPerfLevelFn>("PVR_SetGpuLevel")) setGpu(2);
     m_running = true;
     m_epochNs = rc::NowNs();
     return true;
@@ -382,8 +399,12 @@ bool PicoLegacyBackend::BeginFrame(FrameState& frame) {
     frame.head = {headQ, headP};
     frame.headValid = true;
     frame.shouldRender = true;
-    frame.predictedDisplayTime = static_cast<XrTime>(rc::NowNs() - m_epochNs);
     frame.period = int64_t(1'000'000'000.0 / double(pico_legacy::kNeo2RefreshHz));
+    const double fv = Resolve<PvrGetFractionalVsyncFn>(kSymFractionalVsync)
+                          ? Resolve<PvrGetFractionalVsyncFn>(kSymFractionalVsync)()
+                          : -1.0;
+    const int64_t vsyncOffsetNs = pico_legacy::PredictDisplayOffsetNs(fv, frame.period);
+    frame.predictedDisplayTime = static_cast<XrTime>((rc::NowNs() - m_epochNs) + vsyncOffsetNs);
 
     float ipd = pico_legacy::kNeo2DefaultIpdM;
     if (auto getIpd = Resolve<PvrGetIpdFn>("Pvr_GetIPD")) {
@@ -439,9 +460,16 @@ bool PicoLegacyBackend::BeginFrame(FrameState& frame) {
             c1 = g_controllers[1].connected;
             b1 = g_controllers[1].keys[10];
         }
-        RC_LOGI("Neo 2 5s: views=%d ipd=%.4f fov=%.1fx%.1f eye=%d/%d ctrl0=%d(%d%%) ctrl1=%d(%d%%) warp=%d",
+        const int psensor = Resolve<PvrGetPsensorStateFn>("Pvr_GetPsensorState")
+                                ? Resolve<PvrGetPsensorStateFn>("Pvr_GetPsensorState")()
+                                : -1;
+        const float hmdTemp = Resolve<PvrGetHmdTempFn>("PVR_GetHmdBatteryTemperature")
+                                  ? Resolve<PvrGetHmdTempFn>("PVR_GetHmdBatteryTemperature")()
+                                  : -1.f;
+        RC_LOGI("Neo 2 5s: views=%d ipd=%.4f fov=%.1fx%.1f eye=%d/%d ctrl0=%d(%d%%) ctrl1=%d(%d%%) "
+                "psensor=%d temp=%.1f vsync=%.2f warp=%d",
                 views, ipd, sdkFovX, sdkFovY, m_eyeSupported ? 1 : 0, m_eyeEnabled ? 1 : 0,
-                c0 ? 1 : 0, b0, c1 ? 1 : 0, b1, m_warpInited ? 1 : 0);
+                c0 ? 1 : 0, b0, c1 ? 1 : 0, b1, psensor, hmdTemp, fv, m_warpInited ? 1 : 0);
     }
     return true;
 }
@@ -583,6 +611,14 @@ void PicoLegacyBackend::SetRefreshRate(float hz) {
     // Neo 2 is fixed 75 Hz (72 on early firmware); the runtime cannot change it.
     (void)hz;
     RC_LOGI("Neo 2: refresh rate is fixed at %.0f Hz", pico_legacy::kNeo2RefreshHz);
+}
+
+void PicoLegacyBackend::SetPreferStage(bool stage) {
+    if (m_preferStage == stage) return;
+    m_preferStage = stage;
+    if (auto setOrigin = Resolve<PvrSetTrackingOriginFn>("Pvr_SetTrackingOriginType")) {
+        setOrigin(stage ? kOriginStage : kOriginFloor);
+    }
 }
 
 bool PicoLegacyBackend::LocateSpace(XrSpace space, XrTime time, Pose& pose, Vec3* linVel, Vec3* angVel) {
