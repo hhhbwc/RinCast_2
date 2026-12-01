@@ -5,6 +5,61 @@
 
 namespace rv {
 
+namespace {
+
+// Reads a string field from a JSON object without throwing on missing or wrong-typed values.
+// Prevents malformed cloud API responses from terminating background Cloud worker threads.
+// Called by Cloud methods in cloud.cpp.
+std::string JsonStr(const json& obj, const char* key, const std::string& fallback = {}) {
+    if (!obj.is_object()) return fallback;
+    const auto it = obj.find(key);
+    return (it != obj.end() && it->is_string()) ? it->get<std::string>() : fallback;
+}
+
+// Reads a 64-bit integer field from a JSON object without throwing on wrong-typed values.
+// Prevents nlohmann::json::type_error crashes when numeric fields arrive as strings or nulls.
+// Called by Cloud methods in cloud.cpp.
+int64_t JsonInt64(const json& obj, const char* key, int64_t fallback = 0) {
+    if (!obj.is_object()) return fallback;
+    const auto it = obj.find(key);
+    if (it == obj.end() || it->is_boolean()) return fallback;
+    if (it->is_number_integer()) return it->get<int64_t>();
+    if (it->is_number_unsigned()) {
+        const uint64_t u = it->get<uint64_t>();
+        return u > uint64_t(INT64_MAX) ? INT64_MAX : int64_t(u);
+    }
+    return fallback;
+}
+
+// Reads a boolean field from a JSON object without throwing on wrong-typed values.
+// Prevents nlohmann::json::type_error crashes when online/busy flags are malformed.
+// Called by Cloud::Run() in cloud.cpp.
+bool JsonBool(const json& obj, const char* key, bool fallback = false) {
+    if (!obj.is_object()) return fallback;
+    const auto it = obj.find(key);
+    return (it != obj.end() && it->is_boolean()) ? it->get<bool>() : fallback;
+}
+
+// Reads a nested JSON object field safely, returning an empty object when missing or wrong-typed.
+// Prevents operator[] / value() type_error exceptions on malformed user or rendezvous payloads.
+// Called by Cloud methods in cloud.cpp.
+json JsonObj(const json& obj, const char* key) {
+    if (!obj.is_object()) return json::object();
+    const auto it = obj.find(key);
+    return (it != obj.end() && it->is_object()) ? *it : json::object();
+}
+
+// Reads a JSON array field safely, returning an empty array when missing or wrong-typed.
+// Prevents iteration exceptions when pcs or pcLocalAddrs arrives as null or scalar.
+// Called by Cloud::Run()/Connect() in cloud.cpp.
+json JsonArr(const json& obj, const char* key) {
+    if (!obj.is_object()) return json::array();
+    const auto it = obj.find(key);
+    return (it != obj.end() && it->is_array()) ? *it : json::array();
+}
+
+}  // namespace
+
 void Cloud::Start(const std::string& serverUrl, const std::string& refreshToken, const std::string& userName,
                   std::function<void(const std::string&, const std::string&)> persist) {
     std::lock_guard lifecycleLock(m_lifecycleMutex);
@@ -134,8 +189,13 @@ json Cloud::Api(const std::string& method, const std::string& path, const json& 
         access = m_access;
     }
     while (!server.empty() && server.back() == '/') server.pop_back();
+    if (server.empty()) {
+        if (status) *status = 0;
+        return json::object();
+    }
     const auto r = Platform::Http(method, server + "/api/v1" + path, body.is_null() ? "" : body.dump(), access, timeoutMs);
     if (status) *status = r.status;
+    if (r.body.empty()) return json::object();
     try {
         return json::parse(r.body);
     } catch (...) {
@@ -164,10 +224,12 @@ bool Cloud::EnsureAccess() {
     std::function<void(const std::string&, const std::string&)> persist;
     {
         std::lock_guard lock(m_mutex);
-        m_access = r.value("accessToken", "");
-        m_refresh = r.value("refreshToken", m_refresh);
-        m_accessExpiry = rc::NowNs() + int64_t(r.value("expiresIn", 3600) - 60) * 1'000'000'000LL;
-        if (r.contains("user")) m_userName = r["user"].value("name", m_userName);
+        m_access = JsonStr(r, "accessToken");
+        m_refresh = JsonStr(r, "refreshToken", m_refresh);
+        const int64_t safeSec = ClampCloudLifetimeSec(JsonInt64(r, "expiresIn", 3600), 60, 31'536'000);
+        m_accessExpiry = rc::NowNs() + (safeSec - 60) * 1'000'000'000LL;
+        const json user = JsonObj(r, "user");
+        if (!user.empty()) m_userName = JsonStr(user, "name", m_userName);
         newRefresh = m_refresh;
         name = m_userName;
         persist = m_persist;
@@ -191,16 +253,17 @@ void Cloud::Run() {
                                &status);
             std::lock_guard lock(m_mutex);
             if (status == 200) {
-                m_deviceCode = r.value("deviceCode", "");
-                m_userCode = r.value("userCode", "");
-                m_verificationUrl = r.value("verificationUri", "");
-                m_pollInterval = std::max(2, r.value("interval", 3));
-                m_codeExpiry = now + int64_t(r.value("expiresIn", 600)) * 1'000'000'000LL;
+                m_deviceCode = JsonStr(r, "deviceCode");
+                m_userCode = JsonStr(r, "userCode");
+                m_verificationUrl = JsonStr(r, "verificationUri");
+                m_pollInterval = int(ClampCloudLifetimeSec(JsonInt64(r, "interval", 3), 2, 60));
+                const int64_t codeSec = ClampCloudLifetimeSec(JsonInt64(r, "expiresIn", 600), 30, 86400);
+                m_codeExpiry = now + codeSec * 1'000'000'000LL;
                 m_error.clear();
                 m_state = SignInState::WaitingForApproval;
             } else {
                 m_error = status == 0 ? "Can't reach the RinCast server. Check your internet connection."
-                                      : r.value("message", "Sign-in is unavailable right now.");
+                                      : JsonStr(r, "message", "Sign-in is unavailable right now.");
                 m_state = SignInState::Error;
             }
         }
@@ -225,10 +288,12 @@ void Cloud::Run() {
                 std::function<void(const std::string&, const std::string&)> persist;
                 {
                     std::lock_guard lock(m_mutex);
-                    m_access = r.value("accessToken", "");
-                    m_refresh = r.value("refreshToken", "");
-                    m_accessExpiry = now + int64_t(r.value("expiresIn", 3600) - 60) * 1'000'000'000LL;
-                    m_userName = r.contains("user") ? r["user"].value("name", "") : "";
+                    m_access = JsonStr(r, "accessToken");
+                    m_refresh = JsonStr(r, "refreshToken");
+                    const int64_t safeSec = ClampCloudLifetimeSec(JsonInt64(r, "expiresIn", 3600), 60, 31'536'000);
+                    m_accessExpiry = now + (safeSec - 60) * 1'000'000'000LL;
+                    const json user = JsonObj(r, "user");
+                    m_userName = JsonStr(user, "name");
                     m_deviceCode.clear();
                     m_userCode.clear();
                     refresh = m_refresh;
@@ -238,12 +303,12 @@ void Cloud::Run() {
                 m_state = SignInState::SignedIn;
                 if (persist && m_running) persist(refresh, name);
                 m_refreshNow = true;
-            } else if (r.value("error", "") == "expired_token") {
+            } else if (JsonStr(r, "error") == "expired_token") {
                 std::lock_guard lock(m_mutex);
                 m_state = SignInState::Error;
                 m_error = "The code expired. Try again.";
-            } else if (r.value("error", "") == "slow_down") {
-                m_pollInterval++;
+            } else if (JsonStr(r, "error") == "slow_down") {
+                m_pollInterval = std::min(m_pollInterval + 1, 60);
             }
         }
 
@@ -254,9 +319,11 @@ void Cloud::Run() {
             const json r = Api("GET", "/pcs", json(), &status);
             if (status == 200) {
                 std::vector<CloudPc> pcs;
-                for (const auto& p : r.value("pcs", json::array()))
-                    pcs.push_back({p.value("id", ""), p.value("name", ""), p.value("gpu", ""), p.value("online", false),
-                                   p.value("busy", false)});
+                for (const auto& p : JsonArr(r, "pcs")) {
+                    if (!p.is_object()) continue;
+                    pcs.push_back({JsonStr(p, "id"), JsonStr(p, "name"), JsonStr(p, "gpu"), JsonBool(p, "online"),
+                                   JsonBool(p, "busy")});
+                }
                 std::lock_guard lock(m_mutex);
                 m_pcs = std::move(pcs);
             }
@@ -276,24 +343,29 @@ void Cloud::Connect(const std::string& pcId, const std::string& pcName,
         const json r = Api("POST", "/connect", json{{"pcId", pcId}}, &status, 20000);
         if (!m_running) return;
         if (status != 200) {
-            if (done) done(false, {}, status == 0 ? "Can't reach the RinCast server." : r.value("message", "Couldn't connect."));
+            if (done)
+                done(false, {},
+                     status == 0 ? "Can't reach the RinCast server." : JsonStr(r, "message", "Couldn't connect."));
             return;
         }
         ConnectTarget t;
-        t.name = r.value("pcName", pcName);
-        t.cloudSession = r.value("sessionId", "");
-        t.connectSecret = r.value("connectSecret", "");
-        t.sessionToken = r.value("relayToken", "");
-        const json rv = r.value("rendezvous", json::object());
+        t.name = JsonStr(r, "pcName", pcName);
+        t.cloudSession = JsonStr(r, "sessionId");
+        t.connectSecret = JsonStr(r, "connectSecret");
+        t.sessionToken = JsonStr(r, "relayToken");
+        const json rv = JsonObj(r, "rendezvous");
+        const std::string rvHost = JsonStr(rv, "host");
+        const int64_t rvPort = JsonInt64(rv, "port", 0);
         // Every address the rendezvous host resolves to: registering over IPv4 and IPv6
         // lets the server tell the PC where we are reachable on both.
-        t.rendezvous = rc::NetAddress::ResolveAll(rv.value("host", ""), uint16_t(rv.value("port", 0)));
+        if (!rvHost.empty() && rvPort > 0 && rvPort <= 65535)
+            t.rendezvous = rc::NetAddress::ResolveAll(rvHost, uint16_t(rvPort));
         if (!m_running) return;
         if (t.rendezvous.empty()) {
             if (done) done(false, {}, "Can't reach the RinCast server's connection service.");
             return;
         }
-        for (const auto& a : r.value("pcLocalAddrs", json::array())) {
+        for (const auto& a : JsonArr(r, "pcLocalAddrs")) {
             rc::NetAddress addr;
             if (a.is_string() && rc::NetAddress::ParseEndpoint(a.get<std::string>(), addr)) t.pcLocalAddrs.push_back(addr);
         }

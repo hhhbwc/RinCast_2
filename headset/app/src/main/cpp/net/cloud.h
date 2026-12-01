@@ -2,8 +2,10 @@
 // list the account's PCs and request remote connections.
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <mutex>
@@ -14,6 +16,13 @@
 #include "stream_client.h"
 
 namespace rv {
+
+// Clamps a server-provided lifetime in seconds into [minSec, maxSec].
+// Prevents int64_t nanosecond multiplication overflow and negative-lifetime refresh storms.
+// Called by Cloud::EnsureAccess()/Run() in cloud.cpp and unit-tested by rincast-headset-tests.
+inline int64_t ClampCloudLifetimeSec(int64_t rawSec, int64_t minSec, int64_t maxSec) {
+    return std::clamp(rawSec, minSec, maxSec);
+}
 
 struct CloudPc {
     std::string id;
