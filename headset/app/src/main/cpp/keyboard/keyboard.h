@@ -55,7 +55,7 @@ class Keyboard {
     // What a canvas point is: a key (Content), a handle, or nothing (the ray goes through).
     HitZone ZoneAt(Vec2 px) const;
     void SetVisible(bool visible);
-    void SetDirectVk(bool on) { m_directVk = on; }
+    void SetDirectVk(bool on);
     // Where it opens: BetterFrame's spot, in front, below the eyes, leaning back like a laptop.
     Pose PlaceInFront(const Pose& head) const;
     static const std::vector<std::string>& ThemeNames();
@@ -127,6 +127,7 @@ class Keyboard {
     bool LockTap(const std::string& name, bool on, float now);
     void ModsUsed();
     bool ShiftHeld() const;
+    bool DirectVkActive() const;
     void Flash(const std::string& msg, float secs = 2.5f);
     void Sound(bool big);
 
@@ -203,6 +204,7 @@ class Keyboard {
     float m_msgUntil = 0;
     bool m_visible = false;
     bool m_directVk = true;
+    bool m_directShiftDown = false;
     float m_now = 0;
 
     // romaji, Korean, Vietnamese

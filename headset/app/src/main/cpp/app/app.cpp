@@ -2055,7 +2055,7 @@ void App::Frame() {
     const bool isPico = m_headset && std::strcmp(m_headset->Family(), "PICO") == 0;
     m_xr.SetPerformanceLevels(m_mode == Mode::Vr && (uiLayer || isPico));
     m_keyboard.SetVisible(IsVisible("keyboard"));
-    m_keyboard.SetDirectVk(m_client.GetState() == StreamClient::State::Connected && m_mode == Mode::Desktop);
+    m_keyboard.SetDirectVk(m_client.GetState() == StreamClient::State::Connected);
     if (Window* kbw = m_windows.Find("keyboard"); kbw && kbw->visible) m_keyboard.Size(*kbw);
     m_windows.RenderCanvases(dt, m_time);
     UpdateUiLayers();

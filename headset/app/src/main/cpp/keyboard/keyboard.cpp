@@ -102,8 +102,28 @@ void Keyboard::SetVisible(bool visible) {
     m_clicks.SetOpen(visible && m_conf.sound != "off");
     if (!visible) {
         for (int s = 0; s < 2; s++) Release(s, m_now);
+        if (m_directShiftDown) {
+            if (m_out.key) m_out.key(VK_SHIFT, false);
+            m_directShiftDown = false;
+        }
         m_repeat.reset();
     }
+}
+
+void Keyboard::SetDirectVk(bool on) {
+    if (m_directVk == on) return;
+    m_directVk = on;
+    m_layoutKey.clear();
+    if (!on && m_directShiftDown) {
+        if (m_out.key) m_out.key(VK_SHIFT, false);
+        m_directShiftDown = false;
+    }
+}
+
+bool Keyboard::DirectVkActive() const {
+    if (!m_directVk) return false;
+    const Lang& lang = Data::Get().Language(m_st.lang);
+    return !lang.romaji && lang.ime.empty();
 }
 
 Pose Keyboard::PlaceInFront(const Pose& head) const {
@@ -208,7 +228,8 @@ void Keyboard::Layout() {
     const int refRows = int(abc.size());
     const std::vector<Row> rows = m_st.page == "abc" ? abc : d.RowsFor(m_st.layout, m_st.page, m_st.lang, m_st.fmt, m_st);
     const float barH = m_uph * 0.6f;
-    const float stripH = m_st.words ? m_uph * 0.62f : 0;
+    const bool showWords = m_st.words && !DirectVkActive();
+    const float stripH = showWords ? m_uph * 0.62f : 0;
     // room above the keys for the letter bubbles, labels and messages (BetterFrame floats them above)
     m_top = m_uph * 1.25f;
     const float top = m_top + m_margin + stripH + (stripH > 0 ? m_gap : 0);
@@ -239,7 +260,7 @@ void Keyboard::Layout() {
         if (!bar[i].spacer) m_items.push_back({bar[i], x, by, x + w - m_gap, by + barH});
         x += w;
     }
-    if (m_st.words && !m_st.mic) {  // the word bar: three spots to tap
+    if (showWords && !m_st.mic) {  // the word bar: three spots to tap
         const float cw = (m_gx1 - m_gx0 + m_gap) / 3;
         for (int i = 0; i < 3; i++) {
             Key k;
@@ -707,6 +728,7 @@ void Keyboard::Build(UiRenderer& R, Window& w, float now) {
 void Keyboard::Size(Window& w) {
     const std::string key = m_st.layout + "|" + m_st.page + "|" + m_st.lang + "|" + m_st.fmt + "|" + m_conf.bar + "|" +
                             m_conf.bottom + "|" + m_conf.theme + "|" + std::to_string(m_st.words) + "|" +
+                            std::to_string(DirectVkActive()) + "|" +
                             m_st.lgroup + std::to_string(m_st.lpage) + "|" + std::to_string(m_st.ecat) + "|" + std::to_string(m_st.epage) + "|" + std::to_string(m_st.etone) +
                             "|" + std::to_string(m_st.efav.size()) + std::to_string(m_st.erecent.size()) + "|" +
                             std::to_string(m_st.swipe) + std::to_string(m_st.curved) + std::to_string(m_st.panel);
@@ -715,6 +737,10 @@ void Keyboard::Size(Window& w) {
         for (Slot& s : m_slots) {
             s.hover = s.held = s.ehold = s.flick = -1;
             s.swipe.reset();
+        }
+        if (m_directShiftDown) {
+            if (m_out.key) m_out.key(VK_SHIFT, false);
+            m_directShiftDown = false;
         }
         m_repeat.reset();
         m_shiftLock.reset();
@@ -826,10 +852,17 @@ void Keyboard::Release(int sl, float now) {
         Press(k, true);
     }
     s.ehold = -1;
-    if (s.held >= 0 && s.held < int(m_items.size()) && m_items[s.held].k.act == "shift" && m_shiftTyped) {
-        // let go of a Shift held while typing: it turns off, like a real keyboard
-        m_shiftTyped = false;
-        m_st.shift = false;
+    if (s.held >= 0 && s.held < int(m_items.size()) && m_items[s.held].k.act == "shift") {
+        if (m_directShiftDown) {
+            if (m_out.key) m_out.key(VK_SHIFT, false);
+            m_directShiftDown = false;
+            m_shiftTyped = false;
+            m_st.shift = false;
+        } else if (m_shiftTyped) {
+            // let go of a Shift held while typing: it turns off, like a real keyboard
+            m_shiftTyped = false;
+            m_st.shift = false;
+        }
     }
     s.held = -1;
     if (s.flick >= 0) FinishFlick(sl);
@@ -1018,7 +1051,7 @@ void Keyboard::Tap(uint16_t vk, bool withMods, bool withShift) {
         if (m_st.altm) mods.push_back(VK_ALT);
         if (m_st.meta) mods.push_back(VK_WIN);
     }
-    if (withShift && m_st.shift) mods.push_back(VK_SHIFT);
+    if (withShift && m_st.shift && !m_directShiftDown) mods.push_back(VK_SHIFT);
     for (uint16_t m : mods) m_out.key(m, true);
     m_out.key(vk, true);
     m_out.key(vk, false);
@@ -1048,7 +1081,7 @@ void Keyboard::Press(const Key& k, bool quiet) {
     if (!quiet) Sound(k.act == "space" || k.act == "enter");
     const bool mods = m_st.ctrl || m_st.altm || m_st.meta;
     if (!lang.ime.empty() && ComposePress(k)) return;
-    if (!StartsWith(k.act, "sugg:")) {
+    if (!DirectVkActive() && !StartsWith(k.act, "sugg:")) {
         NoteWord(k);
         if (m_autoSpace) {
             m_autoSpace = false;
@@ -1090,7 +1123,7 @@ void Keyboard::Press(const Key& k, bool quiet) {
             }
         } else if (mods && c.size() == 1 && isalnum(static_cast<unsigned char>(c[0]))) {
             Tap(uint16_t(toupper(static_cast<unsigned char>(c[0]))), true, true);  // Ctrl + letter: a shortcut
-        } else if (m_directVk && !lang.romaji && lang.ime.empty() && c.size() == 1) {
+        } else if (DirectVkActive() && c.size() == 1) {
             uint16_t vk = 0;
             bool needShift = false;
             const char ch = c[0];
@@ -1119,9 +1152,10 @@ void Keyboard::Press(const Key& k, bool quiet) {
                 }
             }
             if (vk) {
-                if (needShift && !m_st.shift) m_out.key(VK_SHIFT, true);
+                const bool pulseShift = needShift && !m_directShiftDown;
+                if (pulseShift && m_out.key) m_out.key(VK_SHIFT, true);
                 Tap(vk, true, false);
-                if (needShift && !m_st.shift) m_out.key(VK_SHIFT, false);
+                if (pulseShift && m_out.key) m_out.key(VK_SHIFT, false);
             } else {
                 TypeText(c);
             }
@@ -1156,7 +1190,20 @@ void Keyboard::Press(const Key& k, bool quiet) {
             if (m_st.shift && a != "space" && !m_st.locks.count("shift")) m_st.shift = false;  // (Shift is for one key)
         } else if (a == "shift") {  // tap twice quickly for Caps Lock
             m_shiftTyped = false;
-            if (m_st.caps) {
+            if (DirectVkActive()) {
+                if (!m_directShiftDown) {
+                    if (m_out.key) m_out.key(VK_SHIFT, true);
+                    m_directShiftDown = true;
+                }
+                if (m_st.caps) {
+                    m_st.caps = m_st.shift = false;
+                } else if (m_now - m_lastShift < 0.35f && m_prevAct == "shift") {
+                    m_st.caps = true;
+                    m_st.shift = false;
+                } else {
+                    m_st.shift = true;
+                }
+            } else if (m_st.caps) {
                 m_st.caps = m_st.shift = false;
             } else if (m_now - m_lastShift < 0.35f && m_st.shift && m_prevAct == "shift") {
                 m_st.caps = true;
@@ -1545,7 +1592,8 @@ std::string Keyboard::SwipeLang() const {
 }
 
 bool Keyboard::SwipeReady(const Key& k) const {
-    return m_st.swipe && k.ch && m_st.page == "abc" && m_st.alt < 0 && !(m_st.ctrl || m_st.altm || m_st.meta) && !SwipeLang().empty();
+    return !DirectVkActive() && m_st.swipe && k.ch && m_st.page == "abc" && m_st.alt < 0 &&
+           !(m_st.ctrl || m_st.altm || m_st.meta) && !SwipeLang().empty();
 }
 
 float Keyboard::KeyW() const {
@@ -1662,7 +1710,7 @@ void Keyboard::FinishSwipe(int sl, float now) {
 }
 
 void Keyboard::PickSuggestion(int i) {
-    if (!m_st.words || i < 0 || i >= int(m_wordList.size())) return;
+    if (!m_st.words || DirectVkActive() || i < 0 || i >= int(m_wordList.size())) return;
     Sound(false);
     const std::string w = m_wordList[i];
     if (m_wordMode == "swipe") {  // swap the swiped word for this one
@@ -1682,7 +1730,7 @@ void Keyboard::PickSuggestion(int i) {
 }
 
 void Keyboard::NoteWord(const Key& k) {
-    if (!m_st.words) return;
+    if (!m_st.words || DirectVkActive()) return;
     const Data& d = Data::Get();
     const std::string c = k.ch ? CharFor(k) : "";
     if (Length(c) == 1 && (d.IsAlpha(c) || c == "'") && !(m_st.ctrl || m_st.altm || m_st.meta)) {
@@ -1703,7 +1751,7 @@ void Keyboard::NoteWord(const Key& k) {
 }
 
 void Keyboard::UpdateWords(float now) {
-    if (!m_st.words) return;
+    if (!m_st.words || DirectVkActive()) return;
     Swipe* sw = nullptr;
     for (Slot& s : m_slots)
         if (s.swipe) sw = s.swipe.get();
