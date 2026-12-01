@@ -35,9 +35,8 @@ static void QueryDisplayConfig(std::map<std::wstring, std::pair<std::wstring, do
         target.header.id = path.targetInfo.id;
         std::wstring friendly;
         if (DisplayConfigGetDeviceInfo(&target.header) == ERROR_SUCCESS) friendly = target.monitorFriendlyDeviceName;
-        double hz = 60;
         const auto& rr = path.targetInfo.refreshRate;
-        if (rr.Denominator) hz = double(rr.Numerator) / rr.Denominator;
+        const double hz = SanitizeRefreshHz(rr.Numerator, rr.Denominator);
         out[source.viewGdiDeviceName] = {friendly, hz};
     }
 }
@@ -70,6 +69,7 @@ std::vector<MonitorInfo> EnumerateMonitors() {
             }
             m.width = od.DesktopCoordinates.right - od.DesktopCoordinates.left;
             m.height = od.DesktopCoordinates.bottom - od.DesktopCoordinates.top;
+            if (m.width <= 0 || m.height <= 0) continue;
             MONITORINFOEXW mi{};
             mi.cbSize = sizeof(mi);
             if (GetMonitorInfoW(od.Monitor, &mi)) m.primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;

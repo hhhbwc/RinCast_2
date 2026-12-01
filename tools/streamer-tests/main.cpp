@@ -42,6 +42,8 @@
 #include "input/input_injector.h"
 #include "net/http.h"
 #include "net/port_mapper.h"
+#include "games/game_library.h"
+#include "capture/monitors.h"
 #include "vr/face_share.h"
 #include "vr/osc_eye_receiver.h"
 #include "gpu.h"
@@ -2560,6 +2562,38 @@ void TestPortMapperParsingGuards() {
     std::printf("streamer PortMapper SSDP/UPnP parsing guards: ok\n");
 }
 
+// Verifies GameLibrary digit/epoch/launch-URL guards and MonitorInfo refresh-rate sanitization.
+// Prevents VDF stoll overflow crashes, path traversal, unsafe ShellExecute schemes, and 0 Hz pacing.
+// Called by main() in rincast-streamer-tests.
+void TestGameLibraryAndMonitorGuards() {
+    CHECK(rcs::IsAsciiDigits("620980"));
+    CHECK(!rcs::IsAsciiDigits(""));
+    CHECK(!rcs::IsAsciiDigits("../123"));
+    CHECK(!rcs::IsAsciiDigits("123\x80"));
+
+    int64_t ts = -1;
+    CHECK(rcs::ParseSafeEpochSeconds("1732924800", ts) && ts == 1732924800LL);
+    CHECK(!rcs::ParseSafeEpochSeconds("999999999999999999999999999", ts));
+    CHECK(!rcs::ParseSafeEpochSeconds("-10", ts));
+    CHECK(!rcs::ParseSafeEpochSeconds("abc", ts));
+
+    const std::string okLaunch = std::string("steam") + "://launch/620980/VR";
+    CHECK(rcs::IsSafeSteamLaunchUrl(okLaunch));
+    CHECK(!rcs::IsSafeSteamLaunchUrl(std::string("steam") + "://"));
+    CHECK(!rcs::IsSafeSteamLaunchUrl("cmd.exe /c calc"));
+    CHECK(!rcs::IsSafeSteamLaunchUrl("file:///C:/Windows/notepad.exe"));
+    CHECK(!rcs::IsSafeSteamLaunchUrl(okLaunch + " --evil"));
+    CHECK(!rcs::IsSafeSteamLaunchUrl(okLaunch + "\r\n"));
+
+    CHECK(std::fabs(rcs::SanitizeRefreshHz(144000, 1000) - 144.0) < 1e-6);
+    CHECK(std::fabs(rcs::SanitizeRefreshHz(59940, 1000) - 59.94) < 1e-6);
+    CHECK(std::fabs(rcs::SanitizeRefreshHz(0, 1000) - 60.0) < 1e-6);
+    CHECK(std::fabs(rcs::SanitizeRefreshHz(60000, 0) - 60.0) < 1e-6);
+    CHECK(std::fabs(rcs::SanitizeRefreshHz(5, 1) - 60.0) < 1e-6);
+    CHECK(std::fabs(rcs::SanitizeRefreshHz(5000, 1) - 60.0) < 1e-6);
+    std::printf("streamer GameLibrary & MonitorInfo guards: ok\n");
+}
+
 }  // namespace
 
 int main() {
@@ -2585,6 +2619,7 @@ int main() {
     TestInputWheelAndFaceShareSanitize();
     TestHttpValidationGuards();
     TestPortMapperParsingGuards();
+    TestGameLibraryAndMonitorGuards();
     CoUninitialize();
 
     std::error_code ec;

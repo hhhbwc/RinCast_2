@@ -2,10 +2,22 @@
 
 #include <windows.h>
 
+#include <cmath>
+#include <cstdint>
 #include <string>
 #include <vector>
 
 namespace rcs {
+
+// Converts a DisplayConfig rational refresh rate to Hz, falling back to 60 Hz when degenerate.
+// Prevents zero-denominator, zero-numerator, or bogus driver values from poisoning capture pacing.
+// Called by QueryDisplayConfig() in monitors.cpp and unit-tested by rincast-streamer-tests.
+inline double SanitizeRefreshHz(uint32_t numerator, uint32_t denominator) {
+    if (denominator == 0 || numerator == 0) return 60.0;
+    const double hz = double(numerator) / double(denominator);
+    if (!std::isfinite(hz) || hz < 10.0 || hz > 1000.0) return 60.0;
+    return hz;
+}
 
 struct MonitorInfo {
     int index = 0;              // stable order: primary first, then left-to-right
