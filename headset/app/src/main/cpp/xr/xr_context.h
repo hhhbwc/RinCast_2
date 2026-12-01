@@ -129,6 +129,7 @@ class XrContext : public IXrBackend {
     uint32_t RecommendedWidth() const override { return m_recommendedWidth; }
     uint32_t RecommendedHeight() const override { return m_recommendedHeight; }
     uint32_t MaxSwapchainWidth() const override { return m_maxSwapchainWidth; }
+    uint32_t MaxSwapchainHeight() const override { return m_maxSwapchainHeight; }
     bool HasExtension(const char* name) const;
     bool CylinderLayers() const override { return m_cylinder; }
     bool LayerSettings() const override { return m_layerSettings; }
@@ -170,7 +171,8 @@ class XrContext : public IXrBackend {
     bool m_srgbSwapchain = true;
     int64_t m_colorSwapchainFormat = GL_SRGB8_ALPHA8;
     uint32_t m_recommendedWidth = 0, m_recommendedHeight = 0;
-    uint32_t m_maxSwapchainWidth = 0;
+    uint32_t m_maxSwapchainWidth = 0, m_maxSwapchainHeight = 0;
+    uint32_t m_maxLayerCount = 0;
     XrSwapchainGl m_eyes[2];
     std::vector<XrSwapchainGl> m_retiredSwapchains;
     uint32_t m_swapchainImages = 0;  // ROUND18 L8-TELEM: image count of the swapchain created last

@@ -80,6 +80,7 @@ class IXrBackend {
     virtual uint32_t RecommendedWidth() const = 0;
     virtual uint32_t RecommendedHeight() const = 0;
     virtual uint32_t MaxSwapchainWidth() const { return 0; }
+    virtual uint32_t MaxSwapchainHeight() const { return 0; }
     virtual bool CylinderLayers() const = 0;
     virtual bool LayerSettings() const = 0;
     virtual bool PassthroughActive() const = 0;
