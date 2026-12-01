@@ -119,7 +119,9 @@ inline VrStreamBuild BuildVrStreamConfig(const Settings& pc, const ClientStreamS
     // profile used to turn it on by itself (and the page greyed it out), which
     // surprised users who had deliberately left it off; the user decides.
     cfg.twoPass = pc.twoPassEncoding;
-    cfg.sliceCount = (pc.vrSlicedEncoding && cfg.bitrateKbps >= 40000)
+    // Devices with a measured OMX decode ceiling (e.g. PICO 4 / Neo 2) can corrupt top/slice
+    // boundaries under multi-slice HEVC at >4K; keep single-slice there.
+    cfg.sliceCount = (pc.vrSlicedEncoding && cfg.bitrateKbps >= 40000 && maxFpsAtMaxRes == 0)
                          ? (codec == rc::VideoCodec::AV1 ? 2 : 4)
                          : 1;
     // A86b: CBR is a plain independent opt-in switch, never a side effect of the

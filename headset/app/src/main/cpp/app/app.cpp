@@ -1995,6 +1995,7 @@ void App::Frame() {
 #else
     const bool uiLayer = !(vrClear && (!statsShown || statsLayer));
 #endif
+    m_uiLayerActive = uiLayer;
     const bool isPico = m_headset && std::strcmp(m_headset->Family(), "PICO") == 0;
     m_xr.SetPerformanceLevels(m_mode == Mode::Vr && (uiLayer || isPico));
     m_keyboard.SetVisible(IsVisible("keyboard"));
@@ -3768,23 +3769,31 @@ void App::RenderEyes(const FrameState& frame, float dt) {
         glClearDepthf(1.f);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 #ifdef RINCAST_PICO_LEGACY
-        // Single-layer composite fallback: blit the eye's half of the VR stream into the
-        // bound eye FBO before drawing any Sky/UI/lasers on top.
-        if (inVr && m_vrHasFrame && !m_vrSwapchain.fbos.empty() && m_vrSwapchain.fbos[0] &&
-            m_vrSwapchain.width >= 2 && m_vrSwapchain.height > 0) {
-            GLint eyeFbo = 0;
-            glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &eyeFbo);
-            const int halfW = m_vrSwapchain.width / 2;
-            const int srcX0 = eye * halfW;
-            const int srcX1 = srcX0 + halfW;
-            glBindFramebuffer(GL_READ_FRAMEBUFFER, m_vrSwapchain.fbos[0]);
-            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(eyeFbo));
-            glBlitFramebuffer(srcX0, 0, srcX1, m_vrSwapchain.height, 0, 0, m_xr.EyeWidth(), m_xr.EyeHeight(),
-                              GL_COLOR_BUFFER_BIT, GL_LINEAR);
-            glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(eyeFbo));
-            glViewport(0, 0, m_xr.EyeWidth(), m_xr.EyeHeight());
-        }
+        const bool compositeVrInEye = true;
+#else
+        // Pico(XRT) can freeze/corrupt when two XrCompositionLayerProjection layers
+        // (m_vrLayer + proj) are submitted simultaneously. When eye-layer UI/lasers are
+        // active on PICO, composite the VR stream into the eye FBOs and omit m_vrLayer.
+        const bool compositeVrInEye = m_headset && std::strcmp(m_headset->Family(), "PICO") == 0;
 #endif
+        if (compositeVrInEye && inVr && m_vrHasFrame && !m_vrSwapchain.fbos.empty() &&
+            m_vrSwapchain.width >= 2 && m_vrSwapchain.height > 0) {
+            const uint32_t imgIdx =
+                m_vrSwapchain.acquired < m_vrSwapchain.fbos.size() ? m_vrSwapchain.acquired : 0u;
+            if (m_vrSwapchain.fbos[imgIdx]) {
+                GLint eyeFbo = 0;
+                glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &eyeFbo);
+                const int halfW = m_vrSwapchain.width / 2;
+                const int srcX0 = eye * halfW;
+                const int srcX1 = srcX0 + halfW;
+                glBindFramebuffer(GL_READ_FRAMEBUFFER, m_vrSwapchain.fbos[imgIdx]);
+                glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(eyeFbo));
+                glBlitFramebuffer(srcX0, 0, srcX1, m_vrSwapchain.height, 0, 0, m_xr.EyeWidth(), m_xr.EyeHeight(),
+                                  GL_COLOR_BUFFER_BIT, GL_LINEAR);
+                glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(eyeFbo));
+                glViewport(0, 0, m_xr.EyeWidth(), m_xr.EyeHeight());
+            }
+        }
         const EyeView& v = frame.eyes[eye];
         const Mat4 viewProj = v.projection * v.view;
 
@@ -3962,7 +3971,9 @@ void App::BuildLayers(const FrameState& frame) {
 
     // VR stream: the PC frame with the exact pose it was rendered for; the Quest
     // compositor reprojects it to the current head pose.
-    if (m_mode == Mode::Vr && m_vrHasFrame && m_vrSwapchain.handle && !m_vrSwapchain.imageAcquired) {
+    const bool isPico = m_headset && std::strcmp(m_headset->Family(), "PICO") == 0;
+    if (m_mode == Mode::Vr && m_vrHasFrame && m_vrSwapchain.handle && !m_vrSwapchain.imageAcquired &&
+        !(isPico && m_uiLayerActive)) {
         const Pose head{{m_vrMeta.renderPose.orientation[0], m_vrMeta.renderPose.orientation[1],
                          m_vrMeta.renderPose.orientation[2], m_vrMeta.renderPose.orientation[3]},
                         {m_vrMeta.renderPose.position[0], m_vrMeta.renderPose.position[1], m_vrMeta.renderPose.position[2]}};
