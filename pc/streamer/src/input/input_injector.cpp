@@ -32,6 +32,30 @@ bool IsExtended(unsigned short vk) {
 
 std::atomic<bool> g_blocked{false};
 
+UINT ForwardToCaptureHost(const INPUT* inputs, UINT count) {
+    if (!inputs || count == 0 || count > 64) return 0;
+    struct IpcHeader {
+        uint32_t magic;
+        uint32_t op;
+        uint32_t count;
+    };
+    HANDLE pipe = CreateFileW(L"\\\\.\\pipe\\RinCast.CaptureHost", GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                              OPEN_EXISTING, 0, nullptr);
+    if (pipe == INVALID_HANDLE_VALUE) return 0;
+
+    IpcHeader hdr{0x52434348u, 1u, uint32_t(count)};
+    DWORD written = 0;
+    uint32_t sent = 0;
+    DWORD got = 0;
+    const bool ok =
+        WriteFile(pipe, &hdr, sizeof(hdr), &written, nullptr) && written == sizeof(hdr) &&
+        WriteFile(pipe, inputs, DWORD(count * sizeof(INPUT)), &written, nullptr) &&
+        written == DWORD(count * sizeof(INPUT)) &&
+        ReadFile(pipe, &sent, sizeof(sent), &got, nullptr) && got == sizeof(sent);
+    CloseHandle(pipe);
+    return ok ? UINT(sent) : 0;
+}
+
 void Send(INPUT* inputs, UINT count) {
     static thread_local ULONGLONG lastCheckMs = 0;
     const ULONGLONG nowMs = GetTickCount64();
@@ -45,6 +69,9 @@ void Send(INPUT* inputs, UINT count) {
         if (SwitchThreadToInputDesktop()) {
             sent = SendInput(count, inputs, sizeof(INPUT));
         }
+    }
+    if (sent == 0) {
+        sent = ForwardToCaptureHost(inputs, count);
     }
     g_blocked.store(sent == 0, std::memory_order_relaxed);
 }

@@ -128,7 +128,7 @@ if ($running) {
 Start-Sleep -Milliseconds 500
 New-Item -ItemType Directory -Force $InstallDir | Out-Null
 if ($source.TrimEnd('\') -ine $InstallDir) {
-    foreach ($item in 'RinCast Streamer.exe', 'RinCast Service.exe', 'Uninstall RinCast.exe', 'rincast-audio-setup.exe', 'ui', 'driver', 'openxr', 'audio',
+    foreach ($item in 'RinCast Streamer.exe', 'RinCast Service.exe', 'RinCast Capture.exe', 'Uninstall RinCast.exe', 'rincast-audio-setup.exe', 'ui', 'driver', 'openxr', 'audio',
         'install.ps1', 'uninstall.ps1', 'LICENSES', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'VERSION') {
         $from = Join-Path $source $item
         if (Test-Path $from) { Copy-Item $from $InstallDir -Recurse -Force }
@@ -330,10 +330,12 @@ function Assert-AdminOnlyServiceAcl([string]$path) {
 }
 
 $serviceExe = Join-Path $InstallDir 'RinCast Service.exe'
+$captureExe = Join-Path $InstallDir 'RinCast Capture.exe'
 if ($isAdmin -and (Test-Path $serviceExe)) {
     Step 'Registering RinCast background service'
     Assert-AdminOnlyServiceAcl $InstallDir
     Assert-AdminOnlyServiceAcl $serviceExe
+    if (Test-Path $captureExe) { Assert-AdminOnlyServiceAcl $captureExe }
     $null = Invoke-Guarded 'Registering RinCast background service' {
         & $serviceExe --install
         if ($LASTEXITCODE -ne 0) { throw "RinCast Service --install exited with code $LASTEXITCODE" }
