@@ -691,19 +691,36 @@ bool VideoDecoder::Latch(DecodedFrameInfo& out) {
     // Keep previously bound images alive until the GPU has finished sampling them.
     // On Adreno / QCOM OMX (UBWC 10-bit), returning an AImage before GPU reads complete
     // lets the hardware decoder overwrite top CTU rows while the shader is still reading.
-    const size_t maxRetired = m_readerMaxImages <= 4 ? 1u : 3u;
+    const size_t reclaimLimit = m_readerMaxImages > 2 ? size_t(m_readerMaxImages - 2) : 1u;
     if (m_image) {
         GLsync fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        if (!fence) {
+            static int64_t s_lastFenceWarnNs = 0;
+            const int64_t nowNs = rc::NowNs();
+            if (!s_lastFenceWarnNs || nowNs - s_lastFenceWarnNs >= 5'000'000'000LL) {
+                s_lastFenceWarnNs = nowNs;
+                RC_LOGW("VideoDecoder: glFenceSync returned 0; falling back to queue-depth retirement");
+            }
+        }
         m_retired.push_back({m_image, m_eglImage, fence});
     }
     while (!m_retired.empty()) {
         auto& front = m_retired.front();
-        const bool mustReclaim = m_retired.size() > maxRetired;
+        const bool mustReclaim = m_retired.size() >= reclaimLimit;
         if (front.fence) {
             const GLenum wait = mustReclaim
                                     ? glClientWaitSync(front.fence, GL_SYNC_FLUSH_COMMANDS_BIT, 8'000'000ULL)
                                     : glClientWaitSync(front.fence, 0, 0);
             if (!mustReclaim && wait == GL_TIMEOUT_EXPIRED) break;
+            if (mustReclaim && wait == GL_TIMEOUT_EXPIRED) {
+                static int64_t s_lastTimeoutWarnNs = 0;
+                const int64_t nowNs = rc::NowNs();
+                if (!s_lastTimeoutWarnNs || nowNs - s_lastTimeoutWarnNs >= 5'000'000'000LL) {
+                    s_lastTimeoutWarnNs = nowNs;
+                    RC_LOGW("VideoDecoder: forced image reclaim after GLsync timeout (retired=%zu, maxImages=%d)",
+                            m_retired.size(), m_readerMaxImages);
+                }
+            }
         } else if (!mustReclaim) {
             break;
         }

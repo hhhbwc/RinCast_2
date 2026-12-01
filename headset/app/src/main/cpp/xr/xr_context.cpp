@@ -983,10 +983,11 @@ void XrContext::EndFrame(const FrameState& frame, const std::vector<const XrComp
     if (m_maxLayerCount > 0 && layers.size() > m_maxLayerCount) {
         static int64_t s_lastLayerWarnNs = 0;
         const int64_t now = rc::NowNs();
+        const size_t dropped = layers.size() - m_maxLayerCount;
         if (!s_lastLayerWarnNs || now - s_lastLayerWarnNs >= 5'000'000'000LL) {
             s_lastLayerWarnNs = now;
-            RC_LOGW("OpenXR layer count %zu exceeds runtime maxLayerCount %u; trimming trailing overlays",
-                    layers.size(), m_maxLayerCount);
+            RC_LOGW("OpenXR layer count %zu exceeds runtime maxLayerCount %u; dropped %zu trailing overlays",
+                    layers.size(), m_maxLayerCount, dropped);
         }
         layers.resize(m_maxLayerCount);
     }
