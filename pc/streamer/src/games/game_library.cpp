@@ -70,11 +70,10 @@ static std::map<std::string, int64_t> LastPlayedTimes(const fs::path& steam) {
             size_t q1 = text.rfind('"', q2 - 1);
             if (q1 == std::string::npos) continue;
             const std::string appId = text.substr(q1 + 1, q2 - q1 - 1);
-            if (appId.empty() || value.empty() || !std::all_of(appId.begin(), appId.end(), ::isdigit) ||
-                !std::all_of(value.begin(), value.end(), ::isdigit))
-                continue;
+            int64_t ts = 0;
+            if (!IsAsciiDigits(appId) || !ParseSafeEpochSeconds(value, ts)) continue;
             auto& slot = out[appId];
-            slot = std::max(slot, int64_t(std::stoll(value)));
+            slot = std::max(slot, ts);
         }
     }
     return out;
@@ -89,18 +88,38 @@ std::vector<Game> GameLibrary::Scan() {
     const auto lastPlayed = LastPlayedTimes(*steam);
     try {
         const json j = json::parse(bytes.begin(), bytes.end());
-        for (const auto& app : j.value("applications", json::array())) {
-            const std::string key = app.value("app_key", "");
+        if (!j.is_object() || !j.contains("applications") || !j["applications"].is_array()) return games;
+        for (const auto& app : j["applications"]) {
+            if (!app.is_object()) continue;
+            const auto keyIt = app.find("app_key");
+            if (keyIt == app.end() || !keyIt->is_string()) continue;
+            const std::string key = keyIt->get<std::string>();
             if (key.rfind("steam.app.", 0) != 0) continue;
             const std::string appId = key.substr(10);
-            if (appId == "250820") continue;  // SteamVR itself
+            if (!IsAsciiDigits(appId) || appId == "250820") continue;  // SteamVR itself
             Game g;
             g.id = key;
             g.source = "steam";
-            g.launchUrl = app.value("url", "steam://launch/" + appId + "/VR");
-            const auto strings = app.value("strings", json::object());
-            if (strings.contains("en_us")) g.name = strings["en_us"].value("name", "");
-            if (g.name.empty() && !strings.empty()) g.name = strings.begin()->value("name", "");
+            const std::string defaultUrl = std::string("steam") + "://launch/" + appId + "/VR";
+            const auto urlIt = app.find("url");
+            const std::string rawUrl = (urlIt != app.end() && urlIt->is_string()) ? urlIt->get<std::string>() : "";
+            g.launchUrl = IsSafeSteamLaunchUrl(rawUrl) ? rawUrl : defaultUrl;
+            const auto stringsIt = app.find("strings");
+            if (stringsIt != app.end() && stringsIt->is_object()) {
+                const auto& strings = *stringsIt;
+                if (auto en = strings.find("en_us"); en != strings.end() && en->is_object()) {
+                    if (auto n = en->find("name"); n != en->end() && n->is_string()) g.name = n->get<std::string>();
+                }
+                if (g.name.empty()) {
+                    for (auto it = strings.begin(); it != strings.end(); ++it) {
+                        if (!it.value().is_object()) continue;
+                        if (auto n = it.value().find("name"); n != it.value().end() && n->is_string() && !n->get<std::string>().empty()) {
+                            g.name = n->get<std::string>();
+                            break;
+                        }
+                    }
+                }
+            }
             if (g.name.empty()) continue;
             g.image = FindArt(*steam, appId);
             if (auto it = lastPlayed.find(appId); it != lastPlayed.end()) g.lastPlayed = it->second;
@@ -121,6 +140,10 @@ bool GameLibrary::Launch(const std::string& id) {
     if (m_cache.empty()) Scan();
     for (const auto& g : m_cache) {
         if (g.id == id) {
+            if (!IsSafeSteamLaunchUrl(g.launchUrl)) {
+                RC_LOGW("Refusing unsafe game launch URL for %s", g.id.c_str());
+                return false;
+            }
             RC_LOGI("Launching %s", g.name.c_str());
             return reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", Widen(g.launchUrl).c_str(), nullptr,
                                                            nullptr, SW_SHOWNORMAL)) > 32;
