@@ -2052,8 +2052,7 @@ void App::Frame() {
 #else
     const bool uiLayer = !(vrClear && (!statsShown || statsLayer));
 #endif
-    const bool isPico = m_headset && std::strcmp(m_headset->Family(), "PICO") == 0;
-    m_xr.SetPerformanceLevels(m_mode == Mode::Vr && (uiLayer || isPico));
+    m_xr.SetPerformanceLevels(m_mode == Mode::Vr && uiLayer);
     m_keyboard.SetVisible(IsVisible("keyboard"));
     m_keyboard.SetDirectVk(m_client.GetState() == StreamClient::State::Connected && m_mode == Mode::Desktop);
     if (Window* kbw = m_windows.Find("keyboard"); kbw && kbw->visible) m_keyboard.Size(*kbw);
@@ -4064,9 +4063,18 @@ void App::UpdateUiLayers() {
     // the eye images come first.
     constexpr int kMaxUiLayers = 6;
     int used = 0;
+    // Prioritize the keyboard window so it always receives a compositor layer slot ahead of
+    // other UI panels when the runtime layer budget is tight.
+    std::vector<Window*> ordered;
+    ordered.reserve(m_windows.All().size());
     for (const auto& wp : m_windows.All()) {
+        if (wp->kind == WindowKind::Ui && wp->id == "keyboard") ordered.push_back(wp.get());
+    }
+    for (const auto& wp : m_windows.All()) {
+        if (wp->kind == WindowKind::Ui && wp->id != "keyboard") ordered.push_back(wp.get());
+    }
+    for (Window* wp : ordered) {
         Window& w = *wp;
-        if (w.kind != WindowKind::Ui) continue;
         // While it fades in or out, it's drawn into the eye images as before.
         // Layered from the first frame it is visible: drawn into the eye images while it faded,
         // a window was soft until it became a layer, then popped sharp. The fade is the layer's.
