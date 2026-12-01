@@ -25,11 +25,24 @@ set(_version_h "#pragma once
 #define RINCAST_VERSION_MINOR ${CMAKE_MATCH_2}
 #define RINCAST_VERSION_PATCH ${CMAKE_MATCH_3}
 #define RINCAST_VERSION_STRING \"${RINCAST_VERSION}\"
+#ifndef RINCAST_BUILD_ID
+#define RINCAST_BUILD_ID \"dev\"
+#endif
 ")
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/streamer/src/version.h" _version_h_current)
 if(NOT _version_h_current STREQUAL _version_h)
   file(WRITE "${CMAKE_CURRENT_SOURCE_DIR}/streamer/src/version.h" "${_version_h}")
 endif()
+execute_process(
+  COMMAND git -C "${RC_ROOT}" rev-parse --short HEAD
+  OUTPUT_VARIABLE RINCAST_BUILD_ID
+  OUTPUT_STRIP_TRAILING_WHITESPACE
+  ERROR_QUIET
+)
+if(NOT RINCAST_BUILD_ID)
+  set(RINCAST_BUILD_ID "nogit")
+endif()
+add_compile_definitions(RINCAST_BUILD_ID="${RINCAST_BUILD_ID}")
 
 # Keep the build machine's paths out of the binaries (__FILE__, asserts). The more
 # specific build folder comes first because it can sit inside the source tree.

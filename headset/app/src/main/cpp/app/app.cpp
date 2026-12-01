@@ -42,6 +42,9 @@ void SetPage(int page);
 void ToggleMenu(App& app);
 }
 
+#ifndef RINCAST_BUILD_ID
+#define RINCAST_BUILD_ID "dev"
+#endif
 static const char* kVersion = RINCAST_VERSION_STRING;
 
 App::~App() {
@@ -305,7 +308,7 @@ void App::Init() {
     m_poseThread = std::thread([this] { PoseThread(); });
     m_lastFrameNs = rc::NowNs();
     m_initialized = true;
-    RC_LOGI("RinCast %s ready", kVersion);
+    RC_LOGI("RinCast %s (%s) ready", kVersion, RINCAST_BUILD_ID);
 }
 
 void App::Shutdown() {

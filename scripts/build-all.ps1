@@ -262,8 +262,12 @@ if ($Package) {
         if (-not (Test-Path (Join-Path $stage (Split-Path $f -Leaf)))) { throw "$f is missing from $stage." }
     }
 
+    $shortSha = ''
+    try { $shortSha = (& git -C $root rev-parse --short HEAD 2>$null).Trim() } catch {}
+    $verTag = if ($shortSha) { "$version-$shortSha" } else { $version }
+
     $published = @()
-    $zip = Join-Path $dist "RinCast-$version-windows-x64.zip"
+    $zip = Join-Path $dist "RinCast-$verTag-windows-x64.zip"
     # Entry by entry: Windows PowerShell's Compress-Archive and CreateFromDirectory write
     # backslashes into the entry names, which other unzip tools don't treat as folders.
     Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
@@ -278,22 +282,25 @@ if ($Package) {
     } finally { $archive.Dispose() }
     $published += $zip
     # The same files in one program that installs them: what most people download.
-    $setup = Join-Path $dist "RinCast-$version-Setup.exe"
+    $setup = Join-Path $dist "RinCast-$verTag-Setup.exe"
     & (Join-Path $bin 'RinCast Setup.exe') --pack $stageFull $setup | Out-Null
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path $setup)) { throw "Packing $setup failed." }
     $published += $setup
     if ($Skip -notcontains 'headset') {
         $suffix = if ($flavor -eq 'release') { '' } else { '-debug' }
         $apks = [ordered]@{
-            'RinCast.apk'        = "RinCast-$version$suffix.apk"
-            'RinCast-quest1.apk' = "RinCast-$version-quest1$suffix.apk"
+            'RinCast.apk'        = "RinCast-$verTag$suffix.apk"
+            'RinCast-quest1.apk' = "RinCast-$verTag-quest1$suffix.apk"
         }
         if ($IncludeNeo2) {
-            $apks['RinCast-neo2.apk'] = "RinCast-$version-neo2$suffix.apk"
+            $apks['RinCast-neo2.apk'] = "RinCast-$verTag-neo2$suffix.apk"
         }
         foreach ($k in $apks.Keys) {
-            Copy-Item (Join-Path $dist $k) (Join-Path $dist $apks[$k]) -Force
-            $published += Join-Path $dist $apks[$k]
+            $srcApk = Join-Path $dist $k
+            $dstApk = Join-Path $dist $apks[$k]
+            Copy-Item $srcApk $dstApk -Force
+            Remove-Item $srcApk -Force -ErrorAction SilentlyContinue
+            $published += $dstApk
         }
     }
     if ($Skip -notcontains 'server') {

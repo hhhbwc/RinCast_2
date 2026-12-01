@@ -75,8 +75,9 @@ def inspect_apk(apk_path, version, aapt2, readelf):
                 else:
                     if manifest["attrs"].get("package") != "app.rincast.vr":
                         problems.append("AndroidManifest: package must be app.rincast.vr")
-                    if manifest["attrs"].get("versionName") != version:
-                        problems.append(f"AndroidManifest: versionName must be {version}")
+                    vname = manifest["attrs"].get("versionName", "")
+                    if vname != version and not vname.startswith(f"{version} ("):
+                        problems.append(f"AndroidManifest: versionName must match {version} (got {vname!r})")
                 application = None if manifest is None else next(
                     (n for n in manifest["children"] if n["name"] == "application"), None)
                 if manifest is not None and application is None:

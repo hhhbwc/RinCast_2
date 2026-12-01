@@ -24,6 +24,9 @@ namespace {
 
 App* g_app = nullptr;
 
+#ifndef RINCAST_BUILD_ID
+#define RINCAST_BUILD_ID "dev"
+#endif
 constexpr const char* kVersion = RINCAST_VERSION_STRING;
 
 // ---- shared drawing helpers -------------------------------------------------
@@ -1296,7 +1299,7 @@ void PageHelp(Ui& ui, const Rect& body) {
     }
     ui.Divider(l.x, l.y, l.w);
     l.y += 6;
-    Section(ui, l, std::string("RinCast ") + kVersion);
+    Section(ui, l, std::string("RinCast ") + kVersion + " (" + RINCAST_BUILD_ID + ")");
     const json& info = app.ServerInfo();
     if (!info.empty()) {
         R.Text(info.value("pcName", "") + ": Streamer " + info.value("version", "") + ", " + info.value("os", "") + ", " + info.value("gpu", ""), l.x, l.y, 20, kMuted);
