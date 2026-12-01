@@ -130,6 +130,7 @@ class XrContext : public IXrBackend {
     uint32_t RecommendedHeight() const override { return m_recommendedHeight; }
     uint32_t MaxSwapchainWidth() const override { return m_maxSwapchainWidth; }
     uint32_t MaxSwapchainHeight() const override { return m_maxSwapchainHeight; }
+    uint32_t MaxLayerCount() const { return m_maxLayerCount; }
     bool HasExtension(const char* name) const;
     bool CylinderLayers() const override { return m_cylinder; }
     bool LayerSettings() const override { return m_layerSettings; }
