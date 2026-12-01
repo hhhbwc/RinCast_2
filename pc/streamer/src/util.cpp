@@ -5,6 +5,7 @@
 #include <shlobj.h>
 #include <tlhelp32.h>
 
+#include <climits>
 #include <fstream>
 
 #pragma comment(lib, "crypt32.lib")
@@ -13,18 +14,20 @@
 namespace rcs {
 
 std::wstring Widen(const std::string& s) {
-    if (s.empty()) return {};
+    if (s.empty() || s.size() > size_t(INT_MAX)) return {};
     const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), nullptr, 0);
-    std::wstring out(n, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), out.data(), n);
+    if (n <= 0) return {};
+    std::wstring out(size_t(n), L'\0');
+    if (MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), out.data(), n) <= 0) return {};
     return out;
 }
 
 std::string Narrow(const std::wstring& s) {
-    if (s.empty()) return {};
+    if (s.empty() || s.size() > size_t(INT_MAX)) return {};
     const int n = WideCharToMultiByte(CP_UTF8, 0, s.data(), int(s.size()), nullptr, 0, nullptr, nullptr);
-    std::string out(n, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, s.data(), int(s.size()), out.data(), n, nullptr, nullptr);
+    if (n <= 0) return {};
+    std::string out(size_t(n), '\0');
+    if (WideCharToMultiByte(CP_UTF8, 0, s.data(), int(s.size()), out.data(), n, nullptr, nullptr) <= 0) return {};
     return out;
 }
 
@@ -87,6 +90,7 @@ bool RegDeleteValue(HKEY root, const wchar_t* key, const wchar_t* value) {
 static const char kB64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 std::string Base64Encode(const void* data, size_t size) {
+    if (!data || size == 0) return {};
     const auto* p = static_cast<const uint8_t*>(data);
     std::string out;
     out.reserve((size + 2) / 3 * 4);
@@ -131,6 +135,7 @@ std::string ProtectString(const std::string& plain) {
 std::string UnprotectString(const std::string& b64) {
     if (b64.empty()) return {};
     auto bytes = Base64Decode(b64);
+    if (bytes.empty()) return {};
     DATA_BLOB in{DWORD(bytes.size()), bytes.data()};
     DATA_BLOB out{};
     if (!CryptUnprotectData(&in, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out)) return {};
@@ -144,9 +149,13 @@ bool ReadFileBytes(const std::filesystem::path& path, std::vector<uint8_t>& out)
     std::ifstream f(path, std::ios::binary);
     if (!f) return false;
     f.seekg(0, std::ios::end);
-    out.resize(size_t(f.tellg()));
+    const std::streampos endPos = f.tellg();
+    if (endPos < 0) return false;
+    const size_t len = size_t(endPos);
+    out.resize(len);
+    if (len == 0) return true;
     f.seekg(0);
-    f.read(reinterpret_cast<char*>(out.data()), std::streamsize(out.size()));
+    f.read(reinterpret_cast<char*>(out.data()), std::streamsize(len));
     return bool(f);
 }
 
@@ -238,6 +247,7 @@ int RunHidden(const std::wstring& commandLine, DWORD timeoutMs) {
 }
 
 bool IsProcessRunning(const wchar_t* exeName) {
+    if (!exeName || !*exeName) return false;
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap == INVALID_HANDLE_VALUE) return false;
     PROCESSENTRY32W pe{sizeof(pe)};
