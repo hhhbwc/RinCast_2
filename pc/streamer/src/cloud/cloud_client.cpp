@@ -31,6 +31,7 @@ std::string CloudClient::BaseUrl() const {
 }
 
 bool CloudClient::Start(StreamServer* server) {
+    if (!server) return false;
     m_server = server;
     m_server->SetRendezvousHandler(
         [this](const uint8_t* d, size_t n, const rc::NetAddress& from) { HandleRendezvous(d, n, from); });
@@ -193,8 +194,10 @@ HttpResponse CloudClient::Api(const std::string& method, const std::string& path
     }
     auto r = HttpRequest(method, BaseUrl() + path, body.is_null() ? "" : body.dump(), token, timeoutMs);
     if (r.status == 401 && RefreshTokens(true)) {
-        std::lock_guard lock(m_mutex);
-        token = m_accessToken;
+        {
+            std::lock_guard lock(m_mutex);
+            token = m_accessToken;
+        }
         r = HttpRequest(method, BaseUrl() + path, body.is_null() ? "" : body.dump(), token, timeoutMs);
     }
     return r;
@@ -331,7 +334,7 @@ void CloudClient::HandleEvent(const json& ev) {
     expected.headsetId = StrField(data, "headsetId");
     expected.headsetName = StrField(data, "headsetName");
     expected.expiresNs = rc::NowNs() + 120'000'000'000LL;
-    if (sessionId.empty() || expected.connectSecret.empty()) return;
+    if (sessionId.empty() || expected.connectSecret.empty() || !m_server) return;
     RC_LOGI("Remote connection request from %s", expected.headsetName.c_str());
     m_server->ExpectCloudSession(sessionId, expected);
     const json rv = ObjectField(data, "rendezvous");
@@ -366,7 +369,7 @@ void CloudClient::RendezvousLoop(std::string sessionId, std::string token, std::
         }
     } activeGuard{this};
     std::vector<rc::NetAddress> servers;
-    if (!host.empty() && port > 0)
+    if (!host.empty() && port > 0 && port <= 65535)
         for (const auto& a : rc::NetAddress::ResolveAll(host, uint16_t(port)))
             if (!a.v6 || m_server->Socket().DualStack()) servers.push_back(a);
     if (servers.empty()) {
@@ -416,8 +419,10 @@ void CloudClient::RendezvousLoop(std::string sessionId, std::string token, std::
                 // a neighbouring port; a few guesses cost nothing.
                 if (early && !p.v6 && !rc::IsPrivateLan(p.ip))
                     for (int d : {1, 2, 3, 4, -1}) {
+                        const int cand = int(p.port) + d;
+                        if (cand <= 0 || cand > 65535) continue;
                         rc::NetAddress q = p;
-                        q.port = uint16_t(p.port + d);
+                        q.port = uint16_t(cand);
                         m_server->Socket().SendTo(q, &punch, sizeof(punch));
                     }
             }
