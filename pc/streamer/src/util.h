@@ -47,8 +47,9 @@ std::string HResultString(HRESULT hr);
 int RunElevated(const std::wstring& exe, const std::wstring& args, bool wait);
 // True when this process holds an elevated token.
 bool IsElevated();
-// Relaunches this exe elevated with --elevated-handoff; false when UAC was declined.
-bool RestartElevated();
+// Switches the calling thread to the currently active input desktop (e.g., Default, Winlogon,
+// or UAC secure desktop) when it differs from the thread's current desktop.
+bool SwitchThreadToInputDesktop();
 // Runs a process hidden and waits. Returns exit code or -1.
 int RunHidden(const std::wstring& commandLine, DWORD timeoutMs = 30000);
 

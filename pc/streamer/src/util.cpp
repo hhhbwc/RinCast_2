@@ -218,16 +218,30 @@ bool IsElevated() {
     return ok && el.TokenIsElevated;
 }
 
-bool RestartElevated() {
-    wchar_t exe[MAX_PATH];
-    if (!GetModuleFileNameW(nullptr, exe, MAX_PATH)) return false;
-    SHELLEXECUTEINFOW sei{sizeof(sei)};
-    sei.fMask = SEE_MASK_NO_CONSOLE | SEE_MASK_FLAG_NO_UI;
-    sei.lpVerb = L"runas";
-    sei.lpFile = exe;
-    sei.lpParameters = L"--elevated-handoff";
-    sei.nShow = SW_SHOWNORMAL;
-    return ShellExecuteExW(&sei);
+bool SwitchThreadToInputDesktop() {
+    HDESK inputDesk = OpenInputDesktop(0, FALSE,
+                                       DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS |
+                                           DESKTOP_CREATEWINDOW | DESKTOP_SWITCHDESKTOP |
+                                           GENERIC_READ | GENERIC_WRITE);
+    if (!inputDesk) {
+        inputDesk = OpenInputDesktop(0, FALSE, MAXIMUM_ALLOWED);
+        if (!inputDesk) return false;
+    }
+    auto desktopName = [](HDESK desk) -> std::wstring {
+        if (!desk) return {};
+        wchar_t name[256]{};
+        DWORD needed = 0;
+        if (!GetUserObjectInformationW(desk, UOI_NAME, name, sizeof(name), &needed)) return {};
+        return name;
+    };
+    const std::wstring target = desktopName(inputDesk);
+    const std::wstring current = desktopName(GetThreadDesktop(GetCurrentThreadId()));
+    bool ok = true;
+    if (target.empty() || target != current) {
+        ok = SetThreadDesktop(inputDesk) != FALSE;
+    }
+    CloseDesktop(inputDesk);
+    return ok;
 }
 
 int RunHidden(const std::wstring& commandLine, DWORD timeoutMs) {

@@ -557,13 +557,6 @@ void App::HandleUiMessage(const std::string& text) {
             m_server.Approve(id, remember);
         else
             m_server.Deny(id);
-    } else if (type == "restartElevated") {
-        if (IsElevated()) reply({{"ok", false}, {"error", "already"}});
-        else if (!RestartElevated()) reply({{"ok", false}, {"error", "cancelled"}});
-        else {
-            reply({{"ok", true}});
-            if (QuitRequest) QuitRequest();
-        }
     } else if (type == "disconnect") {
         RunAsync([this] { m_server.DisconnectActive("disconnected_by_pc"); });
     } else if (type == "removeTrusted") {
