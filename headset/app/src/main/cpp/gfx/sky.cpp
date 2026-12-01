@@ -788,13 +788,15 @@ void SkyRenderer::DrawWarp(const Mat4& projection, const Quat& headRotation, con
     glEnable(GL_BLEND);
     glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
 
-    m_ring.Use();
-    glUniformMatrix4fv(m_ring.Uniform("uTunnelToClip"), 1, GL_FALSE, tunnelToClip.m);
-    glUniform1f(m_ring.Uniform("uPhase"), warpPhase);
-    glUniform1f(m_ring.Uniform("uRate"), m_warpRate);
-    glUniform1f(m_ring.Uniform("uFade"), warp);
-    glUniform1i(m_ring.Uniform("uSegments"), kRingSegments);
-    glDrawArrays(GL_TRIANGLE_STRIP, 0, (kRingSegments + 1) * 2);
+    if (m_ring.Id()) {
+        m_ring.Use();
+        glUniformMatrix4fv(m_ring.Uniform("uTunnelToClip"), 1, GL_FALSE, tunnelToClip.m);
+        glUniform1f(m_ring.Uniform("uPhase"), warpPhase);
+        glUniform1f(m_ring.Uniform("uRate"), m_warpRate);
+        glUniform1f(m_ring.Uniform("uFade"), warp);
+        glUniform1i(m_ring.Uniform("uSegments"), kRingSegments);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, (kRingSegments + 1) * 2);
+    }
 
     m_streaks.Use();
     glUniformMatrix4fv(m_streaks.Uniform("uTunnelToClip"), 1, GL_FALSE, tunnelToClip.m);
