@@ -88,7 +88,7 @@ class PicoLegacyBackend : public IXrBackend {
     // Opaque hand/space tokens; only PicoLegacyBackend::LocateSpace interprets them.
     XrSpace AppSpace() const override { return static_cast<XrSpace>(1); }
     XrSpace ViewSpace() const override { return static_cast<XrSpace>(2); }
-    void SetPreferStage(bool stage) override { m_preferStage = stage; }
+    void SetPreferStage(bool stage) override;
     bool LocateSpace(XrSpace space, XrTime time, Pose& pose, Vec3* linVel = nullptr,
                      Vec3* angVel = nullptr) override;
 

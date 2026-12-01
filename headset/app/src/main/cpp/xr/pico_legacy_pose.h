@@ -196,4 +196,14 @@ inline Vec3 ComputeLinearVelocity(const Vec3& prevPos, const Vec3& currPos, int6
     return v;
 }
 
+// Computes time remaining until the next vsync display slot from PVR::GetFractionalVsync().
+// Returns one full period as a safe fallback if fracVsync is non-finite or out of range.
+inline int64_t PredictDisplayOffsetNs(double fracVsync, int64_t periodNs) {
+    if (periodNs <= 0) return 0;
+    if (!std::isfinite(fracVsync) || fracVsync < 0.0) return periodNs;
+    const double frac = fracVsync - std::floor(fracVsync);
+    const double remain = (frac >= 0.0 && frac < 1.0) ? (1.0 - frac) : 1.0;
+    return int64_t(std::llround(remain * double(periodNs)));
+}
+
 }  // namespace rv::pico_legacy

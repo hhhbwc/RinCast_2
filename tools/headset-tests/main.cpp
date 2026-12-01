@@ -332,6 +332,10 @@ void TestPicoLegacyPoseMath() {
     const rv::Vec3 lvClamped = pl::ComputeLinearVelocity({0.f, 0.f, 0.f}, {10.f, 0.f, 0.f}, 10'000'000LL);
     CHECK(std::fabs(lvClamped.x - 20.f) < 1e-4f);
 
+    // Fractional vsync display-time offset prediction.
+    CHECK(pl::PredictDisplayOffsetNs(10.25, 13'333'333LL) == 10'000'000LL);
+    CHECK(pl::PredictDisplayOffsetNs(-1.0, 13'333'333LL) == 13'333'333LL);
+
     std::printf("pico_legacy_pose: handedness/grip/velocity/projection/ipd/input invariants ok\n");
 }
 
