@@ -348,7 +348,6 @@ json App::StateJson() {
           {"vpnAddresses", vpnAddresses},
           {"firewall", FirewallJson()},
           {"elevated", IsElevated()},
-          {"serviceMode", IsServiceChildMode() || IsRunningAsSystem()},
           {"inputBlocked", input::InputBlocked()},
           {"port", m_server.Port()}}},
     };
@@ -644,26 +643,26 @@ void App::HandleUiMessage(const std::string& text) {
             reply({{"ok", now.usbOpen}});
         });
     } else if (type == "launchSteamVR") {
-        if (IsServiceChildMode() || IsRunningAsSystem()) {
-            RC_LOGW("Refusing launchSteamVR under SYSTEM service context");
+        if (IsRunningAsSystem()) {
+            RC_LOGW("Refusing launchSteamVR under SYSTEM context");
             return;
         }
         RunAsync([] { steamvr::Launch(); });
     } else if (type == "restartSteamVR") {
-        if (IsServiceChildMode() || IsRunningAsSystem()) {
-            RC_LOGW("Refusing restartSteamVR under SYSTEM service context");
+        if (IsRunningAsSystem()) {
+            RC_LOGW("Refusing restartSteamVR under SYSTEM context");
             return;
         }
         RunAsync([] { steamvr::Restart(); });
     } else if (type == "openLogs") {
-        if (IsServiceChildMode() || IsRunningAsSystem()) {
-            RC_LOGW("Refusing openLogs under SYSTEM service context");
+        if (IsRunningAsSystem()) {
+            RC_LOGW("Refusing openLogs under SYSTEM context");
             return;
         }
         ShellExecuteW(nullptr, L"open", (DataDir() / L"logs").c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     } else if (type == "openUrl") {
-        if (IsServiceChildMode() || IsRunningAsSystem()) {
-            RC_LOGW("Refusing openUrl under SYSTEM service context");
+        if (IsRunningAsSystem()) {
+            RC_LOGW("Refusing openUrl under SYSTEM context");
             return;
         }
         const std::string url = m.value("url", "");

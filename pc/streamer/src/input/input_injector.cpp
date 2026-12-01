@@ -8,8 +8,13 @@
 
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
+#include <cstring>
+#include <deque>
 #include <mutex>
 #include <set>
+#include <thread>
+#include <vector>
 
 namespace rcs::input {
 
@@ -32,29 +37,169 @@ bool IsExtended(unsigned short vk) {
 
 std::atomic<bool> g_blocked{false};
 
-UINT ForwardToCaptureHost(const INPUT* inputs, UINT count) {
-    if (!inputs || count == 0 || count > 64) return 0;
-    struct IpcHeader {
+// Async CaptureHost sender: keeps the network receive thread completely non-blocking.
+struct CapturePipeState {
+    static constexpr size_t kQueueCap = 256;
+    static constexpr uint32_t kIpcMagic = 0x52434348u;
+    static constexpr uint32_t kOpSendInput = 1;
+    static constexpr uint32_t kOpAuth = 2;
+
+#pragma pack(push, 1)
+    struct IpcHandshake {
         uint32_t magic;
         uint32_t op;
+        uint8_t nonce[16];
+    };
+    struct IpcInputHeader {
+        uint32_t magic;
+        uint32_t op;
+        uint64_t seq;
         uint32_t count;
     };
-    HANDLE pipe = CreateFileW(L"\\\\.\\pipe\\RinCast.CaptureHost", GENERIC_READ | GENERIC_WRITE, 0, nullptr,
-                              OPEN_EXISTING, 0, nullptr);
-    if (pipe == INVALID_HANDLE_VALUE) return 0;
+#pragma pack(pop)
 
-    IpcHeader hdr{0x52434348u, 1u, uint32_t(count)};
-    DWORD written = 0;
-    uint32_t sent = 0;
-    DWORD got = 0;
-    const bool ok =
-        WriteFile(pipe, &hdr, sizeof(hdr), &written, nullptr) && written == sizeof(hdr) &&
-        WriteFile(pipe, inputs, DWORD(count * sizeof(INPUT)), &written, nullptr) &&
-        written == DWORD(count * sizeof(INPUT)) &&
-        ReadFile(pipe, &sent, sizeof(sent), &got, nullptr) && got == sizeof(sent);
-    CloseHandle(pipe);
-    return ok ? UINT(sent) : 0;
-}
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::deque<std::vector<INPUT>> queue;
+    std::wstring pipePath;
+    uint8_t nonce[16]{};
+    bool configured = false;
+    bool stop = false;
+    uint64_t dropped = 0;
+    std::thread worker;
+
+    static bool ParseHex16(const std::wstring& hex, uint8_t out[16]) {
+        if (hex.size() != 32) return false;
+        auto val = [](wchar_t c) -> int {
+            if (c >= L'0' && c <= L'9') return c - L'0';
+            if (c >= L'a' && c <= L'f') return 10 + (c - L'a');
+            if (c >= L'A' && c <= L'F') return 10 + (c - L'A');
+            return -1;
+        };
+        for (int i = 0; i < 16; ++i) {
+            const int hi = val(hex[i * 2]);
+            const int lo = val(hex[i * 2 + 1]);
+            if (hi < 0 || lo < 0) return false;
+            out[i] = uint8_t((hi << 4) | lo);
+        }
+        return true;
+    }
+
+    static bool WriteAll(HANDLE h, const void* buf, DWORD len) {
+        const auto* p = static_cast<const uint8_t*>(buf);
+        DWORD total = 0;
+        while (total < len) {
+            DWORD w = 0;
+            if (!WriteFile(h, p + total, len - total, &w, nullptr) || w == 0) return false;
+            total += w;
+        }
+        return true;
+    }
+
+    static bool ReadAll(HANDLE h, void* buf, DWORD len) {
+        auto* p = static_cast<uint8_t*>(buf);
+        DWORD total = 0;
+        while (total < len) {
+            DWORD r = 0;
+            if (!ReadFile(h, p + total, len - total, &r, nullptr) || r == 0) return false;
+            total += r;
+        }
+        return true;
+    }
+
+    void RunWorker() {
+        HANDLE pipe = INVALID_HANDLE_VALUE;
+        uint64_t seq = 0;
+        DWORD backoffMs = 250;
+        ULONGLONG nextConnectMs = 0;
+
+        auto closePipe = [&] {
+            if (pipe != INVALID_HANDLE_VALUE) {
+                CloseHandle(pipe);
+                pipe = INVALID_HANDLE_VALUE;
+            }
+        };
+
+        auto ensureConnected = [&]() -> bool {
+            if (pipe != INVALID_HANDLE_VALUE) return true;
+            const ULONGLONG now = GetTickCount64();
+            if (now < nextConnectMs) return false;
+
+            std::wstring path;
+            uint8_t nonceCopy[16]{};
+            {
+                std::lock_guard lock(mutex);
+                if (!configured || stop) return false;
+                path = pipePath;
+                std::memcpy(nonceCopy, nonce, 16);
+            }
+
+            HANDLE h = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+            if (h == INVALID_HANDLE_VALUE) {
+                nextConnectMs = now + backoffMs;
+                backoffMs = std::min<DWORD>(backoffMs * 2, 5000);
+                return false;
+            }
+
+            IpcHandshake hs{kIpcMagic, kOpAuth, {}};
+            std::memcpy(hs.nonce, nonceCopy, 16);
+            uint32_t authReply = 0;
+            if (!WriteAll(h, &hs, sizeof(hs)) || !ReadAll(h, &authReply, sizeof(authReply)) || authReply != 1) {
+                CloseHandle(h);
+                nextConnectMs = now + backoffMs;
+                backoffMs = std::min<DWORD>(backoffMs * 2, 5000);
+                return false;
+            }
+
+            pipe = h;
+            seq = 0;
+            backoffMs = 250;
+            return true;
+        };
+
+        while (true) {
+            std::vector<INPUT> batch;
+            {
+                std::unique_lock lock(mutex);
+                cv.wait(lock, [&] { return stop || !queue.empty(); });
+                if (stop) break;
+                batch = std::move(queue.front());
+                queue.pop_front();
+            }
+            if (batch.empty() || batch.size() > 64) continue;
+            if (!ensureConnected()) {
+                g_blocked.store(true, std::memory_order_relaxed);
+                continue;
+            }
+            IpcInputHeader hdr{kIpcMagic, kOpSendInput, ++seq, uint32_t(batch.size())};
+            uint32_t sent = 0;
+            if (!WriteAll(pipe, &hdr, sizeof(hdr)) ||
+                !WriteAll(pipe, batch.data(), DWORD(batch.size() * sizeof(INPUT))) ||
+                !ReadAll(pipe, &sent, sizeof(sent))) {
+                closePipe();
+                g_blocked.store(true, std::memory_order_relaxed);
+                continue;
+            }
+            g_blocked.store(sent == 0, std::memory_order_relaxed);
+        }
+        closePipe();
+    }
+
+    bool Enqueue(const INPUT* inputs, UINT count) {
+        if (!inputs || count == 0 || count > 64) return false;
+        std::lock_guard lock(mutex);
+        if (!configured || stop) return false;
+        if (queue.size() >= kQueueCap) {
+            queue.pop_front();
+            ++dropped;
+        }
+        queue.emplace_back(inputs, inputs + count);
+        cv.notify_one();
+        return true;
+    }
+};
+
+CapturePipeState g_capturePipe;
 
 void Send(INPUT* inputs, UINT count) {
     static thread_local ULONGLONG lastCheckMs = 0;
@@ -70,8 +215,8 @@ void Send(INPUT* inputs, UINT count) {
             sent = SendInput(count, inputs, sizeof(INPUT));
         }
     }
-    if (sent == 0) {
-        sent = ForwardToCaptureHost(inputs, count);
+    if (sent == 0 && g_capturePipe.Enqueue(inputs, count)) {
+        return;
     }
     g_blocked.store(sent == 0, std::memory_order_relaxed);
 }
@@ -181,8 +326,8 @@ void Text(const std::wstring& text) {
 }
 
 void TogglePcKeyboard() {
-    if (IsServiceChildMode() || IsRunningAsSystem()) {
-        RC_LOGW("Refusing TogglePcKeyboard ShellExecute under SYSTEM service context");
+    if (IsRunningAsSystem()) {
+        RC_LOGW("Refusing TogglePcKeyboard ShellExecute under SYSTEM context");
         return;
     }
     const HRESULT hrInit = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
@@ -226,6 +371,32 @@ void ReleaseAll() {
 }
 
 bool InputBlocked() { return g_blocked.load(std::memory_order_relaxed); }
+
+void ConfigureCaptureHost(const std::wstring& pipeName, const std::wstring& nonceHex) {
+    uint8_t nonce[16]{};
+    if (pipeName.empty() || !CapturePipeState::ParseHex16(nonceHex, nonce)) return;
+    ShutdownCaptureHost();
+    {
+        std::lock_guard lock(g_capturePipe.mutex);
+        g_capturePipe.pipePath = L"\\\\.\\pipe\\" + pipeName;
+        std::memcpy(g_capturePipe.nonce, nonce, 16);
+        g_capturePipe.configured = true;
+        g_capturePipe.stop = false;
+        g_capturePipe.queue.clear();
+    }
+    g_capturePipe.worker = std::thread([] { g_capturePipe.RunWorker(); });
+}
+
+void ShutdownCaptureHost() {
+    {
+        std::lock_guard lock(g_capturePipe.mutex);
+        g_capturePipe.stop = true;
+        g_capturePipe.configured = false;
+        g_capturePipe.queue.clear();
+    }
+    g_capturePipe.cv.notify_all();
+    if (g_capturePipe.worker.joinable()) g_capturePipe.worker.join();
+}
 
 }  // namespace rcs::input
 

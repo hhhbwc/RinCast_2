@@ -7,4 +7,4 @@ set_target_properties(rincast-service PROPERTIES
 )
 
 target_compile_definitions(rincast-service PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_link_libraries(rincast-service PRIVATE advapi32 wtsapi32 userenv)
+target_link_libraries(rincast-service PRIVATE advapi32 bcrypt wtsapi32 userenv)

@@ -1,11 +1,18 @@
-// RinCast Windows Service (LocalSystem):
-// Supervises "RinCast Streamer.exe --service-child" inside the active console session
-// so RinCast can stream and accept input on the Windows lock screen and UAC prompts.
+// RinCast Windows Service (LocalSystem, Session 0):
+// Supervises two processes inside a KILL_ON_JOB_CLOSE Job Object:
+//   1. RinCast Capture.exe (LocalSystem, active console session): headless input/capture host
+//      listening on an authenticated random-named local pipe restricted to SYSTEM/Admins/user SID.
+//   2. RinCast Streamer.exe (logged-in user token via WTSQueryUserToken + CreateEnvironmentBlock):
+//      UI, tray, WebView2, SteamVR, audio defaults, and user settings under %LOCALAPPDATA%\RinCast.
 #include <windows.h>
+#include <bcrypt.h>
+#include <sddl.h>
 #include <userenv.h>
 #include <wtsapi32.h>
 
 #include <algorithm>
+#include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <string>
 
@@ -14,8 +21,9 @@ namespace {
 constexpr const wchar_t* kServiceName = L"RinCastService";
 constexpr const wchar_t* kDisplayName = L"RinCast Streaming Service";
 constexpr const wchar_t* kDescription =
-    L"Runs RinCast Streamer in the active console session so lock screen and UAC prompts remain streamable.";
-constexpr const wchar_t* kStopEventName = L"Global\\RinCast.Service.Stop";
+    L"Supervises RinCast Capture (secure desktop input) and user-context RinCast Streamer.";
+constexpr const wchar_t* kCaptureStopEventName = L"Global\\RinCast.Capture.Stop";
+constexpr const wchar_t* kStreamerStopEventName = L"Global\\RinCast.Streamer.Stop";
 
 SERVICE_STATUS_HANDLE g_statusHandle = nullptr;
 SERVICE_STATUS g_status{};
@@ -26,6 +34,14 @@ std::filesystem::path ExeDir() {
     wchar_t buf[MAX_PATH]{};
     GetModuleFileNameW(nullptr, buf, MAX_PATH);
     return std::filesystem::path(buf).parent_path();
+}
+
+std::wstring RandomHex16() {
+    uint8_t bytes[16]{};
+    BCryptGenRandom(nullptr, bytes, sizeof(bytes), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+    wchar_t out[33]{};
+    for (int i = 0; i < 16; ++i) swprintf_s(out + i * 2, 3, L"%02x", bytes[i]);
+    return out;
 }
 
 void ReportStatus(DWORD state, DWORD exitCode = NO_ERROR, DWORD waitHint = 0) {
@@ -51,7 +67,7 @@ DWORD WINAPI ServiceCtrlHandler(DWORD control, DWORD eventType, LPVOID /*eventDa
     switch (control) {
         case SERVICE_CONTROL_STOP:
         case SERVICE_CONTROL_SHUTDOWN:
-            ReportStatus(SERVICE_STOP_PENDING, NO_ERROR, 5000);
+            ReportStatus(SERVICE_STOP_PENDING, NO_ERROR, 16000);
             if (g_stopEvent) SetEvent(g_stopEvent);
             return NO_ERROR;
         case SERVICE_CONTROL_SESSIONCHANGE:
@@ -79,19 +95,29 @@ HANDLE CreateChildJobObject() {
     return job;
 }
 
-bool HasLoggedInConsoleUser(DWORD sessionId) {
+bool QueryConsoleUserSid(DWORD sessionId, std::wstring& outSid) {
+    outSid.clear();
     if (sessionId == 0xFFFFFFFF) return false;
     HANDLE userToken = nullptr;
     if (!WTSQueryUserToken(sessionId, &userToken) || !userToken) return false;
+    BYTE buf[SECURITY_MAX_SID_SIZE + sizeof(TOKEN_USER)]{};
+    DWORD size = 0;
+    const BOOL ok = GetTokenInformation(userToken, TokenUser, buf, sizeof(buf), &size);
     CloseHandle(userToken);
-    return true;
+    if (!ok) return false;
+    LPWSTR sidStr = nullptr;
+    const auto* tu = reinterpret_cast<const TOKEN_USER*>(buf);
+    if (!ConvertSidToStringSidW(tu->User.Sid, &sidStr) || !sidStr) return false;
+    outSid = sidStr;
+    LocalFree(sidStr);
+    return !outSid.empty();
 }
 
-bool LaunchSystemBinaryInSession(const wchar_t* exeName, const wchar_t* extraArgs, DWORD sessionId, HANDLE jobObject,
-                                 HANDLE& outProcess) {
+bool LaunchCaptureHostInSession(DWORD sessionId, HANDLE jobObject, const std::wstring& pipeName,
+                                const std::wstring& nonceHex, const std::wstring& userSid, HANDLE& outProcess) {
     outProcess = nullptr;
     const std::filesystem::path dir = ExeDir();
-    const std::filesystem::path exe = dir / exeName;
+    const std::filesystem::path exe = dir / L"RinCast Capture.exe";
     if (!std::filesystem::exists(exe)) return false;
 
     HANDLE selfToken = nullptr;
@@ -121,7 +147,8 @@ bool LaunchSystemBinaryInSession(const wchar_t* exeName, const wchar_t* extraArg
     wchar_t desktop[] = L"winsta0\\default";
     si.lpDesktop = desktop;
 
-    std::wstring cmdLine = L"\"" + exe.wstring() + L"\" " + extraArgs;
+    std::wstring cmdLine = L"\"" + exe.wstring() + L"\" --capture-host --pipe " + pipeName + L" --nonce " + nonceHex +
+                           L" --user-sid " + userSid;
     PROCESS_INFORMATION pi{};
     const DWORD flags = CREATE_NO_WINDOW | CREATE_SUSPENDED | (env ? CREATE_UNICODE_ENVIRONMENT : 0);
     const BOOL ok = CreateProcessAsUserW(childToken, exe.c_str(), cmdLine.data(), nullptr, nullptr, FALSE, flags, env,
@@ -138,7 +165,8 @@ bool LaunchSystemBinaryInSession(const wchar_t* exeName, const wchar_t* extraArg
     return true;
 }
 
-bool LaunchUserStreamerInSession(DWORD sessionId, HANDLE jobObject, HANDLE& outProcess) {
+bool LaunchUserStreamerInSession(DWORD sessionId, HANDLE jobObject, const std::wstring& pipeName,
+                                 const std::wstring& nonceHex, HANDLE& outProcess) {
     outProcess = nullptr;
     const std::filesystem::path dir = ExeDir();
     const std::filesystem::path exe = dir / L"RinCast Streamer.exe";
@@ -153,8 +181,6 @@ bool LaunchUserStreamerInSession(DWORD sessionId, HANDLE jobObject, HANDLE& outP
     CloseHandle(userToken);
     if (!dupOk || !primaryToken) return false;
 
-    // Build the logged-in user's real environment block so %LOCALAPPDATA% / %USERPROFILE%
-    // and openvrpaths.vrpath resolve to the actual user profile.
     LPVOID env = nullptr;
     CreateEnvironmentBlock(&env, primaryToken, FALSE);
 
@@ -163,7 +189,8 @@ bool LaunchUserStreamerInSession(DWORD sessionId, HANDLE jobObject, HANDLE& outP
     wchar_t desktop[] = L"winsta0\\default";
     si.lpDesktop = desktop;
 
-    std::wstring cmdLine = L"\"" + exe.wstring() + L"\" --minimized";
+    std::wstring cmdLine = L"\"" + exe.wstring() + L"\" --minimized --capture-pipe " + pipeName + L" --capture-nonce " +
+                           nonceHex;
     PROCESS_INFORMATION pi{};
     const DWORD flags = CREATE_SUSPENDED | (env ? CREATE_UNICODE_ENVIRONMENT : 0);
     const BOOL ok = CreateProcessAsUserW(primaryToken, exe.c_str(), cmdLine.data(), nullptr, nullptr, FALSE, flags, env,
@@ -180,24 +207,16 @@ bool LaunchUserStreamerInSession(DWORD sessionId, HANDLE jobObject, HANDLE& outP
     return true;
 }
 
-void RunOneTimeMigration(DWORD sessionId, HANDLE jobObject) {
-    HANDLE proc = nullptr;
-    if (LaunchSystemBinaryInSession(L"RinCast Streamer.exe", L"--migrate-data", sessionId, jobObject, proc)) {
-        WaitForSingleObject(proc, 10000);
-        CloseHandle(proc);
-    }
-}
-
-void StopChild(HANDLE& childProcess, HANDLE childStopEvent) {
+void StopChild(HANDLE& childProcess, HANDLE stopEvent) {
     if (!childProcess) return;
-    if (childStopEvent) SetEvent(childStopEvent);
+    if (stopEvent) SetEvent(stopEvent);
     if (WaitForSingleObject(childProcess, 15000) == WAIT_TIMEOUT) {
         TerminateProcess(childProcess, 0);
         WaitForSingleObject(childProcess, 2000);
     }
     CloseHandle(childProcess);
     childProcess = nullptr;
-    if (childStopEvent) ResetEvent(childStopEvent);
+    if (stopEvent) ResetEvent(stopEvent);
 }
 
 void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
@@ -208,65 +227,83 @@ void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
 
     g_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     g_sessionEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    HANDLE childStopEvent = CreateEventW(nullptr, TRUE, FALSE, kStopEventName);
+    HANDLE captureStopEvent = CreateEventW(nullptr, TRUE, FALSE, kCaptureStopEventName);
+    HANDLE streamerStopEvent = CreateEventW(nullptr, TRUE, FALSE, kStreamerStopEventName);
     HANDLE jobObject = CreateChildJobObject();
     if (!g_stopEvent || !g_sessionEvent) {
         if (jobObject) CloseHandle(jobObject);
+        if (captureStopEvent) CloseHandle(captureStopEvent);
+        if (streamerStopEvent) CloseHandle(streamerStopEvent);
         ReportStatus(SERVICE_STOPPED, GetLastError());
         return;
     }
-    if (childStopEvent) ResetEvent(childStopEvent);
+    if (captureStopEvent) ResetEvent(captureStopEvent);
+    if (streamerStopEvent) ResetEvent(streamerStopEvent);
 
     ReportStatus(SERVICE_RUNNING);
 
     HANDLE captureProcess = nullptr;
     DWORD captureSession = 0xFFFFFFFF;
+    ULONGLONG captureStartMs = 0;
+    DWORD captureBackoffMs = 1000;
+    ULONGLONG nextCaptureAttemptMs = 0;
+
     HANDLE userProcess = nullptr;
     DWORD userSession = 0xFFFFFFFF;
     ULONGLONG userStartMs = 0;
-    DWORD backoffMs = 1000;
-    bool migrated = false;
+    DWORD userBackoffMs = 1000;
+    ULONGLONG nextUserAttemptMs = 0;
+
+    std::wstring pipeName;
+    std::wstring nonceHex;
+    std::wstring activeUserSid;
+
+    auto rotatePipeSecrets = [&] {
+        pipeName = L"RinCast.Capture." + RandomHex16();
+        nonceHex = RandomHex16();
+    };
 
     while (WaitForSingleObject(g_stopEvent, 0) != WAIT_OBJECT_0) {
+        const ULONGLONG nowMs = GetTickCount64();
         const DWORD activeSession = WTSGetActiveConsoleSessionId();
-        const bool userLoggedIn = HasLoggedInConsoleUser(activeSession);
+        std::wstring userSid;
+        const bool userLoggedIn = QueryConsoleUserSid(activeSession, userSid);
 
-        if (userLoggedIn && !migrated) {
-            RunOneTimeMigration(activeSession, jobObject);
-            migrated = true;
+        // Session or user changed: tear down both children with their dedicated stop events.
+        if (userLoggedIn && (activeSession != captureSession || userSid != activeUserSid)) {
+            if (userProcess) StopChild(userProcess, streamerStopEvent);
+            if (captureProcess) StopChild(captureProcess, captureStopEvent);
+            captureSession = userSession = 0xFFFFFFFF;
+            activeUserSid = userSid;
+            rotatePipeSecrets();
+            captureBackoffMs = userBackoffMs = 1000;
+            nextCaptureAttemptMs = nextUserAttemptMs = 0;
         }
 
-        // Keep headless LocalSystem capture/input host running in the active console session
-        // (including on the lock screen / UAC desktop).
-        if (captureProcess && activeSession != 0xFFFFFFFF && activeSession != captureSession) {
-            StopChild(captureProcess, childStopEvent);
-            captureSession = 0xFFFFFFFF;
-        }
-        if (!captureProcess && activeSession != 0xFFFFFFFF) {
-            if (LaunchSystemBinaryInSession(L"RinCast Capture.exe", L"--capture-host", activeSession, jobObject,
-                                            captureProcess)) {
+        if (!captureProcess && userLoggedIn && nowMs >= nextCaptureAttemptMs) {
+            if (pipeName.empty()) rotatePipeSecrets();
+            if (LaunchCaptureHostInSession(activeSession, jobObject, pipeName, nonceHex, activeUserSid,
+                                           captureProcess)) {
                 captureSession = activeSession;
-            }
-        }
-
-        // Keep user-context RinCast Streamer running under the logged-in user's real token.
-        if (userProcess && activeSession != 0xFFFFFFFF && activeSession != userSession) {
-            StopChild(userProcess, childStopEvent);
-            userSession = 0xFFFFFFFF;
-            backoffMs = 1000;
-        }
-        if (!userProcess && userLoggedIn) {
-            if (LaunchUserStreamerInSession(activeSession, jobObject, userProcess)) {
-                userSession = activeSession;
-                userStartMs = GetTickCount64();
+                captureStartMs = nowMs;
             } else {
-                HANDLE waits[2] = {g_stopEvent, g_sessionEvent};
-                WaitForMultipleObjects(2, waits, FALSE, backoffMs);
-                backoffMs = std::min<DWORD>(backoffMs * 2, 15000);
-                continue;
+                nextCaptureAttemptMs = nowMs + captureBackoffMs;
+                captureBackoffMs = std::min<DWORD>(captureBackoffMs * 2, 15000);
             }
         }
 
+        if (!userProcess && userLoggedIn && nowMs >= nextUserAttemptMs) {
+            if (pipeName.empty()) rotatePipeSecrets();
+            if (LaunchUserStreamerInSession(activeSession, jobObject, pipeName, nonceHex, userProcess)) {
+                userSession = activeSession;
+                userStartMs = nowMs;
+            } else {
+                nextUserAttemptMs = nowMs + userBackoffMs;
+                userBackoffMs = std::min<DWORD>(userBackoffMs * 2, 15000);
+            }
+        }
+
+        // Unified wait: monitors BOTH children without ever skipping capture monitoring on backoff.
         HANDLE waits[4] = {g_stopEvent, g_sessionEvent, nullptr, nullptr};
         DWORD count = 2;
         DWORD capIdx = 0xFFFFFFFF, usrIdx = 0xFFFFFFFF;
@@ -278,28 +315,37 @@ void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
             usrIdx = count;
             waits[count++] = userProcess;
         }
-        const DWORD res = WaitForMultipleObjects(count, waits, FALSE, 2000);
+        DWORD waitMs = 2000;
+        if (!captureProcess && userLoggedIn && nextCaptureAttemptMs > nowMs)
+            waitMs = std::min<DWORD>(waitMs, DWORD(nextCaptureAttemptMs - nowMs));
+        if (!userProcess && userLoggedIn && nextUserAttemptMs > nowMs)
+            waitMs = std::min<DWORD>(waitMs, DWORD(nextUserAttemptMs - nowMs));
+
+        const DWORD res = WaitForMultipleObjects(count, waits, FALSE, waitMs);
         if (res == WAIT_OBJECT_0) break;
+
         if (capIdx != 0xFFFFFFFF && res == WAIT_OBJECT_0 + capIdx) {
             CloseHandle(captureProcess);
             captureProcess = nullptr;
             captureSession = 0xFFFFFFFF;
+            if (GetTickCount64() - captureStartMs > 30000) captureBackoffMs = 1000;
+            nextCaptureAttemptMs = GetTickCount64() + captureBackoffMs;
+            captureBackoffMs = std::min<DWORD>(captureBackoffMs * 2, 15000);
         } else if (usrIdx != 0xFFFFFFFF && res == WAIT_OBJECT_0 + usrIdx) {
             CloseHandle(userProcess);
             userProcess = nullptr;
             userSession = 0xFFFFFFFF;
-            const ULONGLONG ranMs = GetTickCount64() - userStartMs;
-            if (ranMs > 30000) backoffMs = 1000;
-            HANDLE retryWaits[2] = {g_stopEvent, g_sessionEvent};
-            WaitForMultipleObjects(2, retryWaits, FALSE, backoffMs);
-            backoffMs = std::min<DWORD>(backoffMs * 2, 15000);
+            if (GetTickCount64() - userStartMs > 30000) userBackoffMs = 1000;
+            nextUserAttemptMs = GetTickCount64() + userBackoffMs;
+            userBackoffMs = std::min<DWORD>(userBackoffMs * 2, 15000);
         }
     }
 
-    StopChild(userProcess, childStopEvent);
-    StopChild(captureProcess, childStopEvent);
+    StopChild(userProcess, streamerStopEvent);
+    StopChild(captureProcess, captureStopEvent);
     if (jobObject) CloseHandle(jobObject);
-    if (childStopEvent) CloseHandle(childStopEvent);
+    if (streamerStopEvent) CloseHandle(streamerStopEvent);
+    if (captureStopEvent) CloseHandle(captureStopEvent);
     if (g_sessionEvent) CloseHandle(g_sessionEvent);
     if (g_stopEvent) CloseHandle(g_stopEvent);
     ReportStatus(SERVICE_STOPPED);
@@ -365,7 +411,7 @@ int ControlExistingService(bool start) {
     } else {
         SERVICE_STATUS st{};
         ControlService(svc, SERVICE_CONTROL_STOP, &st);
-        for (int i = 0; i < 40; ++i) {
+        for (int i = 0; i < 100; ++i) {
             if (!QueryServiceStatus(svc, &st) || st.dwCurrentState == SERVICE_STOPPED) break;
             Sleep(150);
         }
