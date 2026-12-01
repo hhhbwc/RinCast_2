@@ -39,6 +39,8 @@
 #include "encode/color_convert.h"
 #include "encode/encode_time_budget.h"
 #include "encode/encoder.h"
+#include "input/input_injector.h"
+#include "vr/face_share.h"
 #include "vr/osc_eye_receiver.h"
 #include "gpu.h"
 #include "nlohmann/json.hpp"
@@ -2453,6 +2455,49 @@ void TestMfEncoderBounds() {
     std::printf("streamer MF encoder boundary guards: ok\n");
 }
 
+// Verify ConsumeWheelDelta resists NaN/Inf/huge deltas and SanitizeFaceGaze clears non-finite rays.
+// Prevents permanent wheel accumulator poisoning and NaN propagation into RinCastFaceTracking SHM.
+// Called by main() in rincast-streamer-tests.
+void TestInputWheelAndFaceShareSanitize() {
+    float accum = 0.f;
+    int32_t step = 0;
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+
+    // Fractional notches accumulate until |accum| >= 10.
+    CHECK(!rcs::input::ConsumeWheelDelta(accum, 0.05f, step));
+    CHECK(step == 0 && accum > 5.9f && accum < 6.1f);
+    CHECK(rcs::input::ConsumeWheelDelta(accum, 0.05f, step));
+    CHECK(step == 12 && std::fabs(accum) < 0.01f);
+
+    // Non-finite delta must be ignored without poisoning accum.
+    CHECK(!rcs::input::ConsumeWheelDelta(accum, qnan, step));
+    CHECK(std::isfinite(accum));
+    CHECK(!rcs::input::ConsumeWheelDelta(accum, inf, step));
+    CHECK(std::isfinite(accum));
+
+    // Poisoned accum recovers cleanly; extreme finite delta is clamped without LONG overflow.
+    accum = qnan;
+    CHECK(rcs::input::ConsumeWheelDelta(accum, 1e9f, step));
+    CHECK(step > 0 && step <= 32760 && std::isfinite(accum));
+
+    // FaceShare gaze sanitization.
+    const float validGaze[3] = {0.1f, -0.2f, -0.97f};
+    float out[3] = {9.f, 9.f, 9.f};
+    CHECK(rcs::SanitizeFaceGaze(validGaze, out));
+    CHECK(out[0] == 0.1f && out[1] == -0.2f && out[2] == -0.97f);
+
+    const float badGaze[3] = {0.1f, qnan, -0.97f};
+    CHECK(!rcs::SanitizeFaceGaze(badGaze, out));
+    CHECK(out[0] == 0.f && out[1] == 0.f && out[2] == 0.f);
+
+    const float infGaze[3] = {inf, 0.f, -1.f};
+    CHECK(!rcs::SanitizeFaceGaze(infGaze, out));
+    CHECK(out[0] == 0.f && out[1] == 0.f && out[2] == 0.f);
+    CHECK(!rcs::SanitizeFaceGaze(nullptr, out));
+    std::printf("streamer input wheel & FaceShare sanitize guards: ok\n");
+}
+
 }  // namespace
 
 int main() {
@@ -2475,6 +2520,7 @@ int main() {
     TestPresetLatencyBudget();
     TestOscEyeReceiverAndSettings();
     TestMfEncoderBounds();
+    TestInputWheelAndFaceShareSanitize();
     CoUninitialize();
 
     std::error_code ec;

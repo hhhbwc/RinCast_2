@@ -38,14 +38,17 @@ void Send(INPUT* inputs, UINT count) {
 }  // namespace
 
 void MoveMouse(const MonitorInfo& monitor, float u, float v) {
-    u = std::fmin(std::fmax(u, 0.f), 1.f);
-    v = std::fmin(std::fmax(v, 0.f), 1.f);
+    if (!std::isfinite(u) || !std::isfinite(v)) return;
+    u = std::clamp(u, 0.f, 1.f);
+    v = std::clamp(v, 0.f, 1.f);
     const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
     const int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
     const int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
     const int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-    const float px = monitor.desktopRect.left + u * float(monitor.desktopRect.right - monitor.desktopRect.left - 1);
-    const float py = monitor.desktopRect.top + v * float(monitor.desktopRect.bottom - monitor.desktopRect.top - 1);
+    const float monW = float(std::max<long>(1L, monitor.desktopRect.right - monitor.desktopRect.left - 1));
+    const float monH = float(std::max<long>(1L, monitor.desktopRect.bottom - monitor.desktopRect.top - 1));
+    const float px = float(monitor.desktopRect.left) + u * monW;
+    const float py = float(monitor.desktopRect.top) + v * monH;
     INPUT in{};
     in.type = INPUT_MOUSE;
     in.mi.dx = LONG(std::lround((px - vx) * 65535.0 / std::max(vw - 1, 1)));
@@ -80,23 +83,20 @@ void MouseButton(int button, bool down) {
 
 void MouseWheel(float dx, float dy) {
     std::lock_guard lock(g_mutex);
-    g_wheelX += dx * WHEEL_DELTA;
-    g_wheelY += dy * WHEEL_DELTA;
     INPUT ins[2]{};
     UINT count = 0;
-    // High-resolution wheel: Windows accepts deltas below WHEEL_DELTA.
-    if (std::fabs(g_wheelY) >= 10) {
+    int32_t stepY = 0;
+    if (ConsumeWheelDelta(g_wheelY, dy, stepY, float(WHEEL_DELTA))) {
         ins[count].type = INPUT_MOUSE;
         ins[count].mi.dwFlags = MOUSEEVENTF_WHEEL;
-        ins[count].mi.mouseData = DWORD(LONG(g_wheelY));
-        g_wheelY -= float(LONG(g_wheelY));
+        ins[count].mi.mouseData = DWORD(LONG(stepY));
         count++;
     }
-    if (std::fabs(g_wheelX) >= 10) {
+    int32_t stepX = 0;
+    if (ConsumeWheelDelta(g_wheelX, dx, stepX, float(WHEEL_DELTA))) {
         ins[count].type = INPUT_MOUSE;
         ins[count].mi.dwFlags = MOUSEEVENTF_HWHEEL;
-        ins[count].mi.mouseData = DWORD(LONG(g_wheelX));
-        g_wheelX -= float(LONG(g_wheelX));
+        ins[count].mi.mouseData = DWORD(LONG(stepX));
         count++;
     }
     if (count) Send(ins, count);
@@ -173,6 +173,8 @@ void ReleaseAll() {
         std::lock_guard lock(g_mutex);
         buttons = g_buttonsDown;
         keys = g_keysDown;
+        g_wheelX = 0.f;
+        g_wheelY = 0.f;
     }
     for (int b : buttons) MouseButton(b, false);
     for (unsigned short k : keys) Key(k, false);
