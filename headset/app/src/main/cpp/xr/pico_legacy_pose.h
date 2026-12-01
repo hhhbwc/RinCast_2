@@ -31,8 +31,10 @@ struct ControllerCalibration {
 inline constexpr ControllerCalibration kNeo2DefaultCalibration{};
 
 // Neo 2 panel: 3840x2160 total (1920x2160 per eye), 75 Hz (early firmware 72 Hz).
+// SVR/DIATW default eye buffer from /vendor/etc/qvr/svrapi_config.txt is 1440x1440.
 inline constexpr uint32_t kNeo2EyeWidth = 1920;
 inline constexpr uint32_t kNeo2EyeHeight = 2160;
+inline constexpr uint32_t kNeo2RecommendedEyeSize = 1440;
 inline constexpr float kNeo2RefreshHz = 75.0f;
 inline constexpr float kNeo2DefaultIpdM = 0.063f;
 

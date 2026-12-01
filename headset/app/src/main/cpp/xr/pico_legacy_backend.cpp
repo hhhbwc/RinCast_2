@@ -53,6 +53,8 @@ using PvrCameraEndFrameFn = void (*)(unsigned int, unsigned int);
 using PvrChangeRenderPoseFn = void (*)(unsigned int, unsigned int, PvrPoseBlk);
 using PvrTimeWarpFn = void (*)(unsigned int);
 using PvrSetAsyncTimeWarpFn = void (*)(unsigned char);
+using RenderEventFn = void (*)(int);
+using GetRenderEventFuncFn = RenderEventFn (*)();
 using PvrGetEyeDataFn = bool (*)(int*, int*, int*, float*, float*, float*, float*, float*, float*,
                                  float*, float*, float*, float*, float*, float*, float*, float*, float*,
                                  float*, float*, float*, float*, float*, float*, float*, float*, float*,
@@ -62,6 +64,9 @@ using PvrGetEyeIpdFn = bool (*)(float*);
 constexpr int kTrackingPosition = 0x2;
 constexpr int kTrackingEye = 0x4;
 constexpr int kOriginFloor = 1;  // SteamVR standing universe expects a floor origin
+constexpr int kEvInitRenderThread = 1024;
+constexpr int kEvPause = 1025;
+constexpr int kEvResume = 1026;
 
 }  // namespace
 
@@ -69,12 +74,110 @@ PicoLegacyBackend::PicoLegacyBackend() { m_epochNs = rc::NowNs(); }
 
 PicoLegacyBackend::~PicoLegacyBackend() { Shutdown(); }
 
+bool PicoLegacyBackend::InitEgl() {
+    if (m_eglDisplay != EGL_NO_DISPLAY && m_eglContext != EGL_NO_CONTEXT) return true;
+    m_eglDisplay = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+    if (m_eglDisplay == EGL_NO_DISPLAY || !eglInitialize(m_eglDisplay, nullptr, nullptr)) {
+        RC_LOGE("Neo 2: eglInitialize failed (0x%x)", eglGetError());
+        m_eglDisplay = EGL_NO_DISPLAY;
+        return false;
+    }
+    const EGLint cfgAttribs[] = {EGL_RED_SIZE,        8,
+                                 EGL_GREEN_SIZE,      8,
+                                 EGL_BLUE_SIZE,       8,
+                                 EGL_ALPHA_SIZE,      8,
+                                 EGL_DEPTH_SIZE,      0,
+                                 EGL_STENCIL_SIZE,    0,
+                                 EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
+                                 EGL_SURFACE_TYPE,    EGL_WINDOW_BIT | EGL_PBUFFER_BIT,
+                                 EGL_NONE};
+    EGLint count = 0;
+    if (!eglChooseConfig(m_eglDisplay, cfgAttribs, &m_eglConfig, 1, &count) || count == 0) {
+        RC_LOGE("Neo 2: eglChooseConfig failed (0x%x)", eglGetError());
+        ShutdownEgl();
+        return false;
+    }
+    const EGLint ctxAttribs[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
+    m_eglContext = eglCreateContext(m_eglDisplay, m_eglConfig, EGL_NO_CONTEXT, ctxAttribs);
+    if (m_eglContext == EGL_NO_CONTEXT) {
+        RC_LOGE("Neo 2: eglCreateContext (render) failed (0x%x)", eglGetError());
+        ShutdownEgl();
+        return false;
+    }
+    // Shared context dedicated to the SDK warp thread (EV_InitRenderThread) so it owns
+    // the window surface while we render eye textures offscreen on m_eglContext.
+    m_warpContext = eglCreateContext(m_eglDisplay, m_eglConfig, m_eglContext, ctxAttribs);
+    if (m_warpContext == EGL_NO_CONTEXT) {
+        RC_LOGE("Neo 2: eglCreateContext (warp shared) failed (0x%x)", eglGetError());
+        ShutdownEgl();
+        return false;
+    }
+    const EGLint pbAttribs[] = {EGL_WIDTH, 16, EGL_HEIGHT, 16, EGL_NONE};
+    m_pbuffer = eglCreatePbufferSurface(m_eglDisplay, m_eglConfig, pbAttribs);
+    if (m_pbuffer == EGL_NO_SURFACE || !eglMakeCurrent(m_eglDisplay, m_pbuffer, m_pbuffer, m_eglContext)) {
+        RC_LOGE("Neo 2: pbuffer/eglMakeCurrent failed (0x%x)", eglGetError());
+        ShutdownEgl();
+        return false;
+    }
+    return true;
+}
+
+void PicoLegacyBackend::ShutdownEgl() {
+    DetachWindowSurface();
+    if (m_eglDisplay != EGL_NO_DISPLAY) {
+        eglMakeCurrent(m_eglDisplay, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        if (m_pbuffer != EGL_NO_SURFACE) eglDestroySurface(m_eglDisplay, m_pbuffer);
+        if (m_warpContext != EGL_NO_CONTEXT) eglDestroyContext(m_eglDisplay, m_warpContext);
+        if (m_eglContext != EGL_NO_CONTEXT) eglDestroyContext(m_eglDisplay, m_eglContext);
+        eglTerminate(m_eglDisplay);
+    }
+    m_pbuffer = EGL_NO_SURFACE;
+    m_warpContext = EGL_NO_CONTEXT;
+    m_eglContext = EGL_NO_CONTEXT;
+    m_eglConfig = nullptr;
+    m_eglDisplay = EGL_NO_DISPLAY;
+    m_warpInited = false;
+}
+
+bool PicoLegacyBackend::AttachWindowSurface(ANativeWindow* window) {
+    if (!window || m_eglDisplay == EGL_NO_DISPLAY || m_warpContext == EGL_NO_CONTEXT) return false;
+    DetachWindowSurface();
+    m_windowSurface = eglCreateWindowSurface(m_eglDisplay, m_eglConfig, window, nullptr);
+    if (m_windowSurface == EGL_NO_SURFACE) {
+        RC_LOGE("Neo 2: eglCreateWindowSurface failed (0x%x)", eglGetError());
+        return false;
+    }
+    auto getRe = Resolve<GetRenderEventFuncFn>("GetRenderEventFunc");
+    RenderEventFn re = getRe ? getRe() : nullptr;
+    if (re && eglMakeCurrent(m_eglDisplay, m_windowSurface, m_windowSurface, m_warpContext)) {
+        re(kEvInitRenderThread);
+        if (m_warpInited) re(kEvResume);
+        m_warpInited = true;
+        RC_LOGI("Neo 2: DIATW warp surface attached (EV_InitRenderThread)");
+    }
+    eglMakeCurrent(m_eglDisplay, m_pbuffer, m_pbuffer, m_eglContext);
+    return true;
+}
+
+void PicoLegacyBackend::DetachWindowSurface() {
+    if (m_windowSurface == EGL_NO_SURFACE || m_eglDisplay == EGL_NO_DISPLAY) return;
+    if (m_warpInited) {
+        auto getRe = Resolve<GetRenderEventFuncFn>("GetRenderEventFunc");
+        if (RenderEventFn re = getRe ? getRe() : nullptr) re(kEvPause);
+    }
+    eglMakeCurrent(m_eglDisplay, m_pbuffer, m_pbuffer, m_eglContext);
+    eglDestroySurface(m_eglDisplay, m_windowSurface);
+    m_windowSurface = EGL_NO_SURFACE;
+}
+
 bool PicoLegacyBackend::Init(android_app* app, const std::vector<const char*>& extensions) {
     (void)extensions;
     m_androidApp = app;
+    if (!InitEgl()) return false;
     m_sdk = dlopen("libPvr_UnitySDK.so", RTLD_NOW | RTLD_GLOBAL);
     if (!m_sdk) {
         RC_LOGW("Neo 2: libPvr_UnitySDK.so not loadable: %s", dlerror() ? dlerror() : "?");
+        ShutdownEgl();
         return false;
     }
 
@@ -86,6 +189,7 @@ bool PicoLegacyBackend::Init(android_app* app, const std::vector<const char*>& e
         RC_LOGW("Neo 2: missing core PVR sensor symbols; backend cannot start");
         dlclose(m_sdk);
         m_sdk = nullptr;
+        ShutdownEgl();
         return false;
     }
 
@@ -144,6 +248,8 @@ bool PicoLegacyBackend::Init(android_app* app, const std::vector<const char*>& e
 
     if (auto asyncWarp = Resolve<PvrSetAsyncTimeWarpFn>("Pvr_SetAsyncTimeWarp")) asyncWarp(1);
 
+    if (m_androidApp && m_androidApp->window) AttachWindowSurface(m_androidApp->window);
+
     RC_LOGI("Neo 2: legacy PVR backend initialized (eye tracking: %s)", m_eyeSupported ? "yes" : "no");
     return true;
 }
@@ -151,13 +257,22 @@ bool PicoLegacyBackend::Init(android_app* app, const std::vector<const char*>& e
 bool PicoLegacyBackend::StartSession(bool preferStage, bool velocitiesFromPoses) {
     (void)velocitiesFromPoses;
     m_preferStage = preferStage;
+    const int eyeDim = int(pico_legacy::kNeo2RecommendedEyeSize);
+    for (int eye = 0; eye < 2; ++eye) {
+        if (m_eyes[eye].fbos.empty() &&
+            !CreateSwapchain(eyeDim, eyeDim, ColorSwapchainFormat(), 1, true, m_eyes[eye], 1,
+                             eye == 0 ? "neo2-eye-left" : "neo2-eye-right")) {
+            for (int prev = 0; prev < eye; ++prev) DestroySwapchain(m_eyes[prev]);
+            return false;
+        }
+    }
     m_running = true;
     m_epochNs = rc::NowNs();
     return true;
 }
 
 void PicoLegacyBackend::Shutdown() {
-    if (!m_sdk) return;
+    if (!m_sdk && m_eglDisplay == EGL_NO_DISPLAY) return;
     if (m_frameFence) {
         glDeleteSync(m_frameFence);
         m_frameFence = nullptr;
@@ -183,9 +298,12 @@ void PicoLegacyBackend::Shutdown() {
         }
         if (attached) m_androidApp->activity->vm->DetachCurrentThread();
     }
+    ShutdownEgl();
     m_running = false;
-    dlclose(m_sdk);
-    m_sdk = nullptr;
+    if (m_sdk) {
+        dlclose(m_sdk);
+        m_sdk = nullptr;
+    }
     m_androidApp = nullptr;
 }
 
