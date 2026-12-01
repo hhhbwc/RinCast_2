@@ -4161,6 +4161,15 @@ void App::BuildLayers(const FrameState& frame) {
     m_quadLayers.reserve(32);
     m_cylinderLayers.reserve(32);
     m_layerSettings.reserve(32);
+    // Parallel priority metadata (4=stream/projection, 3=keyboard, 2=other UI, 1=stats)
+    // so runtime maxLayerCount trimming drops lowest-priority layers first while preserving
+    // the visual stacking order of all surviving layers.
+    struct LayerMeta {
+        int priority;
+        const char* role;
+    };
+    std::vector<LayerMeta> underlayMeta;
+    std::vector<LayerMeta> overlayMeta;
 
     // VR stream: the PC frame with the exact pose it was rendered for; the Quest
     // compositor reprojects it to the current head pose.
@@ -4198,6 +4207,7 @@ void App::BuildLayers(const FrameState& frame) {
         // XR_COMPOSITION_LAYER_SETTINGS_NORMAL_SHARPENING_BIT_FB to preserve slider granularity
         // and avoid double-sharpening on Quest/FB runtimes.
         m_underlays.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&m_vrLayer));
+        underlayMeta.push_back({4, "projection"});
     }
 
     if (m_statsLayerActive && m_statsLayer.handle && !m_statsLayer.imageAcquired) {
@@ -4221,6 +4231,7 @@ void App::BuildLayers(const FrameState& frame) {
             q.size = {w->widthM, w->HeightM()};
             m_quadLayers.push_back(q);
             m_overlays.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&m_quadLayers.back()));
+            overlayMeta.push_back({1, "stats"});
         }
     }
 
@@ -4250,8 +4261,14 @@ void App::BuildLayers(const FrameState& frame) {
             q.size = {w->widthM, w->HeightM()};
             m_quadLayers.push_back(q);
             auto* hdr = reinterpret_cast<XrCompositionLayerBaseHeader*>(&m_quadLayers.back());
-            if (w->layerOverlay) m_overlays.push_back(hdr);
-            else m_underlays.push_back(hdr);
+            const LayerMeta meta = (w->id == "keyboard") ? LayerMeta{3, "keyboard"} : LayerMeta{2, "ui"};
+            if (w->layerOverlay) {
+                m_overlays.push_back(hdr);
+                overlayMeta.push_back(meta);
+            } else {
+                m_underlays.push_back(hdr);
+                underlayMeta.push_back(meta);
+            }
             continue;
         }
         if (m_mode == Mode::Desktop) {
@@ -4283,6 +4300,7 @@ void App::BuildLayers(const FrameState& frame) {
                 c.aspectRatio = w->widthM / w->HeightM();
                 m_cylinderLayers.push_back(c);
                 m_underlays.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&m_cylinderLayers.back()));
+                underlayMeta.push_back({4, "monitor"});
             } else {
                 XrCompositionLayerQuad q{XR_TYPE_COMPOSITION_LAYER_QUAD};
                 q.next = next;
@@ -4294,9 +4312,61 @@ void App::BuildLayers(const FrameState& frame) {
                 q.size = {w->widthM, w->HeightM()};
                 m_quadLayers.push_back(q);
                 m_underlays.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&m_quadLayers.back()));
+                underlayMeta.push_back({4, "monitor"});
             }
         }
     }
+#ifndef RINCAST_PICO_LEGACY
+    // Priority-preserving trim before EndFrame: drop lowest-priority layers (stats=1 -> ui=2 -> keyboard=3)
+    // while keeping visual stacking order of all surviving layers intact.
+    const uint32_t maxLayers = m_xr.MaxLayerCount();
+    const uint32_t reserved = (m_xr.PassthroughActive() ? 1u : 0u) + 1u;  // passthrough + eye projection
+    if (maxLayers > reserved) {
+        const size_t budget = size_t(maxLayers - reserved);
+        std::string droppedRoles;
+        size_t droppedCount = 0;
+        while (m_underlays.size() + m_overlays.size() > budget) {
+            int minPrio = 4;  // Never drop priority 4 (projection/monitor) if lower-priority layers exist.
+            bool inOverlay = false;
+            size_t dropIdx = SIZE_MAX;
+            for (size_t i = 0; i < overlayMeta.size(); ++i) {
+                if (overlayMeta[i].priority < minPrio) {
+                    minPrio = overlayMeta[i].priority;
+                    inOverlay = true;
+                    dropIdx = i;
+                }
+            }
+            for (size_t i = 0; i < underlayMeta.size(); ++i) {
+                if (underlayMeta[i].priority < minPrio) {
+                    minPrio = underlayMeta[i].priority;
+                    inOverlay = false;
+                    dropIdx = i;
+                }
+            }
+            if (dropIdx == SIZE_MAX) break;
+            const char* role = inOverlay ? overlayMeta[dropIdx].role : underlayMeta[dropIdx].role;
+            if (!droppedRoles.empty()) droppedRoles += ",";
+            droppedRoles += role;
+            ++droppedCount;
+            if (inOverlay) {
+                m_overlays.erase(m_overlays.begin() + ptrdiff_t(dropIdx));
+                overlayMeta.erase(overlayMeta.begin() + ptrdiff_t(dropIdx));
+            } else {
+                m_underlays.erase(m_underlays.begin() + ptrdiff_t(dropIdx));
+                underlayMeta.erase(underlayMeta.begin() + ptrdiff_t(dropIdx));
+            }
+        }
+        if (droppedCount > 0) {
+            static int64_t s_lastTrimWarnNs = 0;
+            const int64_t nowNs = rc::NowNs();
+            if (!s_lastTrimWarnNs || nowNs - s_lastTrimWarnNs >= 5'000'000'000LL) {
+                s_lastTrimWarnNs = nowNs;
+                RC_LOGW("OpenXR layer budget %u exceeded; dropped %zu layers (roles=%s)", maxLayers, droppedCount,
+                        droppedRoles.c_str());
+            }
+        }
+    }
+#endif
     (void)frame;
 }
 
