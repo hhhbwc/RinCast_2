@@ -2,6 +2,7 @@
 
 #include <avrt.h>
 
+#include <cmath>
 #include <utility>
 
 #include "../gpu.h"
@@ -51,8 +52,21 @@ void DesktopStream::Stop() {
 void DesktopStream::Run() {
     ScopedCoInit com;
     m_sender.SetPacing(m_config.pace);
+    struct MmcssGuard {
+        HANDLE handle = nullptr;
+        ~MmcssGuard() {
+            if (handle) AvRevertMmThreadCharacteristics(handle);
+        }
+    };
     DWORD taskIndex = 0;
-    HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Capture", &taskIndex);
+    MmcssGuard mmcss{AvSetMmThreadCharacteristicsW(L"Capture", &taskIndex)};
+
+    if (m_config.width < 2 || m_config.height < 2) {
+        m_failed = true;
+        return;
+    }
+    const double safeFps =
+        (std::isfinite(m_config.fps) && m_config.fps >= 1.0f && m_config.fps <= 1000.0f) ? double(m_config.fps) : 60.0;
 
     auto adapter = AdapterByLuid(m_monitor.adapterLuid);
     const GpuInfo gpu = DescribeAdapter(adapter.Get());
@@ -92,7 +106,7 @@ void DesktopStream::Run() {
     int64_t lastWake = rc::NowNs();
     if (!m_running) return;
 
-    const int64_t frameInterval = int64_t(1e9 / m_config.fps);
+    const int64_t frameInterval = int64_t(1e9 / safeFps);
     const int64_t idleInterval = 1'000'000'000LL;  // heartbeat frame when nothing changes
     // After a change, a few more frames of the same picture spend the bitrate on sharpening
     // it: at low bitrates text would otherwise stay blurry after scrolling.
@@ -138,7 +152,7 @@ void DesktopStream::Run() {
         haveFrame = false;
 
         const uint32_t target = m_sender.TargetBitrateKbps();
-        const double bitsPerPixel = target * 1000.0 / (double(m_config.width) * m_config.height * m_config.fps);
+        const double bitsPerPixel = target * 1000.0 / (double(m_config.width) * m_config.height * safeFps);
         if (bitsPerPixel < 0.05) halfRate = true;
         else if (bitsPerPixel > 0.08) halfRate = false;
         // The encoder budgets bitrate / fps per frame, so half the frames need twice the rate.
@@ -169,7 +183,6 @@ void DesktopStream::Run() {
         m_sender.Send(out, &meta, sizeof(meta), 0, rc::NsToMs(encEnd - encStart));
         lastSent = t;
     }
-    if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
 }
 
 }  // namespace rcs

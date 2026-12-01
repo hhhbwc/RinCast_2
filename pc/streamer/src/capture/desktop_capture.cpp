@@ -8,11 +8,15 @@ namespace rcs {
 
 bool DesktopCapture::Init(ID3D11Device* device, const MonitorInfo& monitor, UINT outWidth, UINT outHeight) {
     Shutdown();
+    const UINT evenW = outWidth & ~1u;
+    const UINT evenH = outHeight & ~1u;
+    if (!device || evenW < 2 || evenH < 2 || monitor.width <= 0 || monitor.height <= 0) return false;
     m_device = device;
     m_device->GetImmediateContext(&m_ctx);
+    if (!m_ctx) return false;
     m_monitor = monitor;
-    m_outWidth = outWidth & ~1u;
-    m_outHeight = outHeight & ~1u;
+    m_outWidth = evenW;
+    m_outHeight = evenH;
     if (!m_quad.Init(device)) return false;
 
     D3D11_TEXTURE2D_DESC td{};
@@ -25,7 +29,7 @@ bool DesktopCapture::Init(ID3D11Device* device, const MonitorInfo& monitor, UINT
     td.Usage = D3D11_USAGE_DEFAULT;
     td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
     if (FAILED(m_device->CreateTexture2D(&td, nullptr, &m_output))) return false;
-    m_device->CreateRenderTargetView(m_output.Get(), nullptr, &m_outputRtv);
+    if (FAILED(m_device->CreateRenderTargetView(m_output.Get(), nullptr, &m_outputRtv)) || !m_outputRtv) return false;
     const float black[4] = {0, 0, 0, 1};
     m_ctx->ClearRenderTargetView(m_outputRtv.Get(), black);
     return CreateDuplication();
@@ -90,6 +94,7 @@ bool DesktopCapture::CreateDuplication() {
         m_dupDesc.Rotation == DXGI_MODE_ROTATION_ROTATE90 || m_dupDesc.Rotation == DXGI_MODE_ROTATION_ROTATE270;
     m_frameWidth = sideways ? m_dupDesc.ModeDesc.Height : m_dupDesc.ModeDesc.Width;
     m_frameHeight = sideways ? m_dupDesc.ModeDesc.Width : m_dupDesc.ModeDesc.Height;
+    if (m_frameWidth == 0 || m_frameHeight == 0) return false;
 
     D3D11_TEXTURE2D_DESC td{};
     td.Width = m_frameWidth;
@@ -102,7 +107,8 @@ bool DesktopCapture::CreateDuplication() {
     m_desktop.Reset();
     m_desktopSrv.Reset();
     if (FAILED(m_device->CreateTexture2D(&td, nullptr, &m_desktop))) return false;
-    m_device->CreateShaderResourceView(m_desktop.Get(), nullptr, &m_desktopSrv);
+    if (FAILED(m_device->CreateShaderResourceView(m_desktop.Get(), nullptr, &m_desktopSrv)) || !m_desktopSrv)
+        return false;
     m_haveDesktop = false;
     return true;
 }
@@ -164,10 +170,13 @@ DesktopCapture::Result DesktopCapture::Capture(UINT timeoutMs) {
 }
 
 void DesktopCapture::UpdateCursorShape(const DXGI_OUTDUPL_FRAME_INFO& info) {
+    if (info.PointerShapeBufferSize == 0 || info.PointerShapeBufferSize > (8u << 20)) return;
     m_shapeBuffer.resize(info.PointerShapeBufferSize);
     DXGI_OUTDUPL_POINTER_SHAPE_INFO shape{};
     UINT required = 0;
     if (FAILED(m_dup->GetFramePointerShape(UINT(m_shapeBuffer.size()), m_shapeBuffer.data(), &required, &shape))) return;
+    const size_t validBytes = std::min(size_t(required), m_shapeBuffer.size());
+    if (!IsValidCursorShapeBounds(shape.Type, shape.Width, shape.Height, shape.Pitch, validBytes)) return;
 
     int w = int(shape.Width);
     int h = int(shape.Height);
@@ -241,7 +250,7 @@ void DesktopCapture::Compose() {
     // bottom-left corner, which the quad's UVs reach turned the other way (270), and so on.
     m_quad.Draw(m_ctx.Get(), m_desktopSrv.Get(), m_outputRtv.Get(), m_outWidth, m_outHeight, 0, 0, float(m_outWidth),
                 float(m_outHeight), QuadRenderer::Blend::Opaque, (360 - m_monitor.rotation) % 360);
-    if (m_cursorVisible && m_cursorColor) {
+    if (m_cursorVisible && m_cursorColor && m_monitor.width > 0 && m_monitor.height > 0) {
         // Cursor coordinates are in logical (rotated) monitor space.
         const float sx = float(m_outWidth) / float(m_monitor.width);
         const float sy = float(m_outHeight) / float(m_monitor.height);
@@ -260,7 +269,7 @@ void DesktopCapture::Compose() {
 void DesktopCapture::Recompose() { Compose(); }
 
 POINT DesktopCapture::CursorPosition() const {
-    if (!m_cursorVisible) return {-1, -1};
+    if (!m_cursorVisible || m_monitor.width <= 0 || m_monitor.height <= 0) return {-1, -1};
     const float sx = float(m_outWidth) / float(m_monitor.width);
     const float sy = float(m_outHeight) / float(m_monitor.height);
     return {LONG((m_cursorPos.x + m_cursorHotspot.x) * sx), LONG((m_cursorPos.y + m_cursorHotspot.y) * sy)};

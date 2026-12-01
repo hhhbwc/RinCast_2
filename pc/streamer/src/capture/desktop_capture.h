@@ -12,6 +12,30 @@
 
 namespace rcs {
 
+// Validates DXGI pointer-shape dimensions, pitch, and buffer size before indexing the shape buffer.
+// Prevents heap out-of-bounds reads when a display driver reports a truncated or malformed cursor shape.
+// Called by DesktopCapture::UpdateCursorShape() in desktop_capture.cpp and tested by rincast-streamer-tests.
+inline bool IsValidCursorShapeBounds(uint32_t shapeType, uint32_t width, uint32_t height, uint32_t pitch,
+                                     size_t bufferSize) {
+    if (width == 0 || height == 0 || width > 1024 || height > 2048 || pitch == 0) return false;
+    if (shapeType == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME) {
+        if ((height & 1u) != 0) return false;
+        const size_t minRowBytes = (size_t(width) + 7u) / 8u;
+        if (size_t(pitch) < minRowBytes) return false;
+        const size_t rows = size_t(height);
+        return size_t(pitch) <= bufferSize / rows;
+    }
+    if (shapeType == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR ||
+        shapeType == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR) {
+        if (height > 1024) return false;
+        const size_t minRowBytes = size_t(width) * 4u;
+        if (size_t(pitch) < minRowBytes) return false;
+        const size_t rows = size_t(height);
+        return size_t(pitch) <= bufferSize / rows;
+    }
+    return false;
+}
+
 class DesktopCapture {
    public:
     enum class Result { NewFrame, NoChange, Lost, Error };

@@ -44,6 +44,7 @@
 #include "net/port_mapper.h"
 #include "games/game_library.h"
 #include "capture/monitors.h"
+#include "capture/desktop_capture.h"
 #include "vr/face_share.h"
 #include "vr/osc_eye_receiver.h"
 #include "gpu.h"
@@ -2594,6 +2595,29 @@ void TestGameLibraryAndMonitorGuards() {
     std::printf("streamer GameLibrary & MonitorInfo guards: ok\n");
 }
 
+// Verifies DesktopCapture cursor-shape buffer bounds checking across color, masked-color, and monochrome formats.
+// Prevents heap out-of-bounds reads on truncated, odd-height monochrome, or overflow-pitch DXGI pointer shapes.
+// Called by main() in rincast-streamer-tests.
+void TestDesktopCaptureCursorBounds() {
+    // 32x32 BGRA color cursor: pitch=128, size=4096.
+    CHECK(rcs::IsValidCursorShapeBounds(DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR, 32, 32, 128, 4096));
+    CHECK(!rcs::IsValidCursorShapeBounds(DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR, 32, 32, 128, 4095));
+    CHECK(!rcs::IsValidCursorShapeBounds(DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR, 32, 32, 124, 4096));
+    CHECK(rcs::IsValidCursorShapeBounds(DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR, 16, 16, 64, 1024));
+
+    // 32x64 monochrome (32x32 AND + 32x32 XOR): pitch=4, size=256.
+    CHECK(rcs::IsValidCursorShapeBounds(DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME, 32, 64, 4, 256));
+    CHECK(!rcs::IsValidCursorShapeBounds(DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME, 32, 63, 4, 256));
+    CHECK(!rcs::IsValidCursorShapeBounds(DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME, 32, 64, 3, 256));
+    CHECK(!rcs::IsValidCursorShapeBounds(DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME, 32, 64, 4, 255));
+
+    // Reject zero/oversized dimensions and unknown shape types.
+    CHECK(!rcs::IsValidCursorShapeBounds(DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR, 0, 32, 128, 4096));
+    CHECK(!rcs::IsValidCursorShapeBounds(DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR, 2048, 32, 8192, 262144));
+    CHECK(!rcs::IsValidCursorShapeBounds(999, 32, 32, 128, 4096));
+    std::printf("streamer DesktopCapture cursor-shape bounds guards: ok\n");
+}
+
 }  // namespace
 
 int main() {
@@ -2620,6 +2644,7 @@ int main() {
     TestHttpValidationGuards();
     TestPortMapperParsingGuards();
     TestGameLibraryAndMonitorGuards();
+    TestDesktopCaptureCursorBounds();
     CoUninitialize();
 
     std::error_code ec;
