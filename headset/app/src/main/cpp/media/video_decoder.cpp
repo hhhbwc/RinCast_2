@@ -286,6 +286,8 @@ bool VideoDecoder::Configure(const std::vector<uint8_t>& keyframe) {
                 AMediaFormat_setInt32(fmt, "low-latency", 1);
                 const float opRateMul = isMediatek ? 1.0f : 2.0f;
                 AMediaFormat_setInt32(fmt, rc::android_compat::MediaFormatKeyOperatingRate(), int32_t(m_fps * opRateMul + 0.5f));
+            } else if (isLegacyOmx && isQualcomm) {
+                AMediaFormat_setInt32(fmt, rc::android_compat::MediaFormatKeyOperatingRate(), int32_t(m_fps + 0.5f));
             }
 
             if (isQualcomm && !isLegacyOmx && !s_compatPlain) {

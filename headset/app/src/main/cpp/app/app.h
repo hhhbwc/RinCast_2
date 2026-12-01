@@ -344,6 +344,7 @@ class App {
     void UpdateStatsLayer(Window* stats, bool active, float dt);
     XrSwapchainGl m_statsLayer;
     bool m_statsLayerActive = false;
+    bool m_uiLayerActive = false;
     // Menus and other UI windows as compositor layers, like the monitors: drawn into the eye
     // images they went through two resamplings and looked blurry next to them.
     void UpdateUiLayers();
