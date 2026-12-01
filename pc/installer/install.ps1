@@ -16,7 +16,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'Programs\RinCast'),
+    [string]$InstallDir = (Join-Path $env:ProgramFiles 'RinCast'),
     [switch]$SkipAudio,
     [switch]$NoStart,
     [switch]$AllowPublic
@@ -128,7 +128,7 @@ if ($running) {
 Start-Sleep -Milliseconds 500
 New-Item -ItemType Directory -Force $InstallDir | Out-Null
 if ($source.TrimEnd('\') -ine $InstallDir) {
-    foreach ($item in 'RinCast Streamer.exe', 'Uninstall RinCast.exe', 'rincast-audio-setup.exe', 'ui', 'driver', 'openxr', 'audio',
+    foreach ($item in 'RinCast Streamer.exe', 'RinCast Service.exe', 'Uninstall RinCast.exe', 'rincast-audio-setup.exe', 'ui', 'driver', 'openxr', 'audio',
         'install.ps1', 'uninstall.ps1', 'LICENSES', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'VERSION') {
         $from = Join-Path $source $item
         if (Test-Path $from) { Copy-Item $from $InstallDir -Recurse -Force }
@@ -305,9 +305,35 @@ $null = Invoke-Guarded 'Registering the uninstall entry' {
     }
 }
 
+function Assert-AdminOnlyServiceAcl([string]$path) {
+    $acl = Get-Acl -LiteralPath $path -ErrorAction Stop
+    $writeMask = [System.Security.AccessControl.FileSystemRights](
+        [int][System.Security.AccessControl.FileSystemRights]::Write -bor
+        [int][System.Security.AccessControl.FileSystemRights]::Modify -bor
+        [int][System.Security.AccessControl.FileSystemRights]::FullControl -bor
+        [int][System.Security.AccessControl.FileSystemRights]::CreateFiles -bor
+        [int][System.Security.AccessControl.FileSystemRights]::AppendData -bor
+        [int][System.Security.AccessControl.FileSystemRights]::WriteData -bor
+        [int][System.Security.AccessControl.FileSystemRights]::ChangePermissions -bor
+        [int][System.Security.AccessControl.FileSystemRights]::TakeOwnership
+    )
+    $untrustedSids = @('S-1-1-0', 'S-1-5-11', 'S-1-5-32-545') # Everyone, Authenticated Users, BUILTIN\Users
+    foreach ($rule in $acl.Access) {
+        if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) { continue }
+        try {
+            $sid = $rule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value
+        } catch { continue }
+        if ($untrustedSids -contains $sid -and (([int]$rule.FileSystemRights -band [int]$writeMask) -ne 0)) {
+            throw "Refusing to register LocalSystem service from user-writable path '$path' (writable by $($rule.IdentityReference)). Install to '$env:ProgramFiles\RinCast'."
+        }
+    }
+}
+
 $serviceExe = Join-Path $InstallDir 'RinCast Service.exe'
 if ($isAdmin -and (Test-Path $serviceExe)) {
     Step 'Registering RinCast background service'
+    Assert-AdminOnlyServiceAcl $InstallDir
+    Assert-AdminOnlyServiceAcl $serviceExe
     $null = Invoke-Guarded 'Registering RinCast background service' {
         & $serviceExe --install
         if ($LASTEXITCODE -ne 0) { throw "RinCast Service --install exited with code $LASTEXITCODE" }
