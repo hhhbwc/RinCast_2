@@ -9,6 +9,9 @@
 #endif
 
 #include "rc/platform.h"
+#ifdef __ANDROID__
+#include "android_api_compat.h"
+#endif
 
 namespace rv {
 
@@ -67,8 +70,8 @@ bool MusicPlayer::Open() {
     AAudioStreamBuilder_setFormat(b, AAUDIO_FORMAT_PCM_I16);
     AAudioStreamBuilder_setChannelCount(b, 2);
     AAudioStreamBuilder_setSampleRate(b, 48000);
-    AAudioStreamBuilder_setUsage(b, AAUDIO_USAGE_GAME);
-    AAudioStreamBuilder_setContentType(b, AAUDIO_CONTENT_TYPE_MUSIC);
+    rc::android_compat::AudioSetUsage(b, AAUDIO_USAGE_GAME);
+    rc::android_compat::AudioSetContentType(b, AAUDIO_CONTENT_TYPE_MUSIC);
     AAudioStreamBuilder_setDataCallback(b, Callback, this);
     AAudioStreamBuilder_setErrorCallback(b, ErrorCallback, this);
     const aaudio_result_t r = AAudioStreamBuilder_openStream(b, &m_stream);

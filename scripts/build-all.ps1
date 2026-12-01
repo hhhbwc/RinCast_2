@@ -212,6 +212,7 @@ if ($Skip -notcontains 'headset') {
     try { Run '.\gradlew.bat' @($task, '--console=plain') } finally { Pop-Location }
     Copy-Item "$root\headset\app\build\outputs\apk\standard\$flavor\app-standard-$flavor.apk" "$dist\RinCast.apk" -Force
     Copy-Item "$root\headset\app\build\outputs\apk\quest1\$flavor\app-quest1-$flavor.apk" "$dist\RinCast-quest1.apk" -Force
+    Copy-Item "$root\headset\app\build\outputs\apk\neo2\$flavor\app-neo2-$flavor.apk" "$dist\RinCast-neo2.apk" -Force
 }
 
 # ---- Server -------------------------------------------------------------------
@@ -273,7 +274,11 @@ if ($Package) {
     $published += $setup
     if ($Skip -notcontains 'headset') {
         $suffix = if ($flavor -eq 'release') { '' } else { '-debug' }
-        $apks = [ordered]@{ 'RinCast.apk' = "RinCast-$version$suffix.apk"; 'RinCast-quest1.apk' = "RinCast-$version-quest1$suffix.apk" }
+        $apks = [ordered]@{
+            'RinCast.apk'        = "RinCast-$version$suffix.apk"
+            'RinCast-quest1.apk' = "RinCast-$version-quest1$suffix.apk"
+            'RinCast-neo2.apk'   = "RinCast-$version-neo2$suffix.apk"
+        }
         foreach ($k in $apks.Keys) {
             Copy-Item (Join-Path $dist $k) (Join-Path $dist $apks[$k]) -Force
             $published += Join-Path $dist $apks[$k]

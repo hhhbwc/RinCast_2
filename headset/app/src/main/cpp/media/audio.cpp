@@ -11,6 +11,9 @@
 
 #include "rc/platform.h"
 #include "rc/protocol.h"
+#ifdef __ANDROID__
+#include "android_api_compat.h"
+#endif
 
 namespace rv {
 
@@ -57,8 +60,8 @@ bool AudioPlayer::StartLocked() {
     AAudioStreamBuilder_setFormat(b, AAUDIO_FORMAT_PCM_I16);
     AAudioStreamBuilder_setChannelCount(b, 2);
     AAudioStreamBuilder_setSampleRate(b, rc::kAudioSampleRate);
-    AAudioStreamBuilder_setUsage(b, AAUDIO_USAGE_GAME);
-    AAudioStreamBuilder_setContentType(b, AAUDIO_CONTENT_TYPE_MOVIE);
+    rc::android_compat::AudioSetUsage(b, AAUDIO_USAGE_GAME);
+    rc::android_compat::AudioSetContentType(b, AAUDIO_CONTENT_TYPE_MOVIE);
     AAudioStreamBuilder_setDataCallback(b, Callback, this);
     AAudioStreamBuilder_setErrorCallback(b, ErrorCallback, this);
     aaudio_result_t r = AAudioStreamBuilder_openStream(b, &m_stream);
@@ -247,7 +250,7 @@ bool MicCapture::Start(PacketSink sink) {
     AAudioStreamBuilder_setFormat(b, AAUDIO_FORMAT_PCM_I16);
     AAudioStreamBuilder_setChannelCount(b, 1);
     AAudioStreamBuilder_setSampleRate(b, rc::kAudioSampleRate);
-    AAudioStreamBuilder_setInputPreset(b, AAUDIO_INPUT_PRESET_VOICE_COMMUNICATION);
+    rc::android_compat::AudioSetInputPreset(b, AAUDIO_INPUT_PRESET_VOICE_COMMUNICATION);
     AAudioStreamBuilder_setDataCallback(b, Callback, this);
     AAudioStreamBuilder_setErrorCallback(b, ErrorCallback, this);
     aaudio_result_t r = AAudioStreamBuilder_openStream(b, &m_stream);
@@ -255,7 +258,7 @@ bool MicCapture::Start(PacketSink sink) {
         RC_LOGW("Microphone low-latency / voice communication open failed (%s), retrying generic fallback",
                 AAudio_convertResultToText(r));
         AAudioStreamBuilder_setPerformanceMode(b, AAUDIO_PERFORMANCE_MODE_NONE);
-        AAudioStreamBuilder_setInputPreset(b, AAUDIO_INPUT_PRESET_GENERIC);
+        rc::android_compat::AudioSetInputPreset(b, AAUDIO_INPUT_PRESET_GENERIC);
         r = AAudioStreamBuilder_openStream(b, &m_stream);
     }
     AAudioStreamBuilder_delete(b);

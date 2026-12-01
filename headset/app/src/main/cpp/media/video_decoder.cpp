@@ -12,6 +12,9 @@
 
 #include "rc/platform.h"
 #include "../platform/jni_bridge.h"
+#ifdef __ANDROID__
+#include "android_api_compat.h"
+#endif
 
 namespace rv {
 
@@ -94,11 +97,11 @@ DecoderCaps VideoDecoder::Capabilities() {
         caps.hevc10 = true;
         if (AMediaCodec* av1 = AMediaCodec_createDecoderByType("video/av01")) {
             char* name = nullptr;
-            AMediaCodec_getName(av1, &name);
-            const bool software = name && (!strncmp(name, "c2.android.", 11) || !strncmp(name, "OMX.google.", 11));
+            rc::android_compat::MediaCodecGetName(av1, &name);
+            const bool software = !name || !strncmp(name, "c2.android.", 11) || !strncmp(name, "OMX.google.", 11);
             caps.av1 = caps.av110 = !software;
             RC_LOGI("AV1 decoder: %s%s", name ? name : "?", software ? " (software, not used)" : "");
-            if (name) AMediaCodec_releaseName(av1, name);
+            if (name) rc::android_compat::MediaCodecReleaseName(av1, name);
             AMediaCodec_delete(av1);
         }
         char device[PROP_VALUE_MAX] = {};
@@ -223,9 +226,9 @@ bool VideoDecoder::Configure(const std::vector<uint8_t>& keyframe) {
             return false;
         }
         char* component = nullptr;
-        const media_status_t componentStatus = AMediaCodec_getName(m_codecHandle, &component);
+        const media_status_t componentStatus = rc::android_compat::MediaCodecGetName(m_codecHandle, &component);
         std::string compName = (componentStatus == AMEDIA_OK && component) ? component : "";
-        if (component) AMediaCodec_releaseName(m_codecHandle, component);
+        if (component) rc::android_compat::MediaCodecReleaseName(m_codecHandle, component);
 
         std::string compLower = compName;
         std::transform(compLower.begin(), compLower.end(), compLower.begin(), [](unsigned char c) { return char(std::tolower(c)); });
@@ -264,12 +267,12 @@ bool VideoDecoder::Configure(const std::vector<uint8_t>& keyframe) {
             AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_MAX_INPUT_SIZE, clampedInputSize);
             // Latency over everything else, filtered by SoC/component quirks to avoid
             // configure rejections or frame-order stalls on legacy OMX / Rockchip / MTK decoders.
-            AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_PRIORITY, 0);
+            AMediaFormat_setInt32(fmt, rc::android_compat::MediaFormatKeyPriority(), 0);
             AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_FRAME_RATE, int32_t(m_fps + 0.5f));
             if (!isLegacyOmx && !isRockchip && !isSoftware) {
                 AMediaFormat_setInt32(fmt, "low-latency", 1);
                 const float opRateMul = isMediatek ? 1.0f : 2.0f;
-                AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_OPERATING_RATE, int32_t(m_fps * opRateMul + 0.5f));
+                AMediaFormat_setInt32(fmt, rc::android_compat::MediaFormatKeyOperatingRate(), int32_t(m_fps * opRateMul + 0.5f));
             }
 
             if (isQualcomm && !isLegacyOmx && !s_compatPlain) {

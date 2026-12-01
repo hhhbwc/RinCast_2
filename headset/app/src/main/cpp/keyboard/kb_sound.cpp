@@ -9,6 +9,9 @@
 
 #include "platform/assets.h"
 #include "rc/platform.h"
+#ifdef __ANDROID__
+#include "../media/android_api_compat.h"
+#endif
 
 namespace rv::kb {
 
@@ -60,8 +63,8 @@ bool ClickPlayer::Open() {
     AAudioStreamBuilder_setFormat(b, AAUDIO_FORMAT_PCM_I16);
     AAudioStreamBuilder_setChannelCount(b, 2);
     AAudioStreamBuilder_setSampleRate(b, 48000);
-    AAudioStreamBuilder_setUsage(b, AAUDIO_USAGE_ASSISTANCE_SONIFICATION);
-    AAudioStreamBuilder_setContentType(b, AAUDIO_CONTENT_TYPE_SONIFICATION);
+    rc::android_compat::AudioSetUsage(b, AAUDIO_USAGE_ASSISTANCE_SONIFICATION);
+    rc::android_compat::AudioSetContentType(b, AAUDIO_CONTENT_TYPE_SONIFICATION);
     AAudioStreamBuilder_setDataCallback(b, Callback, this);
     const aaudio_result_t r = AAudioStreamBuilder_openStream(b, &m_stream);
     AAudioStreamBuilder_delete(b);

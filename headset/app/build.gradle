@@ -20,14 +20,12 @@ android {
 
     defaultConfig {
         applicationId "app.rincast.vr"
-        minSdk 29
         targetSdk 32           // Meta Horizon Store requirement for Quest apps
         versionCode versionMajor * 10000 + versionMinor * 100 + versionPatch
         versionName appVersion
-        ndk { abiFilters "arm64-v8a" }
         externalNativeBuild {
             cmake {
-                arguments "-DANDROID_STL=c++_shared", "-DANDROID_PLATFORM=android-29"
+                arguments "-DANDROID_STL=c++_shared"
                 cFlags filePrefixMap
                 cppFlags "-std=c++20", filePrefixMap
             }
@@ -58,19 +56,37 @@ android {
     productFlavors {
         standard {
             dimension "headsets"
+            minSdk 29
+            ndk { abiFilters "arm64-v8a" }
             manifestPlaceholders = [questDevices: "quest2|questpro|quest3|quest3s"]
+            externalNativeBuild { cmake { arguments "-DANDROID_PLATFORM=android-29" } }
         }
         quest1 {
             dimension "headsets"
+            minSdk 29
+            ndk { abiFilters "arm64-v8a" }
             // Only names the Quest 1's last Horizon OS knows: it refuses to start an app that
             // lists a newer headset (Quest 3 and later) instead of ignoring the name.
             manifestPlaceholders = [questDevices: "quest|quest2"]
-            externalNativeBuild { cmake { arguments "-DRINCAST_QUEST1=ON" } }
+            externalNativeBuild { cmake { arguments "-DANDROID_PLATFORM=android-29", "-DRINCAST_QUEST1=ON" } }
+        }
+        neo2 {
+            dimension "headsets"
+            // PICO Neo 2 / Neo 2 Eye: Android 8.1, no OpenXR runtime. The legacy PVR SDK is
+            // armeabi-v7a only, and a 64-bit process cannot load 32-bit .so files, so the
+            // whole native stack is 32-bit for this flavor.
+            minSdk 27
+            ndk { abiFilters "armeabi-v7a" }
+            manifestPlaceholders = [questDevices: ""]
+            externalNativeBuild {
+                cmake { arguments "-DANDROID_PLATFORM=android-27", "-DRINCAST_PICO_LEGACY=ON" }
+            }
         }
     }
 
     sourceSets {
         main.assets.srcDir layout.buildDirectory.dir("generated/notices")
+        neo2.jniLibs.srcDir file("../../deps/pico-legacy")
     }
 
     externalNativeBuild {
@@ -123,4 +139,5 @@ tasks.matching { it.name == "preReleaseBuild" }.configureEach { dependsOn checkR
 
 dependencies {
     implementation "org.khronos.openxr:openxr_loader_for_android:1.1.61"
+    neo2Implementation files("../../deps/pico-legacy/pvr_classes.jar")
 }
