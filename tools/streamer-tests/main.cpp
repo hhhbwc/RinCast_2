@@ -40,6 +40,7 @@
 #include "encode/encode_time_budget.h"
 #include "encode/encoder.h"
 #include "input/input_injector.h"
+#include "net/http.h"
 #include "vr/face_share.h"
 #include "vr/osc_eye_receiver.h"
 #include "gpu.h"
@@ -2498,6 +2499,36 @@ void TestInputWheelAndFaceShareSanitize() {
     std::printf("streamer input wheel & FaceShare sanitize guards: ok\n");
 }
 
+// Verifies WinHTTP helper guards for method tokens, CRLF header injection, timeout bounds, and body read caps.
+// Ensures malformed requests or oversized responses are rejected before allocating or blocking in WinHTTP.
+// Called by main() in rincast-streamer-tests.
+void TestHttpValidationGuards() {
+    CHECK(rcs::IsValidHttpToken("GET"));
+    CHECK(rcs::IsValidHttpToken("POST"));
+    CHECK(!rcs::IsValidHttpToken(""));
+    CHECK(!rcs::IsValidHttpToken("GET\r\nX-Evil: 1"));
+    CHECK(!rcs::IsValidHttpToken("BAD METHOD"));
+    CHECK(!rcs::IsValidHttpToken("G/T"));
+
+    CHECK(!rcs::HasHeaderInjection("abc.def-123_XYZ"));
+    CHECK(rcs::HasHeaderInjection("tok\r\nX-Injected: yes"));
+    CHECK(rcs::HasHeaderInjection("tok\nbar"));
+    CHECK(rcs::HasHeaderInjection(std::string("tok\0bar", 7)));
+
+    CHECK(rcs::ClampHttpTimeoutMs(0) == 15000);
+    CHECK(rcs::ClampHttpTimeoutMs(-500) == 15000);
+    CHECK(rcs::ClampHttpTimeoutMs(10) == 100);
+    CHECK(rcs::ClampHttpTimeoutMs(7000) == 7000);
+    CHECK(rcs::ClampHttpTimeoutMs(999999) == 120000);
+
+    CHECK(rcs::ClampHttpReadSize(0, 1024, 4096) == 1024);
+    CHECK(rcs::ClampHttpReadSize(3000, 2000, 4096) == 1096);
+    CHECK(rcs::ClampHttpReadSize(4096, 512, 4096) == 0);
+    CHECK(rcs::ClampHttpReadSize(5000, 512, 4096) == 0);
+    CHECK(rcs::ClampHttpReadSize(0, 0, 4096) == 0);
+    std::printf("streamer HTTP validation & read-cap guards: ok\n");
+}
+
 }  // namespace
 
 int main() {
@@ -2521,6 +2552,7 @@ int main() {
     TestOscEyeReceiverAndSettings();
     TestMfEncoderBounds();
     TestInputWheelAndFaceShareSanitize();
+    TestHttpValidationGuards();
     CoUninitialize();
 
     std::error_code ec;

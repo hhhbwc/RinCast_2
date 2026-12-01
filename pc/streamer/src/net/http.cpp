@@ -7,6 +7,7 @@
 namespace rcs {
 
 json HttpResponse::Json() const {
+    if (body.empty()) return json::object();
     try {
         return json::parse(body);
     } catch (...) {
@@ -17,6 +18,7 @@ json HttpResponse::Json() const {
 HttpResponse HttpRequest(const std::string& method, const std::string& url, const std::string& body,
                          const std::string& bearer, int timeoutMs, const std::string& extraHeaders) {
     HttpResponse res;
+    if (!IsValidHttpToken(method) || HasHeaderInjection(bearer) || url.empty()) return res;
     std::wstring wurl = Widen(url);
     URL_COMPONENTS uc{sizeof(uc)};
     wchar_t host[256] = {}, path[2048] = {};
@@ -28,13 +30,15 @@ HttpResponse HttpRequest(const std::string& method, const std::string& url, cons
     uc.lpszExtraInfo = extra;
     uc.dwExtraInfoLength = 1024;
     if (!WinHttpCrackUrl(wurl.c_str(), 0, 0, &uc)) return res;
+    if ((uc.nScheme != INTERNET_SCHEME_HTTP && uc.nScheme != INTERNET_SCHEME_HTTPS) || host[0] == L'\0') return res;
     const bool https = uc.nScheme == INTERNET_SCHEME_HTTPS;
+    const int safeTimeout = ClampHttpTimeoutMs(timeoutMs);
 
     HINTERNET session = WinHttpOpen(L"RinCast-Streamer/1.0",
                                     extraHeaders.empty() ? WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY : WINHTTP_ACCESS_TYPE_NO_PROXY,
                                     WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!session) return res;
-    WinHttpSetTimeouts(session, timeoutMs, timeoutMs, timeoutMs, timeoutMs);
+    WinHttpSetTimeouts(session, safeTimeout, safeTimeout, safeTimeout, safeTimeout);
     HINTERNET connect = WinHttpConnect(session, host, uc.nPort, 0);
     HINTERNET request = nullptr;
     if (connect) {
@@ -57,11 +61,13 @@ HttpResponse HttpRequest(const std::string& method, const std::string& url, cons
             for (;;) {
                 DWORD avail = 0;
                 if (!WinHttpQueryDataAvailable(request, &avail) || avail == 0) break;
-                std::string chunk(avail, '\0');
+                const size_t toRead = ClampHttpReadSize(res.body.size(), avail, kMaxHttpBodyBytes);
+                if (toRead == 0) break;
+                std::string chunk(toRead, '\0');
                 DWORD read = 0;
-                if (!WinHttpReadData(request, chunk.data(), avail, &read)) break;
+                if (!WinHttpReadData(request, chunk.data(), DWORD(toRead), &read) || read == 0) break;
                 res.body.append(chunk.data(), read);
-                if (res.body.size() > (4u << 20)) break;
+                if (res.body.size() >= kMaxHttpBodyBytes) break;
             }
         }
         WinHttpCloseHandle(request);
