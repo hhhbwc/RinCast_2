@@ -41,6 +41,7 @@ param(
     [switch]$OpenXR,
     [switch]$Package,
     [switch]$DebugApk,
+    [switch]$IncludeNeo2,
     [string]$BuildDir = '',
     [string]$OutDir = ''
 )
@@ -207,12 +208,21 @@ if ($Skip -notcontains 'headset') {
         if (-not $DebugApk) { Write-Warning "$($missingSigning -join ', ') not set; building a debug APK. See docs\BUILDING.md." }
         $flavor = 'debug'
     }
-    $task = if ($flavor -eq 'release') { 'assembleRelease' } else { 'assembleDebug' }
+    $tasks = if ($flavor -eq 'release') {
+        @('assembleStandardRelease', 'assembleQuest1Release')
+    } else {
+        @('assembleStandardDebug', 'assembleQuest1Debug')
+    }
+    if ($IncludeNeo2) {
+        $tasks += if ($flavor -eq 'release') { 'assembleNeo2Release' } else { 'assembleNeo2Debug' }
+    }
     Push-Location "$root\headset"
-    try { Run '.\gradlew.bat' @($task, '--console=plain') } finally { Pop-Location }
+    try { Run '.\gradlew.bat' ($tasks + @('--console=plain')) } finally { Pop-Location }
     Copy-Item "$root\headset\app\build\outputs\apk\standard\$flavor\app-standard-$flavor.apk" "$dist\RinCast.apk" -Force
     Copy-Item "$root\headset\app\build\outputs\apk\quest1\$flavor\app-quest1-$flavor.apk" "$dist\RinCast-quest1.apk" -Force
-    Copy-Item "$root\headset\app\build\outputs\apk\neo2\$flavor\app-neo2-$flavor.apk" "$dist\RinCast-neo2.apk" -Force
+    if ($IncludeNeo2) {
+        Copy-Item "$root\headset\app\build\outputs\apk\neo2\$flavor\app-neo2-$flavor.apk" "$dist\RinCast-neo2.apk" -Force
+    }
 }
 
 # ---- Server -------------------------------------------------------------------
@@ -277,7 +287,9 @@ if ($Package) {
         $apks = [ordered]@{
             'RinCast.apk'        = "RinCast-$version$suffix.apk"
             'RinCast-quest1.apk' = "RinCast-$version-quest1$suffix.apk"
-            'RinCast-neo2.apk'   = "RinCast-$version-neo2$suffix.apk"
+        }
+        if ($IncludeNeo2) {
+            $apks['RinCast-neo2.apk'] = "RinCast-$version-neo2$suffix.apk"
         }
         foreach ($k in $apks.Keys) {
             Copy-Item (Join-Path $dist $k) (Join-Path $dist $apks[$k]) -Force

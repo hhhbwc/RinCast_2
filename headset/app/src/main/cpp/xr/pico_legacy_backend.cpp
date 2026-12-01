@@ -5,11 +5,27 @@
 
 #ifdef RINCAST_PICO_LEGACY
 
+#include <jni.h>
+
+#include <array>
+#include <mutex>
+
 #include "rc/platform.h"
 #include "rc/protocol.h"
 
 namespace rv {
 namespace {
+
+struct ControllerSnapshot {
+    bool connected = false;
+    Pose pose{};
+    Vec3 angVel{};
+    std::array<int, 11> keys{};
+};
+
+std::mutex g_ctrlMutex;
+std::array<ControllerSnapshot, 2> g_controllers{};
+std::array<float, 7> g_latestHeadRaw{0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f};
 
 // SDK function pointer typedefs — signatures transcribed from the RE'd
 // pico_sdk.h in alvr-pico-legacy, verified against the .so exports with llvm-nm.
@@ -24,8 +40,12 @@ using PvrGetMainSensorFn = int (*)(float*, float*, float*, float*, float*, float
 using PvrGetFovFn = void (*)(float*, float*);
 using PvrSetProjectionFovFn = void (*)(float, float);
 using PvrGetIpdFn = float (*)();
+struct PvrPoseBlk {
+    float v[22];
+};
+
 using PvrCameraEndFrameFn = void (*)(unsigned int, unsigned int);
-using PvrChangeRenderPoseFn = void (*)(unsigned int, unsigned int, void*);  // PvrPoseBlk by value
+using PvrChangeRenderPoseFn = void (*)(unsigned int, unsigned int, PvrPoseBlk);
 using PvrTimeWarpFn = void (*)(unsigned int);
 using PvrSetAsyncTimeWarpFn = void (*)(unsigned char);
 using PvrGetEyeDataFn = bool (*)(int*, int*, int*, float*, float*, float*, float*, float*, float*,
@@ -128,19 +148,49 @@ bool PicoLegacyBackend::BeginFrame(FrameState& frame) {
         // No fresh sensor sample this frame; still hand back a valid (zero) frame.
         return false;
     }
-    frame.head = {{x, y, z, w}, {px, py, pz}};
+    const Quat headQ = pico_legacy::SanitizeUnitQuat({x, y, z, w}, m_lastGoodQuats[0]);
+    const Vec3 headP = (std::isfinite(px) && std::isfinite(py) && std::isfinite(pz)) ? Vec3{px, py, pz} : Vec3{};
+    {
+        std::lock_guard lock(g_ctrlMutex);
+        g_latestHeadRaw = {headQ.x, headQ.y, headQ.z, headQ.w, headP.x, headP.y, headP.z};
+    }
+    frame.head = {headQ, headP};
     frame.headValid = true;
     frame.shouldRender = true;
     frame.predictedDisplayTime = static_cast<XrTime>(rc::NowNs() - m_epochNs);
 
-    // FOV from the SDK (degrees) → radians → projection, using the verified
-    // offline conversion. Neutral 90° per eye until the real mesh FOV is read.
-    const float halfFovX = (hfov > 0.f ? hfov : 90.f) * 0.5f * pico_legacy::kDeg2Rad;
-    const float halfFovY = (vfov > 0.f ? vfov : 90.f) * 0.5f * pico_legacy::kDeg2Rad;
+    float ipd = pico_legacy::kNeo2DefaultIpdM;
+    if (auto getIpd = Resolve<PvrGetIpdFn>("Pvr_GetIPD")) {
+        const float devIpd = getIpd();
+        if (std::isfinite(devIpd) && devIpd >= 0.045f && devIpd <= 0.080f) ipd = devIpd;
+    }
+
+    // FOV from the SDK (degrees) -> radians -> projection. Fall back to fEyeTextureFov0/1
+    // (101 deg Neo 2 nominal) when the sensor query leaves FOV zeroed.
+    float sdkFovX = hfov;
+    float sdkFovY = vfov;
+    if (!(sdkFovX > 1.f)) {
+        if (const auto* f0 = Resolve<const float*>("fEyeTextureFov0"); f0 && std::isfinite(*f0) && *f0 > 1.f)
+            sdkFovX = *f0;
+        else
+            sdkFovX = 101.f;
+    }
+    if (!(sdkFovY > 1.f)) {
+        if (const auto* f1 = Resolve<const float*>("fEyeTextureFov1"); f1 && std::isfinite(*f1) && *f1 > 1.f)
+            sdkFovY = *f1;
+        else
+            sdkFovY = sdkFovX;
+    }
+    const float halfFovX = std::clamp(sdkFovX, 30.f, 160.f) * 0.5f * pico_legacy::kDeg2Rad;
+    const float halfFovY = std::clamp(sdkFovY, 30.f, 160.f) * 0.5f * pico_legacy::kDeg2Rad;
+    const pico_legacy::EyeFov fov{-halfFovX, halfFovX, halfFovY, -halfFovY};
+    const Mat4 proj = pico_legacy::FovToProjection(fov);
     for (int eye = 0; eye < 2; ++eye) {
-        frame.eyes[eye].pose = frame.head;
-        pico_legacy::EyeFov fov{-halfFovX, halfFovX, halfFovY, -halfFovY};
-        frame.eyes[eye].projection = pico_legacy::FovToProjection(fov);
+        frame.eyes[eye].pose = pico_legacy::ComputeEyePose(frame.head, eye, ipd);
+        frame.eyes[eye].view = Mat4::FromPose(frame.eyes[eye].pose.Inverse());
+        frame.eyes[eye].projection = proj;
+        m_lastEyePoses[eye] = frame.eyes[eye].pose;
+        m_lastGoodQuats[eye] = frame.eyes[eye].pose.orientation;
     }
     frame.viewsValid = true;
     return true;
@@ -148,7 +198,10 @@ bool PicoLegacyBackend::BeginFrame(FrameState& frame) {
 
 bool PicoLegacyBackend::BindEye(int eye) {
     m_boundEye = eye;
-    return eye >= 0 && eye < 2 && m_eyes[eye].fbos.size() > 0;
+    if (eye < 0 || eye >= 2 || m_eyes[eye].fbos.empty() || !m_eyes[eye].fbos[0]) return false;
+    glBindFramebuffer(GL_FRAMEBUFFER, m_eyes[eye].fbos[0]);
+    glViewport(0, 0, m_eyes[eye].width, m_eyes[eye].height);
+    return true;
 }
 
 void PicoLegacyBackend::EndFrame(const FrameState& frame,
@@ -162,42 +215,86 @@ void PicoLegacyBackend::EndFrame(const FrameState& frame,
     (void)overlays;
     (void)eyeLayer;
     (void)displayDeltaFrames;
-    // TODO(DEVICE): the single-layer composite fallback. Legacy PVR has no
-    // Quad/Cylinder compositor layers, so Sky, the desktop screen and the UI
-    // panels must be rendered into the eye FBO before the ATW submit. Only then:
-    //   PVR_CameraEndFrame(eye, m_eyes[eye].images[0]);
-    //   PVR_ChangeRenderPose(eye, 0, blk);   // unit quaternion required
-    //   PVR_TimeWarpEvent(0);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
     auto cameraEnd = Resolve<PvrCameraEndFrameFn>("PVR_CameraEndFrame");
+    auto changePose = Resolve<PvrChangeRenderPoseFn>("PVR_ChangeRenderPose");
     auto timeWarp = Resolve<PvrTimeWarpFn>("PVR_TimeWarpEvent");
     if (!cameraEnd || !timeWarp) return;
     for (int eye = 0; eye < 2; ++eye) {
-        if (m_eyes[eye].images.empty()) continue;
-        cameraEnd(eye, m_eyes[eye].images[0]);
+        if (m_eyes[eye].images.empty() || !m_eyes[eye].images[0]) continue;
+        cameraEnd(static_cast<unsigned int>(eye), m_eyes[eye].images[0]);
+        if (changePose) {
+            PvrPoseBlk blk{};
+            pico_legacy::BuildPvrPoseBlock(m_lastEyePoses[eye], blk.v);
+            changePose(static_cast<unsigned int>(eye), 0, blk);
+        }
     }
     timeWarp(0);
 }
 
 bool PicoLegacyBackend::CreateSwapchain(int width, int height, int64_t format, int arraySize, bool withDepth,
                                         XrSwapchainGl& out, int mipCount, const char* role) {
-    (void)format;
-    (void)withDepth;
-    // TODO(DEVICE): allocate the GL textures + FBOs that back the eye buffers.
-    // The GL allocation itself is platform-independent, but wiring them to the
-    // PVR warp textures (Pvr_SetCurrentRenderTexture) needs the device's warp
-    // thread. Returning false here means "not ready" until that land is done.
-    RC_LOGW("Neo 2: CreateSwapchain(%dx%d, '%s') deferred to device phase", width, height, role);
     (void)arraySize;
     (void)mipCount;
     out = XrSwapchainGl{};
+    out.role = role ? role : "swapchain";
+    if (width <= 0 || height <= 0) {
+        RC_LOGE("Neo 2: invalid swapchain dimensions %dx%d role=%s", width, height, out.role.c_str());
+        return false;
+    }
+    const GLenum internalFormat = format ? static_cast<GLenum>(format) : GL_SRGB8_ALPHA8;
+    GLuint tex = 0;
+    GLuint fbo = 0;
+    GLuint depth = 0;
+    const auto fail = [&](const char* reason) {
+        RC_LOGE("Neo 2: CreateSwapchain(%dx%d, '%s') failed: %s", width, height, out.role.c_str(), reason);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        if (fbo) glDeleteFramebuffers(1, &fbo);
+        if (depth) glDeleteRenderbuffers(1, &depth);
+        if (tex) glDeleteTextures(1, &tex);
+        out = XrSwapchainGl{};
+        return false;
+    };
+
+    glGenTextures(1, &tex);
+    if (!tex) return fail("glGenTextures failed");
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexStorage2D(GL_TEXTURE_2D, 1, internalFormat, width, height);
+    glBindTexture(GL_TEXTURE_2D, 0);
+
+    glGenFramebuffers(1, &fbo);
+    if (!fbo) return fail("glGenFramebuffers failed");
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+
+    if (withDepth) {
+        glGenRenderbuffers(1, &depth);
+        if (!depth) return fail("glGenRenderbuffers failed");
+        glBindRenderbuffer(GL_RENDERBUFFER, depth);
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, width, height);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depth);
+        glBindRenderbuffer(GL_RENDERBUFFER, 0);
+    }
+
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) return fail("incomplete FBO");
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+
     out.width = width;
     out.height = height;
-    out.role = role ? role : "swapchain";
-    return false;
+    out.images.push_back(tex);
+    out.fbos.push_back(fbo);
+    out.depth = depth;
+    return true;
 }
 
 bool PicoLegacyBackend::DestroySwapchain(XrSwapchainGl& sc) {
-    // TODO(DEVICE): delete the GL textures/FBOs once CreateSwapchain allocates them.
+    if (!sc.fbos.empty()) glDeleteFramebuffers(GLsizei(sc.fbos.size()), sc.fbos.data());
+    if (!sc.images.empty()) glDeleteTextures(GLsizei(sc.images.size()), sc.images.data());
+    if (sc.depth) glDeleteRenderbuffers(1, &sc.depth);
     sc = XrSwapchainGl{};
     return true;
 }
@@ -232,27 +329,84 @@ void PicoLegacyBackend::SetRefreshRate(float hz) {
 
 bool PicoLegacyBackend::LocateSpace(XrSpace space, XrTime time, Pose& pose, Vec3* linVel, Vec3* angVel) {
     (void)time;
-    // TODO(DEVICE): route controller spaces (opaque tokens 1/2) to the CV
-    // controller service's getControllerSensorState + the verified conversions
-    // in pico_legacy_pose.h (ConvertControllerOrientation/Position/Velocity).
-    // Until then report the space as untracked.
-    (void)space;
-    (void)pose;
-    (void)linVel;
-    (void)angVel;
-    return false;
+    const uint64_t token = static_cast<uint64_t>(space);
+    if (token != 1 && token != 2) return false;
+    const int hand = int(token - 1);
+    std::lock_guard lock(g_ctrlMutex);
+    const ControllerSnapshot& snap = g_controllers[hand];
+    if (!snap.connected) return false;
+    pose = snap.pose;
+    if (linVel) *linVel = Vec3{};
+    if (angVel) *angVel = snap.angVel;
+    return true;
 }
 
 bool PicoLegacyBackend::LocateGaze(float direction[3]) const {
-    if (!m_eyeSupported) return false;
-    auto getMode = Resolve<PvrGetTrackingModeFn>("Pvr_GetTrackingMode");
-    (void)getMode;
-    // TODO(DEVICE): call Pvr_GetEyeTrackingData with the 35 verified out pointers
-    // and return the combined gaze vector (cVx,cVy,cVz) in head space (-z ahead).
-    (void)direction;
-    return false;
+    if (!m_eyeSupported || !direction) return false;
+    auto getEye = Resolve<PvrGetEyeDataFn>("Pvr_GetEyeTrackingData");
+    if (!getEye) return false;
+    int ls = 0, rs = 0, cs = 0, fgs = 0;
+    float lp[3]{}, rp[3]{}, cp[3]{};
+    float lv[3]{}, rv[3]{}, cv[3]{};
+    float lo = 0, ro = 0, lpd = 0, rpd = 0;
+    float lg[3]{}, rg[3]{}, fg[3]{};
+    if (!getEye(&ls, &rs, &cs, &lp[0], &lp[1], &lp[2], &rp[0], &rp[1], &rp[2], &cp[0], &cp[1], &cp[2],
+                &lv[0], &lv[1], &lv[2], &rv[0], &rv[1], &rv[2], &cv[0], &cv[1], &cv[2], &lo, &ro, &lpd, &rpd,
+                &lg[0], &lg[1], &lg[2], &rg[0], &rg[1], &rg[2], &fg[0], &fg[1], &fg[2], &fgs)) {
+        return false;
+    }
+    if (cs <= 0) return false;
+    const Vec3 raw{cv[0], cv[1], cv[2]};
+    if (!IsFinite(raw)) return false;
+    const float mag = Length(raw);
+    if (!(mag > 0.5f && mag < 2.0f)) return false;
+    const Vec3 norm = raw * (1.0f / mag);
+    direction[0] = norm.x;
+    direction[1] = norm.y;
+    direction[2] = norm.z;
+    return true;
 }
 
 }  // namespace rv
+
+extern "C" {
+
+JNIEXPORT void JNICALL Java_app_rincast_vr_PicoControllerBridge_nativeOnControllerState(
+    JNIEnv* env, jclass, jint hand, jint connected, jfloatArray sensorArr, jfloatArray angVelArr, jintArray keysArr) {
+    if (hand < 0 || hand > 1) return;
+    rv::ControllerSnapshot snap;
+    snap.connected = (connected == 1);
+    if (snap.connected && sensorArr && env->GetArrayLength(sensorArr) >= 7) {
+        jfloat s[7]{};
+        env->GetFloatArrayRegion(sensorArr, 0, 7, s);
+        const rv::Quat q = rv::pico_legacy::ConvertControllerOrientation({s[0], s[1], s[2], s[3]}, hand);
+        const rv::Vec3 p = rv::pico_legacy::ConvertControllerPosition({s[4], s[5], s[6]}, q, hand);
+        snap.pose = {q, p};
+    }
+    if (snap.connected && angVelArr && env->GetArrayLength(angVelArr) >= 3) {
+        jfloat av[3]{};
+        env->GetFloatArrayRegion(angVelArr, 0, 3, av);
+        snap.angVel = rv::pico_legacy::ConvertAngularVelocity({av[0], av[1], av[2]});
+    }
+    if (keysArr) {
+        const jsize n = std::min<jsize>(env->GetArrayLength(keysArr), jsize(snap.keys.size()));
+        if (n > 0) env->GetIntArrayRegion(keysArr, 0, n, snap.keys.data());
+    }
+    std::lock_guard lock(rv::g_ctrlMutex);
+    rv::g_controllers[hand] = snap;
+}
+
+JNIEXPORT void JNICALL Java_app_rincast_vr_PicoControllerBridge_nativeGetHeadData(JNIEnv* env, jclass,
+                                                                                 jfloatArray outArr) {
+    if (!outArr || env->GetArrayLength(outArr) < 7) return;
+    std::array<float, 7> copy{};
+    {
+        std::lock_guard lock(rv::g_ctrlMutex);
+        copy = rv::g_latestHeadRaw;
+    }
+    env->SetFloatArrayRegion(outArr, 0, 7, copy.data());
+}
+
+}  // extern "C"
 
 #endif  // RINCAST_PICO_LEGACY

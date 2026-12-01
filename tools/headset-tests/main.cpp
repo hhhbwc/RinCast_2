@@ -209,8 +209,8 @@ bool QuatIsFiniteUnit(const rv::Quat& q) {
 void TestPicoLegacyPoseMath() {
     namespace pl = rv::pico_legacy;
 
-    // Panel constants must match the device spec (2048x2160 @ 75 Hz).
-    CHECK(pl::kNeo2EyeWidth == 2048);
+    // Panel constants must match the device spec (3840x2160 total, 1920x2160 per eye @ 75 Hz).
+    CHECK(pl::kNeo2EyeWidth == 1920);
     CHECK(pl::kNeo2EyeHeight == 2160);
     CHECK(std::fabs(pl::kNeo2RefreshHz - 75.f) < 1e-6f);
 
@@ -283,7 +283,23 @@ void TestPicoLegacyPoseMath() {
                                                  std::tan(-0.4f), 0.05f, 500.f);
     CHECK(MatrixNear(fromFov, direct));
 
-    std::printf("pico_legacy_pose: handedness/grip/velocity/projection invariants ok\n");
+    // Eye pose IPD offset & NaN/out-of-range IPD fallback.
+    const rv::Pose head{rv::Quat::Yaw(rv::kPi * 0.5f), {1.f, 1.7f, -2.f}};
+    const rv::Pose eyeL = pl::ComputeEyePose(head, 0, 0.064f);
+    const rv::Pose eyeR = pl::ComputeEyePose(head, 1, 0.064f);
+    CHECK(std::fabs(rv::Length(eyeR.position - eyeL.position) - 0.064f) < 1e-4f);
+    const rv::Pose eyeFallback = pl::ComputeEyePose(head, 0, std::numeric_limits<float>::quiet_NaN());
+    CHECK(std::fabs(rv::Length(eyeFallback.position - head.position) - pl::kNeo2DefaultIpdM * 0.5f) < 1e-4f);
+
+    // BuildPvrPoseBlock normalizes non-unit quaternions and zeroes trailing fields.
+    float blk[22]{};
+    blk[10] = 99.f;
+    pl::BuildPvrPoseBlock({{0.f, 0.f, 0.f, 2.f}, {1.f, 2.f, 3.f}}, blk);
+    CHECK(std::fabs(blk[3] - 1.f) < 1e-5f);
+    CHECK(std::fabs(blk[4] - 1.f) < 1e-5f && std::fabs(blk[5] - 2.f) < 1e-5f && std::fabs(blk[6] - 3.f) < 1e-5f);
+    CHECK(blk[10] == 0.f);
+
+    std::printf("pico_legacy_pose: handedness/grip/velocity/projection/ipd invariants ok\n");
 }
 
 void TestHeadsetMathBounds() {
