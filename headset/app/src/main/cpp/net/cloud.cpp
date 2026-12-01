@@ -231,6 +231,7 @@ bool Cloud::EnsureAccess() {
     std::function<void(const std::string&, const std::string&)> persist;
     {
         std::lock_guard lock(m_mutex);
+        if (m_refresh != refresh || m_state != SignInState::SignedIn) return false;
         m_access = access;
         m_refresh = JsonStr(r, "refreshToken", m_refresh);
         const int64_t windowSec = ComputeCloudAccessWindowSec(JsonInt64(r, "expiresIn", 3600));
@@ -300,23 +301,29 @@ void Cloud::Run() {
                 }
                 std::string refresh, name;
                 std::function<void(const std::string&, const std::string&)> persist;
+                bool committed = false;
                 {
                     std::lock_guard lock(m_mutex);
-                    m_access = access;
-                    m_refresh = JsonStr(r, "refreshToken");
-                    const int64_t windowSec = ComputeCloudAccessWindowSec(JsonInt64(r, "expiresIn", 3600));
-                    m_accessExpiry = now + windowSec * 1'000'000'000LL;
-                    const json user = JsonObj(r, "user");
-                    m_userName = JsonStr(user, "name");
-                    m_deviceCode.clear();
-                    m_userCode.clear();
-                    refresh = m_refresh;
-                    name = m_userName;
-                    persist = m_persist;
+                    if (m_deviceCode == deviceCode && m_state == SignInState::WaitingForApproval) {
+                        m_access = access;
+                        m_refresh = JsonStr(r, "refreshToken");
+                        const int64_t windowSec = ComputeCloudAccessWindowSec(JsonInt64(r, "expiresIn", 3600));
+                        m_accessExpiry = now + windowSec * 1'000'000'000LL;
+                        const json user = JsonObj(r, "user");
+                        m_userName = JsonStr(user, "name");
+                        m_deviceCode.clear();
+                        m_userCode.clear();
+                        refresh = m_refresh;
+                        name = m_userName;
+                        persist = m_persist;
+                        m_state = SignInState::SignedIn;
+                        committed = true;
+                    }
                 }
-                m_state = SignInState::SignedIn;
-                if (persist && m_running) persist(refresh, name);
-                m_refreshNow = true;
+                if (committed) {
+                    if (persist && m_running) persist(refresh, name);
+                    m_refreshNow = true;
+                }
             } else if (JsonStr(r, "error") == "expired_token") {
                 std::lock_guard lock(m_mutex);
                 m_state = SignInState::Error;
