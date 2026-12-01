@@ -42,6 +42,9 @@ void MouseWheel(float dx, float dy);
 // Windows virtual key code. Extended keys (arrows, etc.) are detected automatically.
 void Key(unsigned short vk, bool down);
 void Text(const std::wstring& text);
+// Configures the authenticated random-named CaptureHost pipe (optional; when unset, local SendInput only).
+void ConfigureCaptureHost(const std::wstring& pipeName, const std::wstring& nonceHex);
+void ShutdownCaptureHost();
 // Toggles the Windows touch keyboard (TabTip / ITipInvocation, fallback osk.exe).
 void TogglePcKeyboard();
 // Releases every button/key we may have left pressed (on disconnect).

@@ -137,8 +137,8 @@ std::vector<Game> GameLibrary::Scan() {
 }
 
 bool GameLibrary::Launch(const std::string& id) {
-    if (IsServiceChildMode() || IsRunningAsSystem()) {
-        RC_LOGW("Refusing game launch (%s) under SYSTEM service context", id.c_str());
+    if (IsRunningAsSystem()) {
+        RC_LOGW("Refusing game launch (%s) under SYSTEM context", id.c_str());
         return false;
     }
     if (m_cache.empty()) Scan();

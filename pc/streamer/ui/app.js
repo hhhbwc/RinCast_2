@@ -1166,18 +1166,6 @@ function renderRail() {
   $("#aboutLine").textContent = t("about.line", { port: state.system.port });
 }
 
-function renderServiceMode() {
-  const svc = !!(state && state.system && state.system.serviceMode);
-  if (!svc) return;
-  for (const sel of [
-    "#launchSteamVR", "#restartSteamVR", "#openLogs", "#getSteamVR",
-    '[data-setting="switchDefaultAudio"]', '[data-setting="startWithWindows"]',
-  ]) {
-    const el = $(sel);
-    if (el) el.disabled = true;
-  }
-}
-
 function renderAll() {
   bindSettings();
   renderHome();
@@ -1186,7 +1174,6 @@ function renderAll() {
   renderDependents();
   renderAudio();
   renderVr();
-  renderServiceMode();
   renderDevices();
   renderAccount();
   renderRail();

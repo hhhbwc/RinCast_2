@@ -15,6 +15,7 @@
 #include "WebView2.h"
 #include "app.h"
 #include "audio/audio.h"
+#include "input/input_injector.h"
 #include "rc/platform.h"
 #include "resource.h"
 #include "settings.h"
@@ -225,15 +226,13 @@ void InitWebView(HWND hwnd) {
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == g_taskbarCreated && g_taskbarCreated) {
-        if (!IsServiceChildMode()) AddTrayIcon(hwnd);  // Explorer restarted
+        AddTrayIcon(hwnd);  // Explorer restarted
         return 0;
     }
     switch (msg) {
         case WM_CREATE:
-            if (!IsServiceChildMode()) {
-                ApplyWindowStyle(hwnd);
-                AddTrayIcon(hwnd);
-            }
+            ApplyWindowStyle(hwnd);
+            AddTrayIcon(hwnd);
             SetTimer(hwnd, 1, 1000, nullptr);
             return 0;
         case WM_SIZE:
@@ -318,12 +317,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_DESTROY: {
             KillTimer(hwnd, 1);
-            if (!IsServiceChildMode()) {
-                NOTIFYICONDATAW nid{sizeof(nid)};
-                nid.hWnd = hwnd;
-                nid.uID = kTrayId;
-                Shell_NotifyIconW(NIM_DELETE, &nid);
-            }
+            NOTIFYICONDATAW nid{sizeof(nid)};
+            nid.hWnd = hwnd;
+            nid.uID = kTrayId;
+            Shell_NotifyIconW(NIM_DELETE, &nid);
             App::Get().SetUiSink(nullptr);
             g_controller.Reset();
             g_webview.Reset();
@@ -406,17 +403,24 @@ static int RunStreamer(HINSTANCE instance, PWSTR cmdLine) {
         audio::RestoreDefaults();
         return 0;
     }
-    if (cmdLine && wcsstr(cmdLine, L"--migrate-data")) {
-        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        const auto st = TryMigrateUserDataToProgramData();
-        CoUninitialize();
-        return st == MigrationStatus::Failed ? 1 : 0;
+    std::wstring capturePipeName;
+    std::wstring captureNonceHex;
+    bool minimized = false;
+    {
+        int argc = 0;
+        if (wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc)) {
+            for (int i = 1; i < argc; ++i) {
+                if (_wcsicmp(argv[i], L"--minimized") == 0) minimized = true;
+                else if (_wcsicmp(argv[i], L"--capture-pipe") == 0 && i + 1 < argc) capturePipeName = argv[++i];
+                else if (_wcsicmp(argv[i], L"--capture-nonce") == 0 && i + 1 < argc) captureNonceHex = argv[++i];
+            }
+            LocalFree(argv);
+        }
     }
-    const bool serviceChild = cmdLine && wcsstr(cmdLine, L"--service-child") != nullptr;
-    if (serviceChild) SetServiceChildMode(true);
+    const bool supervisedByService = !capturePipeName.empty();
     HANDLE singleton = CreateMutexW(nullptr, TRUE, L"Local\\RinCast.Streamer.Singleton");
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
-        if (!serviceChild) {
+        if (!supervisedByService) {
             if (HWND existing = FindWindowW(kWindowClass, nullptr)) PostMessageW(existing, WM_APP_SHOW, 0, 0);
         }
         return 0;
@@ -426,8 +430,13 @@ static int RunStreamer(HINSTANCE instance, PWSTR cmdLine) {
     // Streaming is real-time work.
     SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
 
+    if (!capturePipeName.empty() && !captureNonceHex.empty()) {
+        input::ConfigureCaptureHost(capturePipeName, captureNonceHex);
+    }
+
     if (!App::Get().Init()) {
-        if (!serviceChild) MessageBoxW(nullptr, ShellStrings().netFail, L"RinCast Streamer", MB_ICONERROR);
+        input::ShutdownCaptureHost();
+        if (!supervisedByService) MessageBoxW(nullptr, ShellStrings().netFail, L"RinCast Streamer", MB_ICONERROR);
         return 1;
     }
 
@@ -442,51 +451,42 @@ static int RunStreamer(HINSTANCE instance, PWSTR cmdLine) {
     RegisterClassExW(&wc);
     g_taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
 
-    if (serviceChild) {
-        // Message-only window: no taskbar button, no tray icon, no WebView2 under SYSTEM.
-        g_hwnd = CreateWindowExW(0, kWindowClass, L"RinCast Streamer", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, instance,
-                                 nullptr);
-    } else {
-        const UINT dpi = GetDpiForSystem();
-        // The size of what's inside the window: Streaming fits without scrolling, status bar included.
-        RECT size{0, 0, MulDiv(900, dpi, 96), MulDiv(690, dpi, 96)};
-        AdjustWindowRectExForDpi(&size, WS_OVERLAPPEDWINDOW, FALSE, 0, dpi);
-        const int w = size.right - size.left, h = size.bottom - size.top;
-        RECT work;
-        SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
-        g_hwnd = CreateWindowExW(0, kWindowClass, L"RinCast Streamer", WS_OVERLAPPEDWINDOW,
-                                 work.left + (work.right - work.left - w) / 2,
-                                 work.top + (work.bottom - work.top - h) / 2, w, h, nullptr, nullptr, instance, nullptr);
-    }
+    const UINT dpi = GetDpiForSystem();
+    // The size of what's inside the window: Streaming fits without scrolling, status bar included.
+    RECT size{0, 0, MulDiv(900, dpi, 96), MulDiv(690, dpi, 96)};
+    AdjustWindowRectExForDpi(&size, WS_OVERLAPPEDWINDOW, FALSE, 0, dpi);
+    const int w = size.right - size.left, h = size.bottom - size.top;
+    RECT work;
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+    g_hwnd = CreateWindowExW(0, kWindowClass, L"RinCast Streamer", WS_OVERLAPPEDWINDOW,
+                             work.left + (work.right - work.left - w) / 2,
+                             work.top + (work.bottom - work.top - h) / 2, w, h, nullptr, nullptr, instance, nullptr);
 
     App::Get().SetUiSink([](const std::string& json) {
-        if (!g_hwnd || IsServiceChildMode()) return;
+        if (!g_hwnd) return;
         auto* text = new std::wstring(Widen(json));
         if (!PostMessageW(g_hwnd, WM_APP_UI, 0, reinterpret_cast<LPARAM>(text))) delete text;
     });
     App::Get().ShowWindowRequest = [] {
-        if (g_hwnd && !IsServiceChildMode()) PostMessageW(g_hwnd, WM_APP_SHOW, 0, 0);
+        if (g_hwnd) PostMessageW(g_hwnd, WM_APP_SHOW, 0, 0);
     };
     App::Get().QuitRequest = [] {
         if (g_hwnd) PostMessageW(g_hwnd, WM_COMMAND, kCmdQuit, 0);
     };
 
-    const bool minimized = serviceChild || (cmdLine && wcsstr(cmdLine, L"--minimized") != nullptr);
-    if (!serviceChild) {
-        InitWebView(g_hwnd);
-        if (!minimized) {
-            ShowWindow(g_hwnd, SW_SHOW);
-            UpdateWindow(g_hwnd);
-        } else {
-            g_trayHintShown = true;
-        }
+    InitWebView(g_hwnd);
+    if (!minimized) {
+        ShowWindow(g_hwnd, SW_SHOW);
+        UpdateWindow(g_hwnd);
+    } else {
+        g_trayHintShown = true;
     }
 
     HANDLE localExitEvent = nullptr;
     std::thread serviceStopWatcher;
-    if (serviceChild) {
+    if (supervisedByService) {
         localExitEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        HANDLE svcStopEvent = OpenEventW(SYNCHRONIZE, FALSE, L"Global\\RinCast.Service.Stop");
+        HANDLE svcStopEvent = OpenEventW(SYNCHRONIZE, FALSE, L"Global\\RinCast.Streamer.Stop");
         if (localExitEvent && svcStopEvent) {
             serviceStopWatcher = std::thread([svcStopEvent, localExitEvent] {
                 HANDLE waits[2] = {localExitEvent, svcStopEvent};
@@ -509,6 +509,7 @@ static int RunStreamer(HINSTANCE instance, PWSTR cmdLine) {
     if (localExitEvent) SetEvent(localExitEvent);
     if (serviceStopWatcher.joinable()) serviceStopWatcher.join();
     if (localExitEvent) CloseHandle(localExitEvent);
+    input::ShutdownCaptureHost();
     App::Get().Shutdown();
     CoUninitialize();
     if (singleton) CloseHandle(singleton);

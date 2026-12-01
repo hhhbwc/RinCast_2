@@ -19,20 +19,12 @@ using json = nlohmann::json;
 std::wstring Widen(const std::string& s);
 std::string Narrow(const std::wstring& s);
 
-// %LOCALAPPDATA%\RinCast (or C:\ProgramData\RinCast when running as a service child / SYSTEM).
+// %LOCALAPPDATA%\RinCast (overridable via RINCAST_DATA_DIR).
 std::filesystem::path DataDir();
 // Directory of the running executable.
 std::filesystem::path ExeDir();
-// Marks whether this process was launched by RinCast Service (--service-child).
-void SetServiceChildMode(bool on);
-bool IsServiceChildMode();
 // True when running under NT AUTHORITY\SYSTEM.
 bool IsRunningAsSystem();
-
-enum class MigrationStatus { Done, SkippedNoUser, Failed };
-// Attempts a one-time migration of %LOCALAPPDATA%\RinCast\settings.json into
-// C:\ProgramData\RinCast with backup (.migrated) and DPAPI re-auth check.
-MigrationStatus TryMigrateUserDataToProgramData();
 
 std::optional<std::wstring> RegReadString(HKEY root, const wchar_t* key, const wchar_t* value);
 std::optional<DWORD> RegReadDword(HKEY root, const wchar_t* key, const wchar_t* value);

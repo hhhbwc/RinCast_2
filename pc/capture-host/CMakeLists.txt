@@ -7,4 +7,4 @@ set_target_properties(rincast-capture-host PROPERTIES
 )
 
 target_compile_definitions(rincast-capture-host PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_link_libraries(rincast-capture-host PRIVATE advapi32 user32)
+target_link_libraries(rincast-capture-host PRIVATE advapi32 user32 d3d11 dxgi wintrust)
