@@ -148,6 +148,46 @@ bool g_loaded = false;
 
 std::filesystem::path DefaultsFile() { return DataDir() / "replaced-audio-defaults.txt"; }
 
+std::vector<std::filesystem::path> AllDefaultsFiles() {
+    std::vector<std::filesystem::path> paths;
+    auto add = [&](const std::filesystem::path& p) {
+        if (p.empty()) return;
+        for (const auto& existing : paths)
+            if (existing == p) return;
+        paths.push_back(p);
+    };
+    add(DefaultsFile());
+    wchar_t localBuf[MAX_PATH]{};
+    if (GetEnvironmentVariableW(L"LOCALAPPDATA", localBuf, MAX_PATH) > 0)
+        add(std::filesystem::path(localBuf) / L"RinCast" / L"replaced-audio-defaults.txt");
+    wchar_t progDataBuf[MAX_PATH]{};
+    if (GetEnvironmentVariableW(L"ProgramData", progDataBuf, MAX_PATH) > 0)
+        add(std::filesystem::path(progDataBuf) / L"RinCast" / L"replaced-audio-defaults.txt");
+    else
+        add(std::filesystem::path(L"C:\\ProgramData\\RinCast\\replaced-audio-defaults.txt"));
+    return paths;
+}
+
+bool LoadReplacedFrom(const std::filesystem::path& path, Replaced (&out)[2]) {
+    std::vector<uint8_t> bytes;
+    if (!ReadFileBytes(path, bytes)) return false;
+    std::istringstream in(std::string(bytes.begin(), bytes.end()));
+    std::string flow, key, id;
+    bool any = false;
+    while (in >> flow >> key >> id) {
+        const int f = std::atoi(flow.c_str());
+        if (f < 0 || f > 1) continue;
+        if (key == "ours") {
+            out[f].ours = Widen(id);
+            any = true;
+        } else if (const int role = std::atoi(key.c_str()); role >= 0 && role < ERole_enum_count) {
+            out[f].previous[role] = Widen(id);
+            any = true;
+        }
+    }
+    return any;
+}
+
 // Lines: "<flow> ours <id>" and "<flow> <role> <id>"; endpoint IDs are ASCII.
 void SaveReplaced() {
     std::string out;
@@ -382,21 +422,40 @@ void RestoreDefaults() {
     ScopedCoInit com;
     std::lock_guard lock(g_defaultsMutex);
     LoadReplaced();
-    if (g_replaced[0].ours.empty() && g_replaced[1].ours.empty()) return;
     auto e = Enumerator();
     auto policy = PolicyConfig();
-    for (int flow = 0; flow < 2 && e && policy; flow++) {
-        Replaced& r = g_replaced[flow];
-        for (int role = 0; role < ERole_enum_count; role++) {
-            // Only where our device is still the default: one the user picked meanwhile stays.
-            if (r.previous[role].empty() || DefaultId(e.Get(), EDataFlow(flow), ERole(role)) != r.ours) continue;
-            const HRESULT hr = policy->SetDefaultEndpoint(r.previous[role].c_str(), ERole(role));
-            if (FAILED(hr)) RC_LOGW("Audio: couldn't restore the previous default device (0x%08lx)", unsigned long(hr));
+    auto restoreSet = [&](Replaced (&set)[2]) -> bool {
+        if (set[0].ours.empty() && set[1].ours.empty()) return false;
+        for (int flow = 0; flow < 2 && e && policy; flow++) {
+            Replaced& r = set[flow];
+            for (int role = 0; role < ERole_enum_count; role++) {
+                // Only where our device is still the default: one the user picked meanwhile stays.
+                if (r.previous[role].empty() || DefaultId(e.Get(), EDataFlow(flow), ERole(role)) != r.ours) continue;
+                const HRESULT hr = policy->SetDefaultEndpoint(r.previous[role].c_str(), ERole(role));
+                if (FAILED(hr))
+                    RC_LOGW("Audio: couldn't restore the previous default device (0x%08lx)", unsigned long(hr));
+            }
+        }
+        return true;
+    };
+    bool restoredAny = false;
+    if (restoreSet(g_replaced)) {
+        g_replaced[0] = g_replaced[1] = {};
+        SaveReplaced();
+        restoredAny = true;
+    }
+    // Also check both %LOCALAPPDATA%\RinCast and %ProgramData%\RinCast so uninstall/recovery
+    // restores defaults regardless of whether the streamer ran under user or SYSTEM context.
+    for (const auto& path : AllDefaultsFiles()) {
+        std::error_code ec;
+        if (!std::filesystem::exists(path, ec)) continue;
+        Replaced fileSet[2]{};
+        if (LoadReplacedFrom(path, fileSet) && restoreSet(fileSet)) {
+            std::filesystem::remove(path, ec);
+            restoredAny = true;
         }
     }
-    RC_LOGI("Audio: restored the Windows default devices");
-    g_replaced[0] = g_replaced[1] = {};
-    SaveReplaced();
+    if (restoredAny) RC_LOGI("Audio: restored the Windows default devices");
 }
 
 }  // namespace audio

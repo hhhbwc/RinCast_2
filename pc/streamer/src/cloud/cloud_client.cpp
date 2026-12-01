@@ -125,9 +125,9 @@ std::string CloudClient::Register(const std::string& name, const std::string& em
 void CloudClient::SignOut() {
     std::lock_guard refreshLock(m_refreshMutex);
     const Settings s = SettingsStore::Get().Snapshot();
-    const std::string refresh = UnprotectString(s.cloudRefreshTokenProtected);
-    if (!refresh.empty())
-        HttpRequest("POST", BaseUrl() + "/auth/logout", json{{"refreshToken", refresh}}.dump(), "", 5000);
+    const auto refresh = UnprotectString(s.cloudRefreshTokenProtected);
+    if (refresh && !refresh->empty())
+        HttpRequest("POST", BaseUrl() + "/auth/logout", json{{"refreshToken", *refresh}}.dump(), "", 5000);
     SettingsStore::Get().Update([](Settings& st) {
         st.cloudRefreshTokenProtected.clear();
         st.cloudUserName.clear();
@@ -154,9 +154,15 @@ bool CloudClient::RefreshTokens(bool force) {
         std::lock_guard lock(m_mutex);
         if (!m_accessToken.empty() && rc::NowNs() < m_accessExpiresNs) return true;
     }
-    const std::string refresh = UnprotectString(SettingsStore::Get().Snapshot().cloudRefreshTokenProtected);
-    if (refresh.empty()) return false;
-    auto r = HttpRequest("POST", BaseUrl() + "/auth/refresh", json{{"refreshToken", refresh}}.dump(), "", 15000);
+    const auto refresh = UnprotectString(SettingsStore::Get().Snapshot().cloudRefreshTokenProtected);
+    if (!refresh.has_value()) {
+        std::lock_guard lock(m_mutex);
+        m_status = "error";
+        m_lastError = "Your saved session could not be unlocked on this account. Please sign in again.";
+        return false;
+    }
+    if (refresh->empty()) return false;
+    auto r = HttpRequest("POST", BaseUrl() + "/auth/refresh", json{{"refreshToken", *refresh}}.dump(), "", 15000);
     if (r.status == 401) {
         // Revoked or expired: sign out locally.
         SettingsStore::Get().Update([](Settings& s) {

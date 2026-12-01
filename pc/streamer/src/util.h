@@ -29,6 +29,11 @@ bool IsServiceChildMode();
 // True when running under NT AUTHORITY\SYSTEM.
 bool IsRunningAsSystem();
 
+enum class MigrationStatus { Done, SkippedNoUser, Failed };
+// Attempts a one-time migration of %LOCALAPPDATA%\RinCast\settings.json into
+// C:\ProgramData\RinCast with backup (.migrated) and DPAPI re-auth check.
+MigrationStatus TryMigrateUserDataToProgramData();
+
 std::optional<std::wstring> RegReadString(HKEY root, const wchar_t* key, const wchar_t* value);
 std::optional<DWORD> RegReadDword(HKEY root, const wchar_t* key, const wchar_t* value);
 bool RegWriteString(HKEY root, const wchar_t* key, const wchar_t* value, const std::wstring& data);
@@ -36,7 +41,9 @@ bool RegDeleteValue(HKEY root, const wchar_t* key, const wchar_t* value);
 
 // DPAPI (current user) protection for secrets at rest.
 std::string ProtectString(const std::string& plain);    // returns base64
-std::string UnprotectString(const std::string& b64);
+// Returns "" for empty input, plaintext on success, or std::nullopt when ciphertext
+// is present but cannot be decrypted under the current account.
+std::optional<std::string> UnprotectString(const std::string& b64);
 
 std::string Base64Encode(const void* data, size_t size);
 std::vector<uint8_t> Base64Decode(const std::string& s);
