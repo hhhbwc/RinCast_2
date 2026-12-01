@@ -49,8 +49,10 @@ bool DesktopCapture::CreateDuplication() {
     m_dup.Reset();
     ComPtr<IDXGIDevice> dxgiDevice;
     ComPtr<IDXGIAdapter> adapter;
-    m_device.As(&dxgiDevice);
-    dxgiDevice->GetAdapter(&adapter);
+    if (!m_device || FAILED(m_device.As(&dxgiDevice)) || !dxgiDevice ||
+        FAILED(dxgiDevice->GetAdapter(&adapter)) || !adapter) {
+        return false;
+    }
     ComPtr<IDXGIOutput> output;
     for (UINT i = 0; adapter->EnumOutputs(i, &output) != DXGI_ERROR_NOT_FOUND; i++) {
         DXGI_OUTPUT_DESC od;
@@ -94,7 +96,10 @@ bool DesktopCapture::CreateDuplication() {
         m_dupDesc.Rotation == DXGI_MODE_ROTATION_ROTATE90 || m_dupDesc.Rotation == DXGI_MODE_ROTATION_ROTATE270;
     m_frameWidth = sideways ? m_dupDesc.ModeDesc.Height : m_dupDesc.ModeDesc.Width;
     m_frameHeight = sideways ? m_dupDesc.ModeDesc.Width : m_dupDesc.ModeDesc.Height;
-    if (m_frameWidth == 0 || m_frameHeight == 0) return false;
+    if (m_frameWidth == 0 || m_frameHeight == 0) {
+        m_dup.Reset();
+        return false;
+    }
 
     D3D11_TEXTURE2D_DESC td{};
     td.Width = m_frameWidth;
@@ -106,9 +111,13 @@ bool DesktopCapture::CreateDuplication() {
     td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
     m_desktop.Reset();
     m_desktopSrv.Reset();
-    if (FAILED(m_device->CreateTexture2D(&td, nullptr, &m_desktop))) return false;
-    if (FAILED(m_device->CreateShaderResourceView(m_desktop.Get(), nullptr, &m_desktopSrv)) || !m_desktopSrv)
+    if (FAILED(m_device->CreateTexture2D(&td, nullptr, &m_desktop)) || !m_desktop ||
+        FAILED(m_device->CreateShaderResourceView(m_desktop.Get(), nullptr, &m_desktopSrv)) || !m_desktopSrv) {
+        m_desktop.Reset();
+        m_desktopSrv.Reset();
+        m_dup.Reset();
         return false;
+    }
     m_haveDesktop = false;
     return true;
 }
@@ -144,9 +153,12 @@ DesktopCapture::Result DesktopCapture::Capture(UINT timeoutMs) {
                 if (!m_haveDesktop) RC_LOGI("Capturing %s (%ux%u)", m_monitor.id.c_str(), fd.Width, fd.Height);
                 m_haveDesktop = true;
                 changed = true;
-            } else if (!m_haveDesktop) {
-                RC_LOGW("Unexpected desktop frame %ux%u format %d (expected %ux%u)", fd.Width, fd.Height, int(fd.Format),
-                        m_frameWidth, m_frameHeight);
+            } else {
+                RC_LOGW("Desktop frame %ux%u format %d differs from %ux%u; recreating duplication", fd.Width, fd.Height,
+                        int(fd.Format), m_frameWidth, m_frameHeight);
+                m_dup->ReleaseFrame();
+                m_dup.Reset();
+                return Result::Lost;
             }
         }
     }
