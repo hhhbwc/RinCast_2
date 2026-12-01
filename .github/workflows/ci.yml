@@ -105,4 +105,4 @@ jobs:
         working-directory: headset
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug --console=plain
+          ./gradlew assembleStandardDebug assembleQuest1Debug --console=plain
