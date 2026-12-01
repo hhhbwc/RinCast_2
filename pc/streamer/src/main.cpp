@@ -10,6 +10,7 @@
 #include <exception>
 #include <memory>
 #include <string>
+#include <thread>
 
 #include "WebView2.h"
 #include "app.h"
@@ -401,21 +402,14 @@ static int RunStreamer(HINSTANCE instance, PWSTR cmdLine) {
         audio::RestoreDefaults();
         return 0;
     }
+    const bool serviceChild = cmdLine && wcsstr(cmdLine, L"--service-child") != nullptr;
+    if (serviceChild) SetServiceChildMode(true);
     HANDLE singleton = CreateMutexW(nullptr, TRUE, L"Local\\RinCast.Streamer.Singleton");
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
-        // Elevation handoff: the standard-privilege instance quits right after
-        // spawning us; wait for it to let go of the mutex (abandoned counts).
-        bool owned = false;
-        if (cmdLine && wcsstr(cmdLine, L"--elevated-handoff")) {
-            for (int i = 0; i < 100 && !owned; ++i) {
-                const DWORD w = WaitForSingleObject(singleton, 100);
-                owned = w == WAIT_OBJECT_0 || w == WAIT_ABANDONED;
-            }
-        }
-        if (!owned) {
+        if (!serviceChild) {
             if (HWND existing = FindWindowW(kWindowClass, nullptr)) PostMessageW(existing, WM_APP_SHOW, 0, 0);
-            return 0;
         }
+        return 0;
     }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
@@ -423,7 +417,7 @@ static int RunStreamer(HINSTANCE instance, PWSTR cmdLine) {
     SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
 
     if (!App::Get().Init()) {
-        MessageBoxW(nullptr, ShellStrings().netFail, L"RinCast Streamer", MB_ICONERROR);
+        if (!serviceChild) MessageBoxW(nullptr, ShellStrings().netFail, L"RinCast Streamer", MB_ICONERROR);
         return 1;
     }
 
@@ -456,7 +450,7 @@ static int RunStreamer(HINSTANCE instance, PWSTR cmdLine) {
     App::Get().ShowWindowRequest = [] { PostMessageW(g_hwnd, WM_APP_SHOW, 0, 0); };
     App::Get().QuitRequest = [] { PostMessageW(g_hwnd, WM_COMMAND, kCmdQuit, 0); };
 
-    const bool minimized = cmdLine && wcsstr(cmdLine, L"--minimized") != nullptr;
+    const bool minimized = serviceChild || (cmdLine && wcsstr(cmdLine, L"--minimized") != nullptr);
     InitWebView(g_hwnd);
     if (!minimized) {
         ShowWindow(g_hwnd, SW_SHOW);
@@ -465,11 +459,33 @@ static int RunStreamer(HINSTANCE instance, PWSTR cmdLine) {
         g_trayHintShown = true;
     }
 
+    HANDLE localExitEvent = nullptr;
+    std::thread serviceStopWatcher;
+    if (serviceChild) {
+        localExitEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        HANDLE svcStopEvent = OpenEventW(SYNCHRONIZE, FALSE, L"Global\\RinCast.Service.Stop");
+        if (localExitEvent && svcStopEvent) {
+            serviceStopWatcher = std::thread([svcStopEvent, localExitEvent] {
+                HANDLE waits[2] = {localExitEvent, svcStopEvent};
+                const DWORD res = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+                if (res == WAIT_OBJECT_0 + 1 && g_hwnd) {
+                    PostMessageW(g_hwnd, WM_COMMAND, kCmdQuit, 0);
+                }
+                CloseHandle(svcStopEvent);
+            });
+        } else if (svcStopEvent) {
+            CloseHandle(svcStopEvent);
+        }
+    }
+
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0)) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+    if (localExitEvent) SetEvent(localExitEvent);
+    if (serviceStopWatcher.joinable()) serviceStopWatcher.join();
+    if (localExitEvent) CloseHandle(localExitEvent);
     App::Get().Shutdown();
     CoUninitialize();
     if (singleton) CloseHandle(singleton);

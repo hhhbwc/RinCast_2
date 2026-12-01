@@ -19,10 +19,15 @@ using json = nlohmann::json;
 std::wstring Widen(const std::string& s);
 std::string Narrow(const std::wstring& s);
 
-// %LOCALAPPDATA%\RinCast (created on demand).
+// %LOCALAPPDATA%\RinCast (or C:\ProgramData\RinCast when running as a service child / SYSTEM).
 std::filesystem::path DataDir();
 // Directory of the running executable.
 std::filesystem::path ExeDir();
+// Marks whether this process was launched by RinCast Service (--service-child).
+void SetServiceChildMode(bool on);
+bool IsServiceChildMode();
+// True when running under NT AUTHORITY\SYSTEM.
+bool IsRunningAsSystem();
 
 std::optional<std::wstring> RegReadString(HKEY root, const wchar_t* key, const wchar_t* value);
 std::optional<DWORD> RegReadDword(HKEY root, const wchar_t* key, const wchar_t* value);

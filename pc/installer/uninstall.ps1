@@ -19,6 +19,19 @@ $loc = (Get-ItemProperty $userUn -ErrorAction SilentlyContinue).InstallLocation
 if (-not $loc -and $isAdmin) { $loc = (Get-ItemProperty $machineUn -ErrorAction SilentlyContinue).InstallLocation }
 if ($loc) { $installDir = $loc.TrimEnd('\') }
 
+if ($isAdmin) {
+    $serviceExe = Join-Path $installDir 'RinCast Service.exe'
+    if (Test-Path $serviceExe) {
+        & $serviceExe --uninstall | Out-Null
+    } else {
+        $svc = Get-Service -Name 'RinCastService' -ErrorAction SilentlyContinue
+        if ($svc) {
+            Stop-Service -Name 'RinCastService' -Force -ErrorAction SilentlyContinue
+            & sc.exe delete RinCastService | Out-Null
+        }
+    }
+}
+
 $running = Get-Process 'RinCast Streamer' -ErrorAction SilentlyContinue
 if ($running) {
     $running | Stop-Process -Force
@@ -77,6 +90,9 @@ if ($isAdmin) {
 
 if (-not $KeepSettings) {
     Remove-Item (Join-Path $env:LOCALAPPDATA 'RinCast') -Recurse -Force -ErrorAction SilentlyContinue
+    if ($isAdmin) {
+        Remove-Item (Join-Path $env:ProgramData 'RinCast') -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 
 $isDriveRoot = $installDir -eq [IO.Path]::GetPathRoot($installDir).TrimEnd('\')

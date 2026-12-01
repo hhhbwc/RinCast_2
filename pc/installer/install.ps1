@@ -100,6 +100,12 @@ $version = if (Test-Path $versionFile) { (Get-Content $versionFile -TotalCount 1
 
 # 1. Files -------------------------------------------------------------------
 Step "Copying files to $InstallDir"
+if ($isAdmin) {
+    $svc = Get-Service -Name 'RinCastService' -ErrorAction SilentlyContinue
+    if ($svc -and $svc.Status -ne 'Stopped') {
+        try { Stop-Service -Name 'RinCastService' -Force -ErrorAction SilentlyContinue } catch {}
+    }
+}
 # SteamVR keeps RinCast's driver loaded, so it has to close too, or copying the driver fails
 # halfway through and leaves old and new files mixed.
 $running = @(Get-Process 'RinCast Streamer', 'vrserver', 'vrmonitor', 'vrcompositor', 'vrdashboard', 'vrwebhelper', 'vrstartup' -ErrorAction SilentlyContinue)
@@ -299,12 +305,25 @@ $null = Invoke-Guarded 'Registering the uninstall entry' {
     }
 }
 
+$serviceExe = Join-Path $InstallDir 'RinCast Service.exe'
+if ($isAdmin -and (Test-Path $serviceExe)) {
+    Step 'Registering RinCast background service'
+    $null = Invoke-Guarded 'Registering RinCast background service' {
+        & $serviceExe --install
+        if ($LASTEXITCODE -ne 0) { throw "RinCast Service --install exited with code $LASTEXITCODE" }
+        if (-not $NoStart) {
+            & $serviceExe --start
+            if ($LASTEXITCODE -ne 0) { throw "RinCast Service --start exited with code $LASTEXITCODE" }
+        }
+    }
+}
+
 if ($issues) {
     Write-Host "`nRinCast $version is installed, with $($issues.Count) step(s) that need a look: $($issues -join '; ')" -ForegroundColor Yellow
 } else {
     Write-Host "`nRinCast $version is installed." -ForegroundColor Green
 }
-if (-not $NoStart) {
+if (-not $NoStart -and (-not ($isAdmin -and (Test-Path $serviceExe)))) {
     if ($isAdmin) { Start-Process explorer.exe -ArgumentList "`"$exe`"" }
     else { Start-Process -FilePath $exe }
 }
