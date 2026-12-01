@@ -440,18 +440,23 @@ bool XrContext::CreateSession(bool preferStage) {
     }
     m_recommendedWidth = views[0].recommendedImageRectWidth;
     m_recommendedHeight = views[0].recommendedImageRectHeight;
+    const uint32_t viewMaxW = std::min(views[0].maxImageRectWidth, views[1].maxImageRectWidth);
+    const uint32_t viewMaxH = std::min(views[0].maxImageRectHeight, views[1].maxImageRectHeight);
     XrSystemProperties sysProps{XR_TYPE_SYSTEM_PROPERTIES};
-    uint32_t sysMaxW = 0;
+    uint32_t sysMaxW = 0, sysMaxH = 0;
     if (XR_SUCCEEDED(xrGetSystemProperties(m_instance, m_system, &sysProps))) {
         sysMaxW = sysProps.graphicsProperties.maxSwapchainImageWidth;
+        sysMaxH = sysProps.graphicsProperties.maxSwapchainImageHeight;
+        m_maxLayerCount = sysProps.graphicsProperties.maxLayerCount;
     }
-    m_maxSwapchainWidth = sysMaxW > 0 ? std::min(sysMaxW, views[0].maxImageRectWidth) : views[0].maxImageRectWidth;
-    // Supersample the UI slightly for crisper text (within runtime limits).
-    const int w = int(std::min<float>(views[0].maxImageRectWidth, m_recommendedWidth * 1.2f));
-    const int h = int(std::min<float>(views[0].maxImageRectHeight, m_recommendedHeight * 1.2f));
+    m_maxSwapchainWidth = sysMaxW > 0 ? std::min(sysMaxW, viewMaxW) : viewMaxW;
+    m_maxSwapchainHeight = sysMaxH > 0 ? std::min(sysMaxH, viewMaxH) : viewMaxH;
+    // Supersample the UI slightly for crisper text (within runtime limits, even-aligned).
+    const int w = std::max(2, int(std::min<float>(float(m_maxSwapchainWidth), m_recommendedWidth * 1.2f)) & ~1);
+    const int h = std::max(2, int(std::min<float>(float(m_maxSwapchainHeight), m_recommendedHeight * 1.2f)) & ~1);
     if (w <= 0 || h <= 0) {
         RC_LOGE("Eye buffer size %dx%d is invalid (recommended %ux%u, max %ux%u)", w, h, m_recommendedWidth,
-                m_recommendedHeight, views[0].maxImageRectWidth, views[0].maxImageRectHeight);
+                m_recommendedHeight, viewMaxW, viewMaxH);
         return false;
     }
     for (int eye = 0; eye < 2; eye++) {
@@ -465,8 +470,8 @@ bool XrContext::CreateSession(bool preferStage) {
             return false;
         }
     }
-    RC_LOGI("Eye buffers %dx%d (recommended %ux%u, maxSwapchainW %u, viewMaxW %u)", w, h, m_recommendedWidth,
-            m_recommendedHeight, sysMaxW, views[0].maxImageRectWidth);
+    RC_LOGI("Eye buffers %dx%d (recommended %ux%u, maxSwapchain %ux%u, viewMax %ux%u, maxLayers %u)", w, h,
+            m_recommendedWidth, m_recommendedHeight, sysMaxW, sysMaxH, viewMaxW, viewMaxH, m_maxLayerCount);
 
     EnumerateRefreshRates();
 
@@ -974,6 +979,16 @@ void XrContext::EndFrame(const FrameState& frame, const std::vector<const XrComp
         layers.insert(layers.end(), underlays.begin(), underlays.end());
         if (projectionReady) layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&proj));
         layers.insert(layers.end(), overlays.begin(), overlays.end());
+    }
+    if (m_maxLayerCount > 0 && layers.size() > m_maxLayerCount) {
+        static int64_t s_lastLayerWarnNs = 0;
+        const int64_t now = rc::NowNs();
+        if (!s_lastLayerWarnNs || now - s_lastLayerWarnNs >= 5'000'000'000LL) {
+            s_lastLayerWarnNs = now;
+            RC_LOGW("OpenXR layer count %zu exceeds runtime maxLayerCount %u; trimming trailing overlays",
+                    layers.size(), m_maxLayerCount);
+        }
+        layers.resize(m_maxLayerCount);
     }
     XrFrameEndInfo fei{XR_TYPE_FRAME_END_INFO};
     // ROUND19 E1 probe: a negative delta asks the compositor to light this frame that many frame

@@ -1833,11 +1833,13 @@ void App::CreateVrSwapchain() {
         if (sc.handle && !m_xr.DestroySwapchain(sc)) return;
     }
     const float s = resolvedScale;
-    const int eyeW = int(m_vrEyeWidth * s + 0.5f);
-    const int eyeH = int(m_vrEyeHeight * s + 0.5f);
-    const int fullW = eyeW * 2;
+    int eyeW = std::max(2, (int(m_vrEyeWidth * s + 0.5f) + 1) & ~1);
+    int eyeH = std::max(2, (int(m_vrEyeHeight * s + 0.5f) + 1) & ~1);
+    int fullW = eyeW * 2;
     const uint32_t runtimeMaxW = m_xr.MaxSwapchainWidth();
+    const uint32_t runtimeMaxH = m_xr.MaxSwapchainHeight();
     const uint32_t maxSingleW = runtimeMaxW > 0 ? std::min<uint32_t>(runtimeMaxW, 4096u) : 4096u;
+    const uint32_t maxSingleH = runtimeMaxH > 0 ? std::min<uint32_t>(runtimeMaxH, 4096u) : 4096u;
 #ifndef RINCAST_PICO_LEGACY
     const bool splitEyes = fullW > int(maxSingleW);
 #else
@@ -1845,6 +1847,13 @@ void App::CreateVrSwapchain() {
 #endif
     m_vrSplitEyes = splitEyes;
     if (splitEyes) {
+        float clampScale = 1.0f;
+        if (eyeW > int(maxSingleW)) clampScale = std::min(clampScale, float(maxSingleW) / float(eyeW));
+        if (eyeH > int(maxSingleH)) clampScale = std::min(clampScale, float(maxSingleH) / float(eyeH));
+        if (clampScale < 1.0f) {
+            eyeW = std::max(2, std::min(int(maxSingleW) & ~1, int(eyeW * clampScale + 0.5f) & ~1));
+            eyeH = std::max(2, std::min(int(maxSingleH) & ~1, int(eyeH * clampScale + 0.5f) & ~1));
+        }
         for (int eye = 0; eye < 2; eye++) {
             if (!m_xr.CreateSwapchain(eyeW, eyeH, GL_SRGB8_ALPHA8, 1, false, m_vrEyeSwapchains[eye], 1,
                                       eye == 0 ? "vr-left" : "vr-right")) {
@@ -1856,9 +1865,21 @@ void App::CreateVrSwapchain() {
         }
         m_vrUpscaleSetting = m_settings.upscaling;
         m_vrUpscaled = resolvedScale > 1.f;
-        RC_LOGI("VR swapchain: %u images, %dx%d per eye (split, limit %u)", m_xr.SwapchainImages(), eyeW, eyeH,
-                maxSingleW);
+        RC_LOGI("VR swapchain: %u images, %dx%d per eye (split, limit %ux%u)", m_xr.SwapchainImages(), eyeW, eyeH,
+                maxSingleW, maxSingleH);
         return;
+    }
+    if (eyeH > int(maxSingleH)) {
+        // Only reachable when the pair already fits maxSingleW but one eye is taller than
+        // maxSingleH: the eye is scaled down uniformly, so horizontal detail is given up too.
+        // Silent sharpness loss is exactly the kind of regression nobody reports, so say it.
+        const int beforeW = eyeW, beforeH = eyeH;
+        const float clampScale = float(maxSingleH) / float(eyeH);
+        eyeH = std::max(2, int(maxSingleH) & ~1);
+        eyeW = std::max(2, int(eyeW * clampScale + 0.5f) & ~1);
+        fullW = eyeW * 2;
+        RC_LOGW("VR swapchain: single image %dx%d per eye exceeds height limit %u; scaled to %dx%d",
+                beforeW, beforeH, maxSingleH, eyeW, eyeH);
     }
     if (!m_xr.CreateSwapchain(fullW, eyeH, GL_SRGB8_ALPHA8, 1, false, m_vrSwapchain, 1, "vr")) {
         m_vrHasFrame = false;

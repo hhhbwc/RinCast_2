@@ -357,7 +357,8 @@ void WindowManager::RenderCanvases(float dt, float time) {
         if (w.showChrome) RenderChrome(w, m_chromeHover[w.id]);
         w.canvasRedrawn = false;
         if (w.kind != WindowKind::Ui || !w.build) continue;
-        const int rw = int(w.canvasW * w.rtScale), rh = int(w.canvasH * w.rtScale);
+        const int rw = std::max(2, (int(w.canvasW * w.rtScale + 0.5f) + 1) & ~1);
+        const int rh = std::max(2, (int(w.canvasH * w.rtScale + 0.5f) + 1) & ~1);
         const bool resized = w.rt.color.width != rw || w.rt.color.height != rh;
         // Drawn every frame only while it can change from one to the next: pointed at (hover,
         // clicks, scrolling, typing), a moment after, while something on it animates (needsRedraw
