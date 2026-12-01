@@ -113,8 +113,8 @@ class XrContext : public IXrBackend {
     // Passthrough (XR_FB_passthrough)
     bool PassthroughSupported() const { return m_passthrough != XR_NULL_HANDLE || m_alphaBlend; }
     void SetPassthrough(bool enable) override;
-    // The lowest CPU and GPU levels the headset scales up from as needed (see the .cpp).
-    void SetPerformanceLevels();
+    // Dynamic CPU/GPU performance level (sustained low in Home/desktop, sustained high in VR load).
+    void SetPerformanceLevels(bool high = false);
     bool PassthroughActive() const override { return m_passthroughActive; }
 
     XrInstance Instance() const { return m_instance; }
@@ -195,6 +195,8 @@ class XrContext : public IXrBackend {
     PFN_xrConvertTimespecTimeToTimeKHR m_fromTimespec = nullptr;
     PFN_xrConvertTimeToTimespecTimeKHR m_toTimespec = nullptr;
     bool m_compatPlainOpenXr = false;
+    bool m_perfSet = false;
+    bool m_perfHigh = false;
     int64_t m_measuredPeriodNs = 0;
 };
 

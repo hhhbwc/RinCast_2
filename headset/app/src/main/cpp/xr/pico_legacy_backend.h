@@ -107,6 +107,7 @@ class PicoLegacyBackend : public IXrBackend {
     // ---- XrContext API compatibility shims for App / screens.cpp -----------
     void SetCompatPlainOpenXr(bool) {}
     bool IsCompatPlainOpenXr() const { return false; }
+    void SetPerformanceLevels(bool = false) {}
     bool HasExtension(const char*) const { return false; }
     bool PassthroughSupported() const { return false; }
     bool HandTracking() const { return false; }

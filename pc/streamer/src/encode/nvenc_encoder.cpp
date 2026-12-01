@@ -179,8 +179,9 @@ class NvencEncoder final : public VideoEncoder {
 
         // Loss recovery: keep a few older frames as references so a loss can be answered
         // by invalidating the lost ones instead of sending a keyframe (5-10x the size).
-        // H.264 decoders on Android cope badly with the resulting frame-number gaps.
-        m_canInvalidate = config.codec != rc::VideoCodec::H264 &&
+        // H.264 decoders on Android cope badly with the resulting frame-number gaps, and
+        // multi-slice HEVC can tear on non-IDR reference invalidation (force IDR instead).
+        m_canInvalidate = config.codec != rc::VideoCodec::H264 && config.sliceCount <= 1 &&
                           GetCap(m_encoder, codec, NV_ENC_CAPS_SUPPORT_REF_PIC_INVALIDATION) != 0;
         const int engines = GetCap(m_encoder, codec, NV_ENC_CAPS_NUM_ENCODER_ENGINES);
         // Two or more NVENC engines encode one frame in strips together: roughly halves

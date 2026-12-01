@@ -1975,11 +1975,19 @@ void App::Frame() {
     // frames earlier, which added to the very latency it shows.
     Window* stats = m_windows.Find("stats");
     bool anyWindow = false;
-    for (const auto& w : m_windows.All())
-        if (w.get() != stats) anyWindow = anyWindow || w->visible || w->appear > 0.01f;
+    bool anyNonLayerWindow = false;
+    for (const auto& w : m_windows.All()) {
+        if (w.get() == stats) continue;
+        const bool shown = w->visible || w->appear > 0.01f;
+        anyWindow = anyWindow || shown;
+        const bool uiLayerCandidate = m_settings.sharpLayers && w->kind == WindowKind::Ui &&
+                                      w->curveRadius == 0 && w->rt.fbo && !w->removed;
+        if (shown && !uiLayerCandidate) anyNonLayerWindow = true;
+    }
     const bool vrClear = m_mode == Mode::Vr && m_vrHasFrame && !m_vrOverlay && m_warp <= 0.001f && !anyWindow;
+    const bool vrClearStats = m_mode == Mode::Vr && m_vrHasFrame && !m_vrOverlay && m_warp <= 0.001f && !anyNonLayerWindow;
     const bool statsShown = stats && (stats->visible || stats->appear > 0.01f);
-    const bool statsLayer = vrClear && statsShown && stats->visible && stats->appear > 0.98f;
+    const bool statsLayer = vrClearStats && statsShown && stats->visible && stats->appear > 0.98f;
     UpdateStatsLayer(stats, statsLayer, dt);
 #ifdef RINCAST_PICO_LEGACY
     // Legacy PVR SDK has no OpenXR compositor layers: every frame composites VR + UI into the eye FBOs.
@@ -1987,6 +1995,8 @@ void App::Frame() {
 #else
     const bool uiLayer = !(vrClear && (!statsShown || statsLayer));
 #endif
+    const bool isPico = m_headset && std::strcmp(m_headset->Family(), "PICO") == 0;
+    m_xr.SetPerformanceLevels(m_mode == Mode::Vr && (uiLayer || isPico));
     m_keyboard.SetVisible(IsVisible("keyboard"));
     m_keyboard.SetDirectVk(m_client.GetState() == StreamClient::State::Connected && m_mode == Mode::Desktop);
     if (Window* kbw = m_windows.Find("keyboard"); kbw && kbw->visible) m_keyboard.Size(*kbw);
@@ -3163,6 +3173,7 @@ void App::LatchVideo(const FrameState& frame, bool late) {
             // together, not when the frame is handed in.
             glFlush();
             const int64_t displayNs = m_xr.ToMonotonicNs(frame.predictedDisplayTime);
+            const bool discontinuous = (m_vrFrameIndex != 0 && info.frameIndex != m_vrFrameIndex + 1);
             m_vrHasFrame = true;
             m_vrLatched = true;
             m_vrFrameIndex = info.frameIndex;
@@ -3172,13 +3183,20 @@ void App::LatchVideo(const FrameState& frame, bool late) {
             // EMA would otherwise keep the old, short interval for another 4-5 frames and starve
             // exactly the slots this change exists to fill.
             ReadMotion(info.metadata);
-            const double slotIntervalNs =
-                std::max(m_motionIntervalSmoothNs, double(m_motionFrameNs > 0 ? m_motionFrameNs : 0));
-            const int generationSlots = rc::FrameGenerationSlots(slotIntervalNs, double(frame.period));
-            m_genQuota.Arm(m_settings.frameGeneration, generationSlots);
-            if (m_settings.frameGeneration && !m_genQuotaAnnounced) {
-                m_genQuotaAnnounced = true;
-                RC_LOGI("Frame generation quota armed: %d slots per decoded frame", generationSlots);
+            if (discontinuous) {
+                // Never extrapolate across a missing-frame / recovery gap.
+                m_motionConsistent = false;
+                m_motionMoves = false;
+                m_genQuota.Arm(false, 0);
+            } else {
+                const double slotIntervalNs =
+                    std::max(m_motionIntervalSmoothNs, double(m_motionFrameNs > 0 ? m_motionFrameNs : 0));
+                const int generationSlots = rc::FrameGenerationSlots(slotIntervalNs, double(frame.period));
+                m_genQuota.Arm(m_settings.frameGeneration, generationSlots);
+                if (m_settings.frameGeneration && !m_genQuotaAnnounced) {
+                    m_genQuotaAnnounced = true;
+                    RC_LOGI("Frame generation quota armed: %d slots per decoded frame", generationSlots);
+                }
             }
             m_vrFrames++;
             // ROUND20 T4: the decoded-frame seq range this diag window covers (telemetry
@@ -3862,6 +3880,7 @@ void App::UpdateUiLayers() {
         const bool layer = m_settings.sharpLayers && !w.canvasLayer && !w.removed && w.visible && w.appear > 0.01f &&
                            w.curveRadius == 0 && w.rt.fbo && used < kMaxUiLayers;
         w.layerBacked = false;
+        w.layerOverlay = false;
         if (!layer) {
             w.layerCurrent = false;
             continue;
@@ -3885,6 +3904,7 @@ void App::UpdateUiLayers() {
         // again every frame.
         if (w.layerCurrent && !w.canvasRedrawn && !sc.imageAcquired) {
             w.layerBacked = true;
+            w.layerOverlay = (m_mode == Mode::Vr);
             used++;
             continue;
         }
@@ -3910,6 +3930,7 @@ void App::UpdateUiLayers() {
             continue;
         }
         w.layerBacked = true;
+        w.layerOverlay = (m_mode == Mode::Vr);
         w.layerCurrent = w.appear >= 0.995f;
         used++;
     }
@@ -4016,7 +4037,9 @@ void App::BuildLayers(const FrameState& frame) {
             q.pose = ToXr(w->pose);
             q.size = {w->widthM, w->HeightM()};
             m_quadLayers.push_back(q);
-            m_underlays.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&m_quadLayers.back()));
+            auto* hdr = reinterpret_cast<XrCompositionLayerBaseHeader*>(&m_quadLayers.back());
+            if (w->layerOverlay) m_overlays.push_back(hdr);
+            else m_underlays.push_back(hdr);
             continue;
         }
         if (m_mode == Mode::Desktop) {

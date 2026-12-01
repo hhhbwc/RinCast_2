@@ -445,11 +445,13 @@ void WindowManager::Draw(SceneRenderer& scene) {
         p.radiusM = w->curveRadius;
         p.opacity = w->appear;
         if (w->kind == WindowKind::Ui) {
-            p.texture = w->rt.color.id;
-            p.cornerRadius = 0;  // the canvas draws its own rounded background
-            // Shown by a compositor layer (App::UpdateUiLayers): make room for it.
-            p.holePunch = p.holeFromAlpha = w->layerBacked;
-            scene.Panel(p);
+            if (!w->layerOverlay) {
+                p.texture = w->rt.color.id;
+                p.cornerRadius = 0;  // the canvas draws its own rounded background
+                // Shown by a compositor layer (App::UpdateUiLayers): make room for it.
+                p.holePunch = p.holeFromAlpha = w->layerBacked;
+                scene.Panel(p);
+            }
         } else {
             p.cornerRadius = 0.012f * w->widthM / 1.2f + 0.004f;
             if (w->layerBacked && w->appear > 0.98f) {
