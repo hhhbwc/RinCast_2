@@ -8917,6 +8917,24 @@ static void TestTransportRobustReassembly() {
         CHECK(s.framesComplete == 2);
     }
 
+    // --- Reset() must clear the loss watermark so a restarted stream (frameIndex back at 1)
+    // still detects lost frames and triggers Expire() recovery immediately. ---
+    {
+        std::vector<ReceivedFrame> done;
+        VideoReassembler r([&](ReceivedFrame&& f) { done.push_back(std::move(f)); });
+        auto oldPartial = RFrag(1, VideoCodec::HEVC, 0, 0, 5000, 0, 2, 4, {0, 0});
+        r.HandleFragment(oldPartial.data(), oldPartial.size());
+        CHECK(r.Expire(NowNs() + 1'000'000'000LL, 1));
+        (void)r.TakeStats();
+
+        r.Reset();
+        auto newPartial = RFrag(1, VideoCodec::HEVC, 0, 0, 2, 0, 2, 4, {0, 0});
+        r.HandleFragment(newPartial.data(), newPartial.size());
+        CHECK(r.Expire(NowNs() + 1'000'000'000LL, 1));
+        const auto s = r.TakeStats();
+        CHECK(s.framesLost == 1);
+    }
+
     std::printf("A45 reassembly: no double-unlock/zombie/underflow, bounds hold, framesLost counted once\n");
 }
 

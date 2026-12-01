@@ -31,6 +31,7 @@ PY_GATES = [
     "test-setting-sync",
     "test-pc-video-settings",
     "test-decoder-contracts",
+    "test-headset-layer-contracts",
     "test-generation-contracts",
     "test-i18n-integrity",
     "test-thumbstick-contracts",
