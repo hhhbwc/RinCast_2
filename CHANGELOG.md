@@ -27,6 +27,17 @@ Notable changes to RinCast. Versions follow [Semantic Versioning](https://semver
 
 ### Changed
 
+- Setup now elevates on install/uninstall, defaults to `%ProgramFiles%\RinCast`, migrates
+  legacy `%LOCALAPPDATA%\Programs\RinCast` installs (preserving `%LOCALAPPDATA%\RinCast`
+  settings), and enforces admin-only directory/parent-chain ACLs before registering the
+  `RinCastService` background service.
+- Added dual-process service supervision (`RinCast Service.exe` + headless `LocalSystem`
+  `RinCast Capture.exe` over an authenticated random-named pipe + user-token `asInvoker`
+  `RinCast Streamer.exe`), removing the manual "Restart as administrator" toggle.
+- Headset built-in 3D keyboard (`BetterFrame`) is now the default (`usePcKeyboard = false`).
+  In Desktop `DirectVk` mode, tapping `Shift` (`中/EN`) toggles Windows IME CN/EN instead of
+  latching sticky Shift; two-hand hold+tap types uppercase/symbols, double-tap toggles Caps
+  Lock, and `DirectVk` stays scoped to Desktop mode to avoid injecting VKs into VR games.
 - Setup now installs for the current user under `%LOCALAPPDATA%\Programs\RinCast` without requesting
   administrator rights. System-wide firewall, OpenXR and audio-driver steps are skipped in
   per-user mode and remain available when the installer is explicitly run as administrator.
