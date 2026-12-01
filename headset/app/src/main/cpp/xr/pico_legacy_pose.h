@@ -30,10 +30,11 @@ struct ControllerCalibration {
 
 inline constexpr ControllerCalibration kNeo2DefaultCalibration{};
 
-// Neo 2 panel: 2048x2160 per eye, 75 Hz (early firmware 72 Hz).
-inline constexpr uint32_t kNeo2EyeWidth = 2048;
+// Neo 2 panel: 3840x2160 total (1920x2160 per eye), 75 Hz (early firmware 72 Hz).
+inline constexpr uint32_t kNeo2EyeWidth = 1920;
 inline constexpr uint32_t kNeo2EyeHeight = 2160;
 inline constexpr float kNeo2RefreshHz = 75.0f;
+inline constexpr float kNeo2DefaultIpdM = 0.063f;
 
 constexpr float kDeg2Rad = 0.0174532925199433f;
 
@@ -94,6 +95,44 @@ struct EyeFov {
 inline Mat4 FovToProjection(const EyeFov& fov, float nearZ = 0.05f, float farZ = 500.f) {
     return Mat4::Projection(std::tan(fov.angleLeft), std::tan(fov.angleRight),
                             std::tan(fov.angleUp), std::tan(fov.angleDown), nearZ, farZ);
+}
+
+// Normalizes a quaternion if finite and non-degenerate; otherwise returns fallback.
+// The PVR warp's SelectRT rejects non-unit quaternions ("frame from past").
+inline Quat SanitizeUnitQuat(const Quat& q, const Quat& fallback = {0.f, 0.f, 0.f, 1.f}) {
+    if (!std::isfinite(q.x) || !std::isfinite(q.y) || !std::isfinite(q.z) || !std::isfinite(q.w)) return fallback;
+    const float n2 = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+    if (!(n2 > 1e-8f) || !std::isfinite(n2)) return fallback;
+    const float inv = 1.f / std::sqrt(n2);
+    return {q.x * inv, q.y * inv, q.z * inv, q.w * inv};
+}
+
+// Computes the per-eye pose from the head pose and software IPD (in meters).
+// Neo 2 has software-only IPD (54..71 mm); eye=0 is left (-X), eye=1 is right (+X).
+inline Pose ComputeEyePose(const Pose& head, int eye, float ipdMeters) {
+    const float safeIpd =
+        (std::isfinite(ipdMeters) && ipdMeters >= 0.045f && ipdMeters <= 0.080f) ? ipdMeters : kNeo2DefaultIpdM;
+    const float sign = (eye == 0) ? -0.5f : 0.5f;
+    const Quat safeQ = SanitizeUnitQuat(head.orientation);
+    const Vec3 safeP = IsFinite(head.position) ? head.position : Vec3{};
+    const Pose safeHead{safeQ, safeP};
+    return safeHead * Pose{{}, {sign * safeIpd, 0.f, 0.f}};
+}
+
+// Packs a Pose into the 22-float PvrPoseBlk layout expected by PVR_ChangeRenderPose:
+// v[0..3] = unit quaternion (x,y,z,w), v[4..6] = position (x,y,z), v[7..21] = 0.
+inline void BuildPvrPoseBlock(const Pose& pose, float out[22]) {
+    for (int i = 0; i < 22; ++i) out[i] = 0.f;
+    const Quat q = SanitizeUnitQuat(pose.orientation);
+    out[0] = q.x;
+    out[1] = q.y;
+    out[2] = q.z;
+    out[3] = q.w;
+    if (IsFinite(pose.position)) {
+        out[4] = pose.position.x;
+        out[5] = pose.position.y;
+        out[6] = pose.position.z;
+    }
 }
 
 }  // namespace rv::pico_legacy

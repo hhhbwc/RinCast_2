@@ -107,6 +107,8 @@ class PicoLegacyBackend : public IXrBackend {
     int64_t m_epochNs = 0;          // monotonic anchor for ToMonotonicNs
     int m_boundEye = -1;
     std::array<XrSwapchainGl, 2> m_eyes;
+    std::array<Pose, 2> m_lastEyePoses{};
+    std::array<Quat, 2> m_lastGoodQuats{{{0.f, 0.f, 0.f, 1.f}, {0.f, 0.f, 0.f, 1.f}}};
 
     template <typename Fn>
     Fn Resolve(const char* name) const {
