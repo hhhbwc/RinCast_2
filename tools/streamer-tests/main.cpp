@@ -45,6 +45,7 @@
 #include "games/game_library.h"
 #include "capture/monitors.h"
 #include "capture/desktop_capture.h"
+#include "vr/steamvr.h"
 #include "vr/face_share.h"
 #include "vr/osc_eye_receiver.h"
 #include "gpu.h"
@@ -2713,6 +2714,32 @@ void TestUtilBoundsAndBase64() {
     std::printf("streamer util UTF-8, Base64, file & process bounds guards: ok\n");
 }
 
+// Verifies Steam library VDF path unescaping and openvrpaths external_drivers malformed-entry resilience.
+// Prevents regex overhead, truncated quote bugs, and non-string entries from hiding valid SteamVR drivers.
+// Called by main() in rincast-streamer-tests.
+void TestSteamVrParsingGuards() {
+    const std::string vdf =
+        "\"libraryfolders\"\n{\n"
+        "  \"0\" { \"path\" \"C:\\\\Program Files (x86)\\\\Steam\" }\n"
+        "  \"1\" { \"path\"\t\"D:\\\\SteamLibrary\" }\n"
+        "  \"2\" { \"path\" \"E:\\\\unterminated\n"
+        "  \"3\" { \"path\" \"\" }\n"
+        "}\n";
+    const auto libs = rcs::steamvr::ParseSteamLibraryVdfPaths(vdf);
+    CHECK(libs.size() == 2);
+    CHECK(libs[0] == "C:\\Program Files (x86)\\Steam");
+    CHECK(libs[1] == "D:\\SteamLibrary");
+
+    const rcs::json paths = {
+        {"external_drivers", rcs::json::array({nullptr, 42, rcs::json::object(), "", "C:\\RinCast\\driver"})},
+    };
+    const auto drivers = rcs::steamvr::ExtractExternalDriverPaths(paths);
+    CHECK(drivers.size() == 1 && drivers[0] == "C:\\RinCast\\driver");
+    CHECK(rcs::steamvr::ExtractExternalDriverPaths(rcs::json::array()).empty());
+    CHECK(rcs::steamvr::ExtractExternalDriverPaths(rcs::json{{"external_drivers", nullptr}}).empty());
+    std::printf("streamer SteamVR VDF & openvrpaths parsing guards: ok\n");
+}
+
 }  // namespace
 
 int main() {
@@ -2742,6 +2769,7 @@ int main() {
     TestDesktopCaptureCursorBounds();
     TestGpuAndQuadRendererBounds();
     TestUtilBoundsAndBase64();
+    TestSteamVrParsingGuards();
     CoUninitialize();
 
     std::error_code ec;

@@ -36,18 +36,10 @@ std::vector<fs::path> SteamLibraries() {
     if (!steam) return libs;
     libs.push_back(*steam);
     std::ifstream f(*steam / "steamapps" / "libraryfolders.vdf");
+    if (!f) return libs;
     std::stringstream ss;
     ss << f.rdbuf();
-    const std::string text = ss.str();
-    static const std::regex pathRe("\"path\"\\s+\"([^\"]+)\"");
-    for (auto it = std::sregex_iterator(text.begin(), text.end(), pathRe); it != std::sregex_iterator(); ++it) {
-        std::string p = (*it)[1].str();
-        // VDF escapes backslashes.
-        std::string unescaped;
-        for (size_t i = 0; i < p.size(); i++) {
-            if (p[i] == '\\' && i + 1 < p.size() && p[i + 1] == '\\') i++;
-            unescaped += p[i];
-        }
+    for (const std::string& unescaped : ParseSteamLibraryVdfPaths(ss.str())) {
         fs::path lib = fs::path(Widen(unescaped));
         bool dup = false;
         for (const auto& l : libs) {
@@ -118,20 +110,23 @@ fs::path DriverDirectory() {
 }
 
 static fs::path OpenVrPathsFile() {
-    wchar_t buf[MAX_PATH];
-    GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
+    wchar_t buf[MAX_PATH]{};
+    const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return {};
     return fs::path(buf) / "openvr" / "openvrpaths.vrpath";
 }
 
 bool IsDriverRegistered() {
+    const fs::path pathsFile = OpenVrPathsFile();
+    if (pathsFile.empty()) return false;
     std::vector<uint8_t> bytes;
-    if (!ReadFileBytes(OpenVrPathsFile(), bytes)) return false;
+    if (!ReadFileBytes(pathsFile, bytes)) return false;
     try {
         const json j = json::parse(bytes.begin(), bytes.end());
         const fs::path want = DriverDirectory();
-        for (const auto& d : j.value("external_drivers", json::array())) {
+        for (const std::string& d : ExtractExternalDriverPaths(j)) {
             std::error_code ec;
-            if (fs::equivalent(fs::path(Widen(d.get<std::string>())), want, ec)) return true;
+            if (fs::equivalent(fs::path(Widen(d)), want, ec)) return true;
         }
     } catch (...) {
     }
@@ -154,21 +149,22 @@ bool RegisterDriver() {
         }
     }
     // Fallback: edit openvrpaths.vrpath directly.
+    const fs::path pathsFile = OpenVrPathsFile();
+    if (pathsFile.empty()) return false;
     json j = json::object();
     // A file that exists but cannot be parsed is not an empty one: replacing it with an
     // external_drivers-only object would drop SteamVR's runtime, config and log paths.
-    if (fs::exists(OpenVrPathsFile()) && !ReadJsonFile(OpenVrPathsFile(), j)) {
+    if (fs::exists(pathsFile) && !ReadJsonFile(pathsFile, j)) {
         RC_LOGW("openvrpaths.vrpath at %s could not be parsed; not rewriting it",
-                Narrow(OpenVrPathsFile().wstring()).c_str());
+                Narrow(pathsFile.wstring()).c_str());
         return false;
     }
-    auto drivers = j.value("external_drivers", json::array());
-    if (!drivers.is_array()) drivers = json::array();
+    auto drivers = j.contains("external_drivers") && j["external_drivers"].is_array() ? j["external_drivers"] : json::array();
     drivers.push_back(Narrow(dir.wstring()));
     j["external_drivers"] = drivers;
     std::error_code ec;
-    fs::create_directories(OpenVrPathsFile().parent_path(), ec);
-    return WriteFileAtomic(OpenVrPathsFile(), j.dump(1, '\t'));
+    fs::create_directories(pathsFile.parent_path(), ec);
+    return WriteFileAtomic(pathsFile, j.dump(1, '\t'));
 }
 
 // ---- Making sure SteamVR started by RinCast runs RinCast's driver ----
@@ -186,13 +182,16 @@ static std::mutex g_forceMutex;  // the two files below, and the note of what wa
 static fs::path ForcedNoteFile() { return DataDir() / L"steamvr-forced-driver.json"; }
 
 static fs::path SteamVrSettingsFile() {
+    const fs::path pathsFile = OpenVrPathsFile();
     std::vector<uint8_t> bytes;
-    if (ReadFileBytes(OpenVrPathsFile(), bytes)) {
+    if (!pathsFile.empty() && ReadFileBytes(pathsFile, bytes)) {
         try {
             const json j = json::parse(bytes.begin(), bytes.end());
-            const auto config = j.value("config", json::array());
-            if (config.is_array() && !config.empty() && config[0].is_string())
-                return fs::path(Widen(config[0].get<std::string>())) / "steamvr.vrsettings";
+            if (j.is_object()) {
+                const auto it = j.find("config");
+                if (it != j.end() && it->is_array() && !it->empty() && (*it)[0].is_string())
+                    return fs::path(Widen((*it)[0].get<std::string>())) / "steamvr.vrsettings";
+            }
         } catch (...) {
         }
     }
@@ -227,10 +226,13 @@ static void PutOurDriverFirst() {
     const fs::path ours = DriverDirectory();
     if (!fs::exists(ours / "driver.vrdrivermanifest")) return;
     if (!IsDriverRegistered() && !RegisterDriver()) return;
+    const fs::path pathsFile = OpenVrPathsFile();
+    if (pathsFile.empty()) return;
     json j;
-    if (!ReadJsonFile(OpenVrPathsFile(), j)) return;
-    auto drivers = j.value("external_drivers", json::array());
-    if (!drivers.is_array()) return;
+    if (!ReadJsonFile(pathsFile, j)) return;
+    auto driversIt = j.find("external_drivers");
+    if (driversIt == j.end() || !driversIt->is_array()) return;
+    auto drivers = *driversIt;
     json reordered = json::array();
     std::string ourEntry;
     int ourIndex = -1, firstRinCast = -1;
@@ -250,7 +252,7 @@ static void PutOurDriverFirst() {
     for (size_t i = 0; i < drivers.size(); i++)
         if (int(i) != ourIndex) reordered.push_back(drivers[i]);
     j["external_drivers"] = reordered;
-    if (WriteFileAtomic(OpenVrPathsFile(), j.dump(1, '\t')))
+    if (WriteFileAtomic(pathsFile, j.dump(1, '\t')))
         RC_LOGI("SteamVR: RinCast's driver at %s now comes before the other RinCast copy registered",
                 Narrow(ours.wstring()).c_str());
 }
@@ -386,14 +388,17 @@ bool SetActiveRuntime(const std::string& target) {
         // Public builds don't include it. Pointing Windows at a missing manifest would
         // break OpenXR for every app.
         if (!fs::exists(manifest)) return false;
-    } else if (auto m = SteamVrManifest()) {
+    } else if (target == "steamvr") {
+        auto m = SteamVrManifest();
+        if (!m) return false;
         manifest = *m;
     } else {
         return false;
     }
     if (SamePath(ActiveRuntime(), manifest)) return true;
-    wchar_t system[MAX_PATH];
-    GetSystemDirectoryW(system, MAX_PATH);
+    wchar_t system[MAX_PATH]{};
+    const UINT sysLen = GetSystemDirectoryW(system, MAX_PATH);
+    if (sysLen == 0 || sysLen >= MAX_PATH) return false;
     const std::wstring args = L"add \"HKLM\\SOFTWARE\\Khronos\\OpenXR\\1\" /v ActiveRuntime /t REG_SZ /d \"" +
                               manifest.wstring() + L"\" /f /reg:64";
     RunElevated(std::wstring(system) + L"\\reg.exe", args, true);
