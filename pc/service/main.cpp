@@ -67,7 +67,27 @@ DWORD WINAPI ServiceCtrlHandler(DWORD control, DWORD eventType, LPVOID /*eventDa
     }
 }
 
-bool LaunchStreamerInSession(DWORD sessionId, HANDLE& outProcess) {
+HANDLE CreateChildJobObject() {
+    HANDLE job = CreateJobObjectW(nullptr, nullptr);
+    if (!job) return nullptr;
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION info{};
+    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &info, sizeof(info))) {
+        CloseHandle(job);
+        return nullptr;
+    }
+    return job;
+}
+
+bool HasLoggedInConsoleUser(DWORD sessionId) {
+    if (sessionId == 0xFFFFFFFF) return false;
+    HANDLE userToken = nullptr;
+    if (!WTSQueryUserToken(sessionId, &userToken) || !userToken) return false;
+    CloseHandle(userToken);
+    return true;
+}
+
+bool LaunchStreamerInSession(DWORD sessionId, HANDLE jobObject, HANDLE& outProcess, const wchar_t* extraArgs = L"--service-child") {
     outProcess = nullptr;
     const std::filesystem::path dir = ExeDir();
     const std::filesystem::path exe = dir / L"RinCast Streamer.exe";
@@ -100,9 +120,9 @@ bool LaunchStreamerInSession(DWORD sessionId, HANDLE& outProcess) {
     wchar_t desktop[] = L"winsta0\\default";
     si.lpDesktop = desktop;
 
-    std::wstring cmdLine = L"\"" + exe.wstring() + L"\" --service-child";
+    std::wstring cmdLine = L"\"" + exe.wstring() + L"\" " + extraArgs;
     PROCESS_INFORMATION pi{};
-    const DWORD flags = CREATE_NO_WINDOW | (env ? CREATE_UNICODE_ENVIRONMENT : 0);
+    const DWORD flags = CREATE_NO_WINDOW | CREATE_SUSPENDED | (env ? CREATE_UNICODE_ENVIRONMENT : 0);
     const BOOL ok = CreateProcessAsUserW(childToken, exe.c_str(), cmdLine.data(), nullptr, nullptr, FALSE, flags, env,
                                          dir.c_str(), &si, &pi);
 
@@ -110,15 +130,25 @@ bool LaunchStreamerInSession(DWORD sessionId, HANDLE& outProcess) {
     CloseHandle(childToken);
     if (!ok) return false;
 
+    if (jobObject) AssignProcessToJobObject(jobObject, pi.hProcess);
+    ResumeThread(pi.hThread);
     CloseHandle(pi.hThread);
     outProcess = pi.hProcess;
     return true;
 }
 
+void RunOneTimeMigration(DWORD sessionId, HANDLE jobObject) {
+    HANDLE proc = nullptr;
+    if (LaunchStreamerInSession(sessionId, jobObject, proc, L"--migrate-data")) {
+        WaitForSingleObject(proc, 10000);
+        CloseHandle(proc);
+    }
+}
+
 void StopChild(HANDLE& childProcess, HANDLE childStopEvent) {
     if (!childProcess) return;
     if (childStopEvent) SetEvent(childStopEvent);
-    if (WaitForSingleObject(childProcess, 4000) == WAIT_TIMEOUT) {
+    if (WaitForSingleObject(childProcess, 15000) == WAIT_TIMEOUT) {
         TerminateProcess(childProcess, 0);
         WaitForSingleObject(childProcess, 2000);
     }
@@ -136,7 +166,9 @@ void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
     g_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     g_sessionEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     HANDLE childStopEvent = CreateEventW(nullptr, TRUE, FALSE, kStopEventName);
+    HANDLE jobObject = CreateChildJobObject();
     if (!g_stopEvent || !g_sessionEvent) {
+        if (jobObject) CloseHandle(jobObject);
         ReportStatus(SERVICE_STOPPED, GetLastError());
         return;
     }
@@ -148,9 +180,16 @@ void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
     DWORD childSession = 0xFFFFFFFF;
     ULONGLONG childStartMs = 0;
     DWORD backoffMs = 1000;
+    bool migrated = false;
 
     while (WaitForSingleObject(g_stopEvent, 0) != WAIT_OBJECT_0) {
         const DWORD activeSession = WTSGetActiveConsoleSessionId();
+        const bool userLoggedIn = HasLoggedInConsoleUser(activeSession);
+
+        if (userLoggedIn && !migrated) {
+            RunOneTimeMigration(activeSession, jobObject);
+            migrated = true;
+        }
 
         if (childProcess && activeSession != 0xFFFFFFFF && activeSession != childSession) {
             StopChild(childProcess, childStopEvent);
@@ -158,8 +197,8 @@ void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
             backoffMs = 1000;
         }
 
-        if (!childProcess && activeSession != 0xFFFFFFFF) {
-            if (LaunchStreamerInSession(activeSession, childProcess)) {
+        if (!childProcess && userLoggedIn) {
+            if (LaunchStreamerInSession(activeSession, jobObject, childProcess)) {
                 childSession = activeSession;
                 childStartMs = GetTickCount64();
             } else {
@@ -193,6 +232,7 @@ void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
     }
 
     StopChild(childProcess, childStopEvent);
+    if (jobObject) CloseHandle(jobObject);
     if (childStopEvent) CloseHandle(childStopEvent);
     if (g_sessionEvent) CloseHandle(g_sessionEvent);
     if (g_stopEvent) CloseHandle(g_stopEvent);
@@ -224,6 +264,10 @@ int InstallService() {
     SERVICE_DESCRIPTIONW desc{};
     desc.lpDescription = const_cast<LPWSTR>(kDescription);
     ChangeServiceConfig2W(svc, SERVICE_CONFIG_DESCRIPTION, &desc);
+
+    SERVICE_DELAYED_AUTO_START_INFO delayed{};
+    delayed.fDelayedAutostart = TRUE;
+    ChangeServiceConfig2W(svc, SERVICE_CONFIG_DELAYED_AUTO_START_INFO, &delayed);
 
     SC_ACTION actions[3] = {
         {SC_ACTION_RESTART, 3000},
