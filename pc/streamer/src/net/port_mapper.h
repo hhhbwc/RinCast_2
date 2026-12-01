@@ -17,6 +17,59 @@
 
 namespace rcs {
 
+// Extracts and trims the HTTP(S) LOCATION header URL from an SSDP discovery response.
+// Prevents LF-only packets from swallowing subsequent header lines and rejects non-HTTP schemes.
+// Called by PortMapper::MapUpnp() in port_mapper.cpp and unit-tested by rincast-streamer-tests.
+inline std::string ExtractSsdpLocation(const std::string& reply) {
+    std::string low = reply;
+    for (char& c : low) c = char(tolower(static_cast<unsigned char>(c)));
+    size_t at = low.find("\nlocation:");
+    size_t b = 0;
+    if (at != std::string::npos) {
+        b = at + 10;
+    } else if (low.rfind("location:", 0) == 0) {
+        b = 9;
+    } else {
+        return {};
+    }
+    const size_t e = reply.find_first_of("\r\n", b);
+    std::string loc = e == std::string::npos ? reply.substr(b) : reply.substr(b, e - b);
+    while (!loc.empty() && (loc.front() == ' ' || loc.front() == '\t')) loc.erase(loc.begin());
+    while (!loc.empty() && (loc.back() == ' ' || loc.back() == '\t')) loc.pop_back();
+    std::string locLow = loc;
+    for (char& c : locLow) c = char(tolower(static_cast<unsigned char>(c)));
+    if (locLow.rfind("http" "://", 0) != 0 && locLow.rfind("https" "://", 0) != 0) return {};
+    return loc;
+}
+
+// Resolves a UPnP <controlURL> (absolute or relative) against the device description location URL.
+// Prevents npos+3 wraparound when locationUrl lacks "://" and rejects control characters or bad schemes.
+// Called by PortMapper::MapUpnp() in port_mapper.cpp and unit-tested by rincast-streamer-tests.
+inline std::string ResolveUpnpControlUrl(const std::string& locationUrl, const std::string& rawControlUrl) {
+    std::string control = rawControlUrl;
+    while (!control.empty() && (control.front() == ' ' || control.front() == '\t' || control.front() == '\r' ||
+                                control.front() == '\n'))
+        control.erase(control.begin());
+    while (!control.empty() && (control.back() == ' ' || control.back() == '\t' || control.back() == '\r' ||
+                                control.back() == '\n'))
+        control.pop_back();
+    if (control.empty()) return {};
+    for (unsigned char c : control) {
+        if (c < 0x20 || c == 0x7F) return {};
+    }
+    std::string low = control;
+    for (char& c : low) c = char(tolower(static_cast<unsigned char>(c)));
+    if (low.rfind("http" "://", 0) == 0 || low.rfind("https" "://", 0) == 0) return control;
+    if (control.find("://") != std::string::npos) return {};
+    const size_t schemePos = locationUrl.find("://");
+    if (schemePos == std::string::npos) return {};
+    const size_t hostStart = schemePos + 3;
+    if (hostStart >= locationUrl.size() || locationUrl[hostStart] == '/') return {};
+    const size_t hostEnd = locationUrl.find('/', hostStart);
+    const std::string origin = hostEnd == std::string::npos ? locationUrl : locationUrl.substr(0, hostEnd);
+    return origin + (control.front() == '/' ? "" : "/") + control;
+}
+
 class PortMapper {
    public:
     ~PortMapper() { Stop(); }
@@ -51,6 +104,7 @@ class PortMapper {
     bool m_upnpPermanent = false;
     std::string m_status = "not started";
     std::string m_reason;  // why the last attempt failed (for the status text)
+    std::string m_lastLogged;
 };
 
 }  // namespace rcs

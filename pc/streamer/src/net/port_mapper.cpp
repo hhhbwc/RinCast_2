@@ -86,7 +86,7 @@ std::string Lower(std::string s) {
 }  // namespace
 
 void PortMapper::Start(uint16_t internalPort) {
-    if (m_running.exchange(true)) return;
+    if (internalPort == 0 || m_running.exchange(true)) return;
     m_cancelIo = false;
     m_internalPort = internalPort;
     rc::RandomBytes(m_pcpNonce, sizeof(m_pcpNonce));
@@ -165,7 +165,9 @@ bool PortMapper::MapPcp(uint32_t lifetime) {
     // Renewing on our own fixed 1800 s would let the mapping lapse silently.
     const uint32_t granted = Get32(resp + 4);
     if (granted == 0) return false;  // the server removed the mapping instead
-    rc::NetAddress ext{Get32(resp + 56), Get16(resp + 42)};
+    const uint16_t extPort = Get16(resp + 42);
+    if (extPort == 0) return false;
+    rc::NetAddress ext{Get32(resp + 56), extPort};
     std::lock_guard lock(m_mutex);
     m_external = ext;
     m_method = "PCP";
@@ -194,9 +196,10 @@ bool PortMapper::MapNatPmp(uint32_t lifetime) {
     if (lifetime == 0) return true;
     // RFC 6886 3.3: the mapping response carries the granted lifetime at bytes 12-15.
     const uint32_t granted = Get32(resp + 12);
-    if (granted == 0) return false;
+    const uint16_t extPort = Get16(resp + 10);
+    if (granted == 0 || extPort == 0) return false;
     std::lock_guard lock(m_mutex);
-    m_external = rc::NetAddress{externalIp, Get16(resp + 10)};
+    m_external = rc::NetAddress{externalIp, extPort};
     m_method = "NAT-PMP";
     m_grantedLifetime = std::min(granted, lifetime);
     return true;
@@ -244,15 +247,11 @@ bool PortMapper::MapUpnp(uint32_t lifetime) {
             const int n = recv(s, buf, sizeof(buf) - 1, 0);
             if (n <= 0) continue;
             buf[n] = 0;
-            const std::string reply(buf);
-            const std::string low = Lower(reply);
-            const size_t at = low.find("\nlocation:");
-            if (at == std::string::npos) continue;
-            size_t b = at + 10, e = reply.find('\r', b);
-            if (e == std::string::npos) e = reply.find('\n', b);
-            std::string loc = reply.substr(b, e - b);
-            while (!loc.empty() && loc.front() == ' ') loc.erase(loc.begin());
-            if (!loc.empty()) locations.push_back(loc);
+            const std::string loc = ExtractSsdpLocation(std::string(buf, size_t(n)));
+            if (loc.empty() || locations.size() >= 16) continue;
+            bool dup = false;
+            for (const auto& existing : locations) dup |= (existing == loc);
+            if (!dup) locations.push_back(loc);
         }
         closesocket(s);
         if (m_cancelIo) return false;
@@ -266,12 +265,9 @@ bool PortMapper::MapUpnp(uint32_t lifetime) {
                                     "urn:schemas-upnp-org:service:WANPPPConnection:1"}) {
                 const size_t at = desc.body.find(std::string("<serviceType>") + svc + "</serviceType>");
                 if (at == std::string::npos) continue;
-                std::string control = Between(desc.body, "<controlURL>", "</controlURL>", at);
+                const std::string rawControl = Between(desc.body, "<controlURL>", "</controlURL>", at);
+                const std::string control = ResolveUpnpControlUrl(loc, rawControl);
                 if (control.empty()) continue;
-                if (control.rfind("http", 0) != 0) {
-                    const size_t hostEnd = loc.find('/', loc.find("://") + 3);
-                    control = loc.substr(0, hostEnd) + (control.front() == '/' ? "" : "/") + control;
-                }
                 m_upnpControlUrl = control;
                 m_upnpService = svc;
                 break;
@@ -409,10 +405,9 @@ void PortMapper::Run() {
             }
             method = m_status;
         }
-        static std::string lastLogged;
-        if (method != lastLogged) {
+        if (method != m_lastLogged) {
             RC_LOGI("Router port mapping: %s", method.c_str());
-            lastLogged = method;
+            m_lastLogged = method;
         }
         std::unique_lock lock(m_mutex);
         m_cv.wait_for(lock, std::chrono::nanoseconds(waitNs), [&] { return !m_running; });

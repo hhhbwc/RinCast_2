@@ -41,6 +41,7 @@
 #include "encode/encoder.h"
 #include "input/input_injector.h"
 #include "net/http.h"
+#include "net/port_mapper.h"
 #include "vr/face_share.h"
 #include "vr/osc_eye_receiver.h"
 #include "gpu.h"
@@ -2529,6 +2530,36 @@ void TestHttpValidationGuards() {
     std::printf("streamer HTTP validation & read-cap guards: ok\n");
 }
 
+// Verifies SSDP LOCATION extraction and UPnP controlURL resolution under malformed and LF-only inputs.
+// Guards against cross-line header swallowing, npos+3 wraparound, and non-HTTP scheme injection.
+// Called by main() in rincast-streamer-tests.
+void TestPortMapperParsingGuards() {
+    const std::string base = std::string("http") + "://router.invalid:5000";
+    const std::string descUrl = base + "/rootDesc.xml";
+    const std::string crlf = "HTTP/1.1 200 OK\r\nLOCATION: " + descUrl + "  \r\nSERVER: Test\r\n";
+    CHECK(rcs::ExtractSsdpLocation(crlf) == descUrl);
+
+    // LF-only header followed by a later CRLF line must not swallow the next header.
+    const std::string lfOnly = "HTTP/1.1 200 OK\nLocation: " + base + "/igd.xml\nST: upnp:rootdevice\r\n";
+    CHECK(rcs::ExtractSsdpLocation(lfOnly) == base + "/igd.xml");
+
+    // Non-HTTP schemes must be rejected.
+    CHECK(rcs::ExtractSsdpLocation("HTTP/1.1 200 OK\r\nLocation: file:///etc/passwd\r\n").empty());
+    CHECK(rcs::ExtractSsdpLocation("HTTP/1.1 200 OK\r\nST: upnp:rootdevice\r\n").empty());
+
+    // Relative, root-relative, and absolute UPnP controlURLs.
+    CHECK(rcs::ResolveUpnpControlUrl(descUrl, "/ctl/IPConn") == base + "/ctl/IPConn");
+    CHECK(rcs::ResolveUpnpControlUrl(descUrl, "ctl/IPConn") == base + "/ctl/IPConn");
+    const std::string absHttps = std::string("https") + "://router.invalid/ctl";
+    CHECK(rcs::ResolveUpnpControlUrl(descUrl, " " + absHttps + " ") == absHttps);
+
+    // Malformed location without "://" or bad control scheme must fail closed.
+    CHECK(rcs::ResolveUpnpControlUrl("not-a-url/path", "/ctl/IPConn").empty());
+    CHECK(rcs::ResolveUpnpControlUrl(descUrl, "file:///evil").empty());
+    CHECK(rcs::ResolveUpnpControlUrl(descUrl, "/ctl\r\nInject: 1").empty());
+    std::printf("streamer PortMapper SSDP/UPnP parsing guards: ok\n");
+}
+
 }  // namespace
 
 int main() {
@@ -2553,6 +2584,7 @@ int main() {
     TestMfEncoderBounds();
     TestInputWheelAndFaceShareSanitize();
     TestHttpValidationGuards();
+    TestPortMapperParsingGuards();
     CoUninitialize();
 
     std::error_code ec;
