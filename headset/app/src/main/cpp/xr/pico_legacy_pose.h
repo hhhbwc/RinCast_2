@@ -135,4 +135,49 @@ inline void BuildPvrPoseBlock(const Pose& pose, float out[22]) {
     }
 }
 
+struct ControllerInput {
+    float joyX = 0.f;        // -1 .. +1
+    float joyY = 0.f;        // -1 .. +1
+    float trigger = 0.f;     // 0 .. 1
+    float grip = 0.f;        // 0 .. 1
+    bool triggerClick = false;
+    bool gripClick = false;
+    bool joyClick = false;
+    bool menu = false;
+    bool primary = false;    // A (right) / X (left)
+    bool secondary = false;  // B (right) / Y (left)
+    int battery = 0;         // 0 .. 100
+};
+
+// Converts the 11-int packed array from PicoControllerBridge into normalized axes/buttons.
+// keys[0..1]=joyX/Y (0..255, center 128), keys[2]=trigDig, keys[3]=gripDig,
+// keys[4]=joyClick, keys[5]=menu, keys[6]=A/X, keys[7]=B/Y,
+// keys[8]=trigAnalog (0..255), keys[9]=gripAnalog (0..255), keys[10]=battery (0..100).
+inline void NormalizeControllerInput(const int keys[11], ControllerInput& out) {
+    out = ControllerInput{};
+    if (!keys) return;
+    out.joyX = std::clamp(float(keys[0] - 128) / 127.0f, -1.0f, 1.0f);
+    out.joyY = std::clamp(float(keys[1] - 128) / 127.0f, -1.0f, 1.0f);
+    out.triggerClick = (keys[2] != 0);
+    out.gripClick = (keys[3] != 0);
+    out.joyClick = (keys[4] != 0);
+    out.menu = (keys[5] != 0);
+    out.primary = (keys[6] != 0);
+    out.secondary = (keys[7] != 0);
+    out.trigger = keys[8] > 0 ? std::clamp(float(keys[8]) / 255.0f, 0.0f, 1.0f) : (out.triggerClick ? 1.0f : 0.0f);
+    out.grip = keys[9] > 0 ? std::clamp(float(keys[9]) / 255.0f, 0.0f, 1.0f) : (out.gripClick ? 1.0f : 0.0f);
+    out.battery = std::clamp(keys[10], 0, 100);
+}
+
+// Clamps a haptic pulse to the CV2 wand's safe range (amplitude 0..1, duration 12..1000 ms).
+// Returns false for non-finite, zero, or negative requests.
+inline bool ClampHapticPulse(float amplitude, float durationSec, float& outAmp, int& outMs) {
+    if (!std::isfinite(amplitude) || !std::isfinite(durationSec) || amplitude <= 0.0f || durationSec <= 0.0f)
+        return false;
+    outAmp = std::clamp(amplitude, 0.0f, 1.0f);
+    const int rawMs = int(std::lround(double(durationSec) * 1000.0));
+    outMs = std::clamp(rawMs, 12, 1000);
+    return true;
+}
+
 }  // namespace rv::pico_legacy

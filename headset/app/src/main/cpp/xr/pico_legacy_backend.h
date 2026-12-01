@@ -89,19 +89,24 @@ class PicoLegacyBackend : public IXrBackend {
     bool LocateSpace(XrSpace space, XrTime time, Pose& pose, Vec3* linVel = nullptr,
                      Vec3* angVel = nullptr) override;
 
-    // ---- Neo 2 Eye gaze (optional, additive) ------------------------------
+    // ---- Neo 2 Eye gaze & CV controller extras (additive) -----------------
     bool GazeSupported() const { return m_eyeSupported; }
+    bool SetEyeTrackingEnabled(bool enable);
     // Returns the combined gaze direction in head space (-z ahead), or false.
     bool LocateGaze(float direction[3]) const;
+    bool GetControllerInput(int hand, pico_legacy::ControllerInput& out) const;
+    void TriggerHaptic(int hand, float amplitude, float durationSec);
 
    private:
     // dlsym-resolved SDK entry points; all verified present in libPvr_UnitySDK.so
     // (see PICO_NEO2_PHASE1_RESEARCH_20261201.md §1). Never guessed.
     void* m_sdk = nullptr;
+    android_app* m_androidApp = nullptr;
     bool m_running = false;
     bool m_mounted = true;
     bool m_preferStage = false;
     bool m_eyeSupported = false;
+    bool m_eyeEnabled = false;
     int m_spaceGeneration = 0;
     std::string m_runtimeName = "PICO Neo 2 (legacy PVR)";
     int64_t m_epochNs = 0;          // monotonic anchor for ToMonotonicNs
@@ -109,6 +114,7 @@ class PicoLegacyBackend : public IXrBackend {
     std::array<XrSwapchainGl, 2> m_eyes;
     std::array<Pose, 2> m_lastEyePoses{};
     std::array<Quat, 2> m_lastGoodQuats{{{0.f, 0.f, 0.f, 1.f}, {0.f, 0.f, 0.f, 1.f}}};
+    GLsync m_frameFence = nullptr;
 
     template <typename Fn>
     Fn Resolve(const char* name) const {

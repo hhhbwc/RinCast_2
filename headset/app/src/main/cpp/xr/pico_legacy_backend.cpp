@@ -6,6 +6,7 @@
 #ifdef RINCAST_PICO_LEGACY
 
 #include <jni.h>
+#include <android_native_app_glue.h>
 
 #include <array>
 #include <mutex>
@@ -33,9 +34,13 @@ using PvrInitFn = int (*)(int);
 using PvrStartSensorFn = int (*)(int);
 using PvrEnable6DofFn = int (*)(bool);
 using InitSensorFn = int (*)();
+using PvrSetInitActivityFn = void (*)(void*, void*);
 using PvrSetTrackingModeFn = bool (*)(int);
 using PvrGetTrackingModeFn = int (*)();
 using PvrSetTrackingOriginFn = bool (*)(int);
+using PvrDisableBoundaryFn = void (*)();
+using PvrShutdownBoundaryFn = void (*)();
+using PvrSetDepthSizeFn = bool (*)(int, int);
 using PvrGetMainSensorFn = int (*)(float*, float*, float*, float*, float*, float*, float*, float*, float*, int*);
 using PvrGetFovFn = void (*)(float*, float*);
 using PvrSetProjectionFovFn = void (*)(float, float);
@@ -65,11 +70,8 @@ PicoLegacyBackend::PicoLegacyBackend() { m_epochNs = rc::NowNs(); }
 PicoLegacyBackend::~PicoLegacyBackend() { Shutdown(); }
 
 bool PicoLegacyBackend::Init(android_app* app, const std::vector<const char*>& extensions) {
-    (void)app;
     (void)extensions;
-    // TODO(DEVICE): resolve the PVR library by the exact name PICO ships. On the
-    // reference device the JNI_OnLoad path already loads it, so RTLD_DEFAULT
-    // lookups work; loading by soname is the fallback once the real name is known.
+    m_androidApp = app;
     m_sdk = dlopen("libPvr_UnitySDK.so", RTLD_NOW | RTLD_GLOBAL);
     if (!m_sdk) {
         RC_LOGW("Neo 2: libPvr_UnitySDK.so not loadable: %s", dlerror() ? dlerror() : "?");
@@ -86,28 +88,60 @@ bool PicoLegacyBackend::Init(android_app* app, const std::vector<const char*>& e
         m_sdk = nullptr;
         return false;
     }
+
+    if (m_androidApp && m_androidApp->activity && m_androidApp->activity->vm) {
+        JNIEnv* env = nullptr;
+        const bool attached = (m_androidApp->activity->vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK) &&
+                              (m_androidApp->activity->vm->AttachCurrentThread(&env, nullptr) == JNI_OK);
+        if (env) {
+            jclass vrClass = env->FindClass("com/psmart/vrlib/VrActivity");
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+                vrClass = nullptr;
+            }
+            if (auto setInitAct = Resolve<PvrSetInitActivityFn>("Pvr_SetInitActivity")) {
+                setInitAct(m_androidApp->activity->clazz, vrClass);
+            }
+            if (vrClass) env->DeleteLocalRef(vrClass);
+
+            jclass bridge = env->FindClass("app/rincast/vr/PicoControllerBridge");
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+                bridge = nullptr;
+            }
+            if (bridge) {
+                if (jmethodID startId = env->GetStaticMethodID(bridge, "start", "(Landroid/content/Context;)V")) {
+                    env->CallStaticVoidMethod(bridge, startId, m_androidApp->activity->clazz);
+                    if (env->ExceptionCheck()) env->ExceptionClear();
+                }
+                env->DeleteLocalRef(bridge);
+            }
+        }
+        if (attached) m_androidApp->activity->vm->DetachCurrentThread();
+    }
+
+    // Must enable 6DoF BEFORE Pvr_Init(0), then InitSensor() before Pvr_StartSensor(0).
+    enable6dof(true);
     pvrInit(0);
     initSensor();
     startSensor(0);
-    enable6dof(true);
 
     if (auto setOrigin = Resolve<PvrSetTrackingOriginFn>("Pvr_SetTrackingOriginType")) {
         setOrigin(kOriginFloor);
     }
-    // Enable POSITION for 6DoF; add EYE only on a Neo 2 Eye (the mode query
-    // reports the EYE bit on Eye units, mirroring the reference's check).
-    int modes = kTrackingPosition;
-    if (auto getMode = Resolve<PvrGetTrackingModeFn>("Pvr_GetTrackingMode")) {
-        if (getMode() & kTrackingEye) {
-            modes |= kTrackingEye;
-            m_eyeSupported = true;
-        }
+    if (auto disableBound = Resolve<PvrDisableBoundaryFn>("Pvr_DisableBoundary")) disableBound();
+    if (auto shutdownBound = Resolve<PvrShutdownBoundaryFn>("Pvr_ShutdownSDKBoundary")) shutdownBound();
+    if (auto setDepth = Resolve<PvrSetDepthSizeFn>("Pvr_SetSinglePassDepthBufferWidthHeight")) {
+        setDepth(int(pico_legacy::kNeo2EyeWidth), int(pico_legacy::kNeo2EyeHeight));
     }
-    if (auto setMode = Resolve<PvrSetTrackingModeFn>("Pvr_SetTrackingMode")) setMode(modes);
 
-    // TODO(DEVICE): build the ATW distortion mesh and bind the render Surface.
-    // In the reference this happens in EV_InitRenderThread via GetRenderEventFunc.
-    // Requires the real warp thread + lens calibration; cannot be faked offline.
+    // Boot with POSITION only (keep Neo 2 Eye IR illuminators off until enabled).
+    if (auto getMode = Resolve<PvrGetTrackingModeFn>("Pvr_GetTrackingMode")) {
+        m_eyeSupported = (getMode() & kTrackingEye) != 0;
+    }
+    if (auto setMode = Resolve<PvrSetTrackingModeFn>("Pvr_SetTrackingMode")) setMode(kTrackingPosition);
+    m_eyeEnabled = false;
+
     if (auto asyncWarp = Resolve<PvrSetAsyncTimeWarpFn>("Pvr_SetAsyncTimeWarp")) asyncWarp(1);
 
     RC_LOGI("Neo 2: legacy PVR backend initialized (eye tracking: %s)", m_eyeSupported ? "yes" : "no");
@@ -124,11 +158,35 @@ bool PicoLegacyBackend::StartSession(bool preferStage, bool velocitiesFromPoses)
 
 void PicoLegacyBackend::Shutdown() {
     if (!m_sdk) return;
-    // TODO(DEVICE): unbind the CV controller service (Java onPause) and stop the
-    // warp thread before dlclose, or the SDK keeps callbacks into unmapped code.
+    if (m_frameFence) {
+        glDeleteSync(m_frameFence);
+        m_frameFence = nullptr;
+    }
+    for (auto& eye : m_eyes) DestroySwapchain(eye);
+    if (m_androidApp && m_androidApp->activity && m_androidApp->activity->vm) {
+        JNIEnv* env = nullptr;
+        const bool attached = (m_androidApp->activity->vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK) &&
+                              (m_androidApp->activity->vm->AttachCurrentThread(&env, nullptr) == JNI_OK);
+        if (env) {
+            jclass bridge = env->FindClass("app/rincast/vr/PicoControllerBridge");
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+                bridge = nullptr;
+            }
+            if (bridge) {
+                if (jmethodID stopId = env->GetStaticMethodID(bridge, "stop", "()V")) {
+                    env->CallStaticVoidMethod(bridge, stopId);
+                    if (env->ExceptionCheck()) env->ExceptionClear();
+                }
+                env->DeleteLocalRef(bridge);
+            }
+        }
+        if (attached) m_androidApp->activity->vm->DetachCurrentThread();
+    }
     m_running = false;
     dlclose(m_sdk);
     m_sdk = nullptr;
+    m_androidApp = nullptr;
 }
 
 bool PicoLegacyBackend::PollEvents() {
@@ -216,6 +274,13 @@ void PicoLegacyBackend::EndFrame(const FrameState& frame,
     (void)eyeLayer;
     (void)displayDeltaFrames;
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    if (m_frameFence) {
+        glClientWaitSync(m_frameFence, GL_SYNC_FLUSH_COMMANDS_BIT, 5'000'000ULL);
+        glDeleteSync(m_frameFence);
+        m_frameFence = nullptr;
+    }
+    m_frameFence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    glFlush();
     auto cameraEnd = Resolve<PvrCameraEndFrameFn>("PVR_CameraEndFrame");
     auto changePose = Resolve<PvrChangeRenderPoseFn>("PVR_ChangeRenderPose");
     auto timeWarp = Resolve<PvrTimeWarpFn>("PVR_TimeWarpEvent");
@@ -341,8 +406,19 @@ bool PicoLegacyBackend::LocateSpace(XrSpace space, XrTime time, Pose& pose, Vec3
     return true;
 }
 
+bool PicoLegacyBackend::SetEyeTrackingEnabled(bool enable) {
+    if (!m_eyeSupported) return false;
+    if (enable == m_eyeEnabled) return true;
+    auto setMode = Resolve<PvrSetTrackingModeFn>("Pvr_SetTrackingMode");
+    if (!setMode) return false;
+    const int modes = kTrackingPosition | (enable ? kTrackingEye : 0);
+    if (!setMode(modes)) return false;
+    m_eyeEnabled = enable;
+    return true;
+}
+
 bool PicoLegacyBackend::LocateGaze(float direction[3]) const {
-    if (!m_eyeSupported || !direction) return false;
+    if (!m_eyeSupported || !m_eyeEnabled || !direction) return false;
     auto getEye = Resolve<PvrGetEyeDataFn>("Pvr_GetEyeTrackingData");
     if (!getEye) return false;
     int ls = 0, rs = 0, cs = 0, fgs = 0;
