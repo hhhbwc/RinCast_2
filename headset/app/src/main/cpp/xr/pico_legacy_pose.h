@@ -182,4 +182,18 @@ inline bool ClampHapticPulse(float amplitude, float durationSec, float& outAmp, 
     return true;
 }
 
+// Estimates controller linear velocity from consecutive samples, clamping to 20 m/s
+// and returning zero when dt is outside [2 ms, 200 ms] or inputs are non-finite.
+inline Vec3 ComputeLinearVelocity(const Vec3& prevPos, const Vec3& currPos, int64_t dtNs) {
+    if (dtNs < 2'000'000LL || dtNs > 200'000'000LL) return Vec3{};
+    if (!IsFinite(prevPos) || !IsFinite(currPos)) return Vec3{};
+    const float invDt = float(1'000'000'000.0 / double(dtNs));
+    Vec3 v = (currPos - prevPos) * invDt;
+    const float speed = Length(v);
+    if (!std::isfinite(speed)) return Vec3{};
+    constexpr float kMaxSpeedMps = 20.0f;
+    if (speed > kMaxSpeedMps) v = v * (kMaxSpeedMps / speed);
+    return v;
+}
+
 }  // namespace rv::pico_legacy

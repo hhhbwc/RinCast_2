@@ -133,9 +133,11 @@ class PicoLegacyBackend : public IXrBackend {
     bool m_preferStage = false;
     bool m_eyeSupported = false;
     bool m_eyeEnabled = false;
+    bool m_loggedFirstFrame = false;
     int m_spaceGeneration = 0;
     std::string m_runtimeName = "PICO Neo 2 (legacy PVR)";
     int64_t m_epochNs = 0;          // monotonic anchor for ToMonotonicNs
+    int64_t m_lastDiagNs = 0;       // 5s periodic health log anchor
     int m_boundEye = -1;
     std::array<XrSwapchainGl, 2> m_eyes;
     std::array<Pose, 2> m_lastEyePoses{};

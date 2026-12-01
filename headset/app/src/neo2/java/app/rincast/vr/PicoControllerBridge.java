@@ -37,15 +37,28 @@ public final class PicoControllerBridge {
     private static long sBothConnSinceMs = 0L;
     private static Thread sThread;
     private static Context sAppContext;
+    private static final boolean[] sLoggedFirstCtrl = new boolean[]{false, false};
+    private static boolean sLoggedPollErr = false;
 
     private static final float[] sHeadData = new float[7];
 
     private PicoControllerBridge() {}
 
+    private static native void nativeLog(int level, String msg);
+
     private static native void nativeOnControllerState(
             int hand, int connected, float[] sensor, float[] angVel, int[] keys);
 
     private static native void nativeGetHeadData(float[] out7);
+
+    private static void log(int level, String msg) {
+        if (level >= Log.ERROR) Log.e(TAG, msg);
+        else if (level == Log.WARN) Log.w(TAG, msg);
+        else Log.i(TAG, msg);
+        try {
+            nativeLog(level, msg);
+        } catch (Throwable ignored) {}
+    }
 
     public static synchronized void start(Context context) {
         if (context == null || sRunning) return;
@@ -53,20 +66,26 @@ public final class PicoControllerBridge {
         sForeground = true;
         sStarted = false;
         sBothConnSinceMs = 0L;
+        sLoggedFirstCtrl[0] = false;
+        sLoggedFirstCtrl[1] = false;
+        sLoggedPollErr = false;
         try {
+            log(Log.INFO, "bindControllerService starting");
             ControllerClient.registerBindCallback(new BindControllerCallback() {
                 @Override
                 public void bindSuccess() {
+                    log(Log.INFO, "bindControllerService success");
                     try {
                         ControllerClient.setUnityVersion(CTRL_UNITY_VERSION);
                     } catch (Throwable t) {
-                        Log.w(TAG, "setUnityVersion failed", t);
+                        log(Log.WARN, "setUnityVersion failed: " + t.getMessage());
                     }
                     startPollThread();
                 }
 
                 @Override
                 public void unbindSuccess() {
+                    log(Log.INFO, "unbindControllerService success");
                     stopPollThread();
                 }
 
@@ -74,11 +93,12 @@ public final class PicoControllerBridge {
                 public void controllerConnectStateChanged(int hand, int state) {
                     if (hand == 0) sConn0 = (state == 1);
                     else if (hand == 1) sConn1 = (state == 1);
+                    log(Log.INFO, "controllerConnectStateChanged hand=" + hand + " state=" + state);
                 }
             });
             ControllerClient.bindControllerService(sAppContext);
         } catch (Throwable t) {
-            Log.e(TAG, "bindControllerService failed", t);
+            log(Log.ERROR, "bindControllerService failed: " + t.getMessage());
         }
     }
 
@@ -122,9 +142,9 @@ public final class PicoControllerBridge {
             } catch (Throwable ignored) {}
             ControllerClient.startControllerThread(1, 1);
             sStarted = true;
-            Log.i(TAG, "startControllerThread(1, 1) bound after settle");
+            log(Log.INFO, "startControllerThread(1, 1) bound after settle");
         } catch (Throwable t) {
-            Log.e(TAG, "startControllerThread failed", t);
+            log(Log.ERROR, "startControllerThread failed: " + t.getMessage());
         }
     }
 
@@ -164,8 +184,20 @@ public final class PicoControllerBridge {
                         keys[8] = pick(legacy, LEGACY_TRIG);
                         keys[9] = gripAnalog;
                         keys[10] = pick(ext, EXT_BATTERY);
+                        if (conn == 1 && !sLoggedFirstCtrl[h] && sensor != null && sensor.length >= 7) {
+                            sLoggedFirstCtrl[h] = true;
+                            log(Log.INFO, String.format(java.util.Locale.US,
+                                    "first ctrl%d raw: q=(%.3f,%.3f,%.3f,%.3f) p=(%.3f,%.3f,%.3f) joy=(%d,%d) trig=%d grip=%d bat=%d",
+                                    h, sensor[0], sensor[1], sensor[2], sensor[3], sensor[4], sensor[5], sensor[6],
+                                    keys[0], keys[1], keys[8], keys[9], keys[10]));
+                        }
                         nativeOnControllerState(h, sForeground ? conn : 0, sensor, angVel, keys);
-                    } catch (Throwable ignored) {}
+                    } catch (Throwable t) {
+                        if (!sLoggedPollErr) {
+                            sLoggedPollErr = true;
+                            log(Log.WARN, "ctrl poll exception: " + t.getMessage());
+                        }
+                    }
                 }
                 try {
                     Thread.sleep(11L);

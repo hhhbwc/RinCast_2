@@ -7,6 +7,7 @@
 
 #include <jni.h>
 #include <android_native_app_glue.h>
+#include <sys/system_properties.h>
 
 #include <array>
 #include <mutex>
@@ -20,9 +21,17 @@ namespace {
 struct ControllerSnapshot {
     bool connected = false;
     Pose pose{};
+    Vec3 linVel{};
     Vec3 angVel{};
+    int64_t timestampNs = 0;
     std::array<int, 11> keys{};
 };
+
+std::string ReadSysProp(const char* name) {
+    char buf[PROP_VALUE_MAX] = {};
+    __system_property_get(name, buf);
+    return buf;
+}
 
 std::mutex g_ctrlMutex;
 std::array<ControllerSnapshot, 2> g_controllers{};
@@ -262,8 +271,10 @@ bool PicoLegacyBackend::Init(android_app* app, const std::vector<const char*>& e
     }
 
     // Boot with POSITION only (keep Neo 2 Eye IR illuminators off until enabled).
+    int trackingMode = 0;
     if (auto getMode = Resolve<PvrGetTrackingModeFn>("Pvr_GetTrackingMode")) {
-        m_eyeSupported = (getMode() & kTrackingEye) != 0;
+        trackingMode = getMode();
+        m_eyeSupported = (trackingMode & kTrackingEye) != 0;
     }
     if (auto setMode = Resolve<PvrSetTrackingModeFn>("Pvr_SetTrackingMode")) setMode(kTrackingPosition);
     m_eyeEnabled = false;
@@ -272,7 +283,23 @@ bool PicoLegacyBackend::Init(android_app* app, const std::vector<const char*>& e
 
     if (m_androidApp && m_androidApp->window) AttachWindowSurface(m_androidApp->window);
 
-    RC_LOGI("Neo 2: legacy PVR backend initialized (eye tracking: %s)", m_eyeSupported ? "yes" : "no");
+    float initIpd = 0.f;
+    if (auto getIpd = Resolve<PvrGetIpdFn>("Pvr_GetIPD")) initIpd = getIpd();
+    const auto* f0 = Resolve<const float*>("fEyeTextureFov0");
+    const auto* f1 = Resolve<const float*>("fEyeTextureFov1");
+    const char* glRenderer = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
+    const char* glVersion = reinterpret_cast<const char*>(glGetString(GL_VERSION));
+    RC_LOGI("Neo 2 probe: model=\"%s\" dev=\"%s\" build=\"%s\" android=%s(sdk=%s) gl=\"%s\" (%s) "
+            "trackMode=0x%x eye=%s ipd=%.4f sdkFov=(%.1f,%.1f) syms[camEnd=%d pose=%d warp=%d re=%d eyeFn=%d]",
+            ReadSysProp("ro.product.model").c_str(), ReadSysProp("ro.product.device").c_str(),
+            ReadSysProp("ro.build.display.id").c_str(), ReadSysProp("ro.build.version.release").c_str(),
+            ReadSysProp("ro.build.version.sdk").c_str(), glRenderer ? glRenderer : "?",
+            glVersion ? glVersion : "?", trackingMode, m_eyeSupported ? "yes" : "no", initIpd,
+            f0 ? *f0 : -1.f, f1 ? *f1 : -1.f, Resolve<PvrCameraEndFrameFn>("PVR_CameraEndFrame") != nullptr,
+            Resolve<PvrChangeRenderPoseFn>("PVR_ChangeRenderPose") != nullptr,
+            Resolve<PvrTimeWarpFn>("PVR_TimeWarpEvent") != nullptr,
+            Resolve<GetRenderEventFuncFn>("GetRenderEventFunc") != nullptr,
+            Resolve<PvrGetEyeDataFn>("Pvr_GetEyeTrackingData") != nullptr);
     return true;
 }
 
@@ -393,6 +420,29 @@ bool PicoLegacyBackend::BeginFrame(FrameState& frame) {
         m_lastGoodQuats[eye] = frame.eyes[eye].pose.orientation;
     }
     frame.viewsValid = true;
+    const int64_t nowNs = rc::NowNs();
+    if (!m_loggedFirstFrame) {
+        m_loggedFirstFrame = true;
+        m_lastDiagNs = nowNs;
+        RC_LOGI("Neo 2 first frame: views=%d hfov=%.2f vfov=%.2f ipd=%.4f eyeDim=%dx%d "
+                "headPos=(%.3f,%.3f,%.3f) headQ=(%.3f,%.3f,%.3f,%.3f) warpInited=%d",
+                views, sdkFovX, sdkFovY, ipd, EyeWidth(), EyeHeight(), headP.x, headP.y, headP.z,
+                headQ.x, headQ.y, headQ.z, headQ.w, m_warpInited ? 1 : 0);
+    } else if (nowNs - m_lastDiagNs >= 5'000'000'000LL) {
+        m_lastDiagNs = nowNs;
+        bool c0 = false, c1 = false;
+        int b0 = 0, b1 = 0;
+        {
+            std::lock_guard lock(g_ctrlMutex);
+            c0 = g_controllers[0].connected;
+            b0 = g_controllers[0].keys[10];
+            c1 = g_controllers[1].connected;
+            b1 = g_controllers[1].keys[10];
+        }
+        RC_LOGI("Neo 2 5s: views=%d ipd=%.4f fov=%.1fx%.1f eye=%d/%d ctrl0=%d(%d%%) ctrl1=%d(%d%%) warp=%d",
+                views, ipd, sdkFovX, sdkFovY, m_eyeSupported ? 1 : 0, m_eyeEnabled ? 1 : 0,
+                c0 ? 1 : 0, b0, c1 ? 1 : 0, b1, m_warpInited ? 1 : 0);
+    }
     return true;
 }
 
@@ -544,7 +594,7 @@ bool PicoLegacyBackend::LocateSpace(XrSpace space, XrTime time, Pose& pose, Vec3
     const ControllerSnapshot& snap = g_controllers[hand];
     if (!snap.connected) return false;
     pose = snap.pose;
-    if (linVel) *linVel = Vec3{};
+    if (linVel) *linVel = snap.linVel;
     if (angVel) *angVel = snap.angVel;
     return true;
 }
@@ -629,11 +679,22 @@ bool PicoLegacyBackend::LocateGaze(float direction[3]) const {
 
 extern "C" {
 
+JNIEXPORT void JNICALL Java_app_rincast_vr_PicoControllerBridge_nativeLog(JNIEnv* env, jclass, jint level, jstring msg) {
+    if (!msg) return;
+    const char* utf = env->GetStringUTFChars(msg, nullptr);
+    if (!utf) return;
+    if (level >= 6) RC_LOGE("PicoControllerBridge: %s", utf);
+    else if (level == 5) RC_LOGW("PicoControllerBridge: %s", utf);
+    else RC_LOGI("PicoControllerBridge: %s", utf);
+    env->ReleaseStringUTFChars(msg, utf);
+}
+
 JNIEXPORT void JNICALL Java_app_rincast_vr_PicoControllerBridge_nativeOnControllerState(
     JNIEnv* env, jclass, jint hand, jint connected, jfloatArray sensorArr, jfloatArray angVelArr, jintArray keysArr) {
     if (hand < 0 || hand > 1) return;
     rv::ControllerSnapshot snap;
     snap.connected = (connected == 1);
+    snap.timestampNs = rc::NowNs();
     if (snap.connected && sensorArr && env->GetArrayLength(sensorArr) >= 7) {
         jfloat s[7]{};
         env->GetFloatArrayRegion(sensorArr, 0, 7, s);
@@ -651,6 +712,11 @@ JNIEXPORT void JNICALL Java_app_rincast_vr_PicoControllerBridge_nativeOnControll
         if (n > 0) env->GetIntArrayRegion(keysArr, 0, n, snap.keys.data());
     }
     std::lock_guard lock(rv::g_ctrlMutex);
+    const rv::ControllerSnapshot& prev = rv::g_controllers[hand];
+    if (snap.connected && prev.connected && prev.timestampNs > 0) {
+        snap.linVel = rv::pico_legacy::ComputeLinearVelocity(prev.pose.position, snap.pose.position,
+                                                             snap.timestampNs - prev.timestampNs);
+    }
     rv::g_controllers[hand] = snap;
 }
 
