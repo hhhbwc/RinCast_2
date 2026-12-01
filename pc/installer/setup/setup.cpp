@@ -757,6 +757,40 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     if (args.size() == 2 && args[0] == L"--extract") return HasPayload() && Extract(args[1]) ? 0 : 1;
     if (args.size() == 3 && args[0] == L"--render") return Render(args[1], args[2]) ? 0 : 1;
 
+    // Interactive install/uninstall needs administrator rights for Program Files and RinCastService.
+    {
+        HANDLE tok = nullptr;
+        TOKEN_ELEVATION el{};
+        DWORD sz = 0;
+        const bool elevated = OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok) &&
+                              GetTokenInformation(tok, TokenElevation, &el, sizeof(el), &sz) && el.TokenIsElevated;
+        if (tok) CloseHandle(tok);
+        if (!elevated && !has(L"--no-elevate")) {
+            std::wstring params;
+            for (const auto& a : args) {
+                if (!params.empty()) params += L' ';
+                params += L"\"" + a + L"\"";
+            }
+            const fs::path selfExe = SelfPath();
+            SHELLEXECUTEINFOW sei{sizeof(sei)};
+            sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+            sei.lpVerb = L"runas";
+            sei.lpFile = selfExe.c_str();
+            sei.lpParameters = params.c_str();
+            sei.nShow = SW_SHOWNORMAL;
+            if (!ShellExecuteExW(&sei)) return 1;
+            if (has(L"--quiet") && sei.hProcess) {
+                WaitForSingleObject(sei.hProcess, INFINITE);
+                DWORD code = 0;
+                GetExitCodeProcess(sei.hProcess, &code);
+                CloseHandle(sei.hProcess);
+                return int(code);
+            }
+            if (sei.hProcess) CloseHandle(sei.hProcess);
+            return 0;
+        }
+    }
+
     const bool quiet = has(L"--quiet");
     const fs::path self = SelfPath();
     g.mode = has(L"--uninstall") || (!HasPayload() && self.filename().wstring().rfind(L"Uninstall", 0) == 0) ? Mode::Uninstall
@@ -769,9 +803,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     g.installedVersion = RegString(L"DisplayVersion");
     const std::wstring installedAt = RegString(L"InstallLocation");
     g.updating = g.mode == Mode::Install && !installedAt.empty();
-    wchar_t local[MAX_PATH];
-    SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, local);
-    g.options.dir = !installedAt.empty() ? installedAt : (fs::path(local) / L"Programs" / L"RinCast").wstring();
+    wchar_t progFiles[MAX_PATH]{};
+    SHGetFolderPathW(nullptr, CSIDL_PROGRAM_FILES, nullptr, 0, progFiles);
+    g.options.dir = !installedAt.empty() ? installedAt : (fs::path(progFiles) / L"RinCast").wstring();
     if (!value(L"--dir").empty()) g.options.dir = value(L"--dir");
     g.options.allowPublic = has(L"--allow-public");
     g.options.keepSettings = has(L"--keep-settings");
