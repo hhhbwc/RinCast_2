@@ -23,6 +23,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+try { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catch {}
 $source = $PSScriptRoot
 $sentinelName = '.rincast-install'
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
@@ -104,9 +105,19 @@ Step "Copying files to $InstallDir"
 $running = @(Get-Process 'RinCast Streamer', 'vrserver', 'vrmonitor', 'vrcompositor', 'vrdashboard', 'vrwebhelper', 'vrstartup' -ErrorAction SilentlyContinue)
 if ($running | Where-Object ProcessName -like 'vr*') { Write-Host '   SteamVR is closing to update its RinCast driver.' }
 if ($running) {
-    $running | Stop-Process -Force
-    # Windows keeps the exe locked until the process has really gone.
-    $running | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
+    foreach ($proc in $running) { try { $null = $proc.CloseMainWindow() } catch {} }
+    $running | Wait-Process -Timeout 2 -ErrorAction SilentlyContinue
+    $remaining = @(Get-Process 'RinCast Streamer', 'vrserver', 'vrmonitor', 'vrcompositor', 'vrdashboard', 'vrwebhelper', 'vrstartup' -ErrorAction SilentlyContinue)
+    if ($remaining) {
+        $remaining | Stop-Process -Force -ErrorAction SilentlyContinue
+        # Windows keeps the exe locked until the process has really gone.
+        $remaining | Wait-Process -Timeout 8 -ErrorAction SilentlyContinue
+    }
+    $stuck = @(Get-Process 'RinCast Streamer', 'vrserver', 'vrmonitor', 'vrcompositor', 'vrdashboard', 'vrwebhelper', 'vrstartup' -ErrorAction SilentlyContinue)
+    if ($stuck) {
+        $names = ($stuck | Select-Object -ExpandProperty ProcessName -Unique) -join ', '
+        throw "Could not close $names (running with administrator rights?). Please quit $names from the system tray, or right-click RinCast Setup and choose Run as Administrator."
+    }
 }
 Start-Sleep -Milliseconds 500
 New-Item -ItemType Directory -Force $InstallDir | Out-Null
