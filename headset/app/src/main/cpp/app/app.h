@@ -340,11 +340,22 @@ class App {
     // Where the eyes look: the family's own eye tracking, or XR_EXT_eye_gaze_interaction.
     bool ReadGaze(XrTime time, rc::GazePayload& out);
     XrSwapchainGl m_vrSwapchain;
+    // Per-eye VR projection swapchains when a single side-by-side swapchain would exceed
+    // the runtime's swapchain width limit (e.g. >4096 on mobile OpenXR compositors).
+    XrSwapchainGl m_vrEyeSwapchains[2];
+    bool m_vrSplitEyes = false;
+    bool VrSwapchainReady() const {
+        return m_vrSplitEyes ? (m_vrEyeSwapchains[0].handle != XR_NULL_HANDLE && m_vrEyeSwapchains[1].handle != XR_NULL_HANDLE)
+                             : (m_vrSwapchain.handle != XR_NULL_HANDLE);
+    }
+    bool VrSwapchainAcquired() const {
+        return m_vrSplitEyes ? (m_vrEyeSwapchains[0].imageAcquired || m_vrEyeSwapchains[1].imageAcquired)
+                             : m_vrSwapchain.imageAcquired;
+    }
     // The performance overlay in a game: a compositor layer of its own (see Frame).
     void UpdateStatsLayer(Window* stats, bool active, float dt);
     XrSwapchainGl m_statsLayer;
     bool m_statsLayerActive = false;
-    bool m_uiLayerActive = false;
     // Menus and other UI windows as compositor layers, like the monitors: drawn into the eye
     // images they went through two resamplings and looked blurry next to them.
     void UpdateUiLayers();

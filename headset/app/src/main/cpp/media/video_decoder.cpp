@@ -206,7 +206,7 @@ void VideoDecoder::Shutdown() {
     ReleaseImage(m_image, m_eglImage);
     m_image = nullptr;
     m_eglImage = EGL_NO_IMAGE_KHR;
-    for (auto& [img, egl] : m_retired) ReleaseImage(img, egl);
+    for (auto& r : m_retired) ReleaseImage(r.image, r.egl, r.fence);
     m_retired.clear();
     m_held.clear();  // the decoder's own buffers, gone with it
     m_behindSinceNs = m_inReaderSinceNs = 0;
@@ -554,7 +554,8 @@ void VideoDecoder::HandOver() {
     m_inReaderSinceNs = now;
 }
 
-void VideoDecoder::ReleaseImage(AImage* image, EGLImageKHR egl) {
+void VideoDecoder::ReleaseImage(AImage* image, EGLImageKHR egl, GLsync fence) {
+    if (fence) glDeleteSync(fence);
     if (egl != EGL_NO_IMAGE_KHR && pDestroyImage) {
         if (const EGLDisplay display = eglGetCurrentDisplay(); display != EGL_NO_DISPLAY)
             pDestroyImage(display, egl);
@@ -687,12 +688,26 @@ bool VideoDecoder::Latch(DecodedFrameInfo& out) {
     }
     PublishTextureGeometry(Texture(), int(desc.width), int(desc.height), nextCrop);
 
-    // Keep the previous images alive briefly (GPU may still read them); shrink retired depth
-    // when AImageReader fell back to 4 buffers to avoid starving the decoder output surface.
-    const size_t maxRetired = m_readerMaxImages <= 4 ? 1u : 2u;
-    if (m_image) m_retired.push_back({m_image, m_eglImage});
-    while (m_retired.size() > maxRetired) {
-        ReleaseImage(m_retired.front().first, m_retired.front().second);
+    // Keep previously bound images alive until the GPU has finished sampling them.
+    // On Adreno / QCOM OMX (UBWC 10-bit), returning an AImage before GPU reads complete
+    // lets the hardware decoder overwrite top CTU rows while the shader is still reading.
+    const size_t maxRetired = m_readerMaxImages <= 4 ? 1u : 3u;
+    if (m_image) {
+        GLsync fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        m_retired.push_back({m_image, m_eglImage, fence});
+    }
+    while (!m_retired.empty()) {
+        auto& front = m_retired.front();
+        const bool mustReclaim = m_retired.size() > maxRetired;
+        if (front.fence) {
+            const GLenum wait = mustReclaim
+                                    ? glClientWaitSync(front.fence, GL_SYNC_FLUSH_COMMANDS_BIT, 8'000'000ULL)
+                                    : glClientWaitSync(front.fence, 0, 0);
+            if (!mustReclaim && wait == GL_TIMEOUT_EXPIRED) break;
+        } else if (!mustReclaim) {
+            break;
+        }
+        ReleaseImage(front.image, front.egl, front.fence);
         m_retired.pop_front();
     }
     m_image = image;

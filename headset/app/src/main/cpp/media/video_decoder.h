@@ -141,7 +141,12 @@ class VideoDecoder {
     int m_textureWidth = 0, m_textureHeight = 0;
     float m_fps = 72;  // ROUND18 L4 default (was 90)
 #ifdef __ANDROID__
-    void ReleaseImage(AImage* image, EGLImageKHR egl);
+    struct RetiredImage {
+        AImage* image = nullptr;
+        EGLImageKHR egl = EGL_NO_IMAGE_KHR;
+        GLsync fence = nullptr;
+    };
+    void ReleaseImage(AImage* image, EGLImageKHR egl, GLsync fence = nullptr);
     AMediaCodec* m_codecHandle = nullptr;
     AImageReader* m_reader = nullptr;
     ANativeWindow* m_window = nullptr;
@@ -224,7 +229,7 @@ class VideoDecoder {
 #ifdef __ANDROID__
     AImage* m_image = nullptr;
     EGLImageKHR m_eglImage = EGL_NO_IMAGE_KHR;
-    std::deque<std::pair<AImage*, EGLImageKHR>> m_retired;
+    std::deque<RetiredImage> m_retired;
     // Decoded pictures still in the decoder, oldest first (see HandOver).
     void HandOver();
     std::mutex m_heldMutex;

@@ -437,6 +437,7 @@ void WindowManager::SortForDrawing(const Vec3& head) {
 
 void WindowManager::Draw(SceneRenderer& scene) {
     for (Window* w : m_order) {
+        if (w->canvasLayer) continue;
         const float s = 0.94f + 0.06f * w->appear;
         PanelDraw p;
         p.pose = w->pose;
