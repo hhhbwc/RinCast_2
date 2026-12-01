@@ -64,18 +64,22 @@ class SceneRenderer {
     bool FusedGsrReady() const { return m_blitExtGsrReady; }
     // Single-pass fused Fovea Unwarp + Fovea-only GSR directly from OES (skips KeepVideo FBO).
     void BlitExternalUpscaled(GLuint dstFbo, GLuint texture, int dstW, int dstH, const float* crop,
-                              int srcW, int srcH, const VideoFoveation* foveation);
+                              int srcW, int srcH, const VideoFoveation* foveation,
+                              float u0 = 0, float v0 = 0, float u1 = 1, float v1 = 1);
     // Keeps a width x height video frame as a normal texture, gamma-encoded, then draws it to dstFbo:
     void KeepVideo(GLuint texture, const float* crop, int width, int height, const VideoFoveation* foveation = nullptr);
     void DrawKept(GLuint dstFbo, int dstW, int dstH);
-    void DrawKeptUpscaled(GLuint dstFbo, int dstW, int dstH);  // through Snapdragon Game Super Resolution
+    void DrawKeptUpscaled(GLuint dstFbo, int dstW, int dstH,
+                          float u0 = 0, float v0 = 0, float u1 = 1, float v1 = 1);  // through Snapdragon Game Super Resolution
     // With its contents moved along the motion field, for frame generation. scaleX, scaleY: a
     // full field value, as a part of the picture. fieldU, fieldV: picture to field coordinates.
-    bool DrawKeptMoved(GLuint dstFbo, int dstW, int dstH, float scaleX, float scaleY, float fieldU, float fieldV);
+    bool DrawKeptMoved(GLuint dstFbo, int dstW, int dstH, float scaleX, float scaleY, float fieldU, float fieldV,
+                       float u0 = 0, float v0 = 0, float u1 = 1, float v1 = 1);
     bool ExternalGenerationReady() const { return m_externalMovedReady && m_externalTexture && m_motionTexture; }
     void RememberExternal(GLuint texture, int width, int height, const float* crop, const VideoFoveation* foveation);
     void ClearExternal();
-    bool DrawExternalMoved(GLuint dstFbo, int dstW, int dstH, float scaleX, float scaleY, float fieldU, float fieldV);
+    bool DrawExternalMoved(GLuint dstFbo, int dstW, int dstH, float scaleX, float scaleY, float fieldU, float fieldV,
+                           float u0 = 0, float v0 = 0, float u1 = 1, float v1 = 1);
     void UploadMotion(const int8_t* grid, int width, int height);
     void Blit2D(GLuint texture, int width, int height, float u0 = 0, float v0 = 0, float u1 = 1, float v1 = 1);
     // As Blit2D, scaled by `alpha` over cleared black: a window fading in or out as a layer.

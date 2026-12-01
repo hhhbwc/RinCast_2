@@ -231,14 +231,17 @@ vec3 ApplyCasExtAt(vec2 tc, vec2 lo, vec2 hi, vec2 stepUv, float strength) {
 }
 vec3 ApplyCasExt(vec2 uv, vec4 crop, vec2 invSize, float strength) {
     float eye = step(0.5, uv.x);
-    vec2 cropMin = crop.xy + eye * 0.5 * crop.zw;
-    vec2 cropMax = cropMin + 0.5 * crop.zw;
+    vec2 cropMin = crop.xy + vec2(eye * 0.5, 0.0) * crop.zw;
+    vec2 cropMax = cropMin + vec2(0.5, 1.0) * crop.zw;
     vec2 halfTexel = 0.5 * invSize;
     float eyeMin = cropMin.x + eye * 1.5 * halfTexel.x;
     float eyeMax = cropMax.x - (1.0 - eye) * 1.5 * halfTexel.x;
     float eyeMid = 0.5 * (cropMin.x + cropMax.x);
-    vec2 lo = vec2(min(eyeMin, eyeMid), crop.y);
-    vec2 hi = vec2(max(eyeMax, eyeMid), crop.y + crop.w);
+    float yMin = crop.y + halfTexel.y;
+    float yMax = crop.y + crop.w - halfTexel.y;
+    float yMid = crop.y + 0.5 * crop.w;
+    vec2 lo = vec2(min(eyeMin, eyeMid), min(yMin, yMid));
+    vec2 hi = vec2(max(eyeMax, eyeMid), max(yMax, yMid));
     return ApplyCasExtAt(clamp(crop.xy + uv * crop.zw, lo, hi), lo, hi, invSize * crop.zw, strength);
 }
 )";
@@ -828,7 +831,8 @@ void SceneRenderer::BlitExternal(GLuint dstFbo, GLuint texture, int width, int h
 }
 
 void SceneRenderer::BlitExternalUpscaled(GLuint dstFbo, GLuint texture, int dstW, int dstH, const float* crop,
-                                         int srcW, int srcH, const VideoFoveation* foveation) {
+                                         int srcW, int srcH, const VideoFoveation* foveation,
+                                         float u0, float v0, float u1, float v1) {
     static const float kFull[4] = {0, 0, 1, 1};
     glBindFramebuffer(GL_FRAMEBUFFER, dstFbo);
     glViewport(0, 0, dstW, dstH);
@@ -837,7 +841,7 @@ void SceneRenderer::BlitExternalUpscaled(GLuint dstFbo, GLuint texture, int dstW
     DiscardTarget();
     RawSrgbWrites raw(m_rawSrgbWrites);
     m_blitExtGsr.Use();
-    glUniform4f(m_blitExtGsr.Uniform("uRect"), 0, 0, 1, 1);
+    glUniform4f(m_blitExtGsr.Uniform("uRect"), u0, v0, u1, v1);
     glUniform4fv(m_blitExtGsr.Uniform("uCrop"), 1, crop ? crop : kFull);
     SetFoveation(m_blitExtGsr, foveation, m_foveaDebug);
     const float tw = srcW > 0 ? float(srcW) : float(dstW);
@@ -898,7 +902,7 @@ void SceneRenderer::KeepVideo(GLuint texture, const float* crop, int width, int 
     glDrawArrays(GL_TRIANGLES, 0, 3);
 }
 
-void SceneRenderer::DrawKeptUpscaled(GLuint dstFbo, int dstW, int dstH) {
+void SceneRenderer::DrawKeptUpscaled(GLuint dstFbo, int dstW, int dstH, float u0, float v0, float u1, float v1) {
     glBindFramebuffer(GL_FRAMEBUFFER, dstFbo);
     glViewport(0, 0, dstW, dstH);
     glDisable(GL_BLEND);
@@ -906,7 +910,7 @@ void SceneRenderer::DrawKeptUpscaled(GLuint dstFbo, int dstW, int dstH) {
     DiscardTarget();
     RawSrgbWrites raw(m_rawSrgbWrites);
     m_gsr.Use();
-    glUniform4f(m_gsr.Uniform("uRect"), 0, 0, 1, 1);
+    glUniform4f(m_gsr.Uniform("uRect"), u0, v0, u1, v1);
     glUniform4f(m_gsr.Uniform("uViewport"), 1.f / m_gsrWidth, 1.f / m_gsrHeight, float(m_gsrWidth), float(m_gsrHeight));
     glUniform1i(m_gsr.Uniform("uFoveated"), m_keptFoveated ? 1 : 0);
     if (m_keptFoveated) {
@@ -944,7 +948,8 @@ void SceneRenderer::DrawKept(GLuint dstFbo, int dstW, int dstH) {
     glDrawArrays(GL_TRIANGLES, 0, 3);
 }
 
-bool SceneRenderer::DrawKeptMoved(GLuint dstFbo, int dstW, int dstH, float scaleX, float scaleY, float fieldU, float fieldV) {
+bool SceneRenderer::DrawKeptMoved(GLuint dstFbo, int dstW, int dstH, float scaleX, float scaleY, float fieldU, float fieldV,
+                                  float u0, float v0, float u1, float v1) {
     if (!dstFbo || !m_upscalerReady || !m_gsrTexture || !m_motionTexture) return false;
     glBindFramebuffer(GL_FRAMEBUFFER, dstFbo);
     glViewport(0, 0, dstW, dstH);
@@ -953,7 +958,7 @@ bool SceneRenderer::DrawKeptMoved(GLuint dstFbo, int dstW, int dstH, float scale
     glDisable(GL_BLEND);
     glDisable(GL_DEPTH_TEST);
     m_keptMoved.Use();
-    glUniform4f(m_keptMoved.Uniform("uRect"), 0, 0, 1, 1);
+    glUniform4f(m_keptMoved.Uniform("uRect"), u0, v0, u1, v1);
     glUniform2f(m_keptMoved.Uniform("uInvTexSize"), m_gsrWidth > 0 ? 1.f / m_gsrWidth : 0.f, m_gsrHeight > 0 ? 1.f / m_gsrHeight : 0.f);
     glUniform1f(m_keptMoved.Uniform("uSharpen"), m_vrSharpen);
     glUniform1f(m_keptMoved.Uniform("uVibrance"), m_vrVibrance);
@@ -994,7 +999,8 @@ void SceneRenderer::ClearExternal() {
     m_externalFoveation = {};
 }
 
-bool SceneRenderer::DrawExternalMoved(GLuint dstFbo, int dstW, int dstH, float scaleX, float scaleY, float fieldU, float fieldV) {
+bool SceneRenderer::DrawExternalMoved(GLuint dstFbo, int dstW, int dstH, float scaleX, float scaleY, float fieldU, float fieldV,
+                                      float u0, float v0, float u1, float v1) {
     if (!dstFbo || !m_externalMovedReady || !m_externalTexture || !m_motionTexture) return false;
     glBindFramebuffer(GL_FRAMEBUFFER, dstFbo);
     glViewport(0, 0, dstW, dstH);
@@ -1003,7 +1009,7 @@ bool SceneRenderer::DrawExternalMoved(GLuint dstFbo, int dstW, int dstH, float s
     glDisable(GL_BLEND);
     glDisable(GL_DEPTH_TEST);
     m_externalMoved.Use();
-    glUniform4f(m_externalMoved.Uniform("uRect"), 0, 0, 1, 1);
+    glUniform4f(m_externalMoved.Uniform("uRect"), u0, v0, u1, v1);
     glUniform4fv(m_externalMoved.Uniform("uCrop"), 1, m_externalCrop);
     SetFoveation(m_externalMoved, m_externalFoveated ? &m_externalFoveation : nullptr, m_foveaDebug);
     glUniform2f(m_externalMoved.Uniform("uInvTexSize"), m_externalWidth > 0 ? 1.f / m_externalWidth : 0.f,

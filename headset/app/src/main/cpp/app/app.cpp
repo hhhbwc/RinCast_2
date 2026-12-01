@@ -329,6 +329,8 @@ void App::Shutdown() {
     for (auto& [id, sc] : m_monitorLayers) m_xr.DestroySwapchain(sc);
     for (auto& [id, sc] : m_uiLayers) m_xr.DestroySwapchain(sc);
     m_xr.DestroySwapchain(m_vrSwapchain);
+    for (auto& sc : m_vrEyeSwapchains) m_xr.DestroySwapchain(sc);
+    m_vrSplitEyes = false;
     m_xr.DestroySwapchain(m_statsLayer);
     m_xr.Shutdown();
     Platform::SetStreamingLocks(false);
@@ -838,6 +840,8 @@ void App::DisconnectNow() {
         return m_xr.DestroySwapchain(entry.second);
     });
     m_xr.DestroySwapchain(m_vrSwapchain);
+    for (auto& sc : m_vrEyeSwapchains) m_xr.DestroySwapchain(sc);
+    m_vrSplitEyes = false;
     m_vrHasFrame = false;
     m_vrState = "idle";
     // A new connection starts from nothing: nothing was left behind to stay away from.
@@ -1825,9 +1829,38 @@ void App::CreateVrSwapchain() {
     const float resolvedScale = rc::ResolveVrUpscale(m_settings.upscaling, m_xr.RecommendedWidth(), m_vrEyeWidth,
                                                     m_scene.UpscalerReady());
     if (m_vrSwapchain.handle && !m_xr.DestroySwapchain(m_vrSwapchain)) return;
+    for (auto& sc : m_vrEyeSwapchains) {
+        if (sc.handle && !m_xr.DestroySwapchain(sc)) return;
+    }
     const float s = resolvedScale;
-    if (!m_xr.CreateSwapchain(int(m_vrEyeWidth * s + 0.5f) * 2, int(m_vrEyeHeight * s + 0.5f), GL_SRGB8_ALPHA8, 1,
-                              false, m_vrSwapchain, 1, "vr")) {
+    const int eyeW = int(m_vrEyeWidth * s + 0.5f);
+    const int eyeH = int(m_vrEyeHeight * s + 0.5f);
+    const int fullW = eyeW * 2;
+    const uint32_t runtimeMaxW = m_xr.MaxSwapchainWidth();
+    const uint32_t maxSingleW = runtimeMaxW > 0 ? std::min<uint32_t>(runtimeMaxW, 4096u) : 4096u;
+#ifndef RINCAST_PICO_LEGACY
+    const bool splitEyes = fullW > int(maxSingleW);
+#else
+    const bool splitEyes = false;
+#endif
+    m_vrSplitEyes = splitEyes;
+    if (splitEyes) {
+        for (int eye = 0; eye < 2; eye++) {
+            if (!m_xr.CreateSwapchain(eyeW, eyeH, GL_SRGB8_ALPHA8, 1, false, m_vrEyeSwapchains[eye], 1,
+                                      eye == 0 ? "vr-left" : "vr-right")) {
+                for (int prev = 0; prev < eye; prev++) m_xr.DestroySwapchain(m_vrEyeSwapchains[prev]);
+                m_vrHasFrame = false;
+                RC_LOGE("VR per-eye swapchain creation failed (%dx%d); a decoded frame will retry it", eyeW, eyeH);
+                return;
+            }
+        }
+        m_vrUpscaleSetting = m_settings.upscaling;
+        m_vrUpscaled = resolvedScale > 1.f;
+        RC_LOGI("VR swapchain: %u images, %dx%d per eye (split, limit %u)", m_xr.SwapchainImages(), eyeW, eyeH,
+                maxSingleW);
+        return;
+    }
+    if (!m_xr.CreateSwapchain(fullW, eyeH, GL_SRGB8_ALPHA8, 1, false, m_vrSwapchain, 1, "vr")) {
         m_vrHasFrame = false;
         RC_LOGE("VR swapchain creation failed; a decoded frame will retry it");
         return;
@@ -1985,9 +2018,9 @@ void App::Frame() {
         if (shown && !uiLayerCandidate) anyNonLayerWindow = true;
     }
     const bool vrClear = m_mode == Mode::Vr && m_vrHasFrame && !m_vrOverlay && m_warp <= 0.001f && !anyWindow;
-    const bool vrClearStats = m_mode == Mode::Vr && m_vrHasFrame && !m_vrOverlay && m_warp <= 0.001f && !anyNonLayerWindow;
+    const bool vrClearStats = m_mode == Mode::Vr && m_vrHasFrame && m_warp <= 0.001f && !anyNonLayerWindow;
     const bool statsShown = stats && (stats->visible || stats->appear > 0.01f);
-    const bool statsLayer = vrClearStats && statsShown && stats->visible && stats->appear > 0.98f;
+    const bool statsLayer = vrClearStats && statsShown && stats->visible;
     UpdateStatsLayer(stats, statsLayer, dt);
 #ifdef RINCAST_PICO_LEGACY
     // Legacy PVR SDK has no OpenXR compositor layers: every frame composites VR + UI into the eye FBOs.
@@ -1995,7 +2028,6 @@ void App::Frame() {
 #else
     const bool uiLayer = !(vrClear && (!statsShown || statsLayer));
 #endif
-    m_uiLayerActive = uiLayer;
     const bool isPico = m_headset && std::strcmp(m_headset->Family(), "PICO") == 0;
     m_xr.SetPerformanceLevels(m_mode == Mode::Vr && (uiLayer || isPico));
     m_keyboard.SetVisible(IsVisible("keyboard"));
@@ -2206,7 +2238,9 @@ void App::LogVrTiming(const FrameState& frame, int64_t wokeNs) {
                 "last-header-failure track %llu prev %llu grid %ux%u block %u",
                 diag.calls, diag.attempts, diag.quotaBlocked, diag.generated, diag.acquireFailed, diag.drawFailed,
                 diag.releaseFailed, int(m_settings.frameGeneration), int(m_vrLatched), int(m_vrHasFrame),
-                int(m_vrSwapchain.handle != 0), int(m_vrSwapchain.imageAcquired), m_vrSwapchain.width, m_vrSwapchain.height,
+                int(VrSwapchainReady()), int(VrSwapchainAcquired()),
+                m_vrSplitEyes ? m_vrEyeSwapchains[0].width * 2 : m_vrSwapchain.width,
+                m_vrSplitEyes ? m_vrEyeSwapchains[0].height : m_vrSwapchain.height,
                 m_motionWidth, m_motionHeight, m_motionBlock, m_vrMetadataBytes, m_motionMetadataBytes,
                 m_lastMotionHeader.gridWidth, m_lastMotionHeader.gridHeight, m_lastMotionHeader.blockSize,
                 static_cast<unsigned long long>(m_lastMotionHeader.previousTimestampNs), motionAgeMs, int(m_motionMoves),
@@ -2977,7 +3011,7 @@ void App::GenerateFrame(const FrameState& frame) {
     in.vr = m_mode == Mode::Vr;
     in.latched = m_vrLatched;
     in.hasFrame = m_vrHasFrame;
-    in.swapchain = m_vrSwapchain.handle != 0;
+    in.swapchain = VrSwapchainReady();
     in.motionMoves = m_motionMoves;
     in.motionConsistent = m_motionConsistent;
     in.motionFrameNs = m_motionFrameNs;
@@ -3032,6 +3066,50 @@ void App::GenerateFrame(const FrameState& frame) {
         m_generationWindow.Record(decision);
         return;
     }
+    if (m_vrSplitEyes) {
+        GLuint fbos[2] = {0, 0};
+        for (int eye = 0; eye < 2; eye++) {
+            fbos[eye] = m_xr.AcquireImage(m_vrEyeSwapchains[eye]);
+            if (!fbos[eye]) {
+                for (int prev = 0; prev < eye; prev++) m_xr.ReleaseImage(m_vrEyeSwapchains[prev]);
+                ++m_generationDiag.acquireFailed;
+                m_vrHasFrame = false;
+                m_generationWindow.Record(decision, false);
+                return;
+            }
+        }
+        bool drew = true;
+        bool released = true;
+        for (int eye = 0; eye < 2; eye++) {
+            const float u0 = eye * 0.5f, u1 = u0 + 0.5f;
+            const int ew = m_vrEyeSwapchains[eye].width, eh = m_vrEyeSwapchains[eye].height;
+            bool eyeDrew = false;
+            if (decision.path == rc::GenerationPath::Kept) {
+                eyeDrew = m_scene.DrawKeptMoved(fbos[eye], ew, eh, decision.scaleX, decision.scaleY, fieldU, fieldV,
+                                                u0, 0.f, u1, 1.f);
+            } else if (decision.path == rc::GenerationPath::External) {
+                eyeDrew = m_scene.DrawExternalMoved(fbos[eye], ew, eh, decision.scaleX, decision.scaleY, fieldU, fieldV,
+                                                    u0, 0.f, u1, 1.f);
+            }
+            drew = drew && eyeDrew;
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            glFlush();
+            released = m_xr.ReleaseImage(m_vrEyeSwapchains[eye]) && released;
+        }
+        if (!released) ++m_generationDiag.releaseFailed;
+        if (!drew) ++m_generationDiag.drawFailed;
+        drew = released && drew;
+        m_generationWindow.Record(decision, drew);
+        if (!drew) {
+            m_vrHasFrame = false;
+            return;
+        }
+        m_generatedFrames++;
+        m_generatedFramesWindow++;
+        ++m_generationDiag.generated;
+        m_genStats.Generated();
+        return;
+    }
     const GLuint fbo = m_xr.AcquireImage(m_vrSwapchain);
     if (!fbo) {
         ++m_generationDiag.acquireFailed;
@@ -3047,6 +3125,8 @@ void App::GenerateFrame(const FrameState& frame) {
         drew = m_scene.DrawExternalMoved(fbo, m_vrSwapchain.width, m_vrSwapchain.height, decision.scaleX, decision.scaleY, fieldU,
                                          fieldV);
     }
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glFlush();  // finish tiling & submit GPU draw before handing swapchain image back
     const bool released = m_xr.ReleaseImage(m_vrSwapchain);
     if (!released) ++m_generationDiag.releaseFailed;
     if (!drew) ++m_generationDiag.drawFailed;
@@ -3056,7 +3136,6 @@ void App::GenerateFrame(const FrameState& frame) {
         m_vrHasFrame = false;
         return;
     }
-    glFlush();  // as for a new frame: the GPU starts now
     m_generatedFrames++;
     m_generatedFramesWindow++;
     ++m_generationDiag.generated;
@@ -3108,7 +3187,84 @@ void App::LatchVideo(const FrameState& frame, bool late) {
             rc::VrFoveationMetadata nextFoveation{};
             if (m_vrFoveated)
                 std::memcpy(&nextFoveation, info.metadata.data() + sizeof(rc::VrFrameMetadata), sizeof(nextFoveation));
-            if (!m_vrSwapchain.handle || m_settings.upscaling != m_vrUpscaleSetting) CreateVrSwapchain();
+            if (!VrSwapchainReady() || m_settings.upscaling != m_vrUpscaleSetting) CreateVrSwapchain();
+            if (m_vrSplitEyes) {
+                if (!VrSwapchainReady()) {
+                    ++m_latchDiag.swapchainMissing;
+                    m_vrHasFrame = m_vrLatched = false;
+                    m_vrLatchNs = m_vrLatchedDisplayNs = 0;
+                    continue;
+                }
+                GLuint fbos[2] = {0, 0};
+                bool acqOk = true;
+                for (int eye = 0; eye < 2; eye++) {
+                    fbos[eye] = m_xr.AcquireImage(m_vrEyeSwapchains[eye]);
+                    if (!fbos[eye]) {
+                        for (int prev = 0; prev < eye; prev++) m_xr.ReleaseImage(m_vrEyeSwapchains[prev]);
+                        acqOk = false;
+                        break;
+                    }
+                }
+                if (!acqOk) {
+                    ++m_latchDiag.acquireFailed;
+                    m_vrHasFrame = m_vrLatched = false;
+                    m_vrLatchNs = m_vrLatchedDisplayNs = 0;
+                    continue;
+                }
+                m_vrMeta = nextMeta;
+                if (m_vrFoveated) {
+                    const float maxStart = std::max(0.0f, 1.0f - m_vrFoveation.size);
+                    for (int eye = 0; eye < 2; eye++) {
+                        for (int axis = 0; axis < 2; axis++) {
+                            const float v = nextFoveation.foveaStart[eye][axis];
+                            m_vrFoveation.start[eye][axis] = std::isfinite(v) ? std::clamp(v, 0.0f, maxStart) : maxStart * 0.5f;
+                        }
+                    }
+                }
+                const VideoFoveation* foveation = m_vrFoveated ? &m_vrFoveation : nullptr;
+                TimeVrDraw(true);
+                const float rawSharpen =
+                    std::isfinite(m_settings.vrSharpen) ? std::clamp(m_settings.vrSharpen, 0.0f, 1.0f) : 0.0f;
+                const float effectiveSharpen = (m_stats.mbps == 0 || m_stats.mbps >= 35) ? rawSharpen : 0.0f;
+                const float effectiveVibrance =
+                    std::isfinite(m_settings.vrVibrance) ? std::clamp(m_settings.vrVibrance, 0.0f, 0.5f) : 0.0f;
+                const float effectiveDarkGamma =
+                    std::isfinite(m_settings.vrDarkGamma) ? std::clamp(m_settings.vrDarkGamma, 0.0f, 0.35f) : 0.0f;
+                m_scene.SetVrImageAdjust(effectiveSharpen, effectiveVibrance, effectiveDarkGamma);
+                m_scene.SetFoveaDebug(m_forceFoveaDebug == 1 || (m_forceFoveaDebug == 2 && m_settings.foveaDebug));
+                if (m_vrUpscaled && (m_settings.frameGeneration || !m_scene.FusedGsrReady())) {
+                    m_scene.KeepVideo(texture.texture, texture.crop, m_vrEyeWidth * 2, m_vrEyeHeight, foveation);
+                }
+                for (int eye = 0; eye < 2; eye++) {
+                    const float u0 = eye * 0.5f, u1 = u0 + 0.5f;
+                    const int ew = m_vrEyeSwapchains[eye].width, eh = m_vrEyeSwapchains[eye].height;
+                    if (m_vrUpscaled) {
+                        if (!m_settings.frameGeneration && m_scene.FusedGsrReady()) {
+                            m_scene.BlitExternalUpscaled(fbos[eye], texture.texture, ew, eh, texture.crop,
+                                                         texture.width, texture.height, foveation, u0, 0.f, u1, 1.f);
+                        } else {
+                            m_scene.DrawKeptUpscaled(fbos[eye], ew, eh, u0, 0.f, u1, 1.f);
+                        }
+                    } else {
+                        m_scene.BlitExternal(fbos[eye], texture.texture, ew, eh, texture.crop, u0, 0.f, u1, 1.f,
+                                             foveation, effectiveSharpen, effectiveVibrance, effectiveDarkGamma,
+                                             texture.width, texture.height);
+                    }
+                }
+                TimeVrDraw(false);
+                glBindFramebuffer(GL_FRAMEBUFFER, 0);
+                glFlush();
+                bool relOk = true;
+                for (int eye = 0; eye < 2; eye++) {
+                    if (!m_xr.ReleaseImage(m_vrEyeSwapchains[eye])) relOk = false;
+                }
+                if (!relOk) {
+                    ++m_latchDiag.releaseFailed;
+                    m_vrHasFrame = m_vrLatched = false;
+                    m_vrLatchNs = m_vrLatchedDisplayNs = 0;
+                    continue;
+                }
+            } else {
             if (!m_vrSwapchain.handle) {
                 ++m_latchDiag.swapchainMissing;
                 m_vrHasFrame = m_vrLatched = false;
@@ -3162,17 +3318,21 @@ void App::LatchVideo(const FrameState& frame, bool late) {
                                      texture.width, texture.height);
             }
             TimeVrDraw(false);
+            // Unbind the VR swapchain FBO and flush the GPU draw before releasing ownership
+            // to the OpenXR compositor so tiled GPUs (Adreno) cannot race on top/edge tiles.
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            glFlush();
             if (!m_xr.ReleaseImage(m_vrSwapchain)) {
                 ++m_latchDiag.releaseFailed;
                 m_vrHasFrame = m_vrLatched = false;
                 m_vrLatchNs = m_vrLatchedDisplayNs = 0;
                 continue;
             }
-            if (!m_vrUpscaled && m_settings.frameGeneration)
+            }
+            if (!m_vrUpscaled && m_settings.frameGeneration) {
+                const VideoFoveation* foveation = m_vrFoveated ? &m_vrFoveation : nullptr;
                 m_scene.RememberExternal(texture.texture, texture.width, texture.height, texture.crop, foveation);
-            // The GPU starts on the picture now, while the rest of the frame is put
-            // together, not when the frame is handed in.
-            glFlush();
+            }
             const int64_t displayNs = m_xr.ToMonotonicNs(frame.predictedDisplayTime);
             const bool discontinuous = (m_vrFrameIndex != 0 && info.frameIndex != m_vrFrameIndex + 1);
             m_vrHasFrame = true;
@@ -3769,31 +3929,23 @@ void App::RenderEyes(const FrameState& frame, float dt) {
         glClearDepthf(1.f);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 #ifdef RINCAST_PICO_LEGACY
-        const bool compositeVrInEye = true;
-#else
-        // Pico(XRT) can freeze/corrupt when two XrCompositionLayerProjection layers
-        // (m_vrLayer + proj) are submitted simultaneously. When eye-layer UI/lasers are
-        // active on PICO, composite the VR stream into the eye FBOs and omit m_vrLayer.
-        const bool compositeVrInEye = m_headset && std::strcmp(m_headset->Family(), "PICO") == 0;
-#endif
-        if (compositeVrInEye && inVr && m_vrHasFrame && !m_vrSwapchain.fbos.empty() &&
+        // Single-layer composite fallback: blit the eye's half of the VR stream into the
+        // bound eye FBO before drawing any Sky/UI/lasers on top.
+        if (inVr && m_vrHasFrame && !m_vrSwapchain.fbos.empty() && m_vrSwapchain.fbos[0] &&
             m_vrSwapchain.width >= 2 && m_vrSwapchain.height > 0) {
-            const uint32_t imgIdx =
-                m_vrSwapchain.acquired < m_vrSwapchain.fbos.size() ? m_vrSwapchain.acquired : 0u;
-            if (m_vrSwapchain.fbos[imgIdx]) {
-                GLint eyeFbo = 0;
-                glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &eyeFbo);
-                const int halfW = m_vrSwapchain.width / 2;
-                const int srcX0 = eye * halfW;
-                const int srcX1 = srcX0 + halfW;
-                glBindFramebuffer(GL_READ_FRAMEBUFFER, m_vrSwapchain.fbos[imgIdx]);
-                glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(eyeFbo));
-                glBlitFramebuffer(srcX0, 0, srcX1, m_vrSwapchain.height, 0, 0, m_xr.EyeWidth(), m_xr.EyeHeight(),
-                                  GL_COLOR_BUFFER_BIT, GL_LINEAR);
-                glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(eyeFbo));
-                glViewport(0, 0, m_xr.EyeWidth(), m_xr.EyeHeight());
-            }
+            GLint eyeFbo = 0;
+            glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &eyeFbo);
+            const int halfW = m_vrSwapchain.width / 2;
+            const int srcX0 = eye * halfW;
+            const int srcX1 = srcX0 + halfW;
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, m_vrSwapchain.fbos[0]);
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(eyeFbo));
+            glBlitFramebuffer(srcX0, 0, srcX1, m_vrSwapchain.height, 0, 0, m_xr.EyeWidth(), m_xr.EyeHeight(),
+                              GL_COLOR_BUFFER_BIT, GL_LINEAR);
+            glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(eyeFbo));
+            glViewport(0, 0, m_xr.EyeWidth(), m_xr.EyeHeight());
         }
+#endif
         const EyeView& v = frame.eyes[eye];
         const Mat4 viewProj = v.projection * v.view;
 
@@ -3843,7 +3995,8 @@ void App::UpdateStatsLayer(Window* stats, bool active, float dt) {
         m_statsDrawnNs = 0;  // the next time, draw at once
         return;
     }
-    const int w = int(stats->canvasW * stats->rtScale), h = int(stats->canvasH * stats->rtScale);
+    const int w = std::max(2, (int(stats->canvasW * stats->rtScale + 0.5f) + 1) & ~1);
+    const int h = std::max(2, (int(stats->canvasH * stats->rtScale + 0.5f) + 1) & ~1);
     if (m_statsLayer.handle && (m_statsLayer.width != w || m_statsLayer.height != h)) {
         if (!m_xr.DestroySwapchain(m_statsLayer)) {
             stats->canvasLayer = false;
@@ -3852,6 +4005,11 @@ void App::UpdateStatsLayer(Window* stats, bool active, float dt) {
         }
     }
     if (!m_statsLayer.handle && !m_xr.CreateSwapchain(w, h, GL_SRGB8_ALPHA8, 1, false, m_statsLayer, 1, "stats")) return;
+    if (m_statsLayer.imageAcquired && !m_xr.ReleaseImage(m_statsLayer)) {
+        stats->canvasLayer = false;
+        m_statsLayerActive = false;
+        return;
+    }
     stats->canvasLayer = true;
     // Its numbers change once a second.
     const int64_t now = rc::NowNs();
@@ -3863,6 +4021,8 @@ void App::UpdateStatsLayer(Window* stats, bool active, float dt) {
         return;
     }
     m_windows.RenderCanvasTo(*stats, fbo, w, h, dt, m_time);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glFlush();
     if (!m_xr.ReleaseImage(m_statsLayer)) {
         stats->canvasLayer = false;
         m_statsLayerActive = false;
@@ -3934,6 +4094,7 @@ void App::UpdateUiLayers() {
             glBlitFramebuffer(0, 0, width, height, 0, 0, width, height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
             glBindFramebuffer(GL_FRAMEBUFFER, 0);
         }
+        glFlush();
         if (!m_xr.ReleaseImage(sc)) {
             w.layerCurrent = false;
             continue;
@@ -3943,10 +4104,10 @@ void App::UpdateUiLayers() {
         w.layerCurrent = w.appear >= 0.995f;
         used++;
     }
-    // Windows that are gone or hidden give their images back.
+    // Windows that are gone, hidden, or moved to a dedicated canvasLayer give their images back.
     for (auto it = m_uiLayers.begin(); it != m_uiLayers.end();) {
         const Window* w = m_windows.Find(it->first);
-        if (!w || w->removed || (!w->visible && w->appear < 0.01f)) {
+        if (!w || w->removed || w->canvasLayer || (!w->visible && w->appear < 0.01f)) {
             if (!m_xr.DestroySwapchain(it->second)) {
                 ++it;
                 continue;
@@ -3971,9 +4132,11 @@ void App::BuildLayers(const FrameState& frame) {
 
     // VR stream: the PC frame with the exact pose it was rendered for; the Quest
     // compositor reprojects it to the current head pose.
-    const bool isPico = m_headset && std::strcmp(m_headset->Family(), "PICO") == 0;
-    if (m_mode == Mode::Vr && m_vrHasFrame && m_vrSwapchain.handle && !m_vrSwapchain.imageAcquired &&
-        !(isPico && m_uiLayerActive)) {
+    const bool vrProjectable =
+        m_vrSplitEyes
+            ? (m_mode == Mode::Vr && m_vrHasFrame && VrSwapchainReady() && !VrSwapchainAcquired())
+            : (m_mode == Mode::Vr && m_vrHasFrame && m_vrSwapchain.handle && !m_vrSwapchain.imageAcquired);
+    if (vrProjectable) {
         const Pose head{{m_vrMeta.renderPose.orientation[0], m_vrMeta.renderPose.orientation[1],
                          m_vrMeta.renderPose.orientation[2], m_vrMeta.renderPose.orientation[3]},
                         {m_vrMeta.renderPose.position[0], m_vrMeta.renderPose.position[1], m_vrMeta.renderPose.position[2]}};
@@ -3985,9 +4148,15 @@ void App::BuildLayers(const FrameState& frame) {
             v.pose = ToXr(eyePose);
             const float* t = m_vrMeta.fovTan[eye];
             v.fov = {-std::atan(t[0]), std::atan(t[1]), std::atan(t[2]), -std::atan(t[3])};
-            v.subImage.swapchain = m_vrSwapchain.handle;
-            v.subImage.imageRect.offset = {eye * m_vrSwapchain.width / 2, 0};
-            v.subImage.imageRect.extent = {m_vrSwapchain.width / 2, m_vrSwapchain.height};
+            if (m_vrSplitEyes) {
+                v.subImage.swapchain = m_vrEyeSwapchains[eye].handle;
+                v.subImage.imageRect.offset = {0, 0};
+                v.subImage.imageRect.extent = {m_vrEyeSwapchains[eye].width, m_vrEyeSwapchains[eye].height};
+            } else {
+                v.subImage.swapchain = m_vrSwapchain.handle;
+                v.subImage.imageRect.offset = {eye * m_vrSwapchain.width / 2, 0};
+                v.subImage.imageRect.extent = {m_vrSwapchain.width / 2, m_vrSwapchain.height};
+            }
         }
         m_vrLayer = {XR_TYPE_COMPOSITION_LAYER_PROJECTION};
         m_vrLayer.space = m_xr.AppSpace();
@@ -3999,7 +4168,7 @@ void App::BuildLayers(const FrameState& frame) {
         m_underlays.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&m_vrLayer));
     }
 
-    if (m_statsLayerActive) {
+    if (m_statsLayerActive && m_statsLayer.handle && !m_statsLayer.imageAcquired) {
         if (Window* w = m_windows.Find("stats")) {
             const void* next = nullptr;
             if (m_xr.LayerSettings()) {

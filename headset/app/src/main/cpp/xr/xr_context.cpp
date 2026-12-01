@@ -440,6 +440,12 @@ bool XrContext::CreateSession(bool preferStage) {
     }
     m_recommendedWidth = views[0].recommendedImageRectWidth;
     m_recommendedHeight = views[0].recommendedImageRectHeight;
+    XrSystemProperties sysProps{XR_TYPE_SYSTEM_PROPERTIES};
+    uint32_t sysMaxW = 0;
+    if (XR_SUCCEEDED(xrGetSystemProperties(m_instance, m_system, &sysProps))) {
+        sysMaxW = sysProps.graphicsProperties.maxSwapchainImageWidth;
+    }
+    m_maxSwapchainWidth = sysMaxW > 0 ? std::min(sysMaxW, views[0].maxImageRectWidth) : views[0].maxImageRectWidth;
     // Supersample the UI slightly for crisper text (within runtime limits).
     const int w = int(std::min<float>(views[0].maxImageRectWidth, m_recommendedWidth * 1.2f));
     const int h = int(std::min<float>(views[0].maxImageRectHeight, m_recommendedHeight * 1.2f));
@@ -459,7 +465,8 @@ bool XrContext::CreateSession(bool preferStage) {
             return false;
         }
     }
-    RC_LOGI("Eye buffers %dx%d (recommended %ux%u)", w, h, m_recommendedWidth, m_recommendedHeight);
+    RC_LOGI("Eye buffers %dx%d (recommended %ux%u, maxSwapchainW %u, viewMaxW %u)", w, h, m_recommendedWidth,
+            m_recommendedHeight, sysMaxW, views[0].maxImageRectWidth);
 
     EnumerateRefreshRates();
 
