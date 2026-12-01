@@ -811,7 +811,7 @@ void SceneRenderer::BlitExternal(GLuint dstFbo, GLuint texture, int width, int h
     glViewport(0, 0, width, height);
     glDisable(GL_BLEND);
     glDisable(GL_DEPTH_TEST);
-    if (u0 == 0 && v0 == 0 && u1 == 1 && v1 == 1) DiscardTarget();
+    DiscardTarget();
     RawSrgbWrites raw(m_rawSrgbWrites);
     m_blitExt.Use();
     glUniform4f(m_blitExt.Uniform("uRect"), u0, v0, u1, v1);

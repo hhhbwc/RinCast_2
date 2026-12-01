@@ -3711,9 +3711,9 @@ void App::LatchVideo(const FrameState& frame, bool late) {
                     const float* t = m_vrMeta.fovTan[eye];
                     const XrFovf& f = frame.eyes[eye].fov;
                     // XrFovf carries the sign the projection needs; the metadata is
-                    // unsigned tangents, so compare magnitudes.
-                    const double rt[4] = {std::fabs(double(f.angleLeft)), std::fabs(double(f.angleRight)),
-                                          std::fabs(double(f.angleUp)), std::fabs(double(f.angleDown))};
+                    // unsigned tangents, so compare magnitudes in degrees.
+                    const double rt[4] = {std::fabs(double(f.angleLeft)) * kRad, std::fabs(double(f.angleRight)) * kRad,
+                                          std::fabs(double(f.angleUp)) * kRad, std::fabs(double(f.angleDown)) * kRad};
                     const double md[4] = {std::atan(double(t[0])) * kRad, std::atan(double(t[1])) * kRad,
                                           std::atan(double(t[2])) * kRad, std::atan(double(t[3])) * kRad};
                     int worst = 0;
