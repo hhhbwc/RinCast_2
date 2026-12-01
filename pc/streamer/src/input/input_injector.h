@@ -1,6 +1,9 @@
 // Injects mouse and keyboard input from the headset with SendInput.
 #pragma once
 
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <string>
 
 #include "../capture/monitors.h"
@@ -8,6 +11,27 @@
 namespace rcs {
 
 namespace input {
+
+// Accumulates fractional wheel notches and emits a bounded integer wheel step when |accum| >= 10.
+// Prevents NaN/Inf or extreme deltas from permanently poisoning the accumulator or overflowing LONG.
+// Called by MouseWheel() in input_injector.cpp and unit-tested by rincast-streamer-tests.
+inline bool ConsumeWheelDelta(float& accum, float delta, int32_t& outStep, float wheelDelta = 120.f) {
+    outStep = 0;
+    if (!std::isfinite(accum)) accum = 0.f;
+    if (!std::isfinite(delta)) return false;
+    const float clampedNotches = std::clamp(delta, -64.f, 64.f);
+    accum += clampedNotches * wheelDelta;
+    if (!std::isfinite(accum)) {
+        accum = 0.f;
+        return false;
+    }
+    if (std::fabs(accum) < 10.f) return false;
+    const float bounded = std::clamp(accum, -32760.f, 32760.f);
+    outStep = int32_t(bounded);
+    accum -= float(outStep);
+    if (!std::isfinite(accum)) accum = 0.f;
+    return outStep != 0;
+}
 
 // u, v in [0, 1] across the monitor's logical area.
 void MoveMouse(const MonitorInfo& monitor, float u, float v);

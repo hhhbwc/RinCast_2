@@ -58,10 +58,18 @@ void FaceShare::Write(const rc::FaceTrackingPayload* face) {
         s.upperFaceConfidence = face->upperFaceConfidence / 255.f;
         s.lowerFaceConfidence = face->lowerFaceConfidence / 255.f;
         for (int i = 0; i < rcvr::kFaceExpressions; i++) s.expressions[i] = face->expressions[i] / 255.f;
-        std::memcpy(s.leftGaze, face->gaze[0], sizeof(s.leftGaze));
-        std::memcpy(s.rightGaze, face->gaze[1], sizeof(s.rightGaze));
-        s.leftGazeConfidence = face->gazeConfidence[0] / 255.f;
-        s.rightGazeConfidence = face->gazeConfidence[1] / 255.f;
+        if (SanitizeFaceGaze(face->gaze[0], s.leftGaze)) {
+            s.leftGazeConfidence = face->gazeConfidence[0] / 255.f;
+        } else {
+            s.flags &= ~rcvr::kLeftEyeValid;
+            s.leftGazeConfidence = 0.f;
+        }
+        if (SanitizeFaceGaze(face->gaze[1], s.rightGaze)) {
+            s.rightGazeConfidence = face->gazeConfidence[1] / 255.f;
+        } else {
+            s.flags &= ~rcvr::kRightEyeValid;
+            s.rightGazeConfidence = 0.f;
+        }
     }
     MemoryBarrier();
     InterlockedIncrement64(&s.sequence);  // even again: complete
