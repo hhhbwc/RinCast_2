@@ -323,7 +323,11 @@ size_t VideoPacketizer::SendFrame(uint8_t streamId, VideoCodec codec, uint8_t fr
 void VideoReassembler::Reset() {
     std::lock_guard lock(m_mutex);
     m_pending.clear();
+    m_lastComplete = 0;
     m_hasComplete = false;
+    m_lastCountedFrame = 0;
+    m_hasCountedFrame = false;
+    m_lostSinceExpire = false;
 }
 
 ReassemblyStats VideoReassembler::TakeStats() {
