@@ -186,7 +186,8 @@ void AudioPlayer::Run() {
     int16_t out[kFrames * 2];
     while (m_running) {
         m_jitter.Pop(out, kFrames);
-        const float v = m_volume;
+        const float rawV = m_volume.load();
+        const float v = std::isfinite(rawV) ? std::clamp(rawV, 0.f, 1.f) : 1.f;
         if (v < 0.999f)
             for (int i = 0; i < kFrames * 2; i++) out[i] = int16_t(out[i] * v);
         int error = 0;
@@ -238,6 +239,7 @@ void AudioPlayer::PushPacket(const uint8_t* data, size_t size) {
 bool MicCapture::Start(PacketSink sink) {
     Stop();
     m_sink = std::move(sink);
+    m_enabled.store(true);
     if (!m_encoder.Init(rc::kAudioSampleRate, 1, 48000, true)) return false;
     AAudioStreamBuilder* b = nullptr;
     const aaudio_result_t bRes = AAudio_createStreamBuilder(&b);
@@ -290,6 +292,8 @@ bool MicCapture::Start(PacketSink sink) {
 }
 
 void MicCapture::Stop() {
+    m_enabled.store(false);
+    m_restart.store(false);
     if (m_stream) {
         AAudioStream_requestStop(m_stream);
         AAudioStream_close(m_stream);
@@ -304,9 +308,10 @@ aaudio_data_callback_result_t MicCapture::Callback(AAudioStream*, void* user, vo
 }
 
 void MicCapture::ErrorCallback(AAudioStream*, void* user, aaudio_result_t error) {
-    if (error == AAUDIO_ERROR_DISCONNECTED) {
+    auto* self = static_cast<MicCapture*>(user);
+    if (error == AAUDIO_ERROR_DISCONNECTED && self && self->m_enabled.load()) {
         RC_LOGI("Microphone stream disconnected, scheduling restart");
-        static_cast<MicCapture*>(user)->ScheduleRestart();
+        self->ScheduleRestart();
     }
 }
 
@@ -315,6 +320,7 @@ void MicCapture::ErrorCallback(AAudioStream*, void* user, aaudio_result_t error)
 bool MicCapture::Start(PacketSink sink) {
     Stop();
     m_sink = std::move(sink);
+    m_enabled.store(true);
     if (!m_encoder.Init(rc::kAudioSampleRate, 1, 48000, true)) return false;
     m_stream = OpenPulse(PA_STREAM_RECORD, 1, "Microphone", 10);
     if (!m_stream) return false;
@@ -333,6 +339,8 @@ bool MicCapture::Start(PacketSink sink) {
 }
 
 void MicCapture::Stop() {
+    m_enabled.store(false);
+    m_restart.store(false);
     m_running = false;
     if (m_thread.joinable()) m_thread.join();
     if (m_stream) {
@@ -358,7 +366,7 @@ void MicCapture::Run() {
 #endif
 
 void MicCapture::PollRestart() {
-    if (!m_restart.load() || !m_sink) return;
+    if (!m_enabled.load() || !m_restart.load() || !m_sink) return;
     const int64_t now = rc::NowNs();
     if (now - m_lastRestartNs < 1'000'000'000LL) return;
     m_lastRestartNs = now;
@@ -369,7 +377,14 @@ void MicCapture::PollRestart() {
 }
 
 void MicCapture::OnSamples(const void* audio, int32_t frames) {
-    if (m_muted || !audio || frames <= 0 || m_channels <= 0 || m_rate <= 0) return;
+    if (!audio || frames <= 0 || m_channels <= 0 || m_rate <= 0) return;
+    if (m_muted.load()) {
+        m_pending.clear();
+        m_hpfPrevIn = 0.f;
+        m_hpfPrevOut = 0.f;
+        m_gateHoldFrames = 0;
+        return;
+    }
     const auto* in = static_cast<const int16_t*>(audio);
     const int ch = m_channels;
     if (m_rate == int(rc::kAudioSampleRate) && ch == 1 && !m_float) {

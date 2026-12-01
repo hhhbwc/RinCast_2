@@ -107,6 +107,7 @@ class AmfEncoder final : public VideoEncoder {
                 amf::AMFComponentPtr av1Probe;
                 if (lib.factory->CreateComponent(m_context, ComponentId(rc::VideoCodec::AV1), &av1Probe) == AMF_OK) {
                     isModernRdna = true;
+                    if (av1Probe) av1Probe->Terminate();
                 }
             }
         }

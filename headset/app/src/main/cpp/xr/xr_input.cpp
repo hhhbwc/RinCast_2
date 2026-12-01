@@ -1,6 +1,7 @@
 #include "xr_input.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 #include "rc/platform.h"
@@ -509,17 +510,23 @@ void XrInput::SetSimultaneous(bool on) {
 }
 
 void XrInput::Vibrate(int hand, float amplitude, float durationS, float frequency) {
+    if (hand < 0 || hand >= 2) return;
+    const float amp = std::isfinite(amplitude) ? std::clamp(amplitude, 0.f, 1.f) : 0.f;
+    const float dur = std::isfinite(durationS) ? std::clamp(durationS, 0.f, 10.f) : 0.f;
+    const float freq = (std::isfinite(frequency) && frequency > 0.f) ? frequency : XR_FREQUENCY_UNSPECIFIED;
+    if (amp <= 0.f || dur <= 0.f) return;
 #ifdef RINCAST_PICO_LEGACY
     if (m_legacy) {
-        (void)frequency;
-        m_legacy->TriggerHaptic(hand, amplitude, durationS);
+        (void)freq;
+        m_legacy->TriggerHaptic(hand, amp, dur);
         return;
     }
 #endif
+    if (!m_xr || !m_xr->Session() || m_haptic == XR_NULL_HANDLE) return;
     XrHapticVibration v{XR_TYPE_HAPTIC_VIBRATION};
-    v.amplitude = amplitude;
-    v.duration = XrDuration(durationS * 1e9);
-    v.frequency = frequency;
+    v.amplitude = amp;
+    v.duration = XrDuration(double(dur) * 1e9);
+    v.frequency = freq;
     XrHapticActionInfo hi{XR_TYPE_HAPTIC_ACTION_INFO};
     hi.action = m_haptic;
     hi.subactionPath = m_handPath[hand];
