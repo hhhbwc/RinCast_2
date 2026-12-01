@@ -126,7 +126,7 @@ if ($Skip -notcontains 'pc') {
     }
     New-Item -ItemType Directory -Force $stage | Out-Null
     $bin = Join-Path $build "pc\bin\$Config"
-    $items = @('RinCast Streamer.exe', 'rincast-audio-setup.exe', 'ui', 'driver')
+    $items = @('RinCast Streamer.exe', 'RinCast Service.exe', 'rincast-audio-setup.exe', 'ui', 'driver')
     # Only when asked for: an older build folder may still hold a runtime from before.
     if ($OpenXR -and (Test-Path "$bin\openxr")) { $items += 'openxr' }
     foreach ($item in $items) { Copy-Replacing (Join-Path $bin $item) $stage }

@@ -57,6 +57,7 @@ endif()
 
 add_subdirectory(../shared ${CMAKE_BINARY_DIR}/shared)
 add_subdirectory(streamer)
+add_subdirectory(service)
 if(EXISTS ${CMAKE_CURRENT_LIST_DIR}/driver-openvr/CMakeLists.txt)
   add_subdirectory(driver-openvr)
 endif()

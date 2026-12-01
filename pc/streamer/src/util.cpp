@@ -4,12 +4,16 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <tlhelp32.h>
+#include <wtsapi32.h>
 
+#include <atomic>
 #include <climits>
 #include <fstream>
 
+#pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "crypt32.lib")
 #pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "wtsapi32.lib")
 
 namespace rcs {
 
@@ -31,6 +35,46 @@ std::string Narrow(const std::wstring& s) {
     return out;
 }
 
+namespace {
+std::atomic<bool> g_serviceChildMode{false};
+
+void MigrateUserDataToProgramData(const std::filesystem::path& programDataDir) {
+    std::error_code ec;
+    if (std::filesystem::exists(programDataDir / L"settings.json", ec)) return;
+    const DWORD sessionId = WTSGetActiveConsoleSessionId();
+    if (sessionId == 0xFFFFFFFF) return;
+    HANDLE userToken = nullptr;
+    if (!WTSQueryUserToken(sessionId, &userToken) || !userToken) return;
+    PWSTR userLocal = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, userToken, &userLocal)) && userLocal) {
+        const std::filesystem::path oldDir = std::filesystem::path(userLocal) / L"RinCast";
+        CoTaskMemFree(userLocal);
+        const std::filesystem::path oldSettings = oldDir / L"settings.json";
+        if (std::filesystem::exists(oldSettings, ec)) {
+            std::filesystem::copy_file(oldSettings, programDataDir / L"settings.json",
+                                       std::filesystem::copy_options::skip_existing, ec);
+        }
+    }
+    CloseHandle(userToken);
+}
+}  // namespace
+
+void SetServiceChildMode(bool on) { g_serviceChildMode.store(on, std::memory_order_relaxed); }
+
+bool IsServiceChildMode() { return g_serviceChildMode.load(std::memory_order_relaxed); }
+
+bool IsRunningAsSystem() {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
+    BYTE buf[SECURITY_MAX_SID_SIZE + sizeof(TOKEN_USER)]{};
+    DWORD size = 0;
+    const bool ok = GetTokenInformation(token, TokenUser, buf, sizeof(buf), &size) != FALSE;
+    CloseHandle(token);
+    if (!ok) return false;
+    const auto* tu = reinterpret_cast<const TOKEN_USER*>(buf);
+    return IsWellKnownSid(tu->User.Sid, WinLocalSystemSid) != FALSE;
+}
+
 std::filesystem::path DataDir() {
     static const std::filesystem::path dir = [] {
         wchar_t custom[MAX_PATH]{};
@@ -38,6 +82,18 @@ std::filesystem::path DataDir() {
         std::filesystem::path p;
         if (customLen > 0 && customLen < MAX_PATH) {
             p = std::filesystem::path(custom);
+        } else if (IsServiceChildMode() || IsRunningAsSystem()) {
+            PWSTR path = nullptr;
+            if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_ProgramData, 0, nullptr, &path))) {
+                p = std::filesystem::path(path) / L"RinCast";
+                CoTaskMemFree(path);
+            } else {
+                p = std::filesystem::path(L"C:\\ProgramData\\RinCast");
+            }
+            std::error_code ec;
+            std::filesystem::create_directories(p, ec);
+            MigrateUserDataToProgramData(p);
+            return p;
         } else {
             PWSTR path = nullptr;
             if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &path))) {
