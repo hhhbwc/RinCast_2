@@ -153,6 +153,10 @@ void Text(const std::wstring& text) {
 }
 
 void TogglePcKeyboard() {
+    if (IsServiceChildMode() || IsRunningAsSystem()) {
+        RC_LOGW("Refusing TogglePcKeyboard ShellExecute under SYSTEM service context");
+        return;
+    }
     const HRESULT hrInit = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     const bool needUninit = SUCCEEDED(hrInit);
     bool toggled = false;
