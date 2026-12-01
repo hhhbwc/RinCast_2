@@ -1009,13 +1009,18 @@ float XrContext::RefreshRate() const {
 // CPU at 4 and keeps the GPU at 3 or more, the same ceilings with a far higher floor, and the
 // headsets ran hot with it while streaming. It is also what a Quest app gets that asks for
 // nothing, so this is asked for as soon as the session runs.
-void XrContext::SetPerformanceLevels() {
+void XrContext::SetPerformanceLevels(bool high) {
     if (!HasExtension(XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME) || !m_running) return;
+    if (m_perfSet && m_perfHigh == high) return;
     auto set = GetProc<PFN_xrPerfSettingsSetPerformanceLevelEXT>(m_instance, "xrPerfSettingsSetPerformanceLevelEXT");
     if (!set) return;
-    set(m_session, XR_PERF_SETTINGS_DOMAIN_CPU_EXT, XR_PERF_SETTINGS_LEVEL_SUSTAINED_LOW_EXT);
-    set(m_session, XR_PERF_SETTINGS_DOMAIN_GPU_EXT, XR_PERF_SETTINGS_LEVEL_SUSTAINED_LOW_EXT);
-    RC_LOGI("Performance level: sustained low");
+    const XrPerfSettingsLevelEXT lvl =
+        high ? XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT : XR_PERF_SETTINGS_LEVEL_SUSTAINED_LOW_EXT;
+    set(m_session, XR_PERF_SETTINGS_DOMAIN_CPU_EXT, lvl);
+    set(m_session, XR_PERF_SETTINGS_DOMAIN_GPU_EXT, lvl);
+    m_perfSet = true;
+    m_perfHigh = high;
+    RC_LOGI("Performance level: %s", high ? "sustained high" : "sustained low");
 }
 
 // ROUND20 L17 rework R2: the enumeration the swapchain setup used to inline. The XrResult

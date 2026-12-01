@@ -31,6 +31,7 @@ struct Window {
     bool resizable = true;
     bool showChrome = true;     // handle bar under the window
     bool layerBacked = false;   // content shown by a compositor layer (hole punched)
+    bool layerOverlay = false;  // compositor overlay above the projection layer (skip eye draw & holePunch)
     bool canvasLayer = false;   // UI drawn by the app into a compositor layer of its own, not the eye images
     bool removed = false;       // Remove() was called; freed at the next Update()
     // A window that does its own pointing (the keyboard): it gets both hands every frame, so one
