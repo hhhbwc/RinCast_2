@@ -931,6 +931,44 @@ void TestCloudMalformedJsonResponses() {
     std::printf("headset Cloud: malformed JSON, expiresIn clamping, and port bounds ok\n");
 }
 
+// Verifies StreamClient no-throw JSON helpers, rendezvous peer parsing, port-guess wraparound, and decode sample clamping.
+// Prevents malformed wire packets or NaN timing values from crashing or wrapping UDP ports on the headset network thread.
+// Called by main() in rincast-headset-tests.
+void TestStreamClientParsingAndBounds() {
+    CHECK(rv::JsonStrField(rv::json(), "reason", "fallback") == "fallback");
+    CHECK(rv::JsonStrField(rv::json::array(), "reason", "fallback") == "fallback");
+    CHECK(rv::JsonStrField(rv::json{{"reason", 123}}, "reason", "fallback") == "fallback");
+    CHECK(rv::JsonStrField(rv::json{{"reason", "pending_approval"}}, "reason", "fallback") == "pending_approval");
+
+    std::vector<std::string> peers;
+    CHECK(!rv::ParseRendezvousPeers(rv::json(), "s1", peers));
+    CHECK(!rv::ParseRendezvousPeers(rv::json{{"op", 123}, {"session", "s1"}}, "s1", peers));
+    CHECK(!rv::ParseRendezvousPeers(rv::json{{"op", "registered"}, {"session", "wrong"}}, "s1", peers));
+    CHECK(rv::ParseRendezvousPeers(
+        rv::json{{"op", "registered"}, {"session", "s1"}, {"peers", rv::json::array({nullptr, 42, "1.2.3.4:5000"})}, {"peer", "5.6.7.8:6000"}},
+        "s1", peers));
+    CHECK(peers.size() == 2 && peers[0] == "1.2.3.4:5000" && peers[1] == "5.6.7.8:6000");
+    CHECK(rv::ParseRendezvousPeers(
+        rv::json{{"op", "registered"}, {"session", "s1"}, {"peers", "not-an-array"}, {"peer", 99}}, "s1", peers));
+    CHECK(peers.empty());
+
+    uint16_t p = 0;
+    CHECK(rv::GuessNeighborPort(1000, 1, p) && p == 1001);
+    CHECK(rv::GuessNeighborPort(1000, -1, p) && p == 999);
+    CHECK(!rv::GuessNeighborPort(1, -1, p));
+    CHECK(!rv::GuessNeighborPort(65535, 1, p));
+    CHECK(!rv::GuessNeighborPort(65534, 2, p));
+
+    uint32_t us = 0;
+    CHECK(rv::SanitizeDecodeSampleUs(4.25, us) && us == 4250u);
+    CHECK(rv::SanitizeDecodeSampleUs(0.0, us) && us == 0u);
+    CHECK(rv::SanitizeDecodeSampleUs(999999.0, us) && us == 10'000'000u);
+    CHECK(!rv::SanitizeDecodeSampleUs(-1.0, us));
+    CHECK(!rv::SanitizeDecodeSampleUs(std::numeric_limits<double>::quiet_NaN(), us));
+    CHECK(!rv::SanitizeDecodeSampleUs(std::numeric_limits<double>::infinity(), us));
+    std::printf("headset StreamClient: no-throw JSON, port-guess bounds, and decode sample guards ok\n");
+}
+
 }  // namespace
 
 int main() {
@@ -943,6 +981,7 @@ int main() {
     TestDecoderGeometryLifecycle();
     TestCloudRequestLifetime();
     TestCloudMalformedJsonResponses();
+    TestStreamClientParsingAndBounds();
     TestStreamClientConcurrencyAndLoopback();
     if (g_failures) {
         std::printf("FAILED: %d check(s)\n", g_failures);
