@@ -373,6 +373,7 @@ void StreamClient::SendPointer(const rc::PointerPayload& p) {
 }
 
 void StreamClient::SendAudio(const uint8_t* data, size_t size) {
+    if (!data || size == 0) return;
     std::lock_guard lock(m_mutex);
     if (m_connection) m_connection->Send(rc::PacketType::Audio, data, size);
 }
@@ -449,8 +450,10 @@ void StreamClient::SetDecodeQuantiles(bool on) {
 
 void StreamClient::FeedDecodeSample(double decodeMs) {
     if (!m_decodeQuantilesOn.load(std::memory_order_relaxed)) return;
+    uint32_t us = 0;
+    if (!SanitizeDecodeSampleUs(decodeMs, us)) return;
     const uint32_t idx = uint32_t(m_decodeIdx.fetch_add(1, std::memory_order_relaxed) % kDecodeRing);
-    m_decodeRing[idx].store(uint32_t(decodeMs * 1000.0 + 0.5), std::memory_order_relaxed);
+    m_decodeRing[idx].store(us, std::memory_order_relaxed);
     m_decodeCount.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -471,6 +474,7 @@ std::pair<double, double> StreamClient::TakeDecodeQuantiles() {
 
 
 void StreamClient::OnPacket(rc::PacketType type, const uint8_t* payload, size_t size) {
+    if (!payload) return;
     switch (type) {
         case rc::PacketType::Video:
         case rc::PacketType::VideoParity: {
@@ -633,17 +637,15 @@ void StreamClient::SendFeedback() {
 // "registered" messages from the rendezvous list every address the PC can be
 // reached on: where the server saw it, plus its LAN / IPv6 / router-mapped addresses.
 void StreamClient::HandleRendezvous(const uint8_t* data, size_t size, const ConnectTarget& target) {
+    if (!data || size <= 4) return;
     json j;
     try {
         j = json::parse(reinterpret_cast<const char*>(data) + 4, reinterpret_cast<const char*>(data) + size);
     } catch (...) {
         return;
     }
-    if (j.value("op", "") != "registered" || j.value("session", "") != target.cloudSession) return;
     std::vector<std::string> list;
-    for (const auto& p : j.value("peers", json::array()))
-        if (p.is_string()) list.push_back(p.get<std::string>());
-    if (j.contains("peer") && j["peer"].is_string()) list.push_back(j["peer"].get<std::string>());
+    if (!ParseRendezvousPeers(j, target.cloudSession, list)) return;
     std::lock_guard lock(m_mutex);
     m_rvRegistered = true;
     for (const auto& s : list) {
@@ -684,8 +686,10 @@ void SendWithPortGuesses(rc::UdpSocket& s, const rc::NetAddress& a, const std::v
     s.SendTo(a, bytes.data(), bytes.size());
     if (!guess || a.v6 || rc::IsPrivateLan(a.ip)) return;
     for (int d : {1, 2, 3, 4, -1}) {
+        uint16_t candPort = 0;
+        if (!GuessNeighborPort(a.port, d, candPort)) continue;
         rc::NetAddress q = a;
-        q.port = uint16_t(a.port + d);
+        q.port = candPort;
         s.SendTo(q, bytes.data(), bytes.size());
     }
 }
@@ -810,9 +814,9 @@ void StreamClient::Run(ConnectTarget target, json hello) {
                 r = json::parse(reply.json);
             } catch (...) {
             }
-            const std::string reason = r.value("reason", "");
+            const std::string reason = JsonStrField(r, "reason");
             std::lock_guard lock(m_mutex);
-            m_status = r.value("message", "The PC refused the connection.");
+            m_status = JsonStrField(r, "message", "The PC refused the connection.");
             // "approval_conflict": another identity is asking under this headset's name, so the PC
             // keeps its approval bound to that one. Wait exactly like a pending approval instead of
             // giving up - once the user settles it on the PC, the retry connects on its own.
@@ -832,13 +836,13 @@ void StreamClient::Run(ConnectTarget target, json hello) {
         } catch (...) {
             continue;
         }
-        if (m_remote && w.value("proof", "") != rc::WelcomeProof(target.connectSecret, reply.publicKey, keys.publicKey)) {
+        if (m_remote && JsonStrField(w, "proof") != rc::WelcomeProof(target.connectSecret, reply.publicKey, keys.publicKey)) {
             RC_LOGW("Welcome proof mismatch from %s", from.ToString().c_str());
             continue;
         }
         const auto sk = rc::crypto::DeriveSessionKeys(
             keys.secretKey, reply.publicKey, keys.publicKey, reply.publicKey,
-            rc::SessionContext(nonce, w.value("nonce", ""), m_remote ? target.connectSecret : ""));
+            rc::SessionContext(nonce, JsonStrField(w, "nonce"), m_remote ? target.connectSecret : ""));
         if (!sk.valid) {
             RC_LOGW("Rejecting Welcome with low-order X25519 public key from %s", from.ToString().c_str());
             continue;
@@ -856,7 +860,7 @@ void StreamClient::Run(ConnectTarget target, json hello) {
         {
             std::lock_guard lock(m_mutex);
             m_connection = std::move(conn);
-            m_serverName = w.value("name", target.name);
+            m_serverName = JsonStrField(w, "name", target.name);
             m_status = "Connected";
         }
         m_state = State::Connected;

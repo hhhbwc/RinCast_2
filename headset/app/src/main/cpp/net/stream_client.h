@@ -1,8 +1,10 @@
 // Headset networking: LAN discovery and the stream connection to a PC.
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <functional>
 #include <utility>
 #include <map>
@@ -21,6 +23,53 @@
 namespace rv {
 
 using json = nlohmann::json;
+
+// Reads a string field from a JSON object without throwing on null, non-object, or wrong-typed values.
+// Prevents malformed Reject/Welcome/Rendezvous packets from terminating the StreamClient network thread.
+// Called by StreamClient in stream_client.cpp and unit-tested by rincast-headset-tests.
+inline std::string JsonStrField(const json& obj, const char* key, const std::string& fallback = {}) {
+    if (!obj.is_object()) return fallback;
+    const auto it = obj.find(key);
+    return (it != obj.end() && it->is_string()) ? it->get<std::string>() : fallback;
+}
+
+// Validates a rendezvous "registered" JSON message and extracts string peer endpoints without throwing.
+// Prevents malformed rendezvous datagrams from aborting StreamClient::HandleRendezvous via json::type_error.
+// Called by StreamClient::HandleRendezvous() in stream_client.cpp and unit-tested by rincast-headset-tests.
+inline bool ParseRendezvousPeers(const json& j, const std::string& expectedSession, std::vector<std::string>& outPeers) {
+    outPeers.clear();
+    if (!j.is_object()) return false;
+    if (JsonStrField(j, "op") != "registered" || JsonStrField(j, "session") != expectedSession) return false;
+    if (const auto it = j.find("peers"); it != j.end() && it->is_array()) {
+        for (const auto& p : *it) {
+            if (p.is_string()) outPeers.push_back(p.get<std::string>());
+        }
+    }
+    if (const auto it = j.find("peer"); it != j.end() && it->is_string()) {
+        outPeers.push_back(it->get<std::string>());
+    }
+    return true;
+}
+
+// Computes a neighbor UDP port offset while rejecting wraparound to port 0 or > 65535.
+// Prevents port-prediction probes from sending to invalid port 0 or wrapped low ports.
+// Called by SendWithPortGuesses() in stream_client.cpp and unit-tested by rincast-headset-tests.
+inline bool GuessNeighborPort(uint16_t basePort, int delta, uint16_t& outPort) {
+    const int cand = int(basePort) + delta;
+    if (cand <= 0 || cand > 65535) return false;
+    outPort = uint16_t(cand);
+    return true;
+}
+
+// Converts a decode duration in milliseconds to bounded microseconds, rejecting non-finite or negative values.
+// Prevents undefined float-to-uint32 conversion in FeedDecodeSample() on corrupt timing samples.
+// Called by StreamClient::FeedDecodeSample() in stream_client.cpp and unit-tested by rincast-headset-tests.
+inline bool SanitizeDecodeSampleUs(double decodeMs, uint32_t& outUs) {
+    if (!std::isfinite(decodeMs) || decodeMs < 0.0) return false;
+    const double clamped = std::min(decodeMs, 10000.0);
+    outUs = uint32_t(clamped * 1000.0 + 0.5);
+    return true;
+}
 
 struct DiscoveredPc {
     bool viaVpn = false;  // it answered through a VPN, not on this network
