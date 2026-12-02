@@ -15,18 +15,63 @@ $userUn = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\RinCast'
 $machineUn = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\RinCast'
 
 $installDir = $PSScriptRoot.TrimEnd('\')
-$loc = (Get-ItemProperty $userUn -ErrorAction SilentlyContinue).InstallLocation
-if (-not $loc -and $isAdmin) { $loc = (Get-ItemProperty $machineUn -ErrorAction SilentlyContinue).InstallLocation }
-if ($loc) { $installDir = $loc.TrimEnd('\') }
+if ($isAdmin) {
+    # Never let user-writable HKCU redirect an elevated uninstall.
+    if (-not (Test-Path (Join-Path $installDir '.rincast-install'))) {
+        $loc = (Get-ItemProperty $machineUn -ErrorAction SilentlyContinue).InstallLocation
+        if ($loc) { $installDir = $loc.TrimEnd('\') }
+    }
+} else {
+    $loc = (Get-ItemProperty $userUn -ErrorAction SilentlyContinue).InstallLocation
+    if ($loc) { $installDir = $loc.TrimEnd('\') }
+}
+
+function Test-AdminOnlyPathAcl([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return $false }
+    $allowedOwners = @(
+        'S-1-5-18', 'S-1-5-32-544',
+        'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+    )
+    $allowedWriters = $allowedOwners + @('S-1-3-0')
+    $cur = [System.IO.Path]::GetFullPath($Path).TrimEnd('\')
+    if ($cur -match '^[A-Za-z]:$') { $cur += '\' }
+    $root = [System.IO.Path]::GetPathRoot($cur)
+    while ($true) {
+        $item = Get-Item -LiteralPath $cur -Force -ErrorAction SilentlyContinue
+        if (-not $item) { return $false }
+        if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { return $false }
+        $acl = Get-Acl -LiteralPath $cur -ErrorAction SilentlyContinue
+        if (-not $acl) { return $false }
+        $ownerSid = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+        if ($allowedOwners -notcontains $ownerSid) { return $false }
+        $isRoot = ($cur.TrimEnd('\') -ieq $root.TrimEnd('\'))
+        $writeMask = if ($isRoot) { 0x500D0042 } else { 0x500D0156 }
+        foreach ($rule in $acl.Access) {
+            if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) { continue }
+            if ($rule.PropagationFlags -band [System.Security.AccessControl.PropagationFlags]::InheritOnly) { continue }
+            $sid = try { $rule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value } catch { '' }
+            if ($allowedWriters -contains $sid) { continue }
+            if (([int]$rule.FileSystemRights) -band $writeMask) { return $false }
+        }
+        if ($isRoot) { break }
+        $parent = Split-Path -Parent $cur
+        if (-not $parent -or $parent -ieq $cur) { break }
+        $cur = $parent
+    }
+    return $true
+}
+
+$trustedAdminDir = $isAdmin -and (Test-Path (Join-Path $installDir '.rincast-install')) -and (Test-AdminOnlyPathAcl $installDir)
 
 if ($isAdmin) {
     $serviceExe = Join-Path $installDir 'RinCast Service.exe'
-    if (Test-Path $serviceExe) {
+    if ($trustedAdminDir -and (Test-Path $serviceExe) -and (Test-AdminOnlyPathAcl $serviceExe)) {
         & $serviceExe --uninstall | Out-Null
     } else {
         $svc = Get-Service -Name 'RinCastService' -ErrorAction SilentlyContinue
         if ($svc) {
             Stop-Service -Name 'RinCastService' -Force -ErrorAction SilentlyContinue
+            try { $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(20)) } catch {}
             & sc.exe delete RinCastService | Out-Null
         }
     }
@@ -37,26 +82,32 @@ if ($running) {
     $running | Stop-Process -Force
     $running | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
 }
+$capRunning = Get-Process 'RinCast Capture' -ErrorAction SilentlyContinue
+if ($capRunning) {
+    $capRunning | Stop-Process -Force -ErrorAction SilentlyContinue
+    $capRunning | Wait-Process -Timeout 5 -ErrorAction SilentlyContinue
+}
 
 $audioRestoreFailed = $false
 $streamer = Join-Path $installDir 'RinCast Streamer.exe'
 if (Test-Path $streamer) {
-    try {
-        if ($isAdmin) {
-            $p = Start-Process -FilePath $streamer -ArgumentList '--restore-audio-defaults' -Wait -PassThru -ErrorAction Stop
-        } else {
-            $p = Start-Process -FilePath $streamer -ArgumentList '--restore-audio-defaults' -Verb RunAs -Wait -PassThru -ErrorAction Stop
-        }
-        if ($p -and $p.ExitCode -ne 0) { $audioRestoreFailed = $true }
-    } catch {
+    if ($isAdmin -and (-not $trustedAdminDir -or -not (Test-AdminOnlyPathAcl $streamer))) {
+        Write-Warning "Skipping elevated audio restore because $streamer failed ACL check."
         $audioRestoreFailed = $true
-        Write-Warning "Failed to restore default audio devices: $($_.Exception.Message)"
+    } else {
+        try {
+            $p = Start-Process -FilePath $streamer -ArgumentList '--restore-audio-defaults' -Wait -PassThru -ErrorAction Stop
+            if ($p -and $p.ExitCode -ne 0) { $audioRestoreFailed = $true }
+        } catch {
+            $audioRestoreFailed = $true
+            Write-Warning "Failed to restore default audio devices: $($_.Exception.Message)"
+        }
     }
 }
 
 if ($isAdmin) {
     $setup = Join-Path $installDir 'rincast-audio-setup.exe'
-    if (Test-Path $setup) { & $setup remove | Out-Null }
+    if ($trustedAdminDir -and (Test-Path $setup) -and (Test-AdminOnlyPathAcl $setup)) { & $setup remove | Out-Null }
 
     foreach ($store in 'Root', 'TrustedPublisher') {
         Get-ChildItem "Cert:\LocalMachine\$store" | Where-Object Subject -eq 'CN=RinCast Test Signing' | Remove-Item -ErrorAction SilentlyContinue
