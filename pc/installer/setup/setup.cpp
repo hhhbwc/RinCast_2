@@ -252,13 +252,17 @@ bool IsSafeRelativePayloadPath(const std::string& rel) {
 }
 
 bool Extract(const fs::path& to) {
-    std::ifstream f(SelfPath(), std::ios::binary);
+    std::ifstream f(SelfPath(), std::ios::binary | std::ios::ate);
+    const std::streamoff totalSize = f.tellg();
+    if (!f || totalSize < 20) return false;
     uint64_t start = 0;
     uint32_t count = 0;
-    f.seekg(-20, std::ios::end);
+    char magic[8] = {};
+    f.seekg(totalSize - 20);
     f.read(reinterpret_cast<char*>(&start), 8);
     f.read(reinterpret_cast<char*>(&count), 4);
-    if (!f) return false;
+    f.read(magic, 8);
+    if (!f || !std::equal(magic, magic + 8, kMagic) || count > 4096 || start > uint64_t(totalSize - 20)) return false;
     f.seekg(std::streamoff(start));
     std::vector<char> buf(1 << 20);
     std::error_code ec;
@@ -305,7 +309,10 @@ int RunScript(const fs::path& script, const std::wstring& args, const Progress& 
                        L"-ExecutionPolicy Bypass -File \"" + script.wstring() + L"\" " + args;
     SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
     HANDLE readPipe = nullptr, writePipe = nullptr;
-    CreatePipe(&readPipe, &writePipe, &sa, 0);
+    if (!CreatePipe(&readPipe, &writePipe, &sa, 0)) {
+        error = L"Could not create output pipe.";
+        return -1;
+    }
     SetHandleInformation(readPipe, HANDLE_FLAG_INHERIT, 0);
     STARTUPINFOW si{sizeof(si)};
     si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
@@ -330,7 +337,10 @@ int RunScript(const fs::path& script, const std::wstring& args, const Progress& 
         log += w + L"\r\n";
         if (l.rfind("-> ", 0) == 0) p.step(w.substr(3));
         else if (l.rfind("!  ", 0) == 0) p.warning(w.substr(3));
-        else if (l.find("RinCast was not installed: ") != std::string::npos) error = w.substr(w.find(L": ") + 2);
+        else if (l.find("RinCast was not installed: ") != std::string::npos) {
+            const size_t pos = w.find(L": ");
+            error = pos != std::wstring::npos ? w.substr(pos + 2) : w;
+        }
     };
     while (ReadFile(readPipe, chunk, sizeof(chunk), &got, nullptr) && got > 0) {
         pending.append(chunk, got);

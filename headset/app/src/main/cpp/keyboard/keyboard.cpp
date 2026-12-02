@@ -27,7 +27,11 @@ uint16_t Named(const std::string& a) {
         {"left", VK_LEFT}, {"right", VK_RIGHT}, {"up", VK_UP}, {"down", VK_DOWN}, {"ins", VK_INS}, {"home", VK_HOME},
         {"end", VK_END}, {"pgup", VK_PGUP}, {"pgdn", VK_PGDN}, {"prtsc", VK_PRTSC}, {"scrlk", VK_SCRLK}, {"pause", VK_PAUSE}};
     if (auto it = m.find(a); it != m.end()) return it->second;
-    if (a.size() >= 2 && a[0] == 'f' && std::all_of(a.begin() + 1, a.end(), ::isdigit)) return uint16_t(VK_F1 + std::stoi(a.substr(1)) - 1);
+    if (a.size() >= 2 && a.size() <= 3 && a[0] == 'f' &&
+        std::all_of(a.begin() + 1, a.end(), [](unsigned char c) { return std::isdigit(c) != 0; })) {
+        const int n = std::stoi(a.substr(1));
+        if (n >= 1 && n <= 24) return uint16_t(VK_F1 + n - 1);
+    }
     return 0;
 }
 
@@ -188,6 +192,7 @@ void Keyboard::LoadImages(const Assets& assets) {
 
 void Keyboard::LoadEmoji() {
     m_emojiLoaded = true;
+    if (!m_assets) return;
     std::vector<uint8_t> color, alpha;
     int w = 0, h = 0, aw = 0, ah = 0;
     if (!m_assets->Read("keyboard/emoji-color.jpg", color) || !m_assets->Read("keyboard/emoji-alpha.png", alpha)) return;
@@ -1653,7 +1658,7 @@ bool Keyboard::DrawSwipe(Swipe& sw) const {
 }
 
 bool Keyboard::HeldStill(const Swipe& sw, int item) const {
-    if (item >= int(m_items.size())) return false;
+    if (item < 0 || item >= int(m_items.size())) return false;
     const Item& it = m_items[item];
     const float pad = it.W() * 0.15f;
     for (size_t i = sw.pts.size() > 12 ? sw.pts.size() - 12 : 0; i < sw.pts.size(); i++) {
@@ -1684,7 +1689,7 @@ void Keyboard::FinishSwipe(int sl, float now) {
     const auto keys = SwipeKeys(&kw);
     float length = 0;
     for (size_t i = 1; i < sw->pts.size(); i++) length += std::hypot(sw->pts[i].x - sw->pts[i - 1].x, sw->pts[i].y - sw->pts[i - 1].y);
-    const bool hasStart = sw->start < int(m_items.size());
+    const bool hasStart = sw->start >= 0 && sw->start < int(m_items.size());
     const Key start = hasStart ? m_items[sw->start].k : Key{};
     // a tap where the ray drifted a little is still a tap: only a real sweep counts as a swipe
     if (sw->keys.size() < 2 || length < kw * 1.3f || (sw->keys.size() < 3 && length < kw * 2.0f)) {
@@ -1847,8 +1852,9 @@ void Keyboard::FinishFlick(int sl) {
     s.flick = -1;
     if (item < 0 || item >= int(m_items.size())) return;
     const auto& chars = m_items[item].k.flick;
+    if (chars.empty()) return;
     Key k;
-    k.ch = s.flickDir < int(chars.size()) ? chars[s.flickDir] : chars[0];
+    k.ch = (s.flickDir >= 0 && s.flickDir < int(chars.size())) ? chars[s.flickDir] : chars[0];
     k.label = *k.ch;
     Press(k, true);
 }

@@ -208,7 +208,13 @@ void VideoDecoder::Shutdown() {
     m_configured = false;
     {
         std::lock_guard lock(m_mutex);
+        m_queue.clear();
+        m_infos.clear();
         m_chain.Reset();
+    }
+    {
+        std::lock_guard lock(m_statsMutex);
+        m_inputTimes.clear();
     }
     ReleaseImage(m_image, m_eglImage);
     m_image = nullptr;
@@ -418,9 +424,11 @@ void VideoDecoder::InputLoop() {
                      .c_str());
             const media_status_t returnStatus =
                 AMediaCodec_queueInputBuffer(m_codecHandle, size_t(index), 0, 0, uint64_t(p.frameIndex), 0);
-            if (returnStatus != AMEDIA_OK)
+            if (returnStatus != AMEDIA_OK) {
                 Fail("queueInputBuffer empty-buffer return failed",
                      rc::StrFormat("status=%d frame=%u index=%zu", int(returnStatus), p.frameIndex, size_t(index)).c_str());
+                break;
+            }
             std::lock_guard lock(m_mutex);
             m_queue.clear();
             m_chain.OnQueueEviction();
