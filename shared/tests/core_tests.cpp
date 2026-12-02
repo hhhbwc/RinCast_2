@@ -6983,6 +6983,42 @@ static void TestFrameGenerationQuota() {
     std::printf("ok\n");
 }
 
+static void TestFrameGenerationKeptFallback() {
+    std::printf("frame generation keptReady fallback: ");
+    rc::FrameGenerationQuota quota;
+    rc::GenerationInput in;
+    in.enabled = in.vr = in.hasFrame = in.swapchain = true;
+    in.motionMoves = true;
+    in.motionConsistent = true;
+    in.motionFrameNs = 22'222'222;
+    in.sinceFrameNs = 11'111'111;
+    in.displayNs = 11'111'111;
+    in.motionIntervalSmoothNs = 22'222'222;
+    in.fieldWidth = 2496;
+    in.fieldHeight = 1312;
+    in.upscaled = true;
+
+    // When upscaled kept FBO failed AND external is not ready, reject cleanly before swapchain acquire/spend.
+    in.keptReady = false;
+    in.externalReady = false;
+    quota.Arm(true, 1);
+    auto d = rc::DecideFrameGeneration(quota, in);
+    CHECK(!d.draw && d.reason == rc::GenerationRejectReason::TextureUnavailable && quota.credit == 1);
+
+    // When upscaled kept FBO failed BUT external fallback texture is ready, fall back to External without failing.
+    in.externalReady = true;
+    d = rc::DecideFrameGeneration(quota, in);
+    CHECK(d.draw && d.path == rc::GenerationPath::External && quota.credit == 0);
+
+    // When keptReady is restored, select Kept path normally.
+    in.keptReady = true;
+    in.externalReady = false;
+    quota.Arm(true, 1);
+    d = rc::DecideFrameGeneration(quota, in);
+    CHECK(d.draw && d.path == rc::GenerationPath::Kept && quota.credit == 0);
+    std::printf("ok\n");
+}
+
 
 // ROUND19 T3: the disconnect/reconnect state machine at the connection level (the
 // session-level paths are mapped in the stick's AUDIT; the streamer owns those and
@@ -9877,6 +9913,112 @@ static void TestAdaptiveFecClosedLoopSim() {
     std::printf("adaptive FEC closed-loop sim (Quest2 SteamVR burst + 0.05%% micro-loss + clean decay): ok\n");
 }
 
+static void TestVrClosedLoop60sSim() {
+    using namespace rc;
+    constexpr int64_t kSec = 1'000'000'000LL;
+    constexpr int64_t kTickNs = 100'000'000LL;  // 100 ms feedback loop -> 600 ticks = 60.0 s
+    constexpr uint32_t kTargetKbps = 140000;
+    constexpr uint32_t kFloorKbps = 25000;
+
+    int64_t now = 10 * kSec;
+    QueueGuard guard;
+    guard.Configure(GuardConfigFor(StreamProfile::Balanced));
+    LossBrakeState brake{};
+    AdaptiveFecState fec{};
+    fec.Init(0, now);
+
+    StaleFlushState flush{};
+    double lossAvg = 0.0;
+    double queueMs = 18.0;
+    uint32_t minEffectiveRate = kTargetKbps;
+    uint32_t sentFrames = 0;
+    uint32_t droppedFrames = 0;
+    int fecOscillations = 0;
+    int lastFec = fec.currentPercent;
+    bool sawBrakeEngage = false;
+    bool sawBrakeHoldWithoutPrematureRelease = false;
+    bool sawGuardDip = false;
+    bool sawFlushRecovery = false;
+    bool sawFinalRecovery = false;
+
+    for (int tick = 0; tick < 600; ++tick) {
+        now += kTickNs;
+        const double sec = double(tick) * 0.1;
+
+        // Piecewise synthetic RF + encode + decode profile across 60 simulated seconds:
+        //   0..10s:  clean Wi-Fi (180 Mbps capacity, 0% loss)
+        //   10..12s: burst RF interference (6% packet loss)
+        //   12..20s: interference clears; brake holds then ramps linearly
+        //   20..35s: weak link congestion (capacity 65 Mbps) -> queue rises when rate > 65 Mbps
+        //   35..40s: decode/render stall -> StaleFlushGate drops deltas then repairs cleanly with IDR
+        //   40..60s: healthy Wi-Fi (180 Mbps, 0% loss) -> recovery without premature zeroing or oscillation
+        double linkCapKbps = 180000.0;
+        double rawLoss = 0.0;
+        uint32_t rxFrags = 850, lostFrags = 0, framesLost = 0;
+        if (sec >= 10.0 && sec < 12.0) {
+            rawLoss = 0.06;
+            lostFrags = 51;
+            rxFrags = 799;
+            framesLost = 1;
+        } else if (sec >= 20.0 && sec < 35.0) {
+            linkCapKbps = 65000.0;
+        }
+
+        const uint32_t guardCap = guard.Cap() ? guard.Cap() : kTargetKbps;
+        const uint32_t brakeCap = brake.capKbps ? brake.capKbps : kTargetKbps;
+        const uint32_t effectiveKbps = std::clamp(std::min(guardCap, brakeCap), kFloorKbps, kTargetKbps);
+        minEffectiveRate = std::min(minEffectiveRate, effectiveKbps);
+
+        if (double(effectiveKbps) > linkCapKbps) {
+            queueMs = std::min(250.0, queueMs + (double(effectiveKbps) - linkCapKbps) / linkCapKbps * 45.0);
+        } else {
+            queueMs = std::max(18.0, queueMs - (linkCapKbps - double(effectiveKbps)) / linkCapKbps * 25.0);
+        }
+
+        lossAvg = lossAvg * 0.8 + rawLoss * 0.2;
+        const auto gr = guard.Update(kTargetKbps, queueMs, 15.0, false, now);
+        if (gr.action == QueueGuard::Action::Dip) sawGuardDip = true;
+        LossBrakeStep(brake, lossAvg, kTargetKbps, now);
+        AdaptiveFecStep(fec, lossAvg, rawLoss, lostFrags, framesLost, now);
+        if (fec.currentPercent != lastFec) {
+            ++fecOscillations;
+            lastFec = fec.currentPercent;
+        }
+
+        if (brake.capKbps > 0 && sec >= 10.0 && sec < 20.0) {
+            sawBrakeEngage = true;
+            if (sec >= 12.5 && sec < 15.0 && brake.capKbps <= kTargetKbps * 85 / 100) {
+                sawBrakeHoldWithoutPrematureRelease = true;
+            }
+        }
+
+        // Simulate 9 frames per 100ms tick (@90fps) passing through StaleFlushGate.
+        for (int f = 0; f < 9; ++f) {
+            const int64_t frameNow = now + int64_t(f) * 11'111'111LL;
+            const bool overloaded = (sec >= 35.0 && sec < 37.0);
+            const bool sendRepairIdr = (sec >= 37.0 && sec < 37.15 && f == 0);
+            const int64_t predictedDisplay = overloaded ? (frameNow - kFlushGraceNs - 10'000'000LL) : (frameNow + 20'000'000LL);
+            const FlushGate fg = StaleFlushGate(sendRepairIdr, predictedDisplay, frameNow, flush);
+            if (fg.send) ++sentFrames;
+            else ++droppedFrames;
+            if (sendRepairIdr && fg.send && !flush.chainBroken) sawFlushRecovery = true;
+        }
+        if (sec > 58.0 && effectiveKbps >= kTargetKbps * 85 / 100 && fec.currentPercent == 0 && queueMs < 30.0) {
+            sawFinalRecovery = true;
+        }
+    }
+
+    CHECK(minEffectiveRate >= kFloorKbps);  // never collapsed to 0
+    CHECK(sentFrames > 4000 && droppedFrames > 0);
+    CHECK(sawBrakeEngage && sawBrakeHoldWithoutPrematureRelease);
+    CHECK(sawGuardDip);
+    CHECK(sawFlushRecovery && !flush.chainBroken);
+    CHECK(sawFinalRecovery);
+    CHECK(fecOscillations < 20);  // no hysteresis ping-pong across 60 s
+    std::printf("VR 60s closed-loop sim (5-phase Wi-Fi/burst/congestion/flush/recovery): ok (sent=%u dropped=%u osc=%d)\n",
+                sentFrames, droppedFrames, fecOscillations);
+}
+
 int main() {
     setvbuf(stdout, nullptr, _IONBF, 0);
     TestLinkLocalDiscovery();
@@ -10008,11 +10150,13 @@ int main() {
     TestShouldForceFrameGeneration();
     TestFrameGenerationSlotJolt();
     TestFrameGenerationQuota();
+    TestFrameGenerationKeptFallback();
     TestFrameGenerationCartesian();
     TestQualityGenerationProduct();
     TestSessionDisconnectReconnect();
     TestFecDeterministic();
     TestAdaptiveFecClosedLoopSim();
+    TestVrClosedLoop60sSim();
     TestHandshakeHardening();  // A44 (TASK-HANDSHAKE-HARDEN-2026-11-22)
     TestDiscoveryAndHandshakeBounds();
     TestHandshakeAndTransport();
