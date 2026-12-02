@@ -142,14 +142,15 @@ bool IsDriverRegistered() {
 bool RegisterDriver() {
     if (IsDriverRegistered()) return true;
     const fs::path dir = DriverDirectory();
-    if (!fs::exists(dir / "driver.vrdrivermanifest")) {
+    std::error_code ec;
+    if (!fs::exists(dir / "driver.vrdrivermanifest", ec)) {
         RC_LOGW("SteamVR driver not found at %s", Narrow(dir.wstring()).c_str());
         return false;
     }
     // Preferred: vrpathreg, which also handles SteamVR's own bookkeeping.
     if (auto svr = SteamVrPath()) {
         const fs::path vrpathreg = *svr / "bin" / "win64" / "vrpathreg.exe";
-        if (fs::exists(vrpathreg)) {
+        if (fs::exists(vrpathreg, ec)) {
             RunHidden(L"\"" + vrpathreg.wstring() + L"\" adddriver \"" + dir.wstring() + L"\"");
             if (IsDriverRegistered()) return true;
         }
@@ -160,7 +161,7 @@ bool RegisterDriver() {
     json j = json::object();
     // A file that exists but cannot be parsed is not an empty one: replacing it with an
     // external_drivers-only object would drop SteamVR's runtime, config and log paths.
-    if (fs::exists(pathsFile) && !ReadJsonFile(pathsFile, j)) {
+    if (fs::exists(pathsFile, ec) && !ReadJsonFile(pathsFile, j)) {
         RC_LOGW("openvrpaths.vrpath at %s could not be parsed; not rewriting it",
                 Narrow(pathsFile.wstring()).c_str());
         return false;
@@ -168,7 +169,6 @@ bool RegisterDriver() {
     auto drivers = j.contains("external_drivers") && j["external_drivers"].is_array() ? j["external_drivers"] : json::array();
     drivers.push_back(Narrow(dir.wstring()));
     j["external_drivers"] = drivers;
-    std::error_code ec;
     fs::create_directories(pathsFile.parent_path(), ec);
     return WriteFileAtomic(pathsFile, j.dump(1, '\t'));
 }
@@ -230,7 +230,8 @@ static std::string DriverName(const fs::path& dir) {
 // first again when it launches SteamVR.
 static void PutOurDriverFirst() {
     const fs::path ours = DriverDirectory();
-    if (!fs::exists(ours / "driver.vrdrivermanifest")) return;
+    std::error_code ec;
+    if (!fs::exists(ours / "driver.vrdrivermanifest", ec)) return;
     if (!IsDriverRegistered() && !RegisterDriver()) return;
     const fs::path pathsFile = OpenVrPathsFile();
     if (pathsFile.empty()) return;
@@ -272,9 +273,10 @@ static void ForceRinCastDriver() {
     const fs::path file = SteamVrSettingsFile();
     if (file.empty()) return;
     json settings = json::object();
+    std::error_code ec;
     // Missing is fine (SteamVR never ran with settings changed); present but unreadable is
     // not: writing an object rebuilt from nothing would drop every setting the user has.
-    if (fs::exists(file) && !ReadJsonFile(file, settings)) {
+    if (fs::exists(file, ec) && !ReadJsonFile(file, settings)) {
         RC_LOGW("SteamVR settings at %s could not be parsed; leaving them untouched",
                 Narrow(file.wstring()).c_str());
         return;
@@ -283,7 +285,7 @@ static void ForceRinCastDriver() {
     if (!steamvr.is_object()) steamvr = json::object();
     // What to put back: noted only once, so a launch after one that wasn't cleaned up (the
     // streamer closed while SteamVR ran) doesn't take our own value for the user's.
-    if (!fs::exists(ForcedNoteFile())) {
+    if (!fs::exists(ForcedNoteFile(), ec)) {
         const json previous = steamvr.contains("forcedDriver") ? steamvr["forcedDriver"] : json();
         if (!WriteFileAtomic(ForcedNoteFile(), json{{"previous", previous}}.dump())) return;
     }
@@ -330,7 +332,8 @@ static void StartForcedDriverWatch() {
             bool seenRunning = false;
             for (;;) {
                 Sleep(2000);
-                if (!fs::exists(ForcedNoteFile())) {
+                std::error_code ec;
+                if (!fs::exists(ForcedNoteFile(), ec)) {
                     seenRunning = false;
                     continue;
                 }

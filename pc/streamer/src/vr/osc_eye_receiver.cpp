@@ -398,7 +398,7 @@ bool ParsePacketDepth(const uint8_t* data, size_t len, int depth, bool invertX, 
         while (offset + 4 <= len) {
             const uint32_t elemSize = ReadBe32(data + offset);
             offset += 4;
-            if (elemSize == 0 || offset + elemSize > len) break;
+            if (elemSize == 0 || elemSize > len - offset) break;
             if (ParsePacketDepth(data + offset, elemSize, depth + 1, invertX, invertY, state,
                                  outGaze, outLastAddress, outNormX, outNormY, outUpdatedGaze,
                                  offsetX, offsetY, gainX, gainY)) {

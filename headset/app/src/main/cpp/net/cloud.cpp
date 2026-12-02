@@ -407,6 +407,10 @@ void Cloud::Connect(const std::string& pcId, const std::string& pcName,
         t.cloudSession = JsonStr(r, "sessionId");
         t.connectSecret = JsonStr(r, "connectSecret");
         t.sessionToken = JsonStr(r, "relayToken");
+        if (t.cloudSession.empty() || t.connectSecret.empty()) {
+            if (done) done(false, {}, "Invalid connection response from server.");
+            return;
+        }
         const json rv = JsonObj(r, "rendezvous");
         const std::string rvHost = JsonStr(rv, "host");
         const int64_t rvPort = JsonInt64(rv, "port", 0);
