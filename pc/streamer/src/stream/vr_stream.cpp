@@ -489,6 +489,10 @@ int64_t VrStream::WaitForEncoder(int64_t convertAvgNs, const std::function<bool(
     const int64_t readyAt = m_encodeStartNs + m_encodeAvgNs - convertAvgNs - 1'000'000;
     const int64_t sleepUntil = std::min(readyAt, rc::NowNs() + 20'000'000);
     while (m_running) {
+        {
+            std::lock_guard lock(m_jobMutex);
+            if (!m_encoding) break;  // encoder finished early: feed it immediately instead of oversleeping
+        }
         const int64_t remainingNs = sleepUntil - rc::NowNs();
         if (remainingNs < 1'000'000) break;
         const bool morePending = pollMotion && pollMotion();
@@ -1064,6 +1068,7 @@ void VrStream::RunEncoder() {
         {
             std::unique_lock lock(m_jobMutex);
             m_encoding = nullptr;
+            if (!m_job && m_motionWakeEvent) SetEvent(m_motionWakeEvent);
             m_jobReady.wait(lock, [this] { return !m_running || m_job.has_value(); });
             if (!m_running) break;
             job = std::move(*m_job);
