@@ -1199,11 +1199,11 @@ void VrStream::RunEncoder() {
                         encoder.reset();
                         presetEncodeMs.clear();
                         presetWindowStartNs = 0;
-                        continue;
+                    } else {
+                        appliedPreset = next;
+                        presetEncodeMs.clear();
+                        presetWindowStartNs = encEnd;
                     }
-                    appliedPreset = next;
-                    presetEncodeMs.clear();
-                    presetWindowStartNs = encEnd;
                 } else {
                     presetEncodeMs.clear();
                     presetWindowStartNs = encEnd;

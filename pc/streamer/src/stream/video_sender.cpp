@@ -269,8 +269,17 @@ void VideoSender::OnFeedback(const rc::VideoFeedbackPayload& rawFb, int64_t nowO
         // new yet), this request predates it: answering again would only send another
         // one. If that frame got lost, the headset completes newer frames, or the
         // timeout passes, and the request counts again.
+        // Scale in-flight dedup window with RTT (80 ms on LAN .. 300 ms on WAN) so a lost
+        // IDR/recovery frame on low-RTT Wi-Fi recovers ~3.75x faster instead of freezing 300 ms.
+        int64_t inFlightWindowNs = 300'000'000LL;
+        if (m_connection) {
+            const double rttMs = m_connection->Stats().rttMs;
+            if (std::isfinite(rttMs) && rttMs > 0.0) {
+                inFlightWindowNs = std::clamp(int64_t((rttMs * 3.0 + 60.0) * 1e6), 80'000'000LL, 300'000'000LL);
+            }
+        }
         const bool inFlight = m_lastRecovery != 0 && int32_t(fb.lastCompleteFrame - m_lastRecovery) < 0 &&
-                              now - m_lastRecoveryNs < 300'000'000LL;
+                              now - m_lastRecoveryNs < inFlightWindowNs;
         if (!inFlight) {
             m_lossPending = true;
             m_lossGoodFrame = fb.lastGoodFrame;

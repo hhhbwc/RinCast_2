@@ -416,12 +416,23 @@ void main() {
 static const char* kBlitExtGammaFs = R"(
 uniform samplerExternalOES uTex;
 uniform vec4 uCrop;
+uniform vec2 uInvTexSize;
 in vec2 vUv;
 out vec4 oColor;
 void main() {
+    float eye = step(0.5, vUv.x);
     vec2 uv = Foveate(vec2(vUv.x, 1.0 - vUv.y), step(0.5, vUv.x));
-    vec3 c = texture(uTex, uCrop.xy + uv * uCrop.zw).rgb;
-    c = ApplyFoveaDebug(vec2(vUv.x, 1.0 - vUv.y), step(0.5, vUv.x), c);
+    vec2 cropMin = uCrop.xy + vec2(eye * 0.5, 0.0) * uCrop.zw;
+    vec2 cropMax = uCrop.xy + vec2(eye * 0.5 + 0.5, 1.0) * uCrop.zw;
+    vec2 halfTexel = 0.5 * uInvTexSize;
+    float eyeMin = cropMin.x + eye * 1.5 * halfTexel.x;
+    float eyeMax = cropMax.x - (1.0 - eye) * 1.5 * halfTexel.x;
+    float eyeMid = 0.5 * (cropMin.x + cropMax.x);
+    vec2 sampleUv = clamp(uCrop.xy + uv * uCrop.zw,
+                          vec2(min(eyeMin, eyeMid), uCrop.y),
+                          vec2(max(eyeMax, eyeMid), uCrop.y + uCrop.w));
+    vec3 c = texture(uTex, sampleUv).rgb;
+    c = ApplyFoveaDebug(vec2(vUv.x, 1.0 - vUv.y), eye, c);
     oColor = vec4(c, 1.0);
 }
 )";
@@ -936,6 +947,7 @@ bool SceneRenderer::KeepVideo(GLuint texture, const float* crop, int width, int 
     m_blitExtGamma.Use();
     glUniform4f(m_blitExtGamma.Uniform("uRect"), 0, 0, 1, 1);
     glUniform4fv(m_blitExtGamma.Uniform("uCrop"), 1, crop ? crop : kFull);
+    glUniform2f(m_blitExtGamma.Uniform("uInvTexSize"), width > 0 ? 1.f / width : 0.f, height > 0 ? 1.f / height : 0.f);
     SetFoveation(m_blitExtGamma, foveation, m_foveaDebug);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_EXTERNAL_OES, texture);
