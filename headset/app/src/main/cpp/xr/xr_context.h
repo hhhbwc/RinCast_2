@@ -116,6 +116,7 @@ class XrContext : public IXrBackend {
     // Dynamic CPU/GPU performance level (sustained low in Home/desktop, sustained high in VR load).
     void SetPerformanceLevels(bool high = false);
     bool PassthroughActive() const override { return m_passthroughActive; }
+    bool HasPassthroughLayer() const { return m_passthroughActive && m_passthroughLayer != XR_NULL_HANDLE; }
 
     XrInstance Instance() const { return m_instance; }
     XrSession Session() const { return m_session; }

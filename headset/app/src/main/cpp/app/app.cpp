@@ -2052,7 +2052,7 @@ void App::Frame() {
 #else
     const bool uiLayer = !(vrClear && (!statsShown || statsLayer));
 #endif
-    m_xr.SetPerformanceLevels(m_mode == Mode::Vr && uiLayer);
+    m_xr.SetPerformanceLevels(m_mode == Mode::Vr && (uiLayer || m_vrHasFrame));
     m_keyboard.SetVisible(IsVisible("keyboard"));
     m_keyboard.SetDirectVk(m_client.GetState() == StreamClient::State::Connected && m_mode == Mode::Desktop);
     if (Window* kbw = m_windows.Find("keyboard"); kbw && kbw->visible) m_keyboard.Size(*kbw);
@@ -2099,7 +2099,7 @@ void App::Frame() {
     if (m_mode == Mode::Vr && m_settings.frameGeneration && !m_vrLatched) GenerateFrame(frame);
 #endif
     if (frame.viewsValid) {
-        BuildLayers(frame);
+        BuildLayers(frame, frame.shouldRender && frame.viewsValid && uiLayer);
     } else {
         m_underlays.clear();
         m_overlays.clear();
@@ -4151,16 +4151,12 @@ void App::UpdateUiLayers() {
     }
 }
 
-void App::BuildLayers(const FrameState& frame) {
+void App::BuildLayers(const FrameState& frame, bool hasEyeProjection) {
     m_underlays.clear();
     m_overlays.clear();
     m_quadLayers.clear();
     m_cylinderLayers.clear();
     m_layerSettings.clear();
-    // Room for every layer: m_underlays points into these.
-    m_quadLayers.reserve(32);
-    m_cylinderLayers.reserve(32);
-    m_layerSettings.reserve(32);
     // Parallel priority metadata (4=stream/projection, 3=keyboard, 2=other UI, 1=stats)
     // so runtime maxLayerCount trimming drops lowest-priority layers first while preserving
     // the visual stacking order of all surviving layers.
@@ -4319,8 +4315,9 @@ void App::BuildLayers(const FrameState& frame) {
 #ifndef RINCAST_PICO_LEGACY
     // Priority-preserving trim before EndFrame: drop lowest-priority layers (stats=1 -> ui=2 -> keyboard=3)
     // while keeping visual stacking order of all surviving layers intact.
+    // Match EndFrame's exact extra layer count: passthrough layer (when active with handle) + eye projection layer.
     const uint32_t maxLayers = m_xr.MaxLayerCount();
-    const uint32_t reserved = (m_xr.PassthroughActive() ? 1u : 0u) + (m_mode == Mode::Vr ? 1u : 0u);  // passthrough + VR eye projection
+    const uint32_t reserved = (m_xr.HasPassthroughLayer() ? 1u : 0u) + (hasEyeProjection ? 1u : 0u);
     if (maxLayers > reserved) {
         const size_t budget = size_t(maxLayers - reserved);
         std::string droppedRoles;

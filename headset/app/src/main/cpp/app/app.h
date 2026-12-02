@@ -220,7 +220,7 @@ class App {
     void EnterMode(Mode m);
     void LatchVideo(const FrameState& frame, bool late);
     void RenderEyes(const FrameState& frame, float dt);
-    void BuildLayers(const FrameState& frame);
+    void BuildLayers(const FrameState& frame, bool hasEyeProjection);
     void SendHello();
     void CreateWindows();
     void DisconnectNow();
@@ -611,10 +611,10 @@ class App {
     uint32_t m_stageFrames[kStageCount] = {};
     void AddStages(const double (&ms)[kStageCount]);
 
-    // Layers built each frame (storage must outlive EndFrame)
-    std::vector<XrCompositionLayerQuad> m_quadLayers;
-    std::vector<XrCompositionLayerCylinderKHR> m_cylinderLayers;
-    std::vector<XrCompositionLayerSettingsFB> m_layerSettings;
+    // Layers built each frame (deque keeps element addresses stable across push_back until EndFrame)
+    std::deque<XrCompositionLayerQuad> m_quadLayers;
+    std::deque<XrCompositionLayerCylinderKHR> m_cylinderLayers;
+    std::deque<XrCompositionLayerSettingsFB> m_layerSettings;
     XrCompositionLayerProjection m_vrLayer{};
     XrCompositionLayerProjectionView m_vrViews[2]{};
     std::vector<const XrCompositionLayerBaseHeader*> m_underlays;

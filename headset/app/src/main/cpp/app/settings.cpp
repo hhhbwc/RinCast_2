@@ -132,14 +132,7 @@ void HeadsetSettings::FromJson(const json& j) {
     get("sharpLayers", sharpLayers);
     get("desktopInput", desktopInput);
     get("usePcKeyboard", usePcKeyboard);
-    // V2.2: BetterFrame 3D keyboard is the new default. Migrate legacy settings.json
-    // once so upgraded headsets don't stay stuck on the old usePcKeyboard=true default,
-    // while preserving any explicit user toggle made after migration.
-    usePcKeyboardV22Migrated = j.value("usePcKeyboardV22Migrated", false);
-    if (!usePcKeyboardV22Migrated) {
-        usePcKeyboard = false;
-        usePcKeyboardV22Migrated = true;
-    }
+    get("usePcKeyboardV22Migrated", usePcKeyboardV22Migrated);
     get("upscaling", upscaling);
     get("vrSharpen", vrSharpen);
     vrSharpen = std::clamp(vrSharpen, 0.f, 1.f);
@@ -228,11 +221,18 @@ HeadsetSettings HeadsetSettings::Load(const std::string& path) {
     f.close();
     try {
         const json raw = json::parse(ss.str());
-        const bool needsSave = raw.is_object() && !raw.value("usePcKeyboardV22Migrated", false);
+        const bool needsMigrate = raw.is_object() && !raw.value("usePcKeyboardV22Migrated", false);
         HeadsetSettings parsed;
         parsed.FromJson(raw);
+        if (needsMigrate) {
+            // V2.2: BetterFrame 3D keyboard is the new default. Migrate legacy settings.json
+            // once in Load() (not FromJson) so upgraded headsets switch off the old default
+            // while future partial FromJson calls never reset explicit user choices.
+            parsed.usePcKeyboard = false;
+            parsed.usePcKeyboardV22Migrated = true;
+        }
         s = std::move(parsed);
-        if (needsSave) s.Save(path);
+        if (needsMigrate) s.Save(path);
     } catch (...) {
         RC_LOGW("settings.json unreadable, using defaults");
     }
