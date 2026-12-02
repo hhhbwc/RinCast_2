@@ -2781,6 +2781,50 @@ void TestSteamVrParsingGuards() {
 
 }  // namespace
 
+void TestTextBatchingAndProducerLiveness() {
+    // 1. Multi-line text must preserve exact character -> Return -> character order and coalesce CRLF.
+    {
+        const auto batches = rcs::input::BuildTextInputBatches(L"ab\r\ncd", 64);
+        CHECK(batches.size() == 1);
+        if (batches.size() == 1) {
+            const auto& b = batches[0];
+            CHECK(b.size() == 10);  // a, b, Return, c, d (2 INPUTs each)
+            if (b.size() == 10) {
+                CHECK((b[0].ki.dwFlags & KEYEVENTF_UNICODE) != 0 && b[0].ki.wScan == L'a');
+                CHECK((b[2].ki.dwFlags & KEYEVENTF_UNICODE) != 0 && b[2].ki.wScan == L'b');
+                CHECK(b[4].ki.wVk == VK_RETURN && (b[4].ki.dwFlags & KEYEVENTF_KEYUP) == 0);
+                CHECK(b[5].ki.wVk == VK_RETURN && (b[5].ki.dwFlags & KEYEVENTF_KEYUP) != 0);
+                CHECK((b[6].ki.dwFlags & KEYEVENTF_UNICODE) != 0 && b[6].ki.wScan == L'c');
+                CHECK((b[8].ki.dwFlags & KEYEVENTF_UNICODE) != 0 && b[8].ki.wScan == L'd');
+            }
+        }
+    }
+    // 2. Long text (>32 chars = >64 INPUTs) must split into <=64-INPUT batches so CaptureHost never drops it.
+    {
+        const std::wstring longText(100, L'X');
+        const auto batches = rcs::input::BuildTextInputBatches(longText, 64);
+        CHECK(batches.size() == 4);
+        size_t total = 0;
+        for (const auto& b : batches) {
+            CHECK(!b.empty() && b.size() <= 64);
+            CHECK((b.size() % 2) == 0);
+            total += b.size();
+        }
+        CHECK(total == 200);
+    }
+    // 3. Elevated SteamVR/game producer under asInvoker Streamer: ERROR_ACCESS_DENIED means alive (if heartbeat fresh).
+    {
+        constexpr int64_t kSec = 1'000'000'000LL;
+        CHECK(rcs::IsProducerProcessAlive(true, ERROR_SUCCESS, WAIT_TIMEOUT, 10 * kSec, 9 * kSec));
+        CHECK(!rcs::IsProducerProcessAlive(true, ERROR_SUCCESS, WAIT_OBJECT_0, 10 * kSec, 9 * kSec));
+        CHECK(rcs::IsProducerProcessAlive(false, ERROR_ACCESS_DENIED, WAIT_FAILED, 10 * kSec, 9 * kSec));
+        CHECK(rcs::IsProducerProcessAlive(false, ERROR_ACCESS_DENIED, WAIT_FAILED, 10 * kSec, 0));
+        CHECK(!rcs::IsProducerProcessAlive(false, ERROR_ACCESS_DENIED, WAIT_FAILED, 20 * kSec, 10 * kSec));
+        CHECK(!rcs::IsProducerProcessAlive(false, ERROR_INVALID_PARAMETER, WAIT_FAILED, 10 * kSec, 9 * kSec));
+    }
+    std::printf("streamer text input batching & elevated producer liveness: ok\n");
+}
+
 int main() {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     InitIsolatedDataDir();
@@ -2809,6 +2853,7 @@ int main() {
     TestGpuAndQuadRendererBounds();
     TestUtilBoundsAndBase64();
     TestSteamVrParsingGuards();
+    TestTextBatchingAndProducerLiveness();
     CoUninitialize();
 
     std::error_code ec;
