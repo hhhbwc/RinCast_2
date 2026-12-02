@@ -10124,6 +10124,71 @@ static void TestTransportSecurityAndAudioReinit() {
         }
     }
 
+    // 1b. High-res (>64 fragment) IDR burst micro-spread + tail-fragment FEC in-place recovery.
+    {
+        UdpSocket txSock, rxSock;
+        CHECK(txSock.Open(0) && rxSock.Open(0));
+        const NetAddress txAddr{0x7F000001, txSock.LocalPort()};
+        const NetAddress rxAddr{0x7F000001, rxSock.LocalPort()};
+        const auto ka = crypto::KeyPair::Generate();
+        const auto kb = crypto::KeyPair::Generate();
+        const auto keysTx = crypto::DeriveSessionKeys(ka.secretKey, kb.publicKey, ka.publicKey, kb.publicKey, "idr-fec");
+        const auto keysRx = crypto::DeriveSessionKeys(kb.secretKey, ka.publicKey, ka.publicKey, kb.publicKey, "idr-fec");
+        Connection connTx(&txSock, rxAddr, 0x77770001u, keysTx, true, 1200);
+        std::vector<ReceivedFrame> recoveredFrames;
+        VideoReassembler reasm([&](ReceivedFrame&& f) { recoveredFrames.push_back(std::move(f)); });
+        Connection connRx(&rxSock, txAddr, 0x77770001u, keysRx, false, 1200);
+        std::atomic<uint16_t> droppedTailIdx{0};
+        connRx.SetPacketHandler([&](PacketType pt, const uint8_t* p, size_t s) {
+            if (pt == PacketType::Video && s >= sizeof(VideoFragmentHeader)) {
+                VideoFragmentHeader vh{};
+                std::memcpy(&vh, p, sizeof(vh));
+                // Drop the final data fragment (tail) to force FEC recovery on lastFragmentSize!
+                if (vh.fragmentIndex + 1 == vh.fragmentCount) {
+                    droppedTailIdx = vh.fragmentIndex;
+                    return;
+                }
+                reasm.HandleFragment(p, s);
+            } else if (pt == PacketType::VideoParity) {
+                reasm.HandleParity(p, s);
+            }
+        });
+
+        std::atomic<bool> stopRx{false};
+        std::thread rxThread([&] {
+            uint8_t buf[2048];
+            NetAddress from;
+            while (!stopRx.load()) {
+                const int n = rxSock.RecvFrom(buf, sizeof(buf), from, 5);
+                if (n > 0) connRx.HandleDatagram(buf, size_t(n), from);
+            }
+        });
+
+        VideoPacketizer packetizer(&connTx);
+        packetizer.SetFecPercent(10);
+        packetizer.SetPacingKbps(200000);
+        packetizer.SetPacingFrameBudgetNs(11'100'000LL);
+        std::vector<uint8_t> bigIdr(160 * 1024);
+        for (size_t i = 0; i < bigIdr.size(); ++i) bigIdr[i] = uint8_t((i * 131 + 7) & 0xFF);
+        std::vector<uint8_t> meta(64, 0x5E);
+        size_t wireBytes = 0;
+        const size_t sentFrags =
+            packetizer.SendFrame(kVrStreamId, VideoCodec::HEVC, kVideoKeyframe, 100, meta.data(), uint16_t(meta.size()),
+                                 bigIdr.data(), bigIdr.size(), &wireBytes);
+        CHECK(sentFrags > 120);
+        const int64_t deadline = NowNs() + 2'000'000'000LL;
+        while (recoveredFrames.empty() && NowNs() < deadline) SleepMs(5);
+        stopRx = true;
+        rxThread.join();
+        CHECK(droppedTailIdx.load() > 64);
+        CHECK(recoveredFrames.size() == 1);
+        if (recoveredFrames.size() == 1) {
+            CHECK(recoveredFrames[0].metadata == meta);
+            CHECK(recoveredFrames[0].bitstream == bigIdr);
+        }
+        CHECK(reasm.TakeStats().fragmentsRecovered == 1);
+    }
+
     // 2. AudioEncoder::Init re-initialization destroys old encoder cleanly and cleans up on error.
     {
         AudioEncoder enc;
@@ -10152,7 +10217,9 @@ static void TestConnectionSendPingToRoaming() {
     Connection connA(&sockA, addrB, 0x42420001u, keysA, false, 1200);
     Connection connB(&sockB, addrA, 0x42420001u, keysB, true, 1200);
 
-    // SendPingTo(addrAlt) must send an encrypted Ping to addrAlt without mutating connA.Remote().
+    // SendPingTo(addrAlt) must send an encrypted Ping to addrAlt without mutating connA.Remote(),
+    // and invalid destination must return false cleanly.
+    CHECK(!connA.SendPingTo(NetAddress{}));
     CHECK(connA.SendPingTo(addrAlt));
     CHECK(connA.Remote() == addrB);
 
