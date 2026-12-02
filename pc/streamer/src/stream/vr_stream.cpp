@@ -1265,12 +1265,14 @@ void VrStream::RunEncoder() {
             m_diagSendWaitUs[idx].store(uint32_t(send.sendWaitNs / 1000), std::memory_order_relaxed);
             m_diagSendWaitCount.fetch_add(1, std::memory_order_relaxed);
             m_send = std::move(send);
+            out.data = std::move(m_spareBitstream);
+            frameMeta = std::move(m_spareMeta);
+            out.data.clear();
+            frameMeta.clear();
             // A79 phase M: stamp the send-slot entry moment at the slot's only fill point.
             m_sendSinceNs.store(rc::NowNs(), std::memory_order_relaxed);
         }
         m_sendCv.notify_all();
-        out = {};
-        frameMeta.clear();
     }
     {
         std::lock_guard lock(m_jobMutex);
@@ -1306,6 +1308,17 @@ void VrStream::RunSender() {
             m_sendSinceNs.store(0, std::memory_order_relaxed);  // A79 phase M: slot empty again
         }
         m_sendCv.notify_all();
+        struct BufferRecycler {
+            std::mutex& mutex;
+            std::vector<uint8_t>& spareBit;
+            std::vector<uint8_t>& spareMeta;
+            SendJob& job;
+            ~BufferRecycler() {
+                std::lock_guard lock(mutex);
+                if (job.frame.data.capacity() <= (4u << 20)) spareBit = std::move(job.frame.data);
+                if (job.meta.capacity() <= (128u << 10)) spareMeta = std::move(job.meta);
+            }
+        } recycler{m_sendMutex, m_spareBitstream, m_spareMeta, send};
         // A26 (stale-frame flush) + A72 (the chain rule) + A75 (the grace period): a frame
         // whose display moment passed more than rc::kFlushGraceNs ago is late no matter how
         // fast it goes out, and a frame whose references were dropped with it decodes

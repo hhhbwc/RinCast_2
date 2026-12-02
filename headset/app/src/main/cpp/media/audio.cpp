@@ -451,14 +451,15 @@ void MicCapture::OnSamples(const void* audio, int32_t frames) {
     }
     constexpr int kFrame = 480;  // 10 ms
     uint8_t packet[sizeof(rc::AudioPacketHeader) + 1000];
-    while (m_pending.size() >= size_t(kFrame)) {
+    size_t pendingOff = 0;
+    while (pendingOff + size_t(kFrame) <= m_pending.size()) {
         // 1) 80 Hz 1-pole high-pass filter removes DC offset, breath pops, and fan rumble.
         // 2) Adaptive noise-floor soft-knee gate suppresses speaker bleed and steady hiss.
         constexpr float kHpfAlpha = 0.9896f;  // 80 Hz @ 48 kHz
         double sumSq = 0.0;
         float filtered[kFrame];
         for (int i = 0; i < kFrame; i++) {
-            const float x = float(m_pending[size_t(i)]) * (1.f / 32768.f);
+            const float x = float(m_pending[pendingOff + size_t(i)]) * (1.f / 32768.f);
             const float y = kHpfAlpha * (m_hpfPrevOut + x - m_hpfPrevIn);
             m_hpfPrevIn = x;
             m_hpfPrevOut = y;
@@ -493,7 +494,7 @@ void MicCapture::OnSamples(const void* audio, int32_t frames) {
             // Per-sample linear ramp across the 10 ms frame prevents clicks.
             const float g = m_gateGain + (targetGate - m_gateGain) * smoothCoeff * (float(i + 1) / kFrame);
             const float out = filtered[i] * g * userGain * 32767.f;
-            m_pending[size_t(i)] = int16_t(std::clamp(int(std::lrintf(out)), -32768, 32767));
+            m_pending[pendingOff + size_t(i)] = int16_t(std::clamp(int(std::lrintf(out)), -32768, 32767));
         }
         m_gateGain += (targetGate - m_gateGain) * smoothCoeff;
         rc::AudioPacketHeader h{};
@@ -502,13 +503,14 @@ void MicCapture::OnSamples(const void* audio, int32_t frames) {
         h.frameSamples = kFrame;
         h.sequence = ++m_seq;
         h.timestampNs = uint64_t(rc::NowNs());
-        const int n = m_encoder.Encode(m_pending.data(), kFrame, packet + sizeof(h), 1000);
+        const int n = m_encoder.Encode(m_pending.data() + pendingOff, kFrame, packet + sizeof(h), 1000);
         if (n > 0 && m_sink) {
             std::memcpy(packet, &h, sizeof(h));
             m_sink(packet, sizeof(h) + size_t(n));
         }
-        m_pending.erase(m_pending.begin(), m_pending.begin() + kFrame);
+        pendingOff += size_t(kFrame);
     }
+    if (pendingOff > 0) m_pending.erase(m_pending.begin(), m_pending.begin() + ptrdiff_t(pendingOff));
 }
 
 }  // namespace rv
