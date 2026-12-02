@@ -1,4 +1,5 @@
 #include "xr_context.h"
+#include "xr_session_logic.h"
 
 #ifdef __ANDROID__
 #include <android_native_app_glue.h>
@@ -490,6 +491,10 @@ bool XrContext::CreateSession(bool preferStage) {
             lci.passthrough = m_passthrough;
             lci.purpose = XR_PASSTHROUGH_LAYER_PURPOSE_RECONSTRUCTION_FB;
             if (!createLayer || XR_FAILED(createLayer(m_session, &lci, &m_passthroughLayer))) {
+                if (auto destroy = GetProc<PFN_xrDestroyPassthroughFB>(m_instance, "xrDestroyPassthroughFB")) {
+                    destroy(m_passthrough);
+                }
+                m_passthrough = XR_NULL_HANDLE;
                 m_passthroughLayer = XR_NULL_HANDLE;
             }
         } else {
@@ -1139,14 +1144,24 @@ void XrContext::SetPassthrough(bool enable) {
         return;
     }
     if (!m_passthrough || !m_passthroughLayer) return;
+    bool startOk = false, resumeOk = false, pauseLayerOk = false, pauseOk = false;
     if (enable) {
-        if (auto start = GetProc<PFN_xrPassthroughStartFB>(m_instance, "xrPassthroughStartFB")) start(m_passthrough);
-        if (auto resume = GetProc<PFN_xrPassthroughLayerResumeFB>(m_instance, "xrPassthroughLayerResumeFB")) resume(m_passthroughLayer);
+        auto start = GetProc<PFN_xrPassthroughStartFB>(m_instance, "xrPassthroughStartFB");
+        auto resume = GetProc<PFN_xrPassthroughLayerResumeFB>(m_instance, "xrPassthroughLayerResumeFB");
+        startOk = start && XR_SUCCEEDED(start(m_passthrough));
+        if (startOk) resumeOk = resume && XR_SUCCEEDED(resume(m_passthroughLayer));
     } else {
-        if (auto pauseLayer = GetProc<PFN_xrPassthroughLayerPauseFB>(m_instance, "xrPassthroughLayerPauseFB")) pauseLayer(m_passthroughLayer);
+        auto pauseLayer = GetProc<PFN_xrPassthroughLayerPauseFB>(m_instance, "xrPassthroughLayerPauseFB");
+        auto pause = GetProc<PFN_xrPassthroughPauseFB>(m_instance, "xrPassthroughPauseFB");
+        pauseLayerOk = !pauseLayer || XR_SUCCEEDED(pauseLayer(m_passthroughLayer));
+        pauseOk = !pause || XR_SUCCEEDED(pause(m_passthrough));
+    }
+    const PassthroughTransition t =
+        ComputePassthroughTransition(m_passthroughActive, enable, startOk, resumeOk, pauseLayerOk, pauseOk);
+    if (t.rollbackPause) {
         if (auto pause = GetProc<PFN_xrPassthroughPauseFB>(m_instance, "xrPassthroughPauseFB")) pause(m_passthrough);
     }
-    m_passthroughActive = enable;
+    m_passthroughActive = t.nextActive;
 }
 
 int64_t XrContext::ToMonotonicNs(XrTime t) const {

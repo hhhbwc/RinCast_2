@@ -24,6 +24,8 @@ bool AudioPlayer::Start(bool lowLatencyPath) {
     m_lowLatencyPath = lowLatencyPath;
     m_enabled = true;
     m_lastSeq = 0;
+    m_restart = false;
+    m_recovery.Reset();
     return StartLocked();
 }
 
@@ -32,6 +34,7 @@ void AudioPlayer::Stop() {
     m_enabled = false;
     StopLocked();
     m_restart = false;
+    m_recovery.Reset();
 }
 
 bool AudioPlayer::Running() const {
@@ -141,6 +144,8 @@ bool AudioPlayer::Start(bool lowLatencyPath) {
     m_lowLatencyPath = lowLatencyPath;
     m_enabled = true;
     m_lastSeq = 0;
+    m_restart = false;
+    m_recovery.Reset();
     return StartLocked();
 }
 
@@ -149,6 +154,7 @@ void AudioPlayer::Stop() {
     m_enabled = false;
     StopLocked();
     m_restart = false;
+    m_recovery.Reset();
 }
 
 bool AudioPlayer::Running() const {
@@ -210,24 +216,24 @@ void AudioPlayer::PushPacket(const uint8_t* data, size_t size) {
     int16_t pcm[5760 * 2];
     std::lock_guard lock(m_mutex);
     if (!m_enabled) return;
-    if (m_restart.load() || !m_stream) {
+    if (m_restart.exchange(false)) m_recovery.Schedule();
+    const bool running = (m_stream != nullptr);
+    if (!running || m_recovery.retryPending) {
         const int64_t now = rc::NowNs();
-        if (m_lastRestartNs && now - m_lastRestartNs < 500'000'000LL) return;
-        m_lastRestartNs = now;
-        m_restart.store(false);
-        if (!StartLocked()) {
-            // Keep retry armed so transient Android audio route switches (BT/USB-C)
-            // never leave the session permanently silent.
-            m_restart.store(true);
-            return;
-        }
+        if (!m_recovery.ShouldAttemptRestart(now, running)) return;
+        const bool started = StartLocked();
+        m_recovery.OnRestartResult(now, started);
+        if (!started) return;
     }
     // Too late (a newer packet was already played): playing it now would scramble the
     // sound. A big jump back means the PC restarted its stream.
-    const int32_t ahead = int32_t(h.sequence - m_lastSeq);
-    if (m_lastSeq && ahead <= 0 && ahead > -500) return;
-    if (ahead <= 0) m_lastSeq = 0;
-    const uint32_t missing = (m_lastSeq && ahead > 1) ? uint32_t(ahead - 1) : 0;
+    const AudioSeqDecision seq = ClassifyAudioSequence(m_lastSeq, h.sequence);
+    if (seq.action == AudioSeqAction::DropLate) return;
+    if (seq.action == AudioSeqAction::StreamRestart) {
+        m_lastSeq = 0;
+        m_jitter.Clear();
+    }
+    const uint32_t missing = seq.missingFrames;
     if (missing > 0 && missing < 5) {
         // Packet loss concealment for short gaps.
         const int plcSamples = (h.frameSamples >= 120 && h.frameSamples <= 5760) ? int(h.frameSamples) : 480;
@@ -246,7 +252,12 @@ void AudioPlayer::PushPacket(const uint8_t* data, size_t size) {
 #ifdef __ANDROID__
 
 bool MicCapture::Start(PacketSink sink) {
-    Stop();
+    m_recovery.Reset();
+    return StartImpl(std::move(sink));
+}
+
+bool MicCapture::StartImpl(PacketSink sink) {
+    StopImpl(false);
     m_sink = std::move(sink);
     m_enabled.store(true);
     if (!m_encoder.Init(rc::kAudioSampleRate, 1, 48000, true)) return false;
@@ -300,9 +311,14 @@ bool MicCapture::Start(PacketSink sink) {
     return true;
 }
 
-void MicCapture::Stop() {
-    m_enabled.store(false);
-    m_restart.store(false);
+void MicCapture::Stop() { StopImpl(true); }
+
+void MicCapture::StopImpl(bool disableAndReset) {
+    if (disableAndReset) {
+        m_enabled.store(false);
+        m_restart.store(false);
+        m_recovery.Reset();
+    }
     if (m_stream) {
         AAudioStream_requestStop(m_stream);
         AAudioStream_close(m_stream);
@@ -327,7 +343,12 @@ void MicCapture::ErrorCallback(AAudioStream*, void* user, aaudio_result_t error)
 #else  // PulseAudio: asked for 48 kHz mono 16-bit, so no conversion is needed
 
 bool MicCapture::Start(PacketSink sink) {
-    Stop();
+    m_recovery.Reset();
+    return StartImpl(std::move(sink));
+}
+
+bool MicCapture::StartImpl(PacketSink sink) {
+    StopImpl(false);
     m_sink = std::move(sink);
     m_enabled.store(true);
     if (!m_encoder.Init(rc::kAudioSampleRate, 1, 48000, true)) return false;
@@ -347,9 +368,14 @@ bool MicCapture::Start(PacketSink sink) {
     return true;
 }
 
-void MicCapture::Stop() {
-    m_enabled.store(false);
-    m_restart.store(false);
+void MicCapture::Stop() { StopImpl(true); }
+
+void MicCapture::StopImpl(bool disableAndReset) {
+    if (disableAndReset) {
+        m_enabled.store(false);
+        m_restart.store(false);
+        m_recovery.Reset();
+    }
     m_running = false;
     if (m_thread.joinable()) m_thread.join();
     if (m_stream) {
@@ -366,6 +392,7 @@ void MicCapture::Run() {
         int error = 0;
         if (pa_simple_read(static_cast<pa_simple*>(m_stream), in, sizeof(in), &error) < 0) {
             RC_LOGW("PulseAudio: microphone stopped: %s", pa_strerror(error));
+            if (m_enabled.load()) ScheduleRestart();
             break;
         }
         OnSamples(in, kFrames);
@@ -375,14 +402,13 @@ void MicCapture::Run() {
 #endif
 
 void MicCapture::PollRestart() {
-    if (!m_enabled.load() || !m_restart.load() || !m_sink) return;
+    if (!m_enabled.load() || !m_sink) return;
+    if (m_restart.exchange(false)) m_recovery.Schedule();
+    if (!m_recovery.retryPending) return;
     const int64_t now = rc::NowNs();
-    if (now - m_lastRestartNs < 1'000'000'000LL) return;
-    m_lastRestartNs = now;
-    m_restart.store(false);
-    if (!Start(m_sink)) {
-        m_restart.store(true);
-    }
+    if (!m_recovery.ShouldAttemptRestart(now, Running())) return;
+    const bool ok = StartImpl(m_sink);
+    m_recovery.OnRestartResult(now, ok);
 }
 
 void MicCapture::OnSamples(const void* audio, int32_t frames) {

@@ -67,12 +67,16 @@ class SceneRenderer {
                               int srcW, int srcH, const VideoFoveation* foveation,
                               float u0 = 0, float v0 = 0, float u1 = 1, float v1 = 1);
     // Keeps a width x height video frame as a normal texture, gamma-encoded, then draws it to dstFbo:
-    void KeepVideo(GLuint texture, const float* crop, int width, int height, const VideoFoveation* foveation = nullptr);
+    bool KeepVideo(GLuint texture, const float* crop, int width, int height, const VideoFoveation* foveation = nullptr);
     void DrawKept(GLuint dstFbo, int dstW, int dstH);
     void DrawKeptUpscaled(GLuint dstFbo, int dstW, int dstH,
                           float u0 = 0, float v0 = 0, float u1 = 1, float v1 = 1);  // through Snapdragon Game Super Resolution
     // With its contents moved along the motion field, for frame generation. scaleX, scaleY: a
     // full field value, as a part of the picture. fieldU, fieldV: picture to field coordinates.
+    bool KeptGenerationReady() const {
+        return m_upscalerReady && m_keptValid && m_gsrTexture && m_gsrWidth > 0 && m_gsrHeight > 0 && m_motionTexture;
+    }
+    void ClearKept() { m_keptValid = false; }
     bool DrawKeptMoved(GLuint dstFbo, int dstW, int dstH, float scaleX, float scaleY, float fieldU, float fieldV,
                        float u0 = 0, float v0 = 0, float u1 = 1, float v1 = 1);
     bool ExternalGenerationReady() const { return m_externalMovedReady && m_externalTexture && m_motionTexture; }
@@ -106,6 +110,7 @@ class SceneRenderer {
     bool m_foveaDebug = false;  // GL_EXT_sRGB_write_control: video goes into sRGB images as it is
     GLuint m_gsrTexture = 0, m_gsrFbo = 0;
     int m_gsrWidth = 0, m_gsrHeight = 0;
+    bool m_keptValid = false;
     GLuint m_gridVao = 0, m_gridVbo = 0;
     GLuint m_beamVao = 0, m_beamVbo = 0;
     int m_gridSegments = 48;

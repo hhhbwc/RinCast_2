@@ -115,10 +115,19 @@ void App::Run() {
             break;
         }
         if (!m_xr.Running()) {
+            if (m_wasXrRunning) {
+                m_wasXrRunning = false;
+                m_vrIdleTracker.Reset();
+                m_vrLatched = false;
+                m_vrLatchNs = 0;
+                m_vrLatchedDisplayNs = 0;
+                m_genQuota = {};
+            }
             ReleaseMicInBackground();
             m_music.Update(false);  // headset off or asleep: fade out
             continue;
         }
+        m_wasXrRunning = true;
         Frame();
     }
     Shutdown();
@@ -151,11 +160,20 @@ void App::Run() {
             break;
         }
         if (!m_xr.Running()) {
+            if (m_wasXrRunning) {
+                m_wasXrRunning = false;
+                m_vrIdleTracker.Reset();
+                m_vrLatched = false;
+                m_vrLatchNs = 0;
+                m_vrLatchedDisplayNs = 0;
+                m_genQuota = {};
+            }
             ReleaseMicInBackground();
             m_music.Update(false);
             usleep(10'000);
             continue;
         }
+        m_wasXrRunning = true;
         Frame();
     }
     Shutdown();
@@ -836,6 +854,7 @@ void App::DisconnectNow() {
         m_decoders.clear();
     }
     m_scene.ClearExternal();
+    m_scene.ClearKept();
     for (auto& [id, ds] : m_desktopStreams) m_windows.Remove("monitor-" + std::to_string(id));
     m_desktopStreams.clear();
     std::erase_if(m_monitorLayers, [&](auto& entry) {
@@ -846,6 +865,14 @@ void App::DisconnectNow() {
     for (auto& sc : m_vrEyeSwapchains) m_xr.DestroySwapchain(sc);
     m_vrSplitEyes = false;
     m_vrHasFrame = false;
+    m_vrLatched = false;
+    m_vrFrameIndex = 0;
+    m_vrLatchNs = 0;
+    m_vrNoPicture = 0;
+    m_vrMeta = {};
+    m_genQuota = {};
+    m_genQuotaAnnounced = false;
+    m_vrIdleTracker.Reset();
     m_vrState = "idle";
     // A new connection starts from nothing: nothing was left behind to stay away from.
     m_vrLeftByUser = false;
@@ -1083,6 +1110,7 @@ void App::EnterMode(Mode m) {
             ToggleWindow("dock", true);
             if (m_settings.showStats) ToggleWindow("stats", true);
             m_arrival = 0;
+            m_vrIdleTracker.Reset();
             if (prev == Mode::Vr || prev == Mode::LaunchingVr) {
                 m_client.SendControl({{"type", rc::msg::kStartDesktop}});
             }
@@ -1100,7 +1128,20 @@ void App::EnterMode(Mode m) {
             m_arrival = 0;
             // Wait for a new picture, not the one from when VR was left.
             m_vrHasFrame = false;
+            m_vrLatched = false;
+            m_vrFrameIndex = 0;
+            m_vrLatchNs = 0;
+            m_vrLatchedDisplayNs = 0;
             m_motionMoves = false;
+            m_motionConsistent = false;
+            m_motionFrameNs = 0;
+            m_motionIntervalSmoothNs = 0;
+            m_genQuota = {};
+            m_genQuotaAnnounced = false;
+            m_vrIdleTracker.Reset();
+            m_vrMeta = {};
+            m_scene.ClearExternal();
+            m_scene.ClearKept();
             m_vrNoPicture = 0;
             // The desktop isn't shown in VR: stop its streams and free their decoders before the
             // VR decoder starts. A Quest 2 doesn't have the decoding hardware for both at once, and
@@ -1114,6 +1155,7 @@ void App::EnterMode(Mode m) {
             ToggleWindow("launch", true);
             break;
         case Mode::Vr:
+            m_vrIdleTracker.Reset();
             for (auto& w : m_windows.All()) w->visible = false;
             // Free bandwidth for the game.
             m_client.SendControl({{"type", rc::msg::kStopDesktop}});
@@ -1310,13 +1352,8 @@ void App::UpdateMode(float dt) {
         m_warpSpeed = m_arrival < 0.35f ? 1.f + m_arrival * 8.f : Damp(m_warpSpeed, 0.f, 4.f, dt);
         m_warp = 1.f - SmoothStep(0.25f, 1.f, m_arrival);
         // The game closed: back to the desktop after a short grace period.
-        if (m_vrState != "running" && m_modeTime > 3.f) {
-            static float idle = 0;
-            idle += dt;
-            if (idle > 2.f) {
-                idle = 0;
-                ExitVr();
-            }
+        if (m_vrIdleTracker.Update(true, m_xr.Running(), m_vrState == "running", m_modeTime, dt)) {
+            ExitVr();
         }
     } else {
         m_warp = Damp(m_warp, 0.f, 6.f, dt);
@@ -1686,10 +1723,16 @@ void App::RecoverFailedDecoders() {
         if (id == rc::kVrStreamId) {
             m_scene.ClearExternal();
             m_vrHasFrame = m_vrLatched = m_motionMoves = m_motionConsistent = false;
+            m_scene.ClearKept();
+            m_vrFrameIndex = 0;
             m_vrLatchNs = 0;
             m_vrLatchedDisplayNs = 0;
             m_vrNoPicture = 0;
+            m_motionFrameNs = 0;
+            m_motionIntervalSmoothNs = 0;
             m_genQuota = {};
+            m_vrIdleTracker.Reset();
+            m_vrMeta = {};
             m_decSamples.Reset();
         } else {
             m_monitorFresh[id] = false;
@@ -1813,10 +1856,17 @@ void App::ConfigureVrStream(const json& s) {
         m_decoderRetryNs.erase(rc::kVrStreamId);
     }
     m_scene.ClearExternal();
+    m_scene.ClearKept();
     m_client.ResetStream(rc::kVrStreamId);
     CreateVrSwapchain();
     m_vrHasFrame = false;
+    m_vrLatched = false;
+    m_vrFrameIndex = 0;
+    m_vrLatchNs = 0;
     m_vrLatchedDisplayNs = 0;
+    m_vrNoPicture = 0;
+    m_vrIdleTracker.Reset();
+    m_vrMeta = {};
     m_motionMoves = false;
     m_motionConsistent = false;
     m_motionFrameNs = 0;
@@ -2587,7 +2637,15 @@ void App::UpdateInput(const FrameState& frame, float dt) {
         m_input.Vibrate(m_windows.HapticHand(), 0.35f, 0.025f);
 
     // ---- PC mouse from laser over a monitor ----
-    if (m_mode != Mode::Desktop || m_windows.Dragging()) return;
+    auto releaseButtonUp = [&](int buttonIndex) {
+        m_client.SendControl({{"type", rc::msg::kMouseButton}, {"button", buttonIndex}, {"down", false}});
+    };
+    rv::DesktopMouseButtonState* mouseStates[2] = {&m_handState[0], &m_handState[1]};
+    if (m_mode != Mode::Desktop || m_windows.Dragging()) {
+        rv::SyncDesktopMouseHands(mouseStates, m_lastMouseHand, -1, false, releaseButtonUp);
+        return;
+    }
+    const int prevMouseHand = m_lastMouseHand;
     int mouseHand = -1;
     if (m_settings.desktopInput) {
         const auto hitsVideo = [&](int h) {
@@ -2607,19 +2665,9 @@ void App::UpdateInput(const FrameState& frame, float dt) {
         }
         if (mouseHand >= 0) m_lastMouseHand = mouseHand;
     }
-    if (mouseHand < 0) {
-        // Release all held mouse buttons when the ray leaves the monitors or input is disabled.
-        for (int h = 0; h < 2; h++) {
-            if (m_handState[h].trigger) m_client.SendControl({{"type", rc::msg::kMouseButton}, {"button", 0}, {"down", false}});
-            if (m_handState[h].secondary) m_client.SendControl({{"type", rc::msg::kMouseButton}, {"button", 1}, {"down", false}});
-            if (m_handState[h].stickClick) m_client.SendControl({{"type", rc::msg::kMouseButton}, {"button", 2}, {"down", false}});
-            m_handState[h].trigger = false;
-            m_handState[h].secondary = false;
-            m_handState[h].stickClick = false;
-            m_handState[h].clickLocked = false;
-        }
-        return;
-    }
+    rv::SyncDesktopMouseHands(mouseStates, prevMouseHand, mouseHand,
+                              mouseHand >= 0 && m_input.Hand(mouseHand).isHand, releaseButtonUp);
+    if (mouseHand < 0) return;
     const WindowHit& hit = m_hits[mouseHand];
     const int streamId = std::stoi(hit.window->id.substr(8));
     const HandInput& in = m_input.Hand(mouseHand);
@@ -3044,6 +3092,7 @@ void App::GenerateFrame(const FrameState& frame) {
     in.displayNs = frame.period > 0 ? double(frame.period) : 1e9 / 90.0;
     in.motionIntervalSmoothNs = m_motionIntervalSmoothNs;
     in.upscaled = m_vrUpscaled;
+    in.keptReady = m_scene.KeptGenerationReady();
     in.externalReady = m_scene.ExternalGenerationReady();
     const float fieldW = rc::MotionFieldExtent(m_motionWidth, m_motionBlock);
     const float fieldH = rc::MotionFieldExtent(m_motionHeight, m_motionBlock);
@@ -3212,6 +3261,8 @@ void App::LatchVideo(const FrameState& frame, bool late) {
             if (m_vrFoveated)
                 std::memcpy(&nextFoveation, info.metadata.data() + sizeof(rc::VrFrameMetadata), sizeof(nextFoveation));
             if (!VrSwapchainReady() || m_settings.upscaling != m_vrUpscaleSetting) CreateVrSwapchain();
+            bool wantKept = false;
+            bool keptOk = false;
             if (m_vrSplitEyes) {
                 if (!VrSwapchainReady()) {
                     ++m_latchDiag.swapchainMissing;
@@ -3256,8 +3307,9 @@ void App::LatchVideo(const FrameState& frame, bool late) {
                     std::isfinite(m_settings.vrDarkGamma) ? std::clamp(m_settings.vrDarkGamma, 0.0f, 0.35f) : 0.0f;
                 m_scene.SetVrImageAdjust(effectiveSharpen, effectiveVibrance, effectiveDarkGamma);
                 m_scene.SetFoveaDebug(m_forceFoveaDebug == 1 || (m_forceFoveaDebug == 2 && m_settings.foveaDebug));
-                if (m_vrUpscaled && (m_settings.frameGeneration || !m_scene.FusedGsrReady())) {
-                    m_scene.KeepVideo(texture.texture, texture.crop, m_vrEyeWidth * 2, m_vrEyeHeight, foveation);
+                wantKept = m_vrUpscaled && (m_settings.frameGeneration || !m_scene.FusedGsrReady());
+                if (wantKept) {
+                    keptOk = m_scene.KeepVideo(texture.texture, texture.crop, m_vrEyeWidth * 2, m_vrEyeHeight, foveation);
                 }
                 for (int eye = 0; eye < 2; eye++) {
                     const float u0 = eye * 0.5f, u1 = u0 + 0.5f;
@@ -3266,8 +3318,15 @@ void App::LatchVideo(const FrameState& frame, bool late) {
                         if (!m_settings.frameGeneration && m_scene.FusedGsrReady()) {
                             m_scene.BlitExternalUpscaled(fbos[eye], texture.texture, ew, eh, texture.crop,
                                                          texture.width, texture.height, foveation, u0, 0.f, u1, 1.f);
-                        } else {
+                        } else if (keptOk) {
                             m_scene.DrawKeptUpscaled(fbos[eye], ew, eh, u0, 0.f, u1, 1.f);
+                        } else if (m_scene.FusedGsrReady()) {
+                            m_scene.BlitExternalUpscaled(fbos[eye], texture.texture, ew, eh, texture.crop,
+                                                         texture.width, texture.height, foveation, u0, 0.f, u1, 1.f);
+                        } else {
+                            m_scene.BlitExternal(fbos[eye], texture.texture, ew, eh, texture.crop, u0, 0.f, u1, 1.f,
+                                                 foveation, effectiveSharpen, effectiveVibrance, effectiveDarkGamma,
+                                                 texture.width, texture.height);
                         }
                     } else {
                         m_scene.BlitExternal(fbos[eye], texture.texture, ew, eh, texture.crop, u0, 0.f, u1, 1.f,
@@ -3329,12 +3388,22 @@ void App::LatchVideo(const FrameState& frame, bool late) {
             m_scene.SetVrImageAdjust(effectiveSharpen, effectiveVibrance, effectiveDarkGamma);
             m_scene.SetFoveaDebug(m_forceFoveaDebug == 1 || (m_forceFoveaDebug == 2 && m_settings.foveaDebug));
             if (m_vrUpscaled) {
-                if (!m_settings.frameGeneration && m_scene.FusedGsrReady()) {
+                wantKept = m_settings.frameGeneration || !m_scene.FusedGsrReady();
+                if (!wantKept) {
                     m_scene.BlitExternalUpscaled(fbo, texture.texture, m_vrSwapchain.width, m_vrSwapchain.height,
                                                  texture.crop, texture.width, texture.height, foveation);
                 } else {
-                    m_scene.KeepVideo(texture.texture, texture.crop, m_vrEyeWidth * 2, m_vrEyeHeight, foveation);
-                    m_scene.DrawKeptUpscaled(fbo, m_vrSwapchain.width, m_vrSwapchain.height);
+                    keptOk = m_scene.KeepVideo(texture.texture, texture.crop, m_vrEyeWidth * 2, m_vrEyeHeight, foveation);
+                    if (keptOk) {
+                        m_scene.DrawKeptUpscaled(fbo, m_vrSwapchain.width, m_vrSwapchain.height);
+                    } else if (m_scene.FusedGsrReady()) {
+                        m_scene.BlitExternalUpscaled(fbo, texture.texture, m_vrSwapchain.width, m_vrSwapchain.height,
+                                                     texture.crop, texture.width, texture.height, foveation);
+                    } else {
+                        m_scene.BlitExternal(fbo, texture.texture, m_vrSwapchain.width, m_vrSwapchain.height,
+                                             texture.crop, 0, 0, 1, 1, foveation, effectiveSharpen,
+                                             effectiveVibrance, effectiveDarkGamma, texture.width, texture.height);
+                    }
                 }
             } else {
                 m_scene.BlitExternal(fbo, texture.texture, m_vrSwapchain.width, m_vrSwapchain.height, texture.crop, 0, 0,
@@ -3353,7 +3422,7 @@ void App::LatchVideo(const FrameState& frame, bool late) {
                 continue;
             }
             }
-            if (!m_vrUpscaled && m_settings.frameGeneration) {
+            if ((!m_vrUpscaled || (wantKept && !keptOk)) && m_settings.frameGeneration) {
                 const VideoFoveation* foveation = m_vrFoveated ? &m_vrFoveation : nullptr;
                 m_scene.RememberExternal(texture.texture, texture.width, texture.height, texture.crop, foveation);
             }

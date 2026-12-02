@@ -25,6 +25,7 @@
 #include "../platform/jni_bridge.h"
 #include "../ui/window.h"
 #include "../headsets/headset.h"
+#include "../input/desktop_mouse_logic.h"
 #include "../keyboard/keyboard.h"
 #include "../xr/xr_context.h"
 #ifdef RINCAST_PICO_LEGACY
@@ -559,19 +560,10 @@ class App {
     int64_t m_poseWaitNs = -1, m_poseWaitLowNs = 0, m_poseWaitAtNs = 0;  // the PC's last report
 
     // Input state
-    struct HandState {
-        bool trigger = false, secondary = false, stickClick = false;
+    struct HandState : DesktopMouseButtonState {
         bool menu = false;
         float menuHeld = 0;
         bool menuLongFired = false;
-        float secondaryHeld = 0;  // B or Y, to tell a press from the A+B chord
-        bool chord = false;
-        bool clickLocked = false;
-        float clickLockTime = 0, downU = 0, downV = 0;
-        // A pinch on a screen: release soon = click, move = scroll, hold still = right-click.
-        enum class Pinch { Undecided, Scrolling, Done } pinch = Pinch::Undecided;
-        float pinchTime = 0, pinchStartV = 0, pinchLastV = 0;
-        float lastWheelNs = 0;
         int lastMenuPress = 0;
     } m_handState[2];
     int64_t m_lastMenuPressNs = 0;
@@ -580,6 +572,8 @@ class App {
     uint32_t m_pointerSeq = 0;
 
     // Transitions
+    VrIdleExitTracker m_vrIdleTracker;
+    bool m_wasXrRunning = false;
     float m_warp = 0;           // hyperspace visibility
     float m_warpPhase = 0;
     float m_warpSpeed = 0;
