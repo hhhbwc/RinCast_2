@@ -30,15 +30,22 @@ bool VrBridgeHost::Start(const rcvr::BridgeNames& names) {
         RC_LOGE("VR bridge: CreateFileMapping failed (%lu)", GetLastError());
         return false;
     }
+    const bool alreadyExists = (GetLastError() == ERROR_ALREADY_EXISTS);
     m_shared = static_cast<rcvr::Shared*>(MapViewOfFile(m_mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(rcvr::Shared)));
     if (!m_shared) {
         Stop();
         return false;
     }
+    const bool hadValidMagic =
+        alreadyExists && m_shared->magic == rcvr::kMagic && m_shared->version == rcvr::kVersion;
+    const LONG prevConfigGen = hadValidMagic ? m_shared->configGeneration : 0;
     std::memset(m_shared, 0, sizeof(rcvr::Shared));
     m_shared->magic = rcvr::kMagic;
     m_shared->version = rcvr::kVersion;
     m_shared->latestReadySlot = -1;
+    // Preserve monotonic configGeneration across Streamer restarts while an OpenVR
+    // driver still holds the mapping open so texture generation never resets to match.
+    m_shared->configGeneration = (hadValidMagic && prevConfigGen >= 0) ? (prevConfigGen + 1) : 0;
     m_frameEvent = CreateEventW(nullptr, FALSE, FALSE, names.frameReady);
     m_trackingEvent = CreateEventW(nullptr, FALSE, FALSE, names.trackingEvent);
 
@@ -108,6 +115,8 @@ bool VrBridgeHost::CreateTextures(uint32_t width, uint32_t height, bool tenBit) 
     m_device.As(&device1);
     const DXGI_FORMAT format = tenBit ? DXGI_FORMAT_R10G10B10A2_TYPELESS : DXGI_FORMAT_R8G8B8A8_TYPELESS;
     const uint32_t generation = m_generation.fetch_add(1, std::memory_order_relaxed) + 1;
+    static std::atomic<uint32_t> s_globalTexSeq{0};
+    const uint32_t uniq = (uint32_t(rcvr::QpcNowNs()) ^ (s_globalTexSeq.fetch_add(1, std::memory_order_relaxed) + 1u)) & 0xFFFFFu;
     ComPtr<ID3D11Texture2D> newTextures[rcvr::kFrameSlots];
     HANDLE newHandles[rcvr::kFrameSlots] = {};
     wchar_t newNames[rcvr::kFrameSlots][64] = {};
@@ -137,7 +146,7 @@ bool VrBridgeHost::CreateTextures(uint32_t width, uint32_t height, bool tenBit) 
             cleanupNew();
             return false;
         }
-        swprintf_s(newNames[i], L"Local\\RinCastVRTex.%u.%lu.%d", generation, GetCurrentProcessId(), i);
+        swprintf_s(newNames[i], L"Local\\RinCastVRTex.%u.%lu.%x.%d", generation, GetCurrentProcessId(), uniq, i);
         ComPtr<IDXGIResource1> res;
         newTextures[i].As(&res);
         hr = res->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, newNames[i],
@@ -179,10 +188,15 @@ bool VrBridgeHost::Configure(const rcvr::DisplayConfig& config, bool tenBit) {
     const bool renderSizeChanged = !m_hasConfig || renderSize(old) != renderSize(c);
     const bool displayChanged = resolutionChanged || old.refreshRate != c.refreshRate ||
                                 std::memcmp(old.fovTan, c.fovTan, sizeof(c.fovTan)) != 0;
+    if (m_hasConfig && (resolutionChanged || formatChanged)) {
+        m_shared->latestReadySlot = -1;
+        MemoryBarrier();
+        InterlockedIncrement(&m_shared->configGeneration);
+    }
     if ((resolutionChanged || formatChanged) && !CreateTextures(c.eyeWidth * 2, c.eyeHeight, tenBit)) return false;
     m_shared->config = c;
     MemoryBarrier();
-    if (displayChanged || formatChanged) InterlockedIncrement(&m_shared->configGeneration);
+    if (!m_hasConfig || displayChanged || formatChanged) InterlockedIncrement(&m_shared->configGeneration);
     m_hasConfig = true;
 
     json fov = json::array();

@@ -30,6 +30,7 @@
 #include "layer_reproj.h"
 #include "openvr/openvr_driver.h"
 #include "vr_bridge.h"
+#include "driver_timing.h"
 
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "d3dcompiler.lib")
@@ -246,7 +247,7 @@ class Controller : public vr::ITrackedDeviceServerDriver {
         : m_hand(hand), m_serial(std::move(serial)), m_names(std::move(names)) {}
 
     vr::EVRInitError Activate(uint32_t id) override {
-        m_id = id;
+        m_id.store(id, std::memory_order_release);
         auto* props = vr::VRProperties();
         const auto c = props->TrackedDeviceToPropertyContainer(id);
         const bool left = m_hand == 0;
@@ -312,7 +313,7 @@ class Controller : public vr::ITrackedDeviceServerDriver {
         return vr::VRInitError_None;
     }
 
-    void Deactivate() override { m_id = vr::k_unTrackedDeviceIndexInvalid; }
+    void Deactivate() override { m_id.store(vr::k_unTrackedDeviceIndexInvalid, std::memory_order_release); }
     void EnterStandby() override {}
     void* GetComponent(const char*) override { return nullptr; }
     void DebugRequest(const char*, char* response, uint32_t size) override {
@@ -442,7 +443,7 @@ class Controller : public vr::ITrackedDeviceServerDriver {
     int m_hand;
     std::string m_serial;
     ModelNames m_names;
-    uint32_t m_id = vr::k_unTrackedDeviceIndexInvalid;
+    std::atomic<uint32_t> m_id{vr::k_unTrackedDeviceIndexInvalid};
     vr::DriverPose_t m_lastPose{};
     vr::VRInputComponentHandle_t m_system{}, m_systemTouch{}, m_btn1{}, m_btn1Touch{}, m_btn2{}, m_btn2Touch{},
         m_triggerClick{}, m_triggerTouch{}, m_trigger{}, m_gripClick{}, m_gripTouch{}, m_grip{}, m_stickX{},
@@ -462,7 +463,7 @@ class HandDevice : public vr::ITrackedDeviceServerDriver {
     HandDevice(int hand, std::string serial) : m_hand(hand), m_serial(std::move(serial)) {}
 
     vr::EVRInitError Activate(uint32_t id) override {
-        m_id = id;
+        m_id.store(id, std::memory_order_release);
         auto* props = vr::VRProperties();
         const auto c = props->TrackedDeviceToPropertyContainer(id);
         const bool left = m_hand == 0;
@@ -498,7 +499,7 @@ class HandDevice : public vr::ITrackedDeviceServerDriver {
         return vr::VRInitError_None;
     }
 
-    void Deactivate() override { m_id = vr::k_unTrackedDeviceIndexInvalid; }
+    void Deactivate() override { m_id.store(vr::k_unTrackedDeviceIndexInvalid, std::memory_order_release); }
     void EnterStandby() override {}
     void* GetComponent(const char*) override { return nullptr; }
     void DebugRequest(const char*, char* response, uint32_t size) override {
@@ -539,7 +540,7 @@ class HandDevice : public vr::ITrackedDeviceServerDriver {
    private:
     int m_hand;
     std::string m_serial;
-    uint32_t m_id = vr::k_unTrackedDeviceIndexInvalid;
+    std::atomic<uint32_t> m_id{vr::k_unTrackedDeviceIndexInvalid};
     vr::DriverPose_t m_lastPose{};
     vr::VRInputComponentHandle_t m_system{}, m_triggerClick{}, m_trigger{}, m_gripClick{}, m_grip{}, m_haptic{}, m_skeleton{};
 };
@@ -555,15 +556,16 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
     explicit Hmd(const rcvr::DisplayConfig& cfg) : m_cfg(cfg) {
         m_serial = cfg.headsetSerial[0] ? std::string("RINCAST-") + std::string(cfg.headsetSerial).substr(0, 12)
                                         : "RINCAST-HMD";
-        m_vsyncPeriodNs = int64_t(1e9 / (cfg.refreshRate > 1 ? cfg.refreshRate : 72.f));  // ROUND18 L4 fallback
+        m_cfg.refreshRate = rcvr::SanitizeRefreshRate(cfg.refreshRate, 72.f);
+        m_vsyncPeriodNs = rcvr::VsyncPeriodNsFromHz(m_cfg.refreshRate, 72.f);  // ROUND18 L4 fallback
         m_vsyncEpochNs = rcvr::QpcNowNs();
     }
 
     const std::string& Serial() const { return m_serial; }
-    uint32_t Id() const { return m_id; }
+    uint32_t Id() const { return m_id.load(std::memory_order_acquire); }
 
     vr::EVRInitError Activate(uint32_t id) override {
-        m_id = id;
+        m_id.store(id, std::memory_order_release);
         auto* props = vr::VRProperties();
         const auto c = props->TrackedDeviceToPropertyContainer(id);
         props->SetStringProperty(c, vr::Prop_TrackingSystemName_String, "oculus");
@@ -603,7 +605,7 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
         return vr::VRInitError_None;
     }
 
-    void Deactivate() override { m_id = vr::k_unTrackedDeviceIndexInvalid; }
+    void Deactivate() override { m_id.store(vr::k_unTrackedDeviceIndexInvalid, std::memory_order_release); }
     void EnterStandby() override {}
     void* GetComponent(const char* name) override {
         if (!strcmp(name, vr::IVRDisplayComponent_Version)) return static_cast<vr::IVRDisplayComponent*>(this);
@@ -665,7 +667,9 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
     // IPD can change live, so a different refresh rate never leaves SteamVR pacing at
     // the old rate and the frames are always rendered with the FOV they are tagged with.
     void ApplyLiveConfig(const rcvr::DisplayConfig& c) {
-        if (m_id == vr::k_unTrackedDeviceIndexInvalid) return;
+        const uint32_t id = m_id.load(std::memory_order_acquire);
+        if (id == vr::k_unTrackedDeviceIndexInvalid) return;
+        if (!rcvr::IsValidLiveDisplayConfig(c.eyeWidth, c.eyeHeight, c.refreshRate, c.ipd, &c.fovTan[0][0])) return;
         rcvr::DisplayConfig old;
         {
             std::lock_guard lock(m_cfgMutex);
@@ -675,20 +679,21 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
             m_cfg.refreshRate = c.refreshRate;
         }
         auto* props = vr::VRProperties();
-        const auto container = props->TrackedDeviceToPropertyContainer(m_id);
-        if (c.refreshRate > 1 && c.refreshRate != old.refreshRate) {
-            m_vsyncPeriodNs = int64_t(1e9 / c.refreshRate);
-            props->SetFloatProperty(container, vr::Prop_DisplayFrequency_Float, c.refreshRate);
+        const auto container = props->TrackedDeviceToPropertyContainer(id);
+        const float safeRate = rcvr::SanitizeRefreshRate(c.refreshRate, old.refreshRate > 1 ? old.refreshRate : 72.f);
+        if (safeRate != old.refreshRate) {
+            m_vsyncPeriodNs.store(rcvr::VsyncPeriodNsFromHz(safeRate), std::memory_order_release);
+            props->SetFloatProperty(container, vr::Prop_DisplayFrequency_Float, safeRate);
         }
         if (std::memcmp(c.fovTan, old.fovTan, sizeof(c.fovTan)) != 0)
-            vr::VRServerDriverHost()->SetDisplayProjectionRaw(m_id, ProjectionRect(c.fovTan[0]), ProjectionRect(c.fovTan[1]));
+            vr::VRServerDriverHost()->SetDisplayProjectionRaw(id, ProjectionRect(c.fovTan[0]), ProjectionRect(c.fovTan[1]));
         if (c.ipd > 0.04f && c.ipd != old.ipd) {
             props->SetFloatProperty(container, vr::Prop_UserIpdMeters_Float, c.ipd);
             vr::HmdMatrix34_t l{}, r{};
             for (int i = 0; i < 3; i++) l.m[i][i] = r.m[i][i] = 1.f;
             l.m[0][3] = -c.ipd / 2;
             r.m[0][3] = c.ipd / 2;
-            vr::VRServerDriverHost()->SetDisplayEyeToHead(m_id, l, r);
+            vr::VRServerDriverHost()->SetDisplayEyeToHead(id, l, r);
         }
         // TASK-A80 M3: H0 made this silent. A new headset (or a new resolution) arrives here
         // as a different eyeWidth/eyeHeight, and this function cannot act on it - SteamVR
@@ -812,15 +817,17 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
         if (sync) sync.As(&syncMutex);
         if (syncMutex && !rcvr::AcquireKeyed(syncMutex.Get(), 100))
             return LogEvery5s("Frame dropped: SteamVR kept its frame locked for over 100 ms");
+        const LONG genBefore = s->configGeneration;
+        MemoryBarrier();
         const int slot = g_shared->bridge.AcquireSlot();
-        ID3D11Texture2D* dst = slot >= 0 ? SlotTexture(slot) : nullptr;
+        ID3D11Texture2D* dst = slot >= 0 ? SlotTexture(slot, genBefore) : nullptr;
         ComPtr<IDXGIKeyedMutex> dstMutex;
         if (dst) ComPtr<ID3D11Texture2D>(dst).As(&dstMutex);
         if (!dst || (dstMutex && !rcvr::AcquireKeyed(dstMutex.Get(), 20))) {
             LogEvery5s(slot < 0   ? "Frame dropped: no free frame slot, RinCast Streamer isn't taking frames"
                        : !dst     ? "Frame dropped: couldn't open RinCast Streamer's texture"
                                   : "Frame dropped: RinCast Streamer kept its texture locked for over 20 ms");
-            if (slot >= 0) g_shared->bridge.AbandonSlot(slot);
+            if (slot >= 0 && s->configGeneration == genBefore) g_shared->bridge.AbandonSlot(slot);
             if (syncMutex) syncMutex->ReleaseSync(0);
             return;
         }
@@ -886,6 +893,12 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
         if (dstMutex) dstMutex->ReleaseSync(0);
         m_ctx->Flush();
         if (syncMutex) syncMutex->ReleaseSync(0);
+
+        MemoryBarrier();
+        if (s->configGeneration != genBefore || wcscmp(s->textureNames[slot], m_slotNames[slot]) != 0) {
+            // Generation or shared texture changed while rendering: skip publishing this stale frame.
+            return;
+        }
 
         // The size the game's eye images come in, for streaming at SteamVR's resolution.
         const size_t sizeIdx = textures[0][0] ? 0 : target.targetIdx;
@@ -960,11 +973,7 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
     // the streamer moves the epoch a little at a time, and moved later, the vsync just passed
     // comes up again (measured: 160-190 vsync events a second at 120 Hz).
     int64_t NextVsync(int64_t now, int64_t last = 0) const {
-        const int64_t period = m_vsyncPeriodNs;
-        const int64_t epoch = VsyncEpochNs();
-        int64_t next = epoch + ((now - epoch) / period + 1) * period;
-        if (last && next - last < period / 2) next += period;
-        return next;
+        return rcvr::NextVsyncNs(now, VsyncEpochNs(), m_vsyncPeriodNs.load(std::memory_order_acquire), last);
     }
 
     int64_t VsyncPeriodNs() const { return m_vsyncPeriodNs; }
@@ -1062,19 +1071,45 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
         return tex;
     }
 
-    ID3D11Texture2D* SlotTexture(int slot) {
+    ID3D11Texture2D* SlotTexture(int slot, LONG expectedGen) {
         rcvr::Shared* s = g_shared->bridge.shared();
-        if (m_textureGeneration != s->configGeneration || !m_slots[slot]) {
-            if (m_textureGeneration != s->configGeneration) {
-                for (auto& t : m_slots) t.Reset();
-                m_dstRtvs.clear();
-                m_textureGeneration = s->configGeneration;
-            }
-            if (FAILED(m_device->OpenSharedResourceByName(s->textureNames[slot], DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE,
-                                                          IID_PPV_ARGS(&m_slots[slot])))) {
+        if (!s || slot < 0 || slot >= rcvr::kFrameSlots) return nullptr;
+        const LONG gen = s->configGeneration;
+        MemoryBarrier();
+        auto resetSlots = [&](LONG newGen) {
+            for (auto& t : m_slots) t.Reset();
+            for (auto& n : m_slotNames) n[0] = L'\0';
+            m_dstRtvs.clear();
+            m_textureGeneration = newGen;
+        };
+        if (gen != expectedGen) {
+            resetSlots(gen);
+            return nullptr;
+        }
+        wchar_t name[64]{};
+        wcscpy_s(name, s->textureNames[slot]);
+        name[63] = L'\0';
+        MemoryBarrier();
+        if (s->configGeneration != expectedGen) return nullptr;
+        if (name[0] == L'\0') {
+            m_slots[slot].Reset();
+            m_slotNames[slot][0] = L'\0';
+            return nullptr;
+        }
+        if (m_textureGeneration != expectedGen || wcscmp(m_slotNames[slot], name) != 0 || !m_slots[slot]) {
+            if (m_textureGeneration != expectedGen) resetSlots(expectedGen);
+            m_slots[slot].Reset();
+            m_slotNames[slot][0] = L'\0';
+            ComPtr<ID3D11Texture2D> opened;
+            if (FAILED(m_device->OpenSharedResourceByName(name, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE,
+                                                          IID_PPV_ARGS(&opened)))) {
                 Log("OpenSharedResourceByName failed");
                 return nullptr;
             }
+            MemoryBarrier();
+            if (s->configGeneration != expectedGen || wcscmp(s->textureNames[slot], name) != 0) return nullptr;
+            m_slots[slot] = std::move(opened);
+            wcscpy_s(m_slotNames[slot], name);
         }
         return m_slots[slot].Get();
     }
@@ -1205,7 +1240,7 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
     rcvr::DisplayConfig m_cfg;
     std::mutex m_cfgMutex;  // fov / ipd / refresh can change live (ApplyLiveConfig)
     std::string m_serial;
-    uint32_t m_id = vr::k_unTrackedDeviceIndexInvalid;
+    std::atomic<uint32_t> m_id{vr::k_unTrackedDeviceIndexInvalid};
     vr::DriverPose_t m_lastPose{};
     std::atomic<int64_t> m_vsyncPeriodNs;
     int64_t m_vsyncEpochNs;
@@ -1226,6 +1261,7 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
     std::atomic<bool> m_srvCacheDirty{false};
     std::map<std::pair<ID3D11Texture2D*, DXGI_FORMAT>, ComPtr<ID3D11RenderTargetView>> m_dstRtvs;
     ComPtr<ID3D11Texture2D> m_slots[rcvr::kFrameSlots];
+    wchar_t m_slotNames[rcvr::kFrameSlots][64]{};
     LONG m_textureGeneration = -1;
 
     struct SwapSet {
@@ -1275,7 +1311,7 @@ class BodyTrackerDevice : public vr::ITrackedDeviceServerDriver {
     const std::string& Serial() const { return m_serial; }
 
     vr::EVRInitError Activate(uint32_t id) override {
-        m_id = id;
+        m_id.store(id, std::memory_order_release);
         auto* props = vr::VRProperties();
         const auto c = props->TrackedDeviceToPropertyContainer(id);
         const std::string registered = "htc/vive_tracker" + m_serial;
@@ -1298,7 +1334,7 @@ class BodyTrackerDevice : public vr::ITrackedDeviceServerDriver {
         return vr::VRInitError_None;
     }
 
-    void Deactivate() override { m_id = vr::k_unTrackedDeviceIndexInvalid; }
+    void Deactivate() override { m_id.store(vr::k_unTrackedDeviceIndexInvalid, std::memory_order_release); }
     void EnterStandby() override {}
     void* GetComponent(const char*) override { return nullptr; }
     void DebugRequest(const char*, char* response, uint32_t size) override {
@@ -1315,7 +1351,7 @@ class BodyTrackerDevice : public vr::ITrackedDeviceServerDriver {
    private:
     std::string m_serial;
     TrackerInfo m_info;
-    uint32_t m_id = vr::k_unTrackedDeviceIndexInvalid;
+    std::atomic<uint32_t> m_id{vr::k_unTrackedDeviceIndexInvalid};
     vr::DriverPose_t m_lastPose{};
 };
 
@@ -1336,6 +1372,7 @@ class Provider : public vr::IServerTrackedDeviceProvider {
     }
 
     void Cleanup() override {
+        m_devicesReady.store(false, std::memory_order_release);
         m_running = false;
         if (m_thread.joinable()) m_thread.join();
         m_hmd.reset();
@@ -1381,12 +1418,18 @@ class Provider : public vr::IServerTrackedDeviceProvider {
         m_lastAttemptNs = now;
         if (!g_shared->bridge.Open()) return;
         rcvr::Shared* s = g_shared->bridge.shared();
-        if (s->config.eyeWidth == 0 || s->config.eyeHeight == 0) return;  // never saw a headset
-        m_hmd = std::make_unique<Hmd>(s->config);
+        const LONG gen = s->configGeneration;
+        const rcvr::DisplayConfig cfg = s->config;
+        MemoryBarrier();
+        if (s->configGeneration != gen ||
+            !rcvr::IsValidLiveDisplayConfig(cfg.eyeWidth, cfg.eyeHeight, cfg.refreshRate, cfg.ipd, &cfg.fovTan[0][0])) {
+            return;  // never saw a valid headset configuration yet
+        }
+        m_hmd = std::make_unique<Hmd>(cfg);
         vr::VRServerDriverHost()->TrackedDeviceAdded(m_hmd->Serial().c_str(), vr::TrackedDeviceClass_HMD, m_hmd.get());
         for (int i = 0; i < 2; i++) {
             m_controllers[i] = std::make_unique<Controller>(i, m_hmd->Serial() + (i == 0 ? "_Controller_Left" : "_Controller_Right"),
-                                                            NamesFor(s->config.headsetModel));
+                                                            NamesFor(cfg.headsetModel));
             vr::VRServerDriverHost()->TrackedDeviceAdded(
                 (m_hmd->Serial() + (i == 0 ? "_Controller_Left" : "_Controller_Right")).c_str(),
                 vr::TrackedDeviceClass_Controller, m_controllers[i].get());
@@ -1394,9 +1437,10 @@ class Provider : public vr::IServerTrackedDeviceProvider {
             m_hands[i] = std::make_unique<HandDevice>(i, hand);
             vr::VRServerDriverHost()->TrackedDeviceAdded(hand.c_str(), vr::TrackedDeviceClass_Controller, m_hands[i].get());
         }
+        m_devicesReady.store(true, std::memory_order_release);
         strncpy_s(s->applicationName, "SteamVR", _TRUNCATE);
-        Log("Added HMD %s, rendering %ux%u per eye @ %.0f Hz", NamesFor(s->config.headsetModel).hmd.c_str(),
-            m_hmd->RenderWidth(), m_hmd->RenderHeight(), s->config.refreshRate);
+        Log("Added HMD %s, rendering %ux%u per eye @ %.0f Hz", NamesFor(cfg.headsetModel).hmd.c_str(),
+            m_hmd->RenderWidth(), m_hmd->RenderHeight(), cfg.refreshRate);
     }
 
     void AddBodyTrackers() {
@@ -1438,14 +1482,20 @@ class Provider : public vr::IServerTrackedDeviceProvider {
         double poseWaitMs = 0, poseWaitMaxMs = 0;
         int poseWaits = 0, poseRepeats = 0;
         while (m_running) {
-            if (!m_hmd || !g_shared->bridge.shared()) {
+            if (!m_devicesReady.load(std::memory_order_acquire) || !m_hmd || !g_shared->bridge.shared()) {
                 Sleep(50);
                 continue;
             }
             rcvr::Shared* s = g_shared->bridge.shared();
             if (const LONG gen = s->configGeneration; gen != configGeneration) {
-                if (configGeneration != -1) m_hmd->ApplyLiveConfig(s->config);
-                configGeneration = gen;
+                const rcvr::DisplayConfig cfg = s->config;
+                MemoryBarrier();
+                if (s->configGeneration == gen &&
+                    rcvr::IsValidLiveDisplayConfig(cfg.eyeWidth, cfg.eyeHeight, cfg.refreshRate, cfg.ipd,
+                                                   &cfg.fovTan[0][0])) {
+                    if (configGeneration != -1) m_hmd->ApplyLiveConfig(cfg);
+                    configGeneration = gen;
+                }
             }
             const int64_t period = m_hmd->VsyncPeriodNs();
             const int64_t now = rcvr::QpcNowNs();
@@ -1555,6 +1605,7 @@ class Provider : public vr::IServerTrackedDeviceProvider {
     std::atomic<bool> m_trackerAdded[rcvr::kBodyTrackers]{};
     bool m_trackerWasValid[rcvr::kBodyTrackers]{};
     std::thread m_thread;
+    std::atomic<bool> m_devicesReady{false};
     std::atomic<bool> m_running{false};
     int64_t m_lastAttemptNs = 0;
 };
