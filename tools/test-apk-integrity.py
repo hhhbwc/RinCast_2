@@ -82,6 +82,13 @@ def inspect_apk(apk_path, version, aapt2, readelf):
                     (n for n in manifest["children"] if n["name"] == "application"), None)
                 if manifest is not None and application is None:
                     problems.append("AndroidManifest: application element missing")
+                elif application is not None:
+                    if application["attrs"].get("allowBackup") != "false":
+                        problems.append("AndroidManifest: allowBackup must be false")
+                    if "networkSecurityConfig" not in application["attrs"]:
+                        problems.append("AndroidManifest: networkSecurityConfig attribute missing")
+                    if "res/xml/network_security_config.xml" not in names:
+                        problems.append("APK: res/xml/network_security_config.xml missing")
                 permissions = {n["attrs"].get("name") for n in nodes
                                if n["name"] == "uses-permission" and n["parent"] is manifest}
                 for permission in ("android.permission.INTERNET", "android.permission.RECORD_AUDIO"):

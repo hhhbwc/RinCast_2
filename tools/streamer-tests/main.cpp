@@ -511,6 +511,19 @@ void TestVrBridgeHostAndClient() {
     InterlockedExchange(&client.shared()->slots[slot].state, rcvr::kSlotFree);
     CHECK(!client.Untaken(slot, 77));
 
+    // UTF-8 safe truncation check for VrBridgeHost::ApplicationName().
+    {
+        const size_t cap = sizeof(client.shared()->applicationName);
+        std::string longApp(cap - 3, 'A');
+        longApp += "\xE6\xB5\x8B\xE8\xAF\x95";  // "测试" straddles fixed buffer boundary
+        std::memset(client.shared()->applicationName, 0, cap);
+        std::memcpy(client.shared()->applicationName, longApp.data(), std::min(longApp.size(), cap - 1));
+        const std::string appName = host.ApplicationName();
+        CHECK(appName.size() == cap - 3);
+        const std::string serialized = nlohmann::json({{"app", appName}}).dump();
+        CHECK(!serialized.empty());
+    }
+
     client.Close();
     host.Stop();
     std::printf("streamer VrBridgeHost + BridgeClient: seqlock, lookup, slip CAS (%.1f ms), haptics wrap ok\n",
@@ -3096,23 +3109,32 @@ void TestStreamerSettingsAndAtomicWriteHardening() {
         CHECK(s.externalEyeOffsetY >= -20.0f && s.externalEyeOffsetY <= 20.0f);
     }
 
-    // 2. WriteFileAtomic overwrites cleanly using unique temp names without leaving temp debris.
+    // 2. WriteFileAtomic overwrites cleanly across concurrent writers without leaving temp debris,
+    //    and fails cleanly when the parent directory does not exist.
     {
         const auto dir = rcs::DataDir() / L"atomic_test";
         std::filesystem::create_directories(dir);
         const auto target = dir / L"state.json";
-        for (int i = 0; i < 20; ++i) {
-            CHECK(rcs::WriteFileAtomic(target, "{\"n\":" + std::to_string(i) + "}"));
+        std::vector<std::thread> writers;
+        for (int t = 0; t < 4; ++t) {
+            writers.emplace_back([&, t]() {
+                for (int i = 0; i < 20; ++i) {
+                    CHECK(rcs::WriteFileAtomic(target, "{\"t\":" + std::to_string(t) + ",\"n\":" + std::to_string(i) + "}"));
+                }
+            });
         }
+        for (auto& w : writers) w.join();
         std::vector<uint8_t> bytes;
         CHECK(rcs::ReadFileBytes(target, bytes));
-        CHECK(std::string(bytes.begin(), bytes.end()) == "{\"n\":19}");
+        const nlohmann::json parsed = nlohmann::json::parse(bytes.begin(), bytes.end(), nullptr, false);
+        CHECK(parsed.is_object() && parsed.contains("n"));
         int fileCount = 0;
         for (const auto& entry : std::filesystem::directory_iterator(dir)) {
             (void)entry;
             ++fileCount;
         }
         CHECK(fileCount == 1);
+        CHECK(!rcs::WriteFileAtomic(dir / L"missing_sub" / L"state.json", "{}"));
     }
     std::printf("streamer Settings NaN/bounds/cloudUrl & WriteFileAtomic hardening: ok\n");
 }

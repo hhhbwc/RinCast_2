@@ -105,6 +105,22 @@ async function fixture(source = current) {
   const exports = `
 export { commitSetting, receive, wireSetting };
 const originalDependents = renderDependents;
+export function testApprovalIdentityGuard() {
+  const dlg = $('#approval');
+  let shown = 0;
+  dlg.open = false;
+  dlg.showModal = () => { dlg.open = true; shown++; };
+  $('#denyBtn').focus = () => {};
+  showApproval({ deviceId: 'dev-a', deviceName: 'Alpha', model: 'HMD A', address: '1.1.1.1' });
+  const firstShown = shown;
+  const firstTitle = $('#approvalTitle').textContent;
+  // While dev-a decision is open, dev-b arriving must NOT hijack approvalFor/title!
+  showApproval({ deviceId: 'dev-b', deviceName: 'Beta', model: 'HMD B', address: '2.2.2.2' });
+  const secondTitle = $('#approvalTitle').textContent;
+  dlg.open = false;
+  approvalFor = null;
+  return { firstShown, firstTitle, secondTitle };
+}
 export function testRenderDependents(settings, session) {
   state = { settings, session, system: { encoder: { backend: 'nvenc', hevc: true }, audioDriver: {}, steamvr: { installed: false }, firewall: {} }, cloud: {}, pendingApproval: null };
   originalDependents();
@@ -391,6 +407,12 @@ for (const [codec, encWidth, headsetCodec, gaze, tenBitOff, foveatedOff, codecHi
 results.push({ test: 'a86b_independent_video_toggles', cases: 4 });
 regression.api.testEarlyPushes();
 results.push({ test: 'round7_pushes_before_initial_state', status: 'PASS' });
+const approvalGuard = regression.api.testApprovalIdentityGuard();
+assert.equal(approvalGuard.firstShown, 1);
+assert.equal(approvalGuard.firstTitle.includes('Alpha'), true);
+assert.equal(approvalGuard.secondTitle.includes('Alpha'), true);
+assert.ok(current.includes('renderAutoscale();'));
+results.push({ test: 'approval_identity_guard_and_render_autoscale', status: 'PASS' });
 
 const output = { status: 'PASS', evidence: 'actual app.js/i18n.js module import; DOM and native bridge stubbed, no browser/video verification', results };
 if (process.argv[2]) writeFileSync(resolve(process.argv[2]), JSON.stringify(output, null, 2));

@@ -90,12 +90,23 @@ HttpResult Platform::Http(const std::string& method, const std::string& url, con
         return HttpResult{200, R"({"accessToken":"access","refreshToken":"refresh","expiresIn":3600})"};
     }
     if (url.find("/pcs") != std::string::npos) {
-        ++g_cloudPcsCalls;
+        const int callNo = ++g_cloudPcsCalls;
+        g_cloudHttpCv.notify_all();
+        if (mode == 9 && callNo == 1) return {401, R"({"message":"stale"})"};
+        if (mode == 9)
+            return {200, R"({"pcs":[{"id":"pc-retry","name":"RetryPC","gpu":"RTX","online":true,"busy":false}]})"};
         if (mode == 4)
             return {200, R"({"pcs":[null,42,{"id":"pc-ok","name":"GoodPC","gpu":99,"online":"yes","busy":false}]})"};
         return {200, R"({"pcs":[]})"};
     }
     if (url.find("/device/code") != std::string::npos) {
+        if (mode == 8) {
+            ++g_cloudConnectCalls;
+            g_cloudHttpCv.notify_all();
+            std::unique_lock lock(g_cloudHttpMutex);
+            g_cloudHttpCv.wait(lock, [] { return g_cloudHttpReleased; });
+            return {200, R"({"deviceCode":"late","userCode":"9999","verificationUri":"https://rincast.com/link","interval":3,"expiresIn":600})"};
+        }
         if (mode == 4 || mode == 6 || mode == 7)
             return {200, R"({"deviceCode":"dev","userCode":"1234","verificationUri":99,"interval":"fast","expiresIn":-999})"};
         return {200, R"({})"};
@@ -1380,6 +1391,11 @@ void TestDecoderChainAndImageRetireHardening() {
         CHECK(!chain.seenKeyframe && !chain.needFullIdr);
         CHECK(chain.OnSubmit(10, false, true) == Decision::Accept);
         CHECK(chain.seenKeyframe && chain.lastFrameIndex == 10);
+
+        // Reset() wipes all chain & queued state cleanly.
+        chain.Reset();
+        CHECK(!chain.hadKeyframe && !chain.seenKeyframe && !chain.needFullIdr &&
+              chain.lastFrameIndex == 0 && chain.lastQueued == 0 && chain.LastGoodFrame() == 0);
     }
 
     // 2. Real VideoDecoder::Submit must also block kVideoRecovery after queue overflow until true IDR.
@@ -1431,15 +1447,24 @@ void TestStreamClientSecurityHardening() {
         CHECK(!rc::NetAddress::ParseLiteralEndpoint("localhost:9944", a));
 
         const rc::NetAddress rv1{0xC0000201u, 40000};
+        const rc::NetAddress rvWrongPort{0xC0000201u, 40001};
         const rc::NetAddress rogue{0xC6336401u, 40000};
         CHECK(rv::IsAllowedRendezvousSource(rv1, {rv1}));
+        CHECK(!rv::IsAllowedRendezvousSource(rvWrongPort, {rv1}));
         CHECK(!rv::IsAllowedRendezvousSource(rogue, {rv1}));
 
         const rc::NetAddress direct{0xC0A8010Au, 9944};
         const rc::NetAddress guessedPort{0xC0A8010Au, 10001};
         CHECK(rv::IsKnownCandidateEndpoint(direct, direct, {}, {}));
         CHECK(rv::IsKnownCandidateEndpoint(guessedPort, {}, {direct}, {}));
+        CHECK(!rv::IsKnownCandidateEndpoint(rc::NetAddress{0, 9944}, direct, {direct}, {}));
         CHECK(!rv::IsKnownCandidateEndpoint(rogue, direct, {direct}, {}));
+
+        uint32_t sampleUs = 0;
+        CHECK(!rv::SanitizeDecodeSampleUs(std::numeric_limits<double>::quiet_NaN(), sampleUs));
+        CHECK(!rv::SanitizeDecodeSampleUs(-std::numeric_limits<double>::infinity(), sampleUs));
+        CHECK(!rv::SanitizeDecodeSampleUs(-0.5, sampleUs));
+        CHECK(rv::SanitizeDecodeSampleUs(25000.0, sampleUs) && sampleUs == 10'000'000u);
 
         CHECK(rv::ExtendConnectDeadlineNs(1000, 10'000'000'000LL, 120'000'000'000LL) == 130'000'000'000LL);
         CHECK(rv::ExtendConnectDeadlineNs(1000, 140'000'000'000LL, 120'000'000'000LL) == 150'000'000'000LL + 1000);
@@ -1576,6 +1601,45 @@ void TestStreamClientSecurityHardening() {
     std::printf("headset StreamClient security & concurrent decode quantiles ok\n");
 }
 
+void TestCloudCancelAnd401RetryGuards() {
+    const auto waitFor = [](const std::atomic<int>& counter, int expected) {
+        const int64_t deadline = rc::NowNs() + 2'000'000'000LL;
+        while (counter.load() < expected && rc::NowNs() < deadline) rc::SleepMs(2);
+        return counter.load() >= expected;
+    };
+
+    // Mode 8: CancelSignIn while /device/code HTTP call is in flight prevents stale state flip.
+    ResetCloudHttp(8);
+    {
+        rv::Cloud cloud;
+        cloud.Start("https://cloud.test", "", "", [](const std::string&, const std::string&) {});
+        cloud.BeginSignIn();
+        CHECK(waitFor(g_cloudConnectCalls, 1));
+        cloud.CancelSignIn();
+        CHECK(cloud.State() == rv::Cloud::SignInState::SignedOut);
+        ReleaseCloudHttp();
+        rc::SleepMs(250);
+        CHECK(cloud.State() == rv::Cloud::SignInState::SignedOut);
+        cloud.Stop();
+    }
+
+    // Mode 9: /pcs returning 401 refreshes access token once and retries /pcs cleanly.
+    ResetCloudHttp(9);
+    {
+        rv::Cloud cloud;
+        cloud.Start("https://cloud.test", "refresh-9", "RetryUser", [](const std::string&, const std::string&) {});
+        const int64_t deadline = rc::NowNs() + 2'500'000'000LL;
+        while (cloud.Pcs().empty() && rc::NowNs() < deadline) rc::SleepMs(10);
+        const auto pcs = cloud.Pcs();
+        CHECK(pcs.size() == 1 && pcs[0].id == "pc-retry");
+        CHECK(g_cloudRefreshCalls.load() >= 2);
+        CHECK(g_cloudPcsCalls.load() >= 2);
+        cloud.Stop();
+    }
+    ResetCloudHttp(0);
+    std::printf("headset Cloud: cancel-during-device-code race & /pcs 401 refresh-retry ok\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1590,6 +1654,7 @@ int main() {
     TestDecoderGeometryLifecycle();
     TestCloudRequestLifetime();
     TestCloudMalformedJsonResponses();
+    TestCloudCancelAnd401RetryGuards();
     TestStreamClientParsingAndBounds();
     TestStreamClientConcurrencyAndLoopback();
     TestStreamClientSecurityHardening();
