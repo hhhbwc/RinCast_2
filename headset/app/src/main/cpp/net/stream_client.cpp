@@ -113,12 +113,12 @@ void Discovery::SetUsbNetwork(uint64_t handle, uint32_t ifIndex) {
 
 void Discovery::Stop() {
     m_running = false;
+    if (m_thread.joinable()) m_thread.join();
     {
         std::lock_guard lock(m_usbMutex);
         m_usbSocket.Close();
     }
     m_socket.Close();
-    if (m_thread.joinable()) m_thread.join();
 }
 
 std::vector<DiscoveredPc> Discovery::List() {
@@ -242,7 +242,7 @@ void Discovery::Run() {
             sweepAt = sweep.size();
         }
         const int n = m_socket.RecvFrom(buf, sizeof(buf), from, 100);
-        if (n <= 0) continue;
+        if (n <= 0 || !rc::IsLocalSource(from)) continue;
         rc::DiscoveryAnnounce a;
         if (!rc::ParseAnnounce(buf, size_t(n), a)) continue;
         DiscoveredPc pc;
@@ -253,12 +253,18 @@ void Discovery::Run() {
         pc.accountName = a.accountName;
         pc.accountLinked = a.accountLinked;
         pc.busy = a.busy;
-        pc.address = {from.ip, a.streamPort};
+        pc.address = from;
+        pc.address.port = a.streamPort;
         pc.lastSeenNs = rc::NowNs();
         pc.viaVpn = !from.v6 && rc::RoutesThroughTunnel(from.ip);
         std::lock_guard lock(m_mutex);
+        for (auto it = m_pcs.begin(); it != m_pcs.end();) {
+            if (pc.lastSeenNs - it->second.lastSeenNs > 12'000'000'000LL) it = m_pcs.erase(it);
+            else ++it;
+        }
         // A PC can answer on both. The local network wins as long as it keeps answering.
         const auto known = m_pcs.find(pc.serverId);
+        if (known == m_pcs.end() && m_pcs.size() >= 64) continue;
         if (known != m_pcs.end() && pc.viaVpn && !known->second.viaVpn && pc.lastSeenNs - known->second.lastSeenNs < 6'000'000'000LL) continue;
         // And a USB cable wins over both.
         if (known != m_pcs.end() && known->second.viaUsb && pc.lastSeenNs - known->second.lastSeenNs < 6'000'000'000LL) continue;
@@ -293,8 +299,8 @@ void StreamClient::Disconnect() {
             std::lock_guard lock(m_mutex);
             if (m_connection) m_connection->SendDisconnect();
         }
-        m_socket.Close();
         if (m_thread.joinable()) m_thread.join();
+        m_socket.Close();
     }
     std::lock_guard lock(m_mutex);
     if (m_connection)
@@ -444,28 +450,38 @@ void StreamClient::ReportDecode(uint8_t streamId, double decodeMs, double latenc
     s.latencyMs = latencyMs;
 }
 void StreamClient::SetDecodeQuantiles(bool on) {
+    std::lock_guard lock(m_decodeMutex);
     m_decodeQuantilesOn.store(on, std::memory_order_relaxed);
-    if (!on) m_decodeCount.store(0, std::memory_order_relaxed);
+    if (!on) {
+        m_decodeIdx = 0;
+        m_decodeCount = 0;
+    }
 }
 
 void StreamClient::FeedDecodeSample(double decodeMs) {
     if (!m_decodeQuantilesOn.load(std::memory_order_relaxed)) return;
     uint32_t us = 0;
     if (!SanitizeDecodeSampleUs(decodeMs, us)) return;
-    const uint32_t idx = uint32_t(m_decodeIdx.fetch_add(1, std::memory_order_relaxed) % kDecodeRing);
-    m_decodeRing[idx].store(us, std::memory_order_relaxed);
-    m_decodeCount.fetch_add(1, std::memory_order_relaxed);
+    std::lock_guard lock(m_decodeMutex);
+    if (!m_decodeQuantilesOn.load(std::memory_order_relaxed)) return;
+    const uint32_t idx = uint32_t(m_decodeIdx++ % kDecodeRing);
+    m_decodeRing[idx] = us;
+    m_decodeCount = std::min<uint32_t>(m_decodeCount + 1, uint32_t(kDecodeRing));
 }
 
 std::pair<double, double> StreamClient::TakeDecodeQuantiles() {
-    if (!m_decodeQuantilesOn.load(std::memory_order_relaxed)) return {-1.0, -1.0};
-    const uint32_t end = m_decodeIdx.load(std::memory_order_relaxed);
-    const uint32_t count = std::min<uint32_t>(m_decodeCount.exchange(0, std::memory_order_relaxed), uint32_t(kDecodeRing));
-    if (!count) return {-1.0, -1.0};
     std::vector<double> samples;
-    samples.reserve(count);
-    for (uint32_t i = end - count; i < end; i++)
-        samples.push_back(double(m_decodeRing[i % kDecodeRing].load(std::memory_order_relaxed)) / 1000.0);
+    {
+        std::lock_guard lock(m_decodeMutex);
+        if (!m_decodeQuantilesOn.load(std::memory_order_relaxed) || m_decodeCount == 0) return {-1.0, -1.0};
+        const uint32_t count = std::min<uint32_t>(m_decodeCount, uint32_t(kDecodeRing));
+        samples.reserve(count);
+        for (uint32_t i = m_decodeIdx - count; i < m_decodeIdx; i++) {
+            samples.push_back(double(m_decodeRing[i % kDecodeRing]) / 1000.0);
+        }
+        m_decodeCount = 0;
+    }
+    if (samples.empty()) return {-1.0, -1.0};
     std::sort(samples.begin(), samples.end());
     const double p50 = samples[size_t((samples.size() - 1) * 50 / 100)];
     const double p95 = samples[size_t((samples.size() - 1) * 95 / 100)];
@@ -638,8 +654,10 @@ void StreamClient::SendFeedback() {
 
 // "registered" messages from the rendezvous list every address the PC can be
 // reached on: where the server saw it, plus its LAN / IPv6 / router-mapped addresses.
-void StreamClient::HandleRendezvous(const uint8_t* data, size_t size, const ConnectTarget& target) {
+void StreamClient::HandleRendezvous(const uint8_t* data, size_t size, const rc::NetAddress& from,
+                                  const ConnectTarget& target) {
     if (!data || size <= 4) return;
+    if (!IsAllowedRendezvousSource(from, target.rendezvous)) return;
     json j;
     try {
         j = json::parse(reinterpret_cast<const char*>(data) + 4, reinterpret_cast<const char*>(data) + size);
@@ -652,7 +670,7 @@ void StreamClient::HandleRendezvous(const uint8_t* data, size_t size, const Conn
     m_rvRegistered = true;
     for (const auto& s : list) {
         rc::NetAddress a;
-        if (!rc::NetAddress::ParseEndpoint(s, a) || (a.v6 && !m_socket.DualStack())) continue;
+        if (!rc::NetAddress::ParseLiteralEndpoint(s, a) || (a.v6 && !m_socket.DualStack())) continue;
         bool known = false;
         for (const auto& p : m_peers) known |= p == a;
         if (!known && m_peers.size() < 32) {
@@ -760,7 +778,8 @@ void StreamClient::Run(ConnectTarget target, json hello) {
     rc::NetAddress from;
     const int64_t start = rc::NowNs();
     int64_t lastHello = 0, lastRegister = 0;
-    int64_t deadline = start + 30'000'000'000LL;
+    int64_t deadline = start + (m_remote ? 25'000'000'000LL : 15'000'000'000LL);
+    decltype(keys.publicKey) serverPublicKey{};
 
     // ---- handshake ----
     while (m_running && !m_connection) {
@@ -805,12 +824,21 @@ void StreamClient::Run(ConnectTarget target, json hello) {
         const int n = m_socket.RecvFrom(buf, sizeof(buf), from, 20);
         if (n <= 0) continue;
         if (n >= 4 && std::memcmp(buf, "RCRV", 4) == 0) {
-            HandleRendezvous(buf, size_t(n), target);
+            HandleRendezvous(buf, size_t(n), from, target);
             continue;
         }
         rc::HandshakePacket reply;
         if (!rc::ParseHandshake(buf, size_t(n), reply)) continue;
         if (reply.type == rc::PacketType::Reject) {
+            std::vector<rc::NetAddress> peersSnapshot;
+            {
+                std::lock_guard lock(m_mutex);
+                peersSnapshot = m_peers;
+            }
+            if (!IsKnownCandidateEndpoint(from, target.direct, target.pcLocalAddrs, peersSnapshot)) {
+                RC_LOGW("Ignoring Reject from unknown source %s", from.ToString().c_str());
+                continue;
+            }
             json r;
             try {
                 r = json::parse(reply.json);
@@ -824,10 +852,14 @@ void StreamClient::Run(ConnectTarget target, json hello) {
             // giving up - once the user settles it on the PC, the retry connects on its own.
             if (reason == "pending_approval" || reason == "approval_conflict") {
                 m_state = State::WaitingApproval;
-                deadline = std::max<int64_t>(deadline, now + 120'000'000'000LL);
-            } else {
+                deadline = std::max<int64_t>(deadline, ExtendConnectDeadlineNs(start, now, 120'000'000'000LL));
+            } else if (!m_remote || (target.direct.valid() && from == target.direct) ||
+                       !peersSnapshot.empty()) {
                 m_state = State::Failed;
                 return;
+            } else {
+                RC_LOGW("Ignoring candidate Reject (%s) from %s while remote connect continues", reason.c_str(),
+                        from.ToString().c_str());
             }
             continue;
         }
@@ -849,6 +881,7 @@ void StreamClient::Run(ConnectTarget target, json hello) {
             RC_LOGW("Rejecting Welcome with low-order X25519 public key from %s", from.ToString().c_str());
             continue;
         }
+        serverPublicKey = reply.publicKey;
         auto conn = std::make_unique<rc::Connection>(&m_socket, from, reply.sessionId, sk, false,
                                                      m_remote || m_vpn ? rc::kMaxDatagramWan : rc::kMaxDatagramLan);
         conn->SetControlHandler([this](const std::string& text) {
@@ -883,17 +916,32 @@ void StreamClient::Run(ConnectTarget target, json hello) {
         const int n = m_socket.RecvFrom(buf, sizeof(buf), from, 2);
         if (n > 0) {
             if (n >= 4 && std::memcmp(buf, "RCRV", 4) == 0) {
-                HandleRendezvous(buf, size_t(n), target);
+                HandleRendezvous(buf, size_t(n), from, target);
                 continue;
             }
             if (rc::IsHandshakeDatagram(buf, size_t(n))) {
                 rc::HandshakePacket late;
                 std::lock_guard lock(m_mutex);
                 if (m_connection && rc::ParseHandshake(buf, size_t(n), late) && late.type == rc::PacketType::Welcome &&
-                    late.sessionId == m_connection->SessionId() && PathRank(from) > PathRank(m_connection->Remote())) {
-                    RC_LOGI("Switching to the better path %s (was %s)", from.ToString().c_str(),
-                            m_connection->Remote().ToString().c_str());
-                    m_connection->SetRemote(from);
+                    late.sessionId == m_connection->SessionId() && late.publicKey == serverPublicKey &&
+                    PathRank(from) > PathRank(m_connection->Remote())) {
+                    bool proofOk = !m_remote;
+                    if (m_remote) {
+                        try {
+                            const json wLate = json::parse(late.json);
+                            proofOk = JsonStrField(wLate, "proof") ==
+                                      rc::WelcomeProof(target.connectSecret, late.publicKey, keys.publicKey);
+                        } catch (...) {
+                            proofOk = false;
+                        }
+                    }
+                    if (proofOk) {
+                        // Do not mutate Remote() on plaintext UDP Welcome alone: probe with an
+                        // encrypted Ping and let HandleDatagram() switch Remote() on AEAD Pong.
+                        RC_LOGI("Probing better path %s via encrypted Ping (current %s)", from.ToString().c_str(),
+                                m_connection->Remote().ToString().c_str());
+                        m_connection->SendPingTo(from);
+                    }
                 }
                 continue;
             }

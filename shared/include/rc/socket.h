@@ -26,8 +26,12 @@ struct NetAddress {
     bool IsLinkLocalV6() const;     // fe80::/10: on this link only, e.g. a USB cable to a headset
     // Literal IPv4/IPv6 or hostname (IPv4 preferred).
     static bool Parse(const std::string& host, uint16_t port, NetAddress& out);
+    // Literal IPv4/IPv6 only (no DNS resolution).
+    static bool ParseLiteral(const std::string& host, uint16_t port, NetAddress& out);
     // "1.2.3.4:5" or "[v6]:5".
     static bool ParseEndpoint(const std::string& hostPort, NetAddress& out);
+    // Literal IPv4/IPv6 endpoint only (no DNS resolution).
+    static bool ParseLiteralEndpoint(const std::string& hostPort, NetAddress& out);
     // Every IPv4 and IPv6 address a hostname resolves to.
     static std::vector<NetAddress> ResolveAll(const std::string& host, uint16_t port);
     static NetAddress Broadcast(uint16_t port);

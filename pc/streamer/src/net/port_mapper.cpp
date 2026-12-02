@@ -244,11 +244,16 @@ bool PortMapper::MapUpnp(uint32_t lifetime) {
         while (!m_cancelIo && rc::NowNs() < deadline) {
             WSAPOLLFD pfd{s, POLLRDNORM, 0};
             if (WSAPoll(&pfd, 1, 200) <= 0) continue;
-            const int n = recv(s, buf, sizeof(buf) - 1, 0);
-            if (n <= 0) continue;
+            sockaddr_in fromAddr{};
+            int fromLen = sizeof(fromAddr);
+            const int n = recvfrom(s, buf, sizeof(buf) - 1, 0, reinterpret_cast<sockaddr*>(&fromAddr), &fromLen);
+            if (n <= 0 || fromLen < int(sizeof(fromAddr)) || fromAddr.sin_family != AF_INET ||
+                ntohl(fromAddr.sin_addr.s_addr) != m_gateway) {
+                continue;
+            }
             buf[n] = 0;
             const std::string loc = ExtractSsdpLocation(std::string(buf, size_t(n)));
-            if (loc.empty() || locations.size() >= 16) continue;
+            if (loc.empty() || !IsUpnpGatewayHttpUrl(loc, m_gateway) || locations.size() >= 16) continue;
             bool dup = false;
             for (const auto& existing : locations) dup |= (existing == loc);
             if (!dup) locations.push_back(loc);
@@ -267,7 +272,7 @@ bool PortMapper::MapUpnp(uint32_t lifetime) {
                 if (at == std::string::npos) continue;
                 const std::string rawControl = Between(desc.body, "<controlURL>", "</controlURL>", at);
                 const std::string control = ResolveUpnpControlUrl(loc, rawControl);
-                if (control.empty()) continue;
+                if (control.empty() || !IsUpnpGatewayHttpUrl(control, m_gateway)) continue;
                 m_upnpControlUrl = control;
                 m_upnpService = svc;
                 break;
@@ -308,8 +313,10 @@ bool PortMapper::MapUpnp(uint32_t lifetime) {
     // or another carrier NAT): a mapping could never be reached, so do not even add one.
     const HttpResponse ip = soap("GetExternalIPAddress", "");
     rc::NetAddress ext;
-    if (ip.status != 200 || !rc::NetAddress::Parse(Between(ip.body, "<NewExternalIPAddress>", "</NewExternalIPAddress>"),
-                                                    m_internalPort, ext)) {
+    if (ip.status != 200 ||
+        !rc::NetAddress::ParseLiteral(Between(ip.body, "<NewExternalIPAddress>", "</NewExternalIPAddress>"),
+                                      m_internalPort, ext) ||
+        ext.v6) {
         if (ip.status == 0) {
             // The router (or the network) stopped answering: the cached control URL is
             // worthless now. A DS-Lite diagnosis here would send the user to the wrong

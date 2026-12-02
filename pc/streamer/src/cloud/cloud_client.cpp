@@ -470,7 +470,7 @@ void CloudClient::HandleRendezvous(const uint8_t* data, size_t size, const rc::N
     if (!peer.empty()) list.push_back(peer);
     for (const auto& s : list) {
         rc::NetAddress a;
-        if (!rc::NetAddress::ParseEndpoint(s, a) || (a.v6 && !m_server->Socket().DualStack())) continue;
+        if (!rc::NetAddress::ParseLiteralEndpoint(s, a) || (a.v6 && !m_server->Socket().DualStack())) continue;
         bool known = false;
         for (const auto& p : m_rvPeers) known |= p == a;
         if (!known && m_rvPeers.size() < 32) {

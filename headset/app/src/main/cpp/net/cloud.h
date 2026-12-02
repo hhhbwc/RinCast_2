@@ -72,13 +72,15 @@ class Cloud {
     void RequestLoop();
     void StopLocked();
     void EnqueueRequest(Request request);
-    bool EnsureAccess();
+    bool EnsureAccess(bool forceRefresh = false);
+    void ClearAccess();
     json Api(const std::string& method, const std::string& path, const json& body, int* status = nullptr,
              int timeoutMs = 15000);
 
     std::thread m_thread;
     std::thread m_requestThread;
     std::mutex m_lifecycleMutex;
+    std::mutex m_refreshMutex;  // Always acquired before m_mutex.
     std::mutex m_requestMutex;
     std::condition_variable m_requestCv;
     std::deque<Request> m_requests;

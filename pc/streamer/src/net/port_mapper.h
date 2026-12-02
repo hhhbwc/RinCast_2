@@ -70,6 +70,34 @@ inline std::string ResolveUpnpControlUrl(const std::string& locationUrl, const s
     return origin + (control.front() == '/' ? "" : "/") + control;
 }
 
+// Validates that a UPnP discovery/control URL uses http:// with a literal IPv4 host matching
+// `expectedGatewayHostOrder` (no DNS, no HTTPS redirect tricks, no loopback/link-local SSRF).
+inline bool IsUpnpGatewayHttpUrl(const std::string& url, uint32_t expectedGatewayHostOrder) {
+    if (expectedGatewayHostOrder == 0) return false;
+    std::string low = url;
+    for (char& c : low) c = char(tolower(static_cast<unsigned char>(c)));
+    if (low.rfind("http" "://", 0) != 0) return false;
+    const size_t hostStart = 7;
+    const size_t slash = url.find('/', hostStart);
+    const std::string authority = slash == std::string::npos ? url.substr(hostStart) : url.substr(hostStart, slash - hostStart);
+    if (authority.empty() || authority.find('@') != std::string::npos) return false;
+    std::string host = authority;
+    if (const size_t colon = authority.rfind(':'); colon != std::string::npos) {
+        host = authority.substr(0, colon);
+        const std::string portStr = authority.substr(colon + 1);
+        if (portStr.empty()) return false;
+        int port = 0;
+        for (char c : portStr) {
+            if (c < '0' || c > '9') return false;
+            port = port * 10 + (c - '0');
+            if (port > 65535) return false;
+        }
+        if (port <= 0) return false;
+    }
+    rc::NetAddress parsed;
+    return rc::NetAddress::ParseLiteral(host, 80, parsed) && !parsed.v6 && parsed.ip == expectedGatewayHostOrder;
+}
+
 class PortMapper {
    public:
     ~PortMapper() { Stop(); }

@@ -49,6 +49,9 @@ class Connection {
     bool Send(PacketType type, const void* payload, size_t size);
     // Same, but concatenates two buffers (header + body) without a copy by the caller.
     bool Send2(PacketType type, const void* a, size_t aSize, const void* b, size_t bSize);
+    // Sends an encrypted Ping probe directly to a candidate endpoint without mutating Remote().
+    // Used when probing or validating a path change before HandleDatagram() authenticates the peer.
+    bool SendPingTo(const NetAddress& to);
 
     // Reliable, ordered JSON message. Thread-safe.
     void SendControl(const std::string& json);
@@ -94,7 +97,8 @@ class Connection {
         int retries = 0;
     };
 
-    bool SendRaw(PacketType type, const void* a, size_t aSize, const void* b, size_t bSize);
+    bool SendRaw(PacketType type, const void* a, size_t aSize, const void* b, size_t bSize,
+                 const NetAddress* destOverride = nullptr);
     void HandleControlChunk(const uint8_t* payload, size_t size);
     void HandleAck(const AckPayload& ack);
     void SendAck();
