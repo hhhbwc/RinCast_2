@@ -78,7 +78,7 @@ void DesktopStream::Run() {
     ComPtr<ID3D11DeviceContext> ctx;
     device->GetImmediateContext(&ctx);
 
-    DesktopCapture capture;
+    DesktopCaptureSource capture;
     ColorConverter converter;
     std::unique_ptr<VideoEncoder> encoder;
     auto initAll = [&]() -> bool {

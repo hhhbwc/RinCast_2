@@ -56,6 +56,26 @@ if(MSVC)
 endif()
 
 add_subdirectory(../shared ${CMAKE_BINARY_DIR}/shared)
+
+# Shared DXGI capture / GPU / monitor / platform helpers linked by both
+# RinCast Streamer and RinCast Capture (single source of truth for DesktopCapture).
+add_library(rincast-capture-common STATIC
+  streamer/src/gpu.cpp
+  streamer/src/capture/monitors.cpp
+  streamer/src/capture/desktop_capture.cpp
+  streamer/src/util.cpp
+)
+target_include_directories(rincast-capture-common PUBLIC
+  streamer/src
+  common
+  ${CMAKE_CURRENT_LIST_DIR}/../third_party
+)
+target_compile_definitions(rincast-capture-common PRIVATE UNICODE _UNICODE)
+target_link_libraries(rincast-capture-common PUBLIC rincast-core d3d11 dxgi d3dcompiler)
+if(MSVC)
+  target_compile_options(rincast-capture-common PRIVATE /W3 /utf-8 /permissive- /Zc:__cplusplus /MP)
+endif()
+
 add_subdirectory(streamer)
 add_subdirectory(service)
 add_subdirectory(capture-host)
@@ -72,7 +92,7 @@ endif()
 add_executable(rincast-setup WIN32 installer/setup/setup.cpp installer/setup/setup.rc)
 set_target_properties(rincast-setup PROPERTIES OUTPUT_NAME "RinCast Setup")
 target_compile_definitions(rincast-setup PRIVATE UNICODE _UNICODE)
-target_link_libraries(rincast-setup PRIVATE dwmapi shell32 ole32)
+target_link_libraries(rincast-setup PRIVATE advapi32 dwmapi shell32 ole32)
 target_link_options(rincast-setup PRIVATE /MANIFEST:NO)
 
 # Developer tool: simulates a headset against a running streamer.
