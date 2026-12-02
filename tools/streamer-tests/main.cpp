@@ -1464,34 +1464,59 @@ void TestVideoSenderLiveAndFeedback() {
 
         CHECK(sendProbeDelta() == 21);  // base 5% -> group 20 -> 20 + 1
 
-        auto sendLossFb = [&](uint32_t rxFrags, uint32_t lostFrags) {
+        int64_t simNow = rc::NowNs();
+        auto sendLossFbAt = [&](uint32_t rxFrags, uint32_t lostFrags, int64_t dtNs = 100'000'000LL) {
+            simNow += dtNs;
             rc::VideoFeedbackPayload fb{};
             fb.streamId = rc::kVrStreamId;
             fb.queueDelayMs = 2.0f;
             fb.fragmentsReceived = rxFrags;
             fb.fragmentsLost = lostFrags;
-            fecSender.OnFeedback(fb);
+            fecSender.OnFeedback(fb, simNow);
         };
 
-        // 0 * 0.8 + 0.25 * 0.2 = 0.05 (> 0.04) -> fec=8 -> group 12 -> 20 + 2 = 22
-        sendLossFb(75, 25);
-        CHECK(std::fabs(fecSender.Stats().lossAvg - 0.05) < 1e-6);
+        // 6% window loss -> immediate escalation to 8% (group 12 -> 20 + 2 = 22)
+        sendLossFbAt(94, 6);
+        CHECK(fecSender.CurrentFecPercent() == 8);
         CHECK(sendProbeDelta() == 22);
 
-        // 0.05 * 0.8 + 0.25 * 0.2 = 0.09 (<= 0.10) -> stays fec=8 -> 22
-        sendLossFb(75, 25);
-        CHECK(std::fabs(fecSender.Stats().lossAvg - 0.09) < 1e-6);
-        CHECK(sendProbeDelta() == 22);
-
-        // 0.09 * 0.8 + 0.50 * 0.2 = 0.172 (> 0.10) -> fec=12 -> group 8 -> 20 + 3 = 23
-        sendLossFb(50, 50);
-        CHECK(std::fabs(fecSender.Stats().lossAvg - 0.172) < 1e-6);
+        // 25% window loss -> immediate escalation to 12% (group 8 -> 20 + 3 = 23)
+        sendLossFbAt(75, 25);
+        CHECK(fecSender.CurrentFecPercent() == 12);
         CHECK(sendProbeDelta() == 23);
 
-        // 7 clean reports: 0.172 * 0.8^7 = 0.036071 <= 0.04 -> falls back to base 5% -> 21
-        for (int i = 0; i < 7; i++) sendLossFb(100, 0);
-        CHECK(fecSender.Stats().lossAvg <= 0.04);
+        // 7 clean reports (0.7 s): hold timer prevents premature collapse back to base
+        for (int i = 0; i < 7; i++) sendLossFbAt(100, 0);
+        CHECK(fecSender.CurrentFecPercent() == 12);
+        CHECK(sendProbeDelta() == 23);
+
+        // After 15 s hold + quiet window, steps down 12% -> 8%, then after 5 s step interval -> base 5%
+        for (int i = 0; i < 160; i++) sendLossFbAt(100, 0);  // +16 s
+        CHECK(fecSender.CurrentFecPercent() == 8);
+        CHECK(sendProbeDelta() == 22);
+        for (int i = 0; i < 60; i++) sendLossFbAt(100, 0);  // +6 s
+        CHECK(fecSender.CurrentFecPercent() == 5);
         CHECK(sendProbeDelta() == 21);
+
+        // baseFec=0%: starts with 5% startup guard, holds on micro-loss, decays to 0% after clean quiet period.
+        rcs::VideoSender zeroFecSender(loopC.sendConn.get(), rc::kVrStreamId, rc::VideoCodec::HEVC, 100'000,
+                                       /*fecPercent=*/0, /*adaptive=*/true);
+        zeroFecSender.SetPacingMode(1, 0);
+        CHECK(zeroFecSender.CurrentFecPercent() == 5);
+        int64_t zeroNow = rc::NowNs();
+        auto sendZeroFb = [&](uint32_t rxFrags, uint32_t lostFrags, int64_t dtNs = 100'000'000LL) {
+            zeroNow += dtNs;
+            rc::VideoFeedbackPayload fb{};
+            fb.streamId = rc::kVrStreamId;
+            fb.queueDelayMs = 2.0f;
+            fb.fragmentsReceived = rxFrags;
+            fb.fragmentsLost = lostFrags;
+            zeroFecSender.OnFeedback(fb, zeroNow);
+        };
+        sendZeroFb(849, 1);  // tiny micro-loss
+        CHECK(zeroFecSender.CurrentFecPercent() == 5);
+        for (int i = 0; i < 200; i++) sendZeroFb(850, 0);  // 20 s clean -> decays to base 0%
+        CHECK(zeroFecSender.CurrentFecPercent() == 0);
 
         // Dual-mode comparison: adaptive=false vs adaptive=true.
         rcs::VideoSender fixedSender(loopC.sendConn.get(), rc::kVrStreamId, rc::VideoCodec::HEVC, 80'000, 5,
@@ -2428,7 +2453,14 @@ void TestPresetLatencyBudget() {
     rcs::PresetLatencyGate invalid;
     CHECK(invalid.Observe(3, 100.0, 0.0) == 3);
     CHECK(invalid.Observe(3, NAN, 72.0) == 3);
-    std::printf("streamer NVENC preset threshold and hysteresis: ok\n");
+    // Initial NVENC preset selection by throughput, bit depth, and engine count.
+    CHECK(rcs::ChooseInitialNvencPreset(true, true, 1, 3840, 2160, 60.0f, true) == 4);
+    CHECK(rcs::ChooseInitialNvencPreset(false, false, 1, 2880, 1504, 72.0f, false) == 1);
+    CHECK(rcs::ChooseInitialNvencPreset(false, true, 1, 2880, 1504, 72.0f, false) == 3);
+    CHECK(rcs::ChooseInitialNvencPreset(false, true, 1, 3648, 1920, 90.0f, true) == 2);
+    CHECK(rcs::ChooseInitialNvencPreset(false, true, 1, 5312, 2784, 90.0f, true) == 1);
+    CHECK(rcs::ChooseInitialNvencPreset(false, true, 2, 3648, 1920, 90.0f, true) == 3);
+    std::printf("streamer NVENC preset threshold, initial choice, and hysteresis: ok\n");
 }
 
 // Verify MfEncoder rejects null/zero/uninitialized inputs and clamps extreme bitrates.
