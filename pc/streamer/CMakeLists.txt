@@ -5,11 +5,8 @@ add_executable(rincast-streamer WIN32
   src/main.cpp
   src/app.cpp
   src/net/firewall.cpp
-  src/util.cpp
   src/settings.cpp
-  src/gpu.cpp
-  src/capture/monitors.cpp
-  src/capture/desktop_capture.cpp
+  src/capture/remote_desktop_capture.cpp
   src/encode/encoder.cpp
   src/encode/color_convert.cpp
   src/encode/nvenc_encoder.cpp
@@ -43,6 +40,7 @@ target_include_directories(rincast-streamer PRIVATE
 )
 target_compile_definitions(rincast-streamer PRIVATE UNICODE _UNICODE)
 target_link_libraries(rincast-streamer PRIVATE
+  rincast-capture-common
   rincast-core
   ${RC_TP}/webview2/lib/WebView2LoaderStatic.lib
   version

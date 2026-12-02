@@ -44,6 +44,7 @@ void Key(unsigned short vk, bool down);
 void Text(const std::wstring& text);
 // Configures the authenticated random-named CaptureHost pipe (optional; when unset, local SendInput only).
 void ConfigureCaptureHost(const std::wstring& pipeName, const std::wstring& nonceHex);
+bool GetCaptureHostConfig(std::wstring& outPipePath, uint8_t outNonce[16]);
 void ShutdownCaptureHost();
 // Toggles the Windows touch keyboard (TabTip / ITipInvocation, fallback osk.exe).
 void TogglePcKeyboard();

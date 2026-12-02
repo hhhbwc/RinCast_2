@@ -508,6 +508,14 @@ void ShutdownCaptureHost() {
     }
 }
 
+bool GetCaptureHostConfig(std::wstring& outPipePath, uint8_t outNonce[16]) {
+    std::lock_guard lock(g_capturePipe.mutex);
+    if (!g_capturePipe.configured || g_capturePipe.pipePath.empty()) return false;
+    outPipePath = g_capturePipe.pipePath;
+    std::memcpy(outNonce, g_capturePipe.nonce, 16);
+    return true;
+}
+
 }  // namespace rcs::input
 
 namespace rcs::input {

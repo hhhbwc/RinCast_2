@@ -1,0 +1,77 @@
+// Remote cross-desktop capture client for RinCast Streamer (asInvoker) talking to
+// RinCast Capture.exe (LocalSystem) over \\.\pipe\<pipeName>.video + double-buffered
+// SHARED_NTHANDLE / KeyedMutex textures, plus a unified DesktopCaptureSource adapter
+// that falls back to in-process DesktopCapture when not running under RinCastService.
+#pragma once
+
+#include <d3d11_4.h>
+#include <dxgi1_6.h>
+#include <windows.h>
+
+#include <cstdint>
+#include <memory>
+#include <string>
+
+#include "../../../common/capture_video_ipc.h"
+#include "desktop_capture.h"
+
+namespace rcs {
+
+class RemoteDesktopCapture {
+   public:
+    ~RemoteDesktopCapture() { Shutdown(); }
+
+    bool Init(ID3D11Device* device, const MonitorInfo& monitor, UINT outWidth, UINT outHeight);
+    void Shutdown();
+
+    DesktopCapture::Result Capture(UINT timeoutMs);
+    void Recompose();
+
+    ID3D11Texture2D* Output() const { return m_localTex.Get(); }
+    POINT CursorPosition() const { return m_cursorPos; }
+    bool HasDesktop() const { return m_hasDesktop; }
+
+   private:
+    bool ConnectAndInit();
+    void Disconnect();
+    bool ReloadPipeInfoFromDisk();
+
+    MonitorInfo m_monitor;
+    ComPtr<ID3D11Device> m_device;
+    ComPtr<ID3D11DeviceContext> m_ctx;
+    ComPtr<ID3D11Texture2D> m_localTex;
+    ComPtr<ID3D11Texture2D> m_ringTex[ipc::kVideoRingSlots];
+    ComPtr<IDXGIKeyedMutex> m_ringMutex[ipc::kVideoRingSlots];
+    HANDLE m_pipe = INVALID_HANDLE_VALUE;
+    UINT m_outWidth = 0;
+    UINT m_outHeight = 0;
+    bool m_hasDesktop = false;
+    POINT m_cursorPos{-1, -1};
+    std::wstring m_pipeBasePath;
+    uint8_t m_nonce[16]{};
+    int m_connectFails = 0;
+    ULONGLONG m_nextReconnectMs = 0;
+    DWORD m_backoffMs = 250;
+};
+
+// Selects RemoteDesktopCapture when CaptureHost is configured (service-supervised mode),
+// or local in-process DesktopCapture otherwise (standalone developer mode).
+class DesktopCaptureSource {
+   public:
+    bool Init(ID3D11Device* device, const MonitorInfo& monitor, UINT outWidth, UINT outHeight);
+    void Shutdown();
+
+    DesktopCapture::Result Capture(UINT timeoutMs);
+    void Recompose();
+
+    ID3D11Texture2D* Output() const;
+    POINT CursorPosition() const;
+    bool HasDesktop() const;
+
+   private:
+    bool m_useRemote = false;
+    std::unique_ptr<DesktopCapture> m_local;
+    std::unique_ptr<RemoteDesktopCapture> m_remote;
+};
+
+}  // namespace rcs

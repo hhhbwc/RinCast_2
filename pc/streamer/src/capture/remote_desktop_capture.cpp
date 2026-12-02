@@ -1,0 +1,314 @@
+#include "remote_desktop_capture.h"
+
+#include <algorithm>
+#include <cstring>
+
+#include "../input/input_injector.h"
+#include "../util.h"
+#include "rc/platform.h"
+
+namespace rcs {
+
+namespace {
+
+bool WriteAll(HANDLE h, const void* buf, DWORD len) {
+    const auto* p = static_cast<const uint8_t*>(buf);
+    DWORD total = 0;
+    while (total < len) {
+        DWORD w = 0;
+        if (!WriteFile(h, p + total, len - total, &w, nullptr) || w == 0) return false;
+        total += w;
+    }
+    return true;
+}
+
+bool ReadAll(HANDLE h, void* buf, DWORD len) {
+    auto* p = static_cast<uint8_t*>(buf);
+    DWORD total = 0;
+    while (total < len) {
+        DWORD r = 0;
+        if (!ReadFile(h, p + total, len - total, &r, nullptr) || r == 0) return false;
+        total += r;
+    }
+    return true;
+}
+
+bool ParseHex16(const std::wstring& hex, uint8_t out[16]) {
+    if (hex.size() != 32) return false;
+    auto val = [](wchar_t c) -> int {
+        if (c >= L'0' && c <= L'9') return c - L'0';
+        if (c >= L'a' && c <= L'f') return 10 + (c - L'a');
+        if (c >= L'A' && c <= L'F') return 10 + (c - L'A');
+        return -1;
+    };
+    for (int i = 0; i < 16; ++i) {
+        const int hi = val(hex[i * 2]);
+        const int lo = val(hex[i * 2 + 1]);
+        if (hi < 0 || lo < 0) return false;
+        out[i] = uint8_t((hi << 4) | lo);
+    }
+    return true;
+}
+
+}  // namespace
+
+bool RemoteDesktopCapture::Init(ID3D11Device* device, const MonitorInfo& monitor, UINT outWidth, UINT outHeight) {
+    Shutdown();
+    const UINT evenW = outWidth & ~1u;
+    const UINT evenH = outHeight & ~1u;
+    if (!device || evenW < 2 || evenH < 2 || monitor.width <= 0 || monitor.height <= 0) return false;
+    m_device = device;
+    m_device->GetImmediateContext(&m_ctx);
+    if (!m_ctx) return false;
+    m_monitor = monitor;
+    m_outWidth = evenW;
+    m_outHeight = evenH;
+
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = m_outWidth;
+    td.Height = m_outHeight;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    if (FAILED(m_device->CreateTexture2D(&td, nullptr, &m_localTex)) || !m_localTex) return false;
+
+    ComPtr<ID3D11RenderTargetView> rtv;
+    if (SUCCEEDED(m_device->CreateRenderTargetView(m_localTex.Get(), nullptr, &rtv)) && rtv) {
+        const float black[4] = {0, 0, 0, 1};
+        m_ctx->ClearRenderTargetView(rtv.Get(), black);
+    }
+
+    if (!input::GetCaptureHostConfig(m_pipeBasePath, m_nonce)) {
+        if (!ReloadPipeInfoFromDisk()) return false;
+    }
+    return ConnectAndInit();
+}
+
+void RemoteDesktopCapture::Shutdown() {
+    Disconnect();
+    m_localTex.Reset();
+    m_ctx.Reset();
+    m_device.Reset();
+    m_hasDesktop = false;
+    m_cursorPos = {-1, -1};
+}
+
+void RemoteDesktopCapture::Disconnect() {
+    if (m_pipe != INVALID_HANDLE_VALUE) {
+        CloseHandle(m_pipe);
+        m_pipe = INVALID_HANDLE_VALUE;
+    }
+    for (uint32_t i = 0; i < ipc::kVideoRingSlots; ++i) {
+        m_ringMutex[i].Reset();
+        m_ringTex[i].Reset();
+    }
+}
+
+bool RemoteDesktopCapture::ReloadPipeInfoFromDisk() {
+    std::vector<uint8_t> bytes;
+    if (!ReadFileBytes(DataDir() / L"capture-pipe.json", bytes)) return false;
+    try {
+        const json j = json::parse(bytes.begin(), bytes.end());
+        if (j.is_object() && j.contains("pipe") && j["pipe"].is_string() && j.contains("nonce") &&
+            j["nonce"].is_string()) {
+            const std::wstring newPipe = Widen(j["pipe"].get<std::string>());
+            uint8_t newNonce[16]{};
+            if (!newPipe.empty() && ParseHex16(Widen(j["nonce"].get<std::string>()), newNonce)) {
+                m_pipeBasePath = L"\\\\.\\pipe\\" + newPipe;
+                std::memcpy(m_nonce, newNonce, 16);
+                return true;
+            }
+        }
+    } catch (...) {
+    }
+    return false;
+}
+
+bool RemoteDesktopCapture::ConnectAndInit() {
+    Disconnect();
+    if (!m_device || m_pipeBasePath.empty()) return false;
+
+    ComPtr<ID3D11Device1> dev1;
+    if (FAILED(m_device.As(&dev1)) || !dev1) return false;
+
+    const std::wstring videoPipe = m_pipeBasePath + L".video";
+    HANDLE h = CreateFileW(videoPipe.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        if (++m_connectFails >= 5) {
+            m_connectFails = 0;
+            ReloadPipeInfoFromDisk();
+        }
+        return false;
+    }
+
+    ipc::VideoAuthReq authReq{ipc::kVideoIpcMagic, ipc::kOpVideoAuth, {}};
+    std::memcpy(authReq.nonce, m_nonce, 16);
+    ipc::VideoAuthReply authReply{};
+    if (!WriteAll(h, &authReq, sizeof(authReq)) || !ReadAll(h, &authReply, sizeof(authReply)) || authReply.ok != 1) {
+        CloseHandle(h);
+        if (++m_connectFails >= 5) {
+            m_connectFails = 0;
+            ReloadPipeInfoFromDisk();
+        }
+        return false;
+    }
+
+    ipc::VideoInitReq initReq{};
+    initReq.magic = ipc::kVideoIpcMagic;
+    initReq.op = ipc::kOpVideoInit;
+    initReq.adapterLuidHigh = m_monitor.adapterLuid.HighPart;
+    initReq.adapterLuidLow = m_monitor.adapterLuid.LowPart;
+    initReq.outWidth = m_outWidth;
+    initReq.outHeight = m_outHeight;
+    initReq.monitorWidth = m_monitor.width;
+    initReq.monitorHeight = m_monitor.height;
+    initReq.rotation = m_monitor.rotation;
+    strncpy_s(initReq.monitorId, sizeof(initReq.monitorId), m_monitor.id.c_str(), _TRUNCATE);
+
+    ipc::VideoInitReply initReply{};
+    if (!WriteAll(h, &initReq, sizeof(initReq)) || !ReadAll(h, &initReply, sizeof(initReply)) || initReply.ok != 1) {
+        CloseHandle(h);
+        return false;
+    }
+
+    bool openedAll = true;
+    for (uint32_t i = 0; i < ipc::kVideoRingSlots; ++i) {
+        HANDLE peerHandle = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(initReply.peerHandles[i]));
+        if (!peerHandle) {
+            openedAll = false;
+            continue;
+        }
+        const HRESULT hr = dev1->OpenSharedResource1(peerHandle, IID_PPV_ARGS(&m_ringTex[i]));
+        CloseHandle(peerHandle);
+        if (FAILED(hr) || !m_ringTex[i] || FAILED(m_ringTex[i].As(&m_ringMutex[i])) || !m_ringMutex[i]) {
+            RC_LOGW("RemoteDesktopCapture: OpenSharedResource1 slot %u failed: %s", i, HResultString(hr).c_str());
+            openedAll = false;
+        }
+    }
+    if (!openedAll) {
+        CloseHandle(h);
+        Disconnect();
+        return false;
+    }
+
+    m_pipe = h;
+    m_connectFails = 0;
+    m_backoffMs = 250;
+    RC_LOGI("RemoteDesktopCapture: connected to CaptureHost video pipe for %s (%ux%u)", m_monitor.id.c_str(), m_outWidth,
+            m_outHeight);
+    return true;
+}
+
+DesktopCapture::Result RemoteDesktopCapture::Capture(UINT timeoutMs) {
+    if (m_pipe == INVALID_HANDLE_VALUE) {
+        const ULONGLONG now = GetTickCount64();
+        if (now >= m_nextReconnectMs) {
+            // Pick up any rotated pipe/nonce from input_injector or disk.
+            input::GetCaptureHostConfig(m_pipeBasePath, m_nonce);
+            if (!ConnectAndInit()) {
+                m_nextReconnectMs = now + m_backoffMs;
+                m_backoffMs = std::min<DWORD>(m_backoffMs * 2, 2000);
+                Sleep(std::max<UINT>(timeoutMs, 100));
+                return DesktopCapture::Result::Lost;
+            }
+        } else {
+            Sleep(std::max<UINT>(timeoutMs, 100));
+            return DesktopCapture::Result::Lost;
+        }
+    }
+
+    ipc::VideoCaptureReq req{ipc::kVideoIpcMagic, ipc::kOpVideoCapture, std::min<uint32_t>(timeoutMs, 250u)};
+    ipc::VideoCaptureReply reply{};
+    if (!WriteAll(m_pipe, &req, sizeof(req)) || !ReadAll(m_pipe, &reply, sizeof(reply))) {
+        RC_LOGW("RemoteDesktopCapture: video pipe disconnected for %s; reconnecting", m_monitor.id.c_str());
+        Disconnect();
+        m_nextReconnectMs = GetTickCount64() + m_backoffMs;
+        return DesktopCapture::Result::Lost;
+    }
+
+    m_hasDesktop = (reply.hasDesktop != 0);
+    m_cursorPos = {LONG(reply.cursorX), LONG(reply.cursorY)};
+
+    if (reply.result == ipc::kCapResultNewFrame) {
+        if (reply.slot < 0 || reply.slot >= int32_t(ipc::kVideoRingSlots) || !m_ringMutex[reply.slot] ||
+            !m_ringTex[reply.slot]) {
+            Disconnect();
+            return DesktopCapture::Result::Lost;
+        }
+        const HRESULT hr = m_ringMutex[reply.slot]->AcquireSync(1, ipc::kKeyedMutexTimeoutMs);
+        if (hr == S_OK) {
+            m_ctx->CopyResource(m_localTex.Get(), m_ringTex[reply.slot].Get());
+            m_ctx->Flush();
+            m_ringMutex[reply.slot]->ReleaseSync(0);
+            return DesktopCapture::Result::NewFrame;
+        }
+        if (hr == WAIT_ABANDONED) {
+            RC_LOGW("RemoteDesktopCapture: KeyedMutex abandoned on slot %d; rebuilding ring", reply.slot);
+            Disconnect();
+            return DesktopCapture::Result::Lost;
+        }
+        return DesktopCapture::Result::NoChange;
+    }
+    if (reply.result == ipc::kCapResultNoChange) return DesktopCapture::Result::NoChange;
+    if (reply.result == ipc::kCapResultLost) return DesktopCapture::Result::Lost;
+    return DesktopCapture::Result::Error;
+}
+
+void RemoteDesktopCapture::Recompose() {
+    // m_localTex already holds the last composed BGRA frame (including cursor), so
+    // heartbeat/refining frames read it directly without waking CaptureHost.
+}
+
+bool DesktopCaptureSource::Init(ID3D11Device* device, const MonitorInfo& monitor, UINT outWidth, UINT outHeight) {
+    Shutdown();
+    std::wstring pipePath;
+    uint8_t nonce[16]{};
+    m_useRemote = input::GetCaptureHostConfig(pipePath, nonce);
+    if (m_useRemote) {
+        m_remote = std::make_unique<RemoteDesktopCapture>();
+        return m_remote->Init(device, monitor, outWidth, outHeight);
+    }
+    m_local = std::make_unique<DesktopCapture>();
+    return m_local->Init(device, monitor, outWidth, outHeight);
+}
+
+void DesktopCaptureSource::Shutdown() {
+    if (m_remote) m_remote->Shutdown();
+    if (m_local) m_local->Shutdown();
+    m_remote.reset();
+    m_local.reset();
+}
+
+DesktopCapture::Result DesktopCaptureSource::Capture(UINT timeoutMs) {
+    if (m_remote) return m_remote->Capture(timeoutMs);
+    if (m_local) return m_local->Capture(timeoutMs);
+    return DesktopCapture::Result::Error;
+}
+
+void DesktopCaptureSource::Recompose() {
+    if (m_remote) m_remote->Recompose();
+    else if (m_local) m_local->Recompose();
+}
+
+ID3D11Texture2D* DesktopCaptureSource::Output() const {
+    if (m_remote) return m_remote->Output();
+    if (m_local) return m_local->Output();
+    return nullptr;
+}
+
+POINT DesktopCaptureSource::CursorPosition() const {
+    if (m_remote) return m_remote->CursorPosition();
+    if (m_local) return m_local->CursorPosition();
+    return {-1, -1};
+}
+
+bool DesktopCaptureSource::HasDesktop() const {
+    if (m_remote) return m_remote->HasDesktop();
+    if (m_local) return m_local->HasDesktop();
+    return false;
+}
+
+}  // namespace rcs

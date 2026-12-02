@@ -6,6 +6,7 @@
 #include <thread>
 
 #include "../capture/desktop_capture.h"
+#include "../capture/remote_desktop_capture.h"
 #include "../encode/color_convert.h"
 #include "../encode/encoder.h"
 #include "video_sender.h"
