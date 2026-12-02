@@ -426,11 +426,14 @@ void VideoReassembler::HandleParity(const uint8_t* payload, size_t size) {
         a.fragments.resize(h.fragmentCount);
         a.present.assign(h.fragmentCount, false);
         a.firstNs = NowNs();
-    } else if (a.fragmentCount != h.fragmentCount || a.fecGroupSize != h.fecGroupSize) {
-        // A parity packet claiming a different geometry for the same frame would
-        // index outside the tables this entry was created with - ignore it.
+    } else if (a.streamId != h.streamId || a.fragmentCount != h.fragmentCount ||
+               a.fecGroupSize != h.fecGroupSize || a.frameSize != h.frameSize ||
+               (a.lastFragmentSize != 0 && h.lastFragmentSize != 0 && a.lastFragmentSize != h.lastFragmentSize)) {
+        // A parity packet claiming a different stream/geometry for the same frame would
+        // index outside the tables or corrupt FEC recovery - ignore it.
         return;
     }
+    if (a.lastFragmentSize == 0) a.lastFragmentSize = h.lastFragmentSize;
     a.fragmentPayload = std::max(a.fragmentPayload, size - sizeof(h));
     a.parity[h.groupIndex].assign(payload + sizeof(h), payload + size);
     TryRecover(h.frameIndex, a, h.groupIndex);

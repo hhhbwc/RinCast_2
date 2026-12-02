@@ -214,7 +214,17 @@ bool WritePipeInfoFile(const std::filesystem::path& path, const std::wstring& us
         DeleteFileW(tmpPath.c_str());
         return false;
     }
-    if (!MoveFileExW(tmpPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+    bool moved = false;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        if (MoveFileExW(tmpPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            moved = true;
+            break;
+        }
+        const DWORD err = GetLastError();
+        if (err != ERROR_ACCESS_DENIED && err != ERROR_SHARING_VIOLATION) break;
+        Sleep(1);
+    }
+    if (!moved) {
         DeleteFileW(tmpPath.c_str());
         return false;
     }
@@ -505,6 +515,10 @@ void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
             CloseHandle(captureProcess);
             captureProcess = nullptr;
             capturePid = 0;
+            // Rotate pipe name & nonce on restart so FILE_FLAG_FIRST_PIPE_INSTANCE cannot collide
+            // with an old client handle still held by RinCast Streamer.
+            pipeName.clear();
+            nonceHex.clear();
             if (GetTickCount64() - captureStartMs > 30000) captureBackoffMs = 1000;
             nextCaptureAttemptMs = GetTickCount64() + captureBackoffMs;
             captureBackoffMs = std::min<DWORD>(captureBackoffMs * 2, 15000);

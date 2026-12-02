@@ -248,7 +248,7 @@ class AmfEncoder final : public VideoEncoder {
                 attachedRoi = true;
             }
         }
-        m_frames++;
+        const uint64_t ts = m_frames;
         AMF_RESULT res = m_encoder->SubmitInput(surface);
         if (attachedRoi && res != AMF_OK && res != AMF_NEED_MORE_INPUT) {
             // Older Radeon drivers often accept SetProperty on the host surface and only fail
@@ -265,6 +265,7 @@ class AmfEncoder final : public VideoEncoder {
             RC_LOGW("AMF: SubmitInput failed (%d)", int(res));
             return false;
         }
+        m_frames++;
         // Ultra-low-latency usage produces output for each input without lookahead.
         // QueryOutput blocks for up to kQueryTimeoutMs on drivers that support it, which
         // returns the moment the frame is done; older drivers return AMF_REPEAT at once,
@@ -279,7 +280,7 @@ class AmfEncoder final : public VideoEncoder {
                 if (!buffer || !buffer->GetNative()) return false;
                 const auto* p = static_cast<const uint8_t*>(buffer->GetNative());
                 out.data.assign(p, p + buffer->GetSize());
-                out.timestamp = m_frames - 1;
+                out.timestamp = ts;
                 int64_t type = -1;
                 switch (m_config.codec) {
                     case rc::VideoCodec::H264: {
@@ -383,6 +384,7 @@ class AmfEncoder final : public VideoEncoder {
         for (auto& s : m_roiPool) s = nullptr;
         m_roiActive = false;
         m_dynFoveaValid = false;
+        m_frames = 0;
         if (m_encoder) {
             m_encoder->Terminate();
             m_encoder = nullptr;

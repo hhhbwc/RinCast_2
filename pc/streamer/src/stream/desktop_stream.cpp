@@ -77,7 +77,7 @@ void DesktopStream::Run() {
         (std::isfinite(m_config.fps) && m_config.fps >= 1.0f && m_config.fps <= 1000.0f) ? double(m_config.fps) : 60.0;
 
     auto adapter = AdapterByLuid(m_monitor.adapterLuid);
-    const GpuInfo gpu = DescribeAdapter(adapter.Get());
+    GpuInfo gpu = DescribeAdapter(adapter.Get());
     auto device = CreateDevice(adapter.Get());
     if (!device) {
         m_failed = true;
@@ -102,6 +102,20 @@ void DesktopStream::Run() {
     ColorConverter converter;
     std::unique_ptr<VideoEncoder> encoder;
     auto initAll = [&]() -> bool {
+        if (!device || FAILED(device->GetDeviceRemovedReason())) {
+            RC_LOGW("DesktopStream: D3D11 device lost (0x%08lX); recreating device",
+                    device ? static_cast<unsigned long>(device->GetDeviceRemovedReason()) : 0ul);
+            capture.Shutdown();
+            encoder.reset();
+            ctx.Reset();
+            device.Reset();
+            adapter = AdapterByLuid(m_monitor.adapterLuid);
+            gpu = DescribeAdapter(adapter.Get());
+            device = CreateDevice(adapter.Get());
+            if (!device) return false;
+            device->GetImmediateContext(&ctx);
+            if (!ctx) return false;
+        }
         if (!capture.Init(device.Get(), m_monitor, m_config.width, m_config.height)) return false;
         if (!converter.Init(device.Get(), m_config.width, m_config.height, m_config.tenBit)) return false;
         EncoderConfig ec;
@@ -160,6 +174,9 @@ void DesktopStream::Run() {
         }
         if (result == DesktopCapture::Result::Lost || result == DesktopCapture::Result::Error) {
             m_sender.RequestKeyframe();
+            if (result == DesktopCapture::Result::Error && (!device || FAILED(device->GetDeviceRemovedReason()))) {
+                encoder.reset();
+            }
             continue;
         }
         const int64_t t = rc::NowNs();

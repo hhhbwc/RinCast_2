@@ -755,23 +755,47 @@ class NvencEncoder final : public VideoEncoder {
     }
 
     void Destroy() {
-        if (!m_encoder) return;
-        auto& api = NvencLib::Get().api;
-        if (m_initialized) {
-            // Flush only when initialization succeeded; otherwise EOS on an uninitialized session is invalid.
-            NV_ENC_PIC_PARAMS eos{};
-            eos.version = NV_ENC_PIC_PARAMS_VER;
-            eos.encodePicFlags = NV_ENC_PIC_FLAG_EOS;
-            api.nvEncEncodePicture(m_encoder, &eos);
-            m_initialized = false;
+        if (m_encoder) {
+            auto& api = NvencLib::Get().api;
+            if (m_initialized) {
+                // Flush only when initialization succeeded; otherwise EOS on an uninitialized session is invalid.
+                NV_ENC_PIC_PARAMS eos{};
+                eos.version = NV_ENC_PIC_PARAMS_VER;
+                eos.encodePicFlags = NV_ENC_PIC_FLAG_EOS;
+                api.nvEncEncodePicture(m_encoder, &eos);
+                m_initialized = false;
+            }
+            UnregisterAll();
+            if (m_bitstream) {
+                api.nvEncDestroyBitstreamBuffer(m_encoder, m_bitstream);
+                m_bitstream = nullptr;
+            }
+            api.nvEncDestroyEncoder(m_encoder);
+            m_encoder = nullptr;
         }
-        UnregisterAll();
-        if (m_bitstream) {
-            api.nvEncDestroyBitstreamBuffer(m_encoder, m_bitstream);
-            m_bitstream = nullptr;
-        }
-        api.nvEncDestroyEncoder(m_encoder);
-        m_encoder = nullptr;
+        m_initialized = false;
+        m_frameCount = 0;
+        m_lastIntraTs = 0;
+        m_lastEncodeNs = 0;
+        m_streamStartNs = 0;
+        m_requestedKbps = 0;
+        m_rateTracker = {};
+        m_rateState = {};
+        m_fillGate.Reset();
+        m_statStartNs = 0;
+        m_statFrames = 0;
+        m_qpStats.Reset();
+        m_statBytes = 0;
+        m_statBytesMin = 0;
+        m_statBytesMax = 0;
+        m_statSubmitNs = 0;
+        m_statGpuWaitNs = 0;
+        m_canInvalidate = false;
+        m_split = false;
+        m_foveated = false;
+        m_dynFoveaValid = false;
+        std::memset(m_fov, 0, sizeof(m_fov));
+        m_qpMap.clear();
     }
 
     ComPtr<ID3D11Device> m_device;
