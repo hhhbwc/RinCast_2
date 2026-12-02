@@ -1,4 +1,5 @@
 #include "input_injector.h"
+#include "pipe_reconnect_policy.h"
 #include "rc/platform.h"
 #include "util.h"
 
@@ -158,6 +159,7 @@ struct CapturePipeState {
         uint64_t seq = 0;
         DWORD backoffMs = 250;
         ULONGLONG nextConnectMs = 0;
+        bool fastRetryUsed = false;
         int connectFails = 0;
 
         auto isStale = [&]() -> bool {
@@ -191,9 +193,9 @@ struct CapturePipeState {
             }
         };
 
-        auto reloadPipeInfo = [&] {
+        auto reloadPipeInfo = [&]() -> bool {
             std::vector<uint8_t> bytes;
-            if (!ReadFileBytes(DataDir() / L"capture-pipe.json", bytes)) return;
+            if (!ReadFileBytes(DataDir() / L"capture-pipe.json", bytes)) return false;
             try {
                 const json j = json::parse(bytes.begin(), bytes.end());
                 if (j.is_object() && j.contains("pipe") && j["pipe"].is_string() && j.contains("nonce") &&
@@ -201,13 +203,17 @@ struct CapturePipeState {
                     const std::wstring newPipe = Widen(j["pipe"].get<std::string>());
                     uint8_t newNonce[16]{};
                     if (!newPipe.empty() && ParseHex16(Widen(j["nonce"].get<std::string>()), newNonce)) {
+                        const std::wstring newPath = L"\\\\.\\pipe\\" + newPipe;
                         std::lock_guard lock(mutex);
-                        pipePath = L"\\\\.\\pipe\\" + newPipe;
+                        const bool changed = (newPath != pipePath) || (std::memcmp(nonce, newNonce, 16) != 0);
+                        pipePath = newPath;
                         std::memcpy(nonce, newNonce, 16);
+                        return changed;
                     }
                 }
             } catch (...) {
             }
+            return false;
         };
 
         auto ensureConnected = [&]() -> bool {
@@ -224,14 +230,17 @@ struct CapturePipeState {
                 std::memcpy(nonceCopy, nonce, 16);
             }
 
+            auto handleFail = [&] {
+                ++connectFails;
+                const bool changed = reloadPipeInfo();
+                const uint32_t delay = rc_ipc::ComputePipeRetryDelayMs(reinterpret_cast<uint32_t&>(backoffMs), changed,
+                                                                        fastRetryUsed, 250, 1500);
+                nextConnectMs = now + delay;
+            };
+
             HANDLE h = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
             if (h == INVALID_HANDLE_VALUE) {
-                if (++connectFails >= 10) {
-                    connectFails = 0;
-                    reloadPipeInfo();
-                }
-                nextConnectMs = now + backoffMs;
-                backoffMs = std::min<DWORD>(backoffMs * 2, 5000);
+                handleFail();
                 return false;
             }
 
@@ -240,18 +249,14 @@ struct CapturePipeState {
             uint32_t authReply = 0;
             if (!WriteAll(h, &hs, sizeof(hs)) || !ReadAll(h, &authReply, sizeof(authReply)) || authReply != 1) {
                 CloseHandle(h);
-                if (++connectFails >= 10) {
-                    connectFails = 0;
-                    reloadPipeInfo();
-                }
-                nextConnectMs = now + backoffMs;
-                backoffMs = std::min<DWORD>(backoffMs * 2, 5000);
+                handleFail();
                 return false;
             }
 
             pipe = h;
             seq = 0;
             backoffMs = 250;
+            fastRetryUsed = false;
             connectFails = 0;
             return true;
         };
@@ -262,11 +267,27 @@ struct CapturePipeState {
                 std::unique_lock lock(mutex);
                 cv.wait(lock, [&] { return stop || generation != myGen || !queue.empty(); });
                 if (stop || generation != myGen) break;
+                if (pipe == INVALID_HANDLE_VALUE) {
+                    const ULONGLONG now = GetTickCount64();
+                    if (now < nextConnectMs) {
+                        const ULONGLONG waitMs = std::min<ULONGLONG>(nextConnectMs - now, 250);
+                        cv.wait_for(lock, std::chrono::milliseconds(waitMs),
+                                    [&] { return stop || generation != myGen; });
+                        continue;
+                    }
+                }
+                if (queue.empty()) continue;
                 batch = std::move(queue.front());
                 queue.pop_front();
             }
             if (batch.empty() || batch.size() > 64) continue;
             if (!ensureConnected()) {
+                {
+                    std::lock_guard lock(mutex);
+                    if (!stop && generation == myGen && queue.size() < kQueueCap) {
+                        queue.push_front(std::move(batch));
+                    }
+                }
                 g_blocked.store(true, std::memory_order_relaxed);
                 continue;
             }

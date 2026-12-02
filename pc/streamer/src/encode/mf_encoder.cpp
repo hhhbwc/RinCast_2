@@ -79,33 +79,21 @@ ComPtr<IMFTransform> FindEncoder(ID3D11Device* device, rc::VideoCodec codec, boo
 
 class MfEncoder final : public VideoEncoder {
    public:
-    ~MfEncoder() override {
-        if (m_transform) {
-            m_transform->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
-            m_transform->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
-            m_transform->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
-        }
-    }
+    ~MfEncoder() override { Shutdown(); }
 
     const char* Name() const override { return "MediaFoundation"; }
 
     bool Init(ID3D11Device* device, const EncoderConfig& config) override {
-        m_transform.Reset();
-        m_events.Reset();
-        m_codecApi.Reset();
-        m_deviceManager.Reset();
-        m_needInput = 0;
-        m_gotOutput = false;
-        m_timestamp = 0;
-        if (!device || config.width == 0 || config.height == 0) {
+        Shutdown();
+        EncoderConfig sanitized = config;
+        if (!device || !ValidateAndSanitizeEncoderConfig(sanitized)) {
             RC_LOGE("MF: invalid device or dimensions (%ux%u)", config.width, config.height);
             return false;
         }
-        m_config = config;
-        if (!std::isfinite(m_config.fps) || m_config.fps <= 0.0f) m_config.fps = 60.0f;
+        m_config = sanitized;
         m_transform = FindEncoder(device, m_config.codec, m_config.tenBit);
         if (!m_transform) {
-            RC_LOGE("MF: no hardware %s encoder", CodecName(config.codec));
+            RC_LOGE("MF: no hardware %s encoder", CodecName(m_config.codec));
             return false;
         }
         ComPtr<IMFAttributes> attrs;
@@ -116,18 +104,24 @@ class MfEncoder final : public VideoEncoder {
         m_transform.As(&m_events);
         m_transform.As(&m_codecApi);
         if (!m_events) {
-            RC_LOGE("MF: the %s encoder gives no event generator (synchronous MFT)", CodecName(config.codec));
+            RC_LOGE("MF: the %s encoder gives no event generator (synchronous MFT)", CodecName(m_config.codec));
+            Shutdown();
             return false;
         }
 
         UINT token = 0;
-        if (FAILED(MFCreateDXGIDeviceManager(&token, &m_deviceManager))) return false;
+        if (FAILED(MFCreateDXGIDeviceManager(&token, &m_deviceManager))) {
+            Shutdown();
+            return false;
+        }
         if (FAILED(m_deviceManager->ResetDevice(device, token))) {
             RC_LOGE("MF: the DXGI device manager rejected the device");
+            Shutdown();
             return false;
         }
         if (FAILED(m_transform->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, ULONG_PTR(m_deviceManager.Get())))) {
             RC_LOGE("MF: encoder rejected D3D manager");
+            Shutdown();
             return false;
         }
 
@@ -164,10 +158,14 @@ class MfEncoder final : public VideoEncoder {
         HRESULT hr = m_transform->SetOutputType(0, outType.Get(), 0);
         if (FAILED(hr)) {
             RC_LOGE("MF: SetOutputType failed %s", HResultString(hr).c_str());
+            Shutdown();
             return false;
         }
         ComPtr<IMFMediaType> inType;
-        if (FAILED(MFCreateMediaType(&inType)) || !inType) return false;
+        if (FAILED(MFCreateMediaType(&inType)) || !inType) {
+            Shutdown();
+            return false;
+        }
         inType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
         inType->SetGUID(MF_MT_SUBTYPE, m_config.tenBit ? MFVideoFormat_P010 : MFVideoFormat_NV12);
         MFSetAttributeSize(inType.Get(), MF_MT_FRAME_SIZE, m_config.width, m_config.height);
@@ -176,6 +174,7 @@ class MfEncoder final : public VideoEncoder {
         hr = m_transform->SetInputType(0, inType.Get(), 0);
         if (FAILED(hr)) {
             RC_LOGE("MF: SetInputType failed %s", HResultString(hr).c_str());
+            Shutdown();
             return false;
         }
         MFT_OUTPUT_STREAM_INFO info{};
@@ -229,6 +228,21 @@ class MfEncoder final : public VideoEncoder {
     }
 
    private:
+    void Shutdown() {
+        if (m_transform) {
+            m_transform->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+            m_transform->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+            m_transform->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
+        }
+        m_transform.Reset();
+        m_events.Reset();
+        m_codecApi.Reset();
+        m_deviceManager.Reset();
+        m_needInput = 0;
+        m_gotOutput = false;
+        m_timestamp = 0;
+    }
+
     void SetCodecValue(const GUID& api, UINT32 value, VARTYPE type) {
         VARIANT v;
         VariantInit(&v);
@@ -264,40 +278,51 @@ class MfEncoder final : public VideoEncoder {
     }
 
     bool DrainOutput(EncodedFrame& out) {
-        MFT_OUTPUT_DATA_BUFFER output{};
-        ComPtr<IMFSample> provided;
-        if (!m_providesSamples) {
-            ComPtr<IMFMediaBuffer> buf;
-            if (FAILED(MFCreateMemoryBuffer(m_outputBufferSize, &buf)) || !buf) return false;
-            if (FAILED(MFCreateSample(&provided)) || !provided) return false;
-            provided->AddBuffer(buf.Get());
-            output.pSample = provided.Get();
-        }
-        DWORD status = 0;
-        HRESULT hr = m_transform->ProcessOutput(0, 1, &output, &status);
-        if (output.pEvents) output.pEvents->Release();
-        if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
-            ComPtr<IMFMediaType> type;
-            if (SUCCEEDED(m_transform->GetOutputAvailableType(0, 0, &type))) m_transform->SetOutputType(0, type.Get(), 0);
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            MFT_OUTPUT_DATA_BUFFER output{};
+            ComPtr<IMFSample> provided;
+            if (!m_providesSamples) {
+                ComPtr<IMFMediaBuffer> buf;
+                if (FAILED(MFCreateMemoryBuffer(m_outputBufferSize, &buf)) || !buf) return false;
+                if (FAILED(MFCreateSample(&provided)) || !provided) return false;
+                provided->AddBuffer(buf.Get());
+                output.pSample = provided.Get();
+            }
+            DWORD status = 0;
+            HRESULT hr = m_transform->ProcessOutput(0, 1, &output, &status);
+            if (output.pEvents) output.pEvents->Release();
+            if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
+                ComPtr<IMFMediaType> type;
+                if (FAILED(m_transform->GetOutputAvailableType(0, 0, &type)) ||
+                    FAILED(m_transform->SetOutputType(0, type.Get(), 0))) {
+                    return false;
+                }
+                MFT_OUTPUT_STREAM_INFO info{};
+                m_transform->GetOutputStreamInfo(0, &info);
+                m_providesSamples =
+                    (info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)) != 0;
+                m_outputBufferSize = std::max<DWORD>(info.cbSize, m_config.width * m_config.height);
+                continue;
+            }
+            if (FAILED(hr)) return hr == MF_E_TRANSFORM_NEED_MORE_INPUT;
+            IMFSample* s = output.pSample;
+            ComPtr<IMFMediaBuffer> contiguous;
+            if (s && SUCCEEDED(s->ConvertToContiguousBuffer(&contiguous))) {
+                BYTE* data = nullptr;
+                DWORD len = 0;
+                if (SUCCEEDED(contiguous->Lock(&data, nullptr, &len))) {
+                    out.data.insert(out.data.end(), data, data + len);
+                    contiguous->Unlock();
+                }
+                UINT32 clean = 0;
+                s->GetUINT32(MFSampleExtension_CleanPoint, &clean);
+                out.keyframe = clean != 0;
+                m_gotOutput = true;
+            }
+            if (m_providesSamples && s) s->Release();
             return true;
         }
-        if (FAILED(hr)) return hr == MF_E_TRANSFORM_NEED_MORE_INPUT;
-        IMFSample* s = output.pSample;
-        ComPtr<IMFMediaBuffer> contiguous;
-        if (s && SUCCEEDED(s->ConvertToContiguousBuffer(&contiguous))) {
-            BYTE* data = nullptr;
-            DWORD len = 0;
-            if (SUCCEEDED(contiguous->Lock(&data, nullptr, &len))) {
-                out.data.insert(out.data.end(), data, data + len);
-                contiguous->Unlock();
-            }
-            UINT32 clean = 0;
-            s->GetUINT32(MFSampleExtension_CleanPoint, &clean);
-            out.keyframe = clean != 0;
-            m_gotOutput = true;
-        }
-        if (m_providesSamples && s) s->Release();
-        return true;
+        return false;
     }
 
     ComPtr<IMFTransform> m_transform;

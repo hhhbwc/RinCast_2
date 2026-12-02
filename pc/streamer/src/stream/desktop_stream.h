@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <thread>
 
 #include "../capture/desktop_capture.h"
@@ -57,6 +58,8 @@ class DesktopStream {
     MonitorInfo m_monitor;
     DesktopStreamConfig m_config;
     VideoSender m_sender;
+    std::mutex m_captureMutex;
+    DesktopCaptureSource* m_activeCapture = nullptr;
     std::thread m_thread;
     std::atomic<bool> m_running{false};
     std::atomic<bool> m_active{true};

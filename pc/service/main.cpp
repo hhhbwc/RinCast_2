@@ -18,6 +18,8 @@
 #include <filesystem>
 #include <string>
 
+#include "pipe_reconnect_policy.h"
+
 namespace {
 
 constexpr const wchar_t* kServiceName = L"RinCastService";
@@ -80,8 +82,9 @@ DWORD WINAPI ServiceCtrlHandler(DWORD control, DWORD eventType, LPVOID /*eventDa
             if (g_stopEvent) SetEvent(g_stopEvent);
             return NO_ERROR;
         case SERVICE_CONTROL_SESSIONCHANGE:
-            if (eventType == WTS_CONSOLE_CONNECT || eventType == WTS_SESSION_LOGON ||
-                eventType == WTS_SESSION_LOGOFF || eventType == WTS_SESSION_UNLOCK) {
+            if (eventType == WTS_CONSOLE_CONNECT || eventType == WTS_CONSOLE_DISCONNECT ||
+                eventType == WTS_SESSION_LOGON || eventType == WTS_SESSION_LOGOFF ||
+                eventType == WTS_SESSION_UNLOCK) {
                 if (g_sessionEvent) SetEvent(g_sessionEvent);
             }
             return NO_ERROR;
@@ -174,12 +177,8 @@ bool WritePipeInfoFile(const std::filesystem::path& path, const std::wstring& us
     std::error_code ec;
     std::filesystem::create_directories(path.parent_path(), ec);
     if (HasReparsePointInPath(path.parent_path())) return false;
-    // Remove first so CreateFileW applies the fresh SECURITY_ATTRIBUTES DACL instead of reusing an old file's ACL.
     const DWORD existingAttrs = GetFileAttributesW(path.c_str());
-    if (existingAttrs != INVALID_FILE_ATTRIBUTES) {
-        if (existingAttrs & FILE_ATTRIBUTE_REPARSE_POINT) return false;
-        DeleteFileW(path.c_str());
-    }
+    if (existingAttrs != INVALID_FILE_ATTRIBUTES && (existingAttrs & FILE_ATTRIBUTE_REPARSE_POINT)) return false;
 
     const std::wstring sddl = L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;" + userSid + L")";
     PSECURITY_DESCRIPTOR sd = nullptr;
@@ -187,23 +186,38 @@ bool WritePipeInfoFile(const std::filesystem::path& path, const std::wstring& us
         return false;
     }
     SECURITY_ATTRIBUTES sa{sizeof(sa), sd, FALSE};
-    HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, &sa, CREATE_NEW,
+    const std::filesystem::path tmpPath =
+        path.parent_path() / (path.filename().wstring() + L".tmp." + RandomHex16());
+    if (HasReparsePointInPath(tmpPath)) {
+        LocalFree(sd);
+        return false;
+    }
+    DeleteFileW(tmpPath.c_str());
+    HANDLE f = CreateFileW(tmpPath.c_str(), GENERIC_WRITE, 0, &sa, CREATE_NEW,
                            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     LocalFree(sd);
     if (f == INVALID_HANDLE_VALUE) return false;
     BY_HANDLE_FILE_INFORMATION bhfi{};
     if (!GetFileInformationByHandle(f, &bhfi) || (bhfi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
         CloseHandle(f);
-        DeleteFileW(path.c_str());
+        DeleteFileW(tmpPath.c_str());
         return false;
     }
 
     const std::string body = "{\"pipe\":\"" + NarrowAscii(pipeName) + "\",\"nonce\":\"" + NarrowAscii(nonceHex) +
                              "\",\"pid\":" + std::to_string(capturePid) + "}\n";
     DWORD written = 0;
-    const BOOL ok = WriteFile(f, body.data(), DWORD(body.size()), &written, nullptr) && written == DWORD(body.size());
+    const BOOL wroteOk = WriteFile(f, body.data(), DWORD(body.size()), &written, nullptr) && written == DWORD(body.size());
     CloseHandle(f);
-    return ok;
+    if (!wroteOk || HasReparsePointInPath(path)) {
+        DeleteFileW(tmpPath.c_str());
+        return false;
+    }
+    if (!MoveFileExW(tmpPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(tmpPath.c_str());
+        return false;
+    }
+    return true;
 }
 
 void DeletePipeInfoFile(const std::filesystem::path& path) {
@@ -402,9 +416,25 @@ void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
         std::filesystem::path pipeInfoPath;
         const bool userLoggedIn = QueryConsoleUserInfo(activeSession, userSid, pipeInfoPath);
 
-        // Only a real WTS session or user change stops both children and rotates secrets.
-        // A CaptureHost crash alone restarts CaptureHost in place without killing Streamer.
-        if (userLoggedIn && (activeSession != activeSessionId || userSid != activeUserSid)) {
+        const auto action = rc_ipc::EvaluateServiceSessionTransition(
+            userLoggedIn, activeSession, userSid, activeSessionId, activeUserSid,
+            captureProcess || userProcess || streamerStopEvent || !activePipeInfoPath.empty());
+        if (action == rc_ipc::ServiceSessionAction::Teardown) {
+            StopChildrenParallel(userProcess, streamerStopEvent, captureProcess, captureStopEvent);
+            DeletePipeInfoFile(activePipeInfoPath);
+            if (streamerStopEvent) {
+                CloseHandle(streamerStopEvent);
+                streamerStopEvent = nullptr;
+            }
+            activeSessionId = 0xFFFFFFFF;
+            capturePid = 0;
+            activeUserSid.clear();
+            activePipeInfoPath.clear();
+            pipeName.clear();
+            nonceHex.clear();
+            captureBackoffMs = userBackoffMs = 1000;
+            nextCaptureAttemptMs = nextUserAttemptMs = 0;
+        } else if (action == rc_ipc::ServiceSessionAction::SwitchSession) {
             StopChildrenParallel(userProcess, streamerStopEvent, captureProcess, captureStopEvent);
             DeletePipeInfoFile(activePipeInfoPath);
             if (streamerStopEvent) {

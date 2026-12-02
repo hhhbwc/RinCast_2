@@ -65,30 +65,36 @@ std::atomic<bool>& RoiDisabledForCodec(rc::VideoCodec codec) {
 
 class AmfEncoder final : public VideoEncoder {
    public:
-    ~AmfEncoder() override {
-        if (m_encoder) m_encoder->Terminate();
-        if (m_context) m_context->Terminate();
-    }
+    ~AmfEncoder() override { Shutdown(); }
 
     const char* Name() const override { return "AMF"; }
 
     bool Init(ID3D11Device* device, const EncoderConfig& config) override {
-        m_config = config;
+        Shutdown();
+        EncoderConfig sanitized = config;
+        if (!device || !ValidateAndSanitizeEncoderConfig(sanitized)) {
+            RC_LOGE("AMF: invalid device or dimensions (%ux%u)", config.width, config.height);
+            return false;
+        }
+        m_config = sanitized;
         auto& lib = AmfLib::Get();
         if (!lib.factory) return false;
         if (lib.factory->CreateContext(&m_context) != AMF_OK) return false;
         if (m_context->InitDX11(device) != AMF_OK) {
             RC_LOGE("AMF: InitDX11 failed");
+            Shutdown();
             return false;
         }
-        if (lib.factory->CreateComponent(m_context, ComponentId(config.codec), &m_encoder) != AMF_OK) {
-            RC_LOGE("AMF: codec %s not supported", CodecName(config.codec));
+        if (lib.factory->CreateComponent(m_context, ComponentId(m_config.codec), &m_encoder) != AMF_OK) {
+            RC_LOGE("AMF: codec %s not supported", CodecName(m_config.codec));
+            Shutdown();
             return false;
         }
-        const AMFSize size = AMFConstructSize(int32_t(config.width), int32_t(config.height));
-        const AMFRate rate = AMFConstructRate(uint32_t(config.fps * 1000), 1000);
-        const int64_t bps = int64_t(config.bitrateKbps) * 1000;
-        const int64_t vbv = Vbv(bps);
+        const AMFSize size = AMFConstructSize(int32_t(m_config.width), int32_t(m_config.height));
+        const AmfRateParams amfRate = DeriveAmfParams(m_config);
+        const AMFRate rate = AMFConstructRate(amfRate.frameRateNum, 1000);
+        const int64_t bps = amfRate.targetBps;
+        const int64_t vbv = amfRate.vbvBufferBytes;
         // Optional extras: an older driver without one still encodes, just without it.
         bool isModernRdna = false;
         {
@@ -168,7 +174,7 @@ class AmfEncoder final : public VideoEncoder {
                 if (sliceCount > 1) m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_SLICES_PER_FRAME, int64_t(sliceCount));
                 optional(AMF_VIDEO_ENCODER_HEVC_ENABLE_VBAQ, true, aq);
                 optional(AMF_VIDEO_ENCODER_HEVC_PREENCODE_ENABLE, true, twoPass);
-                if (config.tenBit) {
+                if (m_config.tenBit) {
                     m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_PROFILE, AMF_VIDEO_ENCODER_HEVC_PROFILE_MAIN_10);
                     m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_COLOR_BIT_DEPTH, AMF_COLOR_BIT_DEPTH_10);
                 }
@@ -201,13 +207,14 @@ class AmfEncoder final : public VideoEncoder {
                 optional(AMF_VIDEO_ENCODER_AV1_AQ_MODE,
                          int64_t(aq ? AMF_VIDEO_ENCODER_AV1_AQ_MODE_CAQ : AMF_VIDEO_ENCODER_AV1_AQ_MODE_NONE), aq);
                 optional(AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_PREENCODE, true, twoPass);
-                if (config.tenBit) m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_COLOR_BIT_DEPTH, AMF_COLOR_BIT_DEPTH_10);
+                if (m_config.tenBit) m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_COLOR_BIT_DEPTH, AMF_COLOR_BIT_DEPTH_10);
                 break;
         }
-        const amf::AMF_SURFACE_FORMAT fmt = config.tenBit ? amf::AMF_SURFACE_P010 : amf::AMF_SURFACE_NV12;
-        const AMF_RESULT res = m_encoder->Init(fmt, int32_t(config.width), int32_t(config.height));
+        const amf::AMF_SURFACE_FORMAT fmt = m_config.tenBit ? amf::AMF_SURFACE_P010 : amf::AMF_SURFACE_NV12;
+        const AMF_RESULT res = m_encoder->Init(fmt, int32_t(m_config.width), int32_t(m_config.height));
         if (res != AMF_OK) {
             RC_LOGE("AMF: encoder init failed (%d)", int(res));
+            Shutdown();
             return false;
         }
         m_foveated = config.foveated && !config.desktop;
@@ -226,6 +233,7 @@ class AmfEncoder final : public VideoEncoder {
     }
 
     bool Encode(ID3D11Texture2D* input, bool forceKeyframe, EncodedFrame& out) override {
+        if (!input || !m_encoder || !m_context) return false;
         amf::AMFSurfacePtr surface;
         if (m_context->CreateSurfaceFromDX11Native(input, &surface, nullptr) != AMF_OK) return false;
         const bool requestedKeyframe = forceKeyframe || m_frames == 0;
@@ -303,12 +311,13 @@ class AmfEncoder final : public VideoEncoder {
     }
 
     void SetBitrate(uint32_t kbps) override {
+        m_config.bitrateKbps = std::min<uint32_t>(kbps, 4'000'000u);
         if (!m_encoder) return;
-        m_config.bitrateKbps = kbps;
-        const int64_t bps = int64_t(kbps) * 1000;
+        const AmfRateParams amfRate = DeriveAmfParams(m_config);
+        const int64_t bps = amfRate.targetBps;
         // The VBV follows the bitrate, or a lowered bitrate would still allow frames
         // sized for the old one.
-        const int64_t vbv = Vbv(bps);
+        const int64_t vbv = amfRate.vbvBufferBytes;
         switch (m_config.codec) {
             case rc::VideoCodec::H264:
                 m_encoder->SetProperty(AMF_VIDEO_ENCODER_TARGET_BITRATE, bps);
@@ -370,8 +379,19 @@ class AmfEncoder final : public VideoEncoder {
     static constexpr int kQueryTimeoutMs = 100;
     static constexpr size_t kRoiPoolSize = 3;
 
-    // One frame of VBV (two for desktop content, for sudden full-screen changes).
-    int64_t Vbv(int64_t bps) const { return int64_t(double(bps) / m_config.fps) * (m_config.desktop ? 2 : 1); }
+    void Shutdown() {
+        for (auto& s : m_roiPool) s = nullptr;
+        m_roiActive = false;
+        m_dynFoveaValid = false;
+        if (m_encoder) {
+            m_encoder->Terminate();
+            m_encoder = nullptr;
+        }
+        if (m_context) {
+            m_context->Terminate();
+            m_context = nullptr;
+        }
+    }
 
     void ApplyKeyframeProperties(const amf::AMFSurfacePtr& surface) const {
         switch (m_config.codec) {
