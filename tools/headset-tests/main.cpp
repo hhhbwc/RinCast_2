@@ -655,14 +655,18 @@ void TestHeadsetSettings() {
     CHECK(loaded.usePcKeyboardV22Migrated == true);
     CHECK(loaded.leftStickDeadzone == 0.f && loaded.rightStickDeadzone == 0.f && loaded.linkStickDeadzone);
 
-    // Post-migration explicit opt-in to Windows touch keyboard must stick across Load().
+    // Post-migration explicit opt-in to Windows touch keyboard must stick across Load()
+    // and must not be reset by partial FromJson() updates lacking the migration key.
     {
         rv::HeadsetSettings optIn = loaded;
         optIn.usePcKeyboard = true;
         CHECK(optIn.Save(path));
-        const rv::HeadsetSettings reloaded = rv::HeadsetSettings::Load(path);
+        rv::HeadsetSettings reloaded = rv::HeadsetSettings::Load(path);
         CHECK(reloaded.usePcKeyboard == true);
         CHECK(reloaded.usePcKeyboardV22Migrated == true);
+        reloaded.FromJson(nlohmann::json{{"codec", "av1"}});
+        CHECK(reloaded.usePcKeyboard == true);
+        CHECK(reloaded.codec == "av1");
     }
 
     // Step quantization + clamp bounds.
