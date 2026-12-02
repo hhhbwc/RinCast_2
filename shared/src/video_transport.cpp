@@ -258,6 +258,10 @@ size_t VideoPacketizer::SendFrame(uint8_t streamId, VideoCodec codec, uint8_t fr
         if (m_nextSendNs == 0 || m_nextSendNs < now - kPaceIdleResetNs) m_nextSendNs = now;
     }
 
+    const int64_t burstSpreadNs =
+        (burstTokens && count > 64) ? std::min<int64_t>(int64_t(count) * 1'500LL, 1'500'000LL) : 0;
+    const size_t totalDatagrams = count + nParity;
+
     for (size_t i = 0; i < count; i++) {
         const size_t offset = i * fragPayload;
         const size_t len = std::min(fragPayload, total - offset);
@@ -271,6 +275,16 @@ size_t VideoPacketizer::SendFrame(uint8_t streamId, VideoCodec codec, uint8_t fr
             // the pacing rate is not eaten by the wake error.
             const int64_t now = NowNs();
             if (m_nextSendNs < now - kPaceMaxDebtNs) m_nextSendNs = now - kPaceMaxDebtNs;
+        } else if (burstSpreadNs > 0 && sent > 0 && (sent % 24) == 0 && totalDatagrams > 0) {
+            // Micro-spread huge IDR bursts across <= 1.5 ms so Wi-Fi AP / Android rmem_max rings don't tail-drop.
+            const int64_t batchDueNs =
+                frameStartNs + (burstSpreadNs * int64_t(std::min(sent, totalDatagrams))) / int64_t(totalDatagrams);
+            while (!m_stopRequested.load(std::memory_order_relaxed) && NowNs() < batchDueNs) {
+#ifdef _WIN32
+                YieldProcessor();
+#endif
+            }
+            if (m_stopRequested.load(std::memory_order_relaxed)) return sent;
         }
         if (send(PacketType::Video, &h, sizeof(h), m_frame.data() + offset, len)) sent++;
         if (paced && !burstTokens) m_nextSendNs += int64_t(double(sizeof(h) + len) * nsPerByte);
@@ -364,10 +378,11 @@ void VideoReassembler::HandleFragment(const uint8_t* payload, size_t size) {
         a.fragments.resize(h.fragmentCount);
         a.present.assign(h.fragmentCount, false);
         a.firstNs = NowNs();
+    } else if (a.streamId != h.streamId || a.fragmentCount != h.fragmentCount ||
+               a.fecGroupSize != h.fecGroupSize || a.frameSize != h.frameSize) {
+        // Reject fragments claiming conflicting frame geometry/FEC/stream on an existing assembly.
+        return;
     }
-    // The assembly may predate this fragment, created by a parity packet whose header
-    // claimed a different count: a fragment outside it is garbage, never a place to
-    // write into. (ROUND19 T2, found by the fuzzer: vector<bool> out of range.)
     if (h.fragmentIndex >= a.fragmentCount) return;
     // A45 §1.4: duplicate / rejected fragments must not pollute codec/flags or
     // inflate the receive stats - validate BEFORE mutating any of that state.
@@ -477,12 +492,14 @@ void VideoReassembler::TryComplete(uint32_t frameIndex, std::unique_lock<std::mu
     frame.reserve(std::min<uint64_t>(a.frameSize, uint64_t(a.fragmentCount) * a.fragmentPayload));
     for (auto& f : a.fragments) frame.insert(frame.end(), f.begin(), f.end());
     if (frame.size() < 2) {
+        MarkLost(frameIndex, a.fragmentCount, a.received);
         m_pending.erase(it);
         return;
     }
     uint16_t metaSize;
     std::memcpy(&metaSize, frame.data(), 2);
     if (2u + metaSize > frame.size()) {
+        MarkLost(frameIndex, a.fragmentCount, a.received);
         m_pending.erase(it);
         return;
     }

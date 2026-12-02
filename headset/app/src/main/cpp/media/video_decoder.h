@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "../gfx/gl.h"
+#include "decoder_chain_logic.h"
 #include "rc/protocol.h"
 
 namespace rv {
@@ -215,9 +216,7 @@ class VideoDecoder {
     std::map<int64_t, DecodedFrameInfo> m_infos;  // by pts (us) == frameIndex
     std::thread m_inputThread;
     std::thread m_outputThread;
-    bool m_hadKeyframe = false;     // the decoder has been started from a keyframe
-    bool m_seenKeyframe = false;    // the chain since then is unbroken
-    uint32_t m_lastFrameIndex = 0;  // last frame accepted into the chain
+    DecoderChainState m_chain;
     std::atomic<uint32_t> m_lastQueued{0};  // last frame actually given to MediaCodec
 
     // GL side

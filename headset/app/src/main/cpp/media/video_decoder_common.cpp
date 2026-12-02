@@ -67,48 +67,40 @@ void VideoDecoder::Fail(const char* what, const char* detail) {
 void VideoDecoder::Submit(uint32_t frameIndex, bool keyframe, bool recovery, std::vector<uint8_t>&& bitstream,
                           std::vector<uint8_t>&& metadata, int64_t receivedNs) {
     std::lock_guard lock(m_mutex);
-    if (m_hadKeyframe && !keyframe && frameIndex <= m_lastFrameIndex) return;  // stale duplicate / reordered
+    if (m_chain.hadKeyframe && !keyframe && frameIndex <= m_chain.lastFrameIndex) return;  // stale duplicate / reordered
     if (bitstream.empty()) {
         Warn("empty bitstream rejected before queueing",
              rc::StrFormat("frame=%u keyframe=%d", frameIndex, int(keyframe)).c_str());
         m_queue.clear();
-        m_seenKeyframe = false;
-        m_lastFrameIndex = m_lastQueued;
+        m_chain.OnQueueEviction();
         m_needKeyframe = true;
         return;
     }
-    // Frames are predicted from the ones before. If any frame went missing (lost on
-    // the network, or arrived too late), everything after it would decode into smeared
-    // garbage, so keep showing the last good picture and ask the PC right away for a
-    // frame to resume from: a keyframe, or a recovery frame that only references
-    // frames up to LastGoodFrame().
-    if (keyframe) {
-        m_hadKeyframe = true;
-        m_seenKeyframe = true;
-    } else if (recovery && m_hadKeyframe) {
-        if (!m_seenKeyframe) RC_LOGI("Resuming at recovery frame %u", frameIndex);
-        m_seenKeyframe = true;
-    } else if (m_seenKeyframe && frameIndex != m_lastFrameIndex + 1) {
-        RC_LOGI("Frame %u missing (got %u), waiting for a frame to resume from", m_lastFrameIndex + 1, frameIndex);
-        m_seenKeyframe = false;
+    const bool wasSeen = m_chain.seenKeyframe;
+    const auto decision = m_chain.OnSubmit(frameIndex, keyframe, recovery);
+    if (decision == DecoderChainState::SubmitDecision::RejectStale) return;
+    if (recovery && m_chain.hadKeyframe && !m_chain.needFullIdr && !wasSeen &&
+        decision == DecoderChainState::SubmitDecision::Accept) {
+        RC_LOGI("Resuming at recovery frame %u", frameIndex);
+    } else if (wasSeen && decision == DecoderChainState::SubmitDecision::NeedKeyframe) {
+        RC_LOGI("Frame %u missing (got %u), waiting for a frame to resume from", m_chain.lastFrameIndex + 1,
+                frameIndex);
     }
-    if (!m_seenKeyframe) {
+    if (decision == DecoderChainState::SubmitDecision::NeedKeyframe) {
         Warn("frame skipped while waiting for a keyframe");
         m_needKeyframe = true;
         return;
     }
-    // Never build a backlog: if the decoder falls behind, drop what is queued (the
-    // chain then ends at the last frame MediaCodec got; a keyframe starts a new one).
+    // Never build a backlog: if the decoder falls behind, drop what is queued (a full IDR
+    // starts a new chain; kVideoRecovery against cleared frames is blocked by OnQueueEviction).
     if (m_queue.size() > 6) {
         m_queue.clear();
         if (!keyframe) {
-            m_lastFrameIndex = m_lastQueued;
-            m_seenKeyframe = false;
+            m_chain.OnQueueEviction();
             m_needKeyframe = true;
             return;
         }
     }
-    m_lastFrameIndex = frameIndex;
     // Both VR and desktop frame metadata are at least this large. The decoder does not own the
     // stream id, so report the generic protocol floor rather than guessing a stream role.
     if (metadata.size() < sizeof(rc::DesktopFrameMetadata)) {
@@ -129,7 +121,7 @@ void VideoDecoder::Submit(uint32_t frameIndex, bool keyframe, bool recovery, std
 
 uint32_t VideoDecoder::LastGoodFrame() {
     std::lock_guard lock(m_mutex);
-    return m_hadKeyframe ? m_lastFrameIndex : 0;
+    return m_chain.LastGoodFrame();
 }
 
 double VideoDecoder::AverageDecodeMs() {

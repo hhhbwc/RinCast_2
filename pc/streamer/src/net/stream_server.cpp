@@ -46,7 +46,7 @@ bool StreamServer::Start() {
         RC_LOGW("Stream port %u busy, using an ephemeral port", rc::kStreamPort);
         if (!m_socket.Open(0)) return false;
     }
-    m_socket.SetBuffers(2 << 20, 8 << 20);  // a small send buffer: queued data is only lag
+    m_socket.SetBuffers(8 << 20, 8 << 20);  // absorb high-res IDR bursts without kernel send drops
     m_socket.SetTos(0xB8);  // DSCP EF: hint Wi-Fi WMM to use the video/voice queue
     if (!m_discovery.Open(rc::kDiscoveryPort, true, true)) RC_LOGW("Discovery port %u busy", rc::kDiscoveryPort);
     if (!m_discoveryV6.OpenV6(rc::kDiscoveryPort, true)) RC_LOGW("IPv6 discovery port %u busy", rc::kDiscoveryPort);
