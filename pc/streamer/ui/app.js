@@ -179,6 +179,16 @@ $$(".rail [data-page]").forEach((b) =>
 function bindSettings() {
   $$("[data-setting]").forEach((el) => {
     const v = state.settings[el.dataset.setting];
+    if (el.dataset.setting === "startWithWindows" && state.supervised) {
+      el.checked = true;
+      el.disabled = true;
+      el.closest("label")?.classList.add("muted");
+      return;
+    }
+    if (el.dataset.setting === "startWithWindows") {
+      el.disabled = false;
+      el.closest("label")?.classList.remove("muted");
+    }
     if (el.type === "checkbox") el.checked = !!v;
     else if (el.type === "radio") el.checked = String(v) === el.value;
     else if (el.type === "range" && el.dataset.autoFloor) {

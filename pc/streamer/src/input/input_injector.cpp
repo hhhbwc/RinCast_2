@@ -110,6 +110,7 @@ struct CapturePipeState {
     bool configured = false;
     bool stop = false;
     bool workerDone = true;
+    uint64_t generation = 0;
     uint64_t dropped = 0;
     std::thread worker;
 
@@ -152,14 +153,20 @@ struct CapturePipeState {
         return true;
     }
 
-    void RunWorker() {
+    void RunWorker(uint64_t myGen) {
         HANDLE pipe = INVALID_HANDLE_VALUE;
         uint64_t seq = 0;
         DWORD backoffMs = 250;
         ULONGLONG nextConnectMs = 0;
         int connectFails = 0;
 
+        auto isStale = [&]() -> bool {
+            std::lock_guard lock(mutex);
+            return stop || generation != myGen;
+        };
+
         auto releaseHeldOnDisconnect = [&] {
+            if (isStale()) return;
             std::vector<INPUT> rel = BuildHeldReleaseBatch();
             if (rel.empty()) return;
             g_inReleaseAll = true;
@@ -169,7 +176,7 @@ struct CapturePipeState {
                 // Likely on a secure desktop where local SendInput is blocked: prepend key-ups
                 // so they are sent immediately once CaptureHost reconnects.
                 std::lock_guard lock(mutex);
-                if (!stop) {
+                if (!stop && generation == myGen) {
                     if (rel.size() > 64) rel.resize(64);
                     queue.push_front(std::move(rel));
                 }
@@ -253,8 +260,8 @@ struct CapturePipeState {
             std::vector<INPUT> batch;
             {
                 std::unique_lock lock(mutex);
-                cv.wait(lock, [&] { return stop || !queue.empty(); });
-                if (stop) break;
+                cv.wait(lock, [&] { return stop || generation != myGen || !queue.empty(); });
+                if (stop || generation != myGen) break;
                 batch = std::move(queue.front());
                 queue.pop_front();
             }
@@ -473,6 +480,7 @@ void ConfigureCaptureHost(const std::wstring& pipeName, const std::wstring& nonc
     uint8_t nonce[16]{};
     if (pipeName.empty() || !CapturePipeState::ParseHex16(nonceHex, nonce)) return;
     ShutdownCaptureHost();
+    uint64_t gen = 0;
     {
         std::lock_guard lock(g_capturePipe.mutex);
         g_capturePipe.pipePath = L"\\\\.\\pipe\\" + pipeName;
@@ -481,8 +489,9 @@ void ConfigureCaptureHost(const std::wstring& pipeName, const std::wstring& nonc
         g_capturePipe.stop = false;
         g_capturePipe.workerDone = false;
         g_capturePipe.queue.clear();
+        gen = ++g_capturePipe.generation;
     }
-    g_capturePipe.worker = std::thread([] { g_capturePipe.RunWorker(); });
+    g_capturePipe.worker = std::thread([gen] { g_capturePipe.RunWorker(gen); });
 }
 
 void ShutdownCaptureHost() {
@@ -490,6 +499,7 @@ void ShutdownCaptureHost() {
         std::lock_guard lock(g_capturePipe.mutex);
         g_capturePipe.stop = true;
         g_capturePipe.configured = false;
+        ++g_capturePipe.generation;
         g_capturePipe.queue.clear();
     }
     g_capturePipe.cv.notify_all();

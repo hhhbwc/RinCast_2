@@ -329,6 +329,7 @@ json App::StateJson() {
     json state{
         {"type", "state"},
         {"version", Version()},
+        {"supervised", m_supervised},
         {"downloadUrl", rc::kDownloadUrl},
         {"downloadSite", rc::kDownloadSite},
         {"settings", SettingsForUi()},
