@@ -8,7 +8,12 @@ namespace rcs {
 // BT.709 limited range. Chroma is sampled at the centre of each 2x2 block
 // (bilinear tap at the shared corner averages the four source pixels).
 static const char* kShader = R"(
-cbuffer Params : register(b0) { float2 invSize; float ditherAmp; float isStereo; };
+cbuffer Params : register(b0) {
+    float2 invSize;
+    float ditherAmp;
+    float isStereo;
+    float4 rangeParams;  // yScale, yOffset, uvScale, uvOffset
+};
 Texture2D src : register(t0);
 SamplerState samp : register(s0);
 struct V { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
@@ -17,8 +22,8 @@ V vs(uint id : SV_VertexID) {
     V o; o.pos = float4(c * float2(2, -2) + float2(-1, 1), 0, 1); o.uv = c; return o;
 }
 static const float3 kY = float3(0.2126, 0.7152, 0.0722);
-static const float3 kU = float3(-0.1146, -0.3854, 0.5);
-static const float3 kV = float3(0.5, -0.4542, -0.0458);
+static const float3 kU = float3(-0.1145721, -0.3854279, 0.5);
+static const float3 kV = float3(0.5, -0.4541529, -0.0458471);
 
 float Ign(float2 pos) {
     return frac(52.9829189 * frac(dot(pos, float2(0.06711056, 0.00583715))));
@@ -26,10 +31,10 @@ float Ign(float2 pos) {
 
 float psY(V i) : SV_Target {
     float3 rgb = saturate(src.Sample(samp, i.uv).rgb);
-    float y = dot(rgb, kY) * (219.0 / 255.0) + 16.0 / 255.0;
+    float y = dot(rgb, kY) * rangeParams.x + rangeParams.y;
     if (ditherAmp > 0.0) {
         float n = (Ign(i.pos.xy) + Ign(i.pos.xy + float2(17.0, 31.0)) - 1.0) * 0.5;
-        y = saturate(y + n * ditherAmp);
+        y = clamp(y + n * ditherAmp, rangeParams.y, rangeParams.y + rangeParams.x);
     }
     return y;
 }
@@ -40,11 +45,13 @@ float2 psUV(V i) : SV_Target {
         uv.x = clamp(uv.x, eye * 0.5 + 0.5 * invSize.x, eye * 0.5 + 0.5 - 0.5 * invSize.x);
     }
     float3 rgb = saturate(src.Sample(samp, uv).rgb);
-    float2 chroma = float2(dot(rgb, kU), dot(rgb, kV)) * (224.0 / 255.0) + 128.0 / 255.0;
+    float2 chroma = float2(dot(rgb, kU), dot(rgb, kV)) * rangeParams.z + rangeParams.w;
     if (ditherAmp > 0.0) {
         float nu = (Ign(i.pos.xy) + Ign(i.pos.xy + float2(17.0, 31.0)) - 1.0) * 0.5;
         float nv = (Ign(i.pos.xy + float2(13.0, 7.0)) + Ign(i.pos.xy + float2(29.0, 41.0)) - 1.0) * 0.5;
-        chroma = saturate(chroma + float2(nu, nv) * ditherAmp);
+        float uvLo = rangeParams.w - 0.5 * rangeParams.z;
+        float uvHi = rangeParams.w + 0.5 * rangeParams.z;
+        chroma = clamp(chroma + float2(nu, nv) * ditherAmp, uvLo, uvHi);
     }
     return chroma;
 }
@@ -111,11 +118,20 @@ bool ColorConverter::Init(ID3D11Device* device, UINT width, UINT height, bool te
     rs.DepthClipEnable = TRUE;
     if (FAILED(device->CreateRasterizerState(&rs, &m_raster))) return false;
 
-    const float paramsData[4] = {
+    // Exact ITU-R BT.709 limited-range quantization:
+    // - NV12 (8-bit UNORM):  Y in [16, 235]/255,   UV in [16, 240]/255 (neutral 128/255)
+    // - P010 (10-bit in top bits of 16-bit UNORM, code << 6):
+    //   Y in [64, 940]*64/65535, UV in [64, 960]*64/65535 (exact neutral 512*64/65535 = 32768/65535,
+    //   avoiding the +2 LSB magenta shift and +3 LSB highlight overshoot of 8-bit 128/255 scaling).
+    const float paramsData[8] = {
         width ? 1.0f / float(width) : 0.0f,
         height ? 1.0f / float(height) : 0.0f,
-        tenBit ? 0.0f : (1.0f / 255.0f),
+        tenBit ? (32.0f / 65535.0f) : (1.0f / 255.0f),
         isStereo ? 1.0f : 0.0f,
+        tenBit ? (56064.0f / 65535.0f) : (219.0f / 255.0f),
+        tenBit ? (4096.0f / 65535.0f) : (16.0f / 255.0f),
+        tenBit ? (57344.0f / 65535.0f) : (224.0f / 255.0f),
+        tenBit ? (32768.0f / 65535.0f) : (128.0f / 255.0f),
     };
     D3D11_BUFFER_DESC bd{};
     bd.ByteWidth = sizeof(paramsData);

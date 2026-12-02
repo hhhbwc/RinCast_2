@@ -882,10 +882,21 @@ void TestRealGpuFoveatorAndColorConverter() {
         const int rightY = sampleY(fovEyeW + fovEyeW / 2, fovEyeH / 2);
         const auto [leftU, leftV] = sampleUV(fovEyeW / 2, fovEyeH / 2);
         const auto [rightU, rightV] = sampleUV(fovEyeW + fovEyeW / 2, fovEyeH / 2);
+        int leftU10 = 0, leftV10 = 0;
+        if (tenBit) {
+            const uint8_t* uvBase = static_cast<const uint8_t*>(map.pData) + size_t(ch + (fovEyeH / 2) / 2) * map.RowPitch;
+            const uint16_t* uv16 = reinterpret_cast<const uint16_t*>(uvBase);
+            leftU10 = int(uv16[((fovEyeW / 2) & ~1u)] >> 6);
+            leftV10 = int(uv16[((fovEyeW / 2) & ~1u) + 1] >> 6);
+        }
         ctx->Unmap(staging.Get(), 0);
 
         CHECK(leftY >= 120 && leftY <= 132);
         CHECK(leftU >= 124 && leftU <= 132 && leftV >= 124 && leftV <= 132);  // neutral gray
+        if (tenBit) {
+            // Exact ITU-R BT.709 10-bit neutral chroma is 512 (not 514 from 8-bit 128/255 scaling).
+            CHECK(leftU10 >= 511 && leftU10 <= 513 && leftV10 >= 511 && leftV10 <= 513);
+        }
         CHECK(rightY >= 166 && rightY <= 178);
         CHECK(rightU < 60 && rightV < 60);  // green chroma in BT.709 has low U and low V
     };
