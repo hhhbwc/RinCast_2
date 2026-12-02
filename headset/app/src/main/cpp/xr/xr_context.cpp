@@ -346,6 +346,10 @@ bool XrContext::CreateInstance(android_app* app, const std::vector<const char*>&
 bool XrContext::CreateSession(bool preferStage) {
 #ifdef __ANDROID__
     auto getReqs = GetProc<PFN_xrGetOpenGLESGraphicsRequirementsKHR>(m_instance, "xrGetOpenGLESGraphicsRequirementsKHR");
+    if (!getReqs) {
+        RC_LOGE("xrGetOpenGLESGraphicsRequirementsKHR unavailable");
+        return false;
+    }
     XrGraphicsRequirementsOpenGLESKHR reqs{XR_TYPE_GRAPHICS_REQUIREMENTS_OPENGL_ES_KHR};
     XR_CHECK(getReqs(m_instance, m_system, &reqs));
 

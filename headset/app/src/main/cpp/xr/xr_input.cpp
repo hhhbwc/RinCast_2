@@ -300,6 +300,7 @@ void XrInput::Update(XrTime time) {
         return;
     }
 #endif
+    if (!m_xr || !m_xr->Session() || m_set == XR_NULL_HANDLE) return;
     XrActiveActionSet active{m_set, XR_NULL_PATH};
     XrActionsSyncInfo si{XR_TYPE_ACTIONS_SYNC_INFO};
     si.countActiveActionSets = 1;
@@ -351,7 +352,7 @@ bool XrInput::LocateGaze(XrTime time, float direction[3]) const {
         return m_legacy->LocateGaze(direction);
     }
 #endif
-    if (!m_gazeSpace) return false;
+    if (!m_xr || !m_gazeSpace) return false;
     XrSpaceLocation l{XR_TYPE_SPACE_LOCATION};
     const XrSpaceLocationFlags need = XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT;
     if (XR_FAILED(xrLocateSpace(m_gazeSpace, m_xr->ViewSpace(), time, &l)) || (l.locationFlags & need) != need) return false;
@@ -473,7 +474,7 @@ void XrInput::UpdateHandTracking(XrTime time) {
 
 bool XrInput::LocateHandJoints(int hand, XrTime time, rc::Pose out[rc::kHandJointCount]) const {
     static_assert(rc::kHandJointCount == XR_HAND_JOINT_COUNT_EXT);
-    if (!m_locateJoints || !m_trackers[hand]) return false;
+    if (hand < 0 || hand >= 2 || !m_xr || !m_locateJoints || !m_trackers[hand]) return false;
     XrHandJointLocationEXT joints[XR_HAND_JOINT_COUNT_EXT];
     XrHandJointLocationsEXT locs{XR_TYPE_HAND_JOINT_LOCATIONS_EXT};
     locs.jointCount = XR_HAND_JOINT_COUNT_EXT;
@@ -496,7 +497,7 @@ void XrInput::SetSimultaneous(bool on) {
         m_simultaneousRetry = 0;
         return;
     }
-    if (!m_resumeSimultaneous || !m_pauseSimultaneous) return;
+    if (!m_xr || !m_xr->Session() || !m_resumeSimultaneous || !m_pauseSimultaneous) return;
     if (!on) {
         XrSimultaneousHandsAndControllersTrackingPauseInfoMETA info{XR_TYPE_SIMULTANEOUS_HANDS_AND_CONTROLLERS_TRACKING_PAUSE_INFO_META};
         m_pauseSimultaneous(m_xr->Session(), &info);
