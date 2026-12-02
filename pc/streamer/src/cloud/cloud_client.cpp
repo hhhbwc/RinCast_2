@@ -168,8 +168,13 @@ bool CloudClient::RefreshTokens(bool force) {
         SettingsStore::Get().Update([](Settings& s) {
             s.cloudRefreshTokenProtected.clear();
             s.cloudUserName.clear();
+            s.cloudEmail.clear();
         });
         std::lock_guard lock(m_mutex);
+        m_accessToken.clear();
+        m_accessExpiresNs = 0;
+        m_registered = false;
+        m_registeredName.clear();
         m_status = "signed_out";
         m_lastError = "Your session expired. Please sign in again.";
         return false;
@@ -330,7 +335,15 @@ void CloudClient::HandleEvent(const json& ev) {
         SettingsStore::Get().Update([](Settings& s) {
             s.cloudRefreshTokenProtected.clear();
             s.cloudUserName.clear();
+            s.cloudEmail.clear();
         });
+        std::lock_guard lock(m_mutex);
+        m_accessToken.clear();
+        m_accessExpiresNs = 0;
+        m_registered = false;
+        m_registeredName.clear();
+        m_status = "signed_out";
+        m_lastError.clear();
         return;
     }
     if (type != "connect") return;
@@ -353,10 +366,14 @@ void CloudClient::HandleEvent(const json& ev) {
     ++m_rvActive;
     try {
         std::thread(&CloudClient::RendezvousLoop, this, sessionId, relayToken, rvHost, rvPort).detach();
+    } catch (const std::exception& e) {
+        --m_rvActive;
+        m_rvDoneCv.notify_all();
+        RC_LOGW("Failed to start rendezvous thread: %s", e.what());
     } catch (...) {
         --m_rvActive;
         m_rvDoneCv.notify_all();
-        throw;
+        RC_LOGW("Failed to start rendezvous thread");
     }
 }
 

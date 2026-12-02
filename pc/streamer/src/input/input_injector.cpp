@@ -532,6 +532,7 @@ void ConfigureCaptureHost(const std::wstring& pipeName, const std::wstring& nonc
         std::lock_guard lock(g_capturePipe.mutex);
         g_capturePipe.pipePath = L"\\\\.\\pipe\\" + pipeName;
         std::memcpy(g_capturePipe.nonce, nonce, 16);
+        g_capturePipe.expectedServerPid = 0;
         g_capturePipe.configured = true;
         g_capturePipe.stop = false;
         g_capturePipe.workerDone = false;

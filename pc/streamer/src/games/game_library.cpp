@@ -27,10 +27,11 @@ static fs::path FindArt(const fs::path& steam, const std::string& appId) {
     const fs::path dir = cache / appId;
     if (fs::is_directory(dir, ec)) {
         fs::path header;
-        for (const auto& e : fs::recursive_directory_iterator(dir, ec)) {
-            const auto fn = e.path().filename().string();
-            if (fn == "library_600x900.jpg") return e.path();
-            if (fn == "header.jpg") header = e.path();
+        fs::recursive_directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec);
+        for (const fs::recursive_directory_iterator end; !ec && it != end; it.increment(ec)) {
+            const auto fn = it->path().filename().string();
+            if (fn == "library_600x900.jpg") return it->path();
+            if (fn == "header.jpg") header = it->path();
         }
         if (!header.empty()) return header;
     }
