@@ -59,6 +59,7 @@ struct HeadsetSettings {
     float screenDistance = 1.35f;
     bool desktopInput = true;           // send pointer and click events to PC monitors
     bool usePcKeyboard = false;         // prefer Windows touch keyboard over built-in 3D keyboard
+    bool usePcKeyboardV22Migrated = true;  // V2.2: one-time migration from legacy default usePcKeyboard=true
 
     // Audio
     bool streamAudio = true;
