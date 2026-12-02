@@ -3037,6 +3037,86 @@ void TestServiceSessionAndCaptureReconnectPolicy() {
     std::printf("streamer service session, pipe reconnect & desktop duplication sync policy: ok\n");
 }
 
+void TestHttpUrlAndPortMapperGatewayGuards() {
+    // 1. Settings::FromJson cloudUrl enforcement requires https:// for public hosts while allowing LAN/loopback.
+    auto checkCloudUrl = [](const std::string& raw) {
+        rcs::Settings s;
+        s.FromJson({{"cloudUrl", raw}});
+        return s.cloudUrl;
+    };
+    CHECK(checkCloudUrl("http://localhost:8080/api") == "http://localhost:8080/api");
+    CHECK(checkCloudUrl("http://127.0.0.1:3000/") == "http://127.0.0.1:3000");
+    CHECK(checkCloudUrl("http://[::1]:3000") == "http://[::1]:3000");
+    CHECK(checkCloudUrl("http://192.168.1.42:8080/") == "http://192.168.1.42:8080");
+    CHECK(checkCloudUrl("http://10.0.0.5") == "http://10.0.0.5");
+    CHECK(checkCloudUrl("http://172.16.5.9") == "http://172.16.5.9");
+    CHECK(checkCloudUrl("http://rincast.com/") == "https://rincast.com");
+    CHECK(checkCloudUrl("https://rincast.com/") == "https://rincast.com");
+    CHECK(checkCloudUrl("http://169.254.169.254/latest") == "https://169.254.169.254/latest");
+    CHECK(checkCloudUrl("bad\r\nHeader: 1") == "https://rincast.com");
+
+    // 2. IsUpnpGatewayHttpUrl pins SSDP/UPnP requests strictly to http://<gateway-ip>.
+    const uint32_t kGw = 0xC0A80101u;  // 192.168.1.1
+    CHECK(rcs::IsUpnpGatewayHttpUrl("http://192.168.1.1:5000/ctl/IPConn", kGw));
+    CHECK(rcs::IsUpnpGatewayHttpUrl("http://192.168.1.1/desc.xml", kGw));
+    CHECK(!rcs::IsUpnpGatewayHttpUrl("https://192.168.1.1/desc.xml", kGw));
+    CHECK(!rcs::IsUpnpGatewayHttpUrl("http://127.0.0.1:8080/ctl", kGw));
+    CHECK(!rcs::IsUpnpGatewayHttpUrl("http://169.254.169.254/latest", kGw));
+    CHECK(!rcs::IsUpnpGatewayHttpUrl("http://router.local/desc.xml", kGw));
+    CHECK(!rcs::IsUpnpGatewayHttpUrl("http://user@192.168.1.1/desc.xml", kGw));
+    CHECK(!rcs::IsUpnpGatewayHttpUrl("http://192.168.1.1:99999/desc.xml", kGw));
+    std::printf("streamer URL HTTPS enforcement & UPnP gateway IP pinning: ok\n");
+}
+
+void TestStreamerSettingsAndAtomicWriteHardening() {
+    // 1. Settings::FromJson clamps NaN/bounds and sanitizes cloudUrl.
+    {
+        rcs::Settings s;
+        s.FromJson({
+            {"vrBitrateMbps", 99999},
+            {"desktopMaxHeight", 120},
+            {"desktopFps", 999},
+            {"cloudUrl", "http://rincast.com/"},
+            {"codec", "invalid_codec"},
+            {"openxrRuntime", "rogue_runtime"},
+        });
+        CHECK(s.vrBitrateMbps <= rc::bounds::kVrBitrateMax);
+        CHECK(s.desktopMaxHeight == 480);
+        CHECK(s.desktopFps == 240);
+        CHECK(s.cloudUrl == "https://rincast.com");
+        CHECK(s.codec == "auto");
+        CHECK(s.openxrRuntime == "steamvr");
+
+        // Pre-existing NaN in float field must be normalized on sanitize/reload pass.
+        s.externalEyeOffsetX = std::numeric_limits<float>::quiet_NaN();
+        s.externalEyeGainX = std::numeric_limits<float>::infinity();
+        s.FromJson({{"externalEyeOffsetY", -999.0}});
+        CHECK(std::isfinite(s.externalEyeOffsetX));
+        CHECK(std::isfinite(s.externalEyeGainX));
+        CHECK(s.externalEyeOffsetY >= -20.0f && s.externalEyeOffsetY <= 20.0f);
+    }
+
+    // 2. WriteFileAtomic overwrites cleanly using unique temp names without leaving temp debris.
+    {
+        const auto dir = rcs::DataDir() / L"atomic_test";
+        std::filesystem::create_directories(dir);
+        const auto target = dir / L"state.json";
+        for (int i = 0; i < 20; ++i) {
+            CHECK(rcs::WriteFileAtomic(target, "{\"n\":" + std::to_string(i) + "}"));
+        }
+        std::vector<uint8_t> bytes;
+        CHECK(rcs::ReadFileBytes(target, bytes));
+        CHECK(std::string(bytes.begin(), bytes.end()) == "{\"n\":19}");
+        int fileCount = 0;
+        for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+            (void)entry;
+            ++fileCount;
+        }
+        CHECK(fileCount == 1);
+    }
+    std::printf("streamer Settings NaN/bounds/cloudUrl & WriteFileAtomic hardening: ok\n");
+}
+
 int main() {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     InitIsolatedDataDir();
@@ -3068,6 +3148,8 @@ int main() {
     TestTextBatchingAndProducerLiveness();
     TestVrBridgeRestartAndDriverTiming();
     TestServiceSessionAndCaptureReconnectPolicy();
+    TestHttpUrlAndPortMapperGatewayGuards();
+    TestStreamerSettingsAndAtomicWriteHardening();
     CoUninitialize();
 
     std::error_code ec;

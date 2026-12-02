@@ -1346,6 +1346,236 @@ void TestAudioRecoveryAndSequencePolicy() {
     std::printf("headset audio restart backoff & sequence reset policy ok\n");
 }
 
+void TestDecoderChainAndImageRetireHardening() {
+    using Decision = rv::DecoderChainState::SubmitDecision;
+    // 1. DecoderChainState: queue/input eviction arms needFullIdr and blocks stale kVideoRecovery.
+    {
+        rv::DecoderChainState chain;
+        CHECK(chain.OnSubmit(1, false, false) == Decision::NeedKeyframe);
+        CHECK(chain.OnSubmit(2, true, false) == Decision::Accept);
+        CHECK(chain.seenKeyframe && !chain.needFullIdr && chain.lastFrameIndex == 2);
+        chain.OnCodecQueued(2);
+        CHECK(chain.LastGoodFrame() == 2);
+
+        // Frames 3..4 arrive ahead of MediaCodec drain (lastQueued remains 2).
+        CHECK(chain.OnSubmit(3, false, false) == Decision::Accept);
+        CHECK(chain.OnSubmit(4, false, false) == Decision::Accept);
+        CHECK(chain.LastGoodFrame() == 4);
+
+        // Backlog overflow or InputLoop drops queued frame 4: lastFrameIndex rolls back to lastQueued (2),
+        // LastGoodFrame() clears to 0, and needFullIdr blocks any kVideoRecovery built against frame 4.
+        chain.OnQueueEviction();
+        CHECK(!chain.seenKeyframe && chain.needFullIdr && chain.lastFrameIndex == 2);
+        CHECK(chain.LastGoodFrame() == 0);
+        CHECK(chain.OnSubmit(6, false, true) == Decision::NeedKeyframe);
+        CHECK(chain.LastGoodFrame() == 0);
+
+        // Full IDR resets chain cleanly.
+        CHECK(chain.OnSubmit(7, true, false) == Decision::Accept);
+        CHECK(chain.seenKeyframe && !chain.needFullIdr && chain.lastFrameIndex == 7);
+        chain.OnCodecQueued(7);
+
+        // Gap without eviction allows recovery (P-frame/IDR built from still-intact DPB).
+        CHECK(chain.OnSubmit(9, false, false) == Decision::NeedKeyframe);
+        CHECK(!chain.seenKeyframe && !chain.needFullIdr);
+        CHECK(chain.OnSubmit(10, false, true) == Decision::Accept);
+        CHECK(chain.seenKeyframe && chain.lastFrameIndex == 10);
+    }
+
+    // 2. Real VideoDecoder::Submit must also block kVideoRecovery after queue overflow until true IDR.
+    {
+        rv::VideoDecoder dec;
+        CHECK(dec.Init(rc::VideoCodec::HEVC, 3840, 2160, 90.f));
+        auto makeMeta = [] { return std::vector<uint8_t>(sizeof(rc::VrFrameMetadata), 0); };
+        dec.Submit(10, true, false, {1, 2, 3}, makeMeta(), rc::NowNs());
+        for (uint32_t idx = 11; idx <= 16; ++idx) {
+            dec.Submit(idx, false, false, {uint8_t(idx)}, makeMeta(), rc::NowNs());
+        }
+        dec.Submit(17, false, false, {17}, makeMeta(), rc::NowNs());  // triggers queue overflow eviction
+        CHECK(dec.NeedsKeyframe());
+        CHECK(dec.LastGoodFrame() == 0);
+        // Recovery frame after queue eviction MUST be ignored until true IDR!
+        dec.Submit(18, false, true, {18}, makeMeta(), rc::NowNs());
+        CHECK(dec.NeedsKeyframe());
+        CHECK(dec.LastGoodFrame() == 0);
+        // True IDR clears needFullIdr.
+        dec.Submit(19, true, false, {19}, makeMeta(), rc::NowNs());
+        CHECK(!dec.NeedsKeyframe());
+        CHECK(dec.LastGoodFrame() == 19);
+    }
+
+    // 3. Adreno AImage retire safety: never ReleaseNow on unsignaled fence below hard cap.
+    {
+        CHECK(rv::DecideImageRetireAction(0, 10, true, false) == rv::RetireAction::WaitRetryLater);
+        CHECK(rv::DecideImageRetireAction(3, 10, true, false) == rv::RetireAction::WaitRetryLater);
+        CHECK(rv::DecideImageRetireAction(8, 10, true, false) == rv::RetireAction::WaitRetryLater);
+        CHECK(rv::DecideImageRetireAction(8, 10, true, true) == rv::RetireAction::ReleaseNow);
+        CHECK(rv::DecideImageRetireAction(9, 10, true, false) == rv::RetireAction::FinishAndRelease);
+        CHECK(rv::DecideImageRetireAction(3, 4, true, false) == rv::RetireAction::FinishAndRelease);
+        CHECK(rv::DecideImageRetireAction(8, 10, false, false) == rv::RetireAction::ReleaseNow);
+        CHECK(rv::DecideImageRetireAction(7, 10, false, false) == rv::RetireAction::WaitRetryLater);
+        CHECK(rv::ImageRetireWaitNs(2, 10) == 0LL);
+        CHECK(rv::ImageRetireWaitNs(8, 10) == 8'000'000LL);
+        CHECK(rv::ImageRetireWaitNs(9, 10) == 25'000'000LL);
+    }
+    std::printf("headset DecoderChain needFullIdr & AImage retire fence hardening ok\n");
+}
+
+void TestStreamClientSecurityHardening() {
+    // 1. Literal endpoint parsing (no DNS lookups) & source validation helpers.
+    {
+        rc::NetAddress a;
+        CHECK(rc::NetAddress::ParseLiteralEndpoint("192.168.1.50:9944", a) && !a.v6 && a.port == 9944);
+        CHECK(rc::NetAddress::ParseLiteralEndpoint("[2001:db8::1]:9944", a) && a.v6 && a.port == 9944);
+        CHECK(!rc::NetAddress::ParseLiteralEndpoint("evil.example.com:9944", a));
+        CHECK(!rc::NetAddress::ParseLiteralEndpoint("localhost:9944", a));
+
+        const rc::NetAddress rv1{0xC0000201u, 40000};
+        const rc::NetAddress rogue{0xC6336401u, 40000};
+        CHECK(rv::IsAllowedRendezvousSource(rv1, {rv1}));
+        CHECK(!rv::IsAllowedRendezvousSource(rogue, {rv1}));
+
+        const rc::NetAddress direct{0xC0A8010Au, 9944};
+        const rc::NetAddress guessedPort{0xC0A8010Au, 10001};
+        CHECK(rv::IsKnownCandidateEndpoint(direct, direct, {}, {}));
+        CHECK(rv::IsKnownCandidateEndpoint(guessedPort, {}, {direct}, {}));
+        CHECK(!rv::IsKnownCandidateEndpoint(rogue, direct, {direct}, {}));
+
+        CHECK(rv::ExtendConnectDeadlineNs(1000, 10'000'000'000LL, 120'000'000'000LL) == 130'000'000'000LL);
+        CHECK(rv::ExtendConnectDeadlineNs(1000, 140'000'000'000LL, 120'000'000'000LL) == 150'000'000'000LL + 1000);
+    }
+
+    // 2. Concurrent FeedDecodeSample / TakeDecodeQuantiles stress test (no ring race or empty sort).
+    {
+        rv::StreamClient client;
+        client.SetDecodeQuantiles(true);
+        std::atomic<bool> stop{false};
+        std::thread writer([&] {
+            for (int i = 0; !stop.load() && i < 10000; ++i) {
+                client.FeedDecodeSample(double(i % 25) + 0.5);
+                if ((i & 0x1F) == 0) client.FeedDecodeSample(std::numeric_limits<double>::quiet_NaN());
+            }
+        });
+        for (int i = 0; i < 200; ++i) {
+            const auto q = client.TakeDecodeQuantiles();
+            if (q.first >= 0.0) {
+                CHECK(std::isfinite(q.first) && std::isfinite(q.second));
+                CHECK(q.first <= q.second);
+                CHECK(q.second <= 30.0);
+            }
+            rc::SleepMs(1);
+        }
+        stop = true;
+        writer.join();
+    }
+
+    // 3. Forged plaintext Welcome / RCRV / Reject from unapproved endpoints cannot hijack live session.
+    {
+        rc::UdpSocket serverSock, rvSock, rogueSock;
+        CHECK(serverSock.Open(0) && rvSock.Open(0) && rogueSock.Open(0));
+        const uint16_t serverPort = serverSock.LocalPort();
+        const std::string secret = "0123456789abcdef0123456789abcdef";
+        const auto serverKp = rc::crypto::KeyPair::Generate();
+        std::atomic<bool> stop{false};
+        std::atomic<int> hijackReceived{0};
+
+        std::thread rogueThread{[&]() {
+            uint8_t buf[2048];
+            rc::NetAddress from;
+            while (!stop.load()) {
+                const int n = rogueSock.RecvFrom(buf, sizeof(buf), from, 10);
+                if (n > 0) ++hijackReceived;
+            }
+        }};
+
+        std::thread serverThread{[&]() {
+            uint8_t buf[2048];
+            rc::NetAddress from;
+            std::unique_ptr<rc::Connection> conn;
+            bool injected = false;
+            const std::string roguePeerStr =
+                rc::NetAddress{0x7F000001, rogueSock.LocalPort()}.ToString();
+            while (!stop.load()) {
+                const int n = serverSock.RecvFrom(buf, sizeof(buf), from, 10);
+                if (n > 0 && rc::IsHandshakeDatagram(buf, size_t(n))) {
+                    rc::HandshakePacket hs;
+                    if (rc::ParseHandshake(buf, size_t(n), hs) && hs.type == rc::PacketType::Hello && !conn) {
+                        uint8_t sn[16]{};
+                        std::memset(sn, 0x33, sizeof(sn));
+                        const std::string sNonce = rc::HexEncode(sn, sizeof(sn));
+                        const nlohmann::json hj = nlohmann::json::parse(hs.json);
+                        const auto sk = rc::crypto::DeriveSessionKeys(
+                            serverKp.secretKey, hs.publicKey, hs.publicKey, serverKp.publicKey,
+                            rc::SessionContext(hj.at("nonce").get<std::string>(), sNonce, secret));
+                        conn = std::make_unique<rc::Connection>(&serverSock, from, 0x51510001u, sk, true, 1200);
+                        rc::HandshakePacket wp;
+                        wp.type = rc::PacketType::Welcome;
+                        wp.sessionId = 0x51510001u;
+                        wp.publicKey = serverKp.publicKey;
+                        wp.json = nlohmann::json{{"name", "LoopbackHost"},
+                                                 {"nonce", sNonce},
+                                                 {"proof", rc::WelcomeProof(secret, serverKp.publicKey, hs.publicKey)}}
+                                      .dump();
+                        const auto wb = rc::BuildHandshake(wp);
+                        serverSock.SendTo(from, wb.data(), wb.size());
+
+                        // Before headset confirms, rogue sends forged RCRV + Reject from rogueSock.
+                        const std::string forgedRcrv =
+                            "RCRV" + nlohmann::json{{"op", "registered"},
+                                                    {"session", "sess-sec"},
+                                                    {"peers", nlohmann::json::array({roguePeerStr})}}
+                                         .dump();
+                        rogueSock.SendTo(from, forgedRcrv.data(), forgedRcrv.size());
+                        rc::HandshakePacket rej;
+                        rej.type = rc::PacketType::Reject;
+                        rej.json = nlohmann::json{{"reason", "denied"}, {"message", "forged"}}.dump();
+                        const auto rb = rc::BuildHandshake(rej);
+                        rogueSock.SendTo(from, rb.data(), rb.size());
+                    }
+                } else if (n > 0 && conn) {
+                    conn->HandleDatagram(buf, size_t(n), from);
+                    if (!injected && conn->LastReceiveNs() > 0) {
+                        injected = true;
+                        // Simulate forged late plaintext Welcome from rogueSock.
+                        rc::HandshakePacket late;
+                        late.type = rc::PacketType::Welcome;
+                        late.sessionId = 0x51510001u;
+                        late.publicKey = serverKp.publicKey;
+                        late.json = nlohmann::json{{"name", "Evil"}}.dump();
+                        const auto lb = rc::BuildHandshake(late);
+                        rogueSock.SendTo(conn->Remote(), lb.data(), lb.size());
+                    }
+                }
+                if (conn) conn->Tick(rc::NowNs());
+            }
+        }};
+
+        rv::StreamClient client;
+        rv::ConnectTarget t;
+        t.name = "LoopbackHost";
+        t.cloudSession = "sess-sec";
+        t.connectSecret = secret;
+        t.rendezvous.push_back(rc::NetAddress{0x7F000001, rvSock.LocalPort()});
+        t.pcLocalAddrs.push_back(rc::NetAddress{0x7F000001, serverPort});
+        client.Connect(t, {{"deviceId", "hs-sec"}, {"deviceName", "SecTest"}});
+
+        const int64_t deadline = rc::NowNs() + 3'000'000'000LL;
+        while (client.GetState() != rv::StreamClient::State::Connected && rc::NowNs() < deadline) rc::SleepMs(10);
+        CHECK(client.GetState() == rv::StreamClient::State::Connected);
+        rc::SleepMs(80);
+        // Send sensitive control after rogue late Welcome: must still go to serverSock, not rogueSock.
+        client.SendControl({{"type", "ping_after_forged_welcome"}});
+        rc::SleepMs(60);
+        CHECK(client.GetState() == rv::StreamClient::State::Connected);
+        CHECK(hijackReceived.load() == 0);
+        client.Disconnect();
+        stop = true;
+        serverThread.join();
+        rogueThread.join();
+    }
+    std::printf("headset StreamClient security & concurrent decode quantiles ok\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1355,12 +1585,14 @@ int main() {
     TestHeadsetSettings();
     TestHeadsetMathBounds();
     TestVideoDecoderSubmitChain();
+    TestDecoderChainAndImageRetireHardening();
     TestDecodedCropBounds();
     TestDecoderGeometryLifecycle();
     TestCloudRequestLifetime();
     TestCloudMalformedJsonResponses();
     TestStreamClientParsingAndBounds();
     TestStreamClientConcurrencyAndLoopback();
+    TestStreamClientSecurityHardening();
     TestVrIdleTrackerAndPassthroughState();
     TestDesktopMouseAndKeyboardLogic();
     TestAudioRecoveryAndSequencePolicy();
