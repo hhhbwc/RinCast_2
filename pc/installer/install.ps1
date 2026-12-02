@@ -176,23 +176,27 @@ Step "Copying files to $InstallDir"
 if ($isAdmin) {
     $svc = Get-Service -Name 'RinCastService' -ErrorAction SilentlyContinue
     if ($svc -and $svc.Status -ne 'Stopped') {
-        try { Stop-Service -Name 'RinCastService' -Force -ErrorAction SilentlyContinue } catch {}
+        try {
+            Stop-Service -Name 'RinCastService' -Force -ErrorAction Stop
+            (Get-Service -Name 'RinCastService').WaitForStatus('Stopped', [TimeSpan]::FromSeconds(20))
+        } catch {}
     }
 }
 # SteamVR keeps RinCast's driver loaded, so it has to close too, or copying the driver fails
 # halfway through and leaves old and new files mixed.
-$running = @(Get-Process 'RinCast Streamer', 'vrserver', 'vrmonitor', 'vrcompositor', 'vrdashboard', 'vrwebhelper', 'vrstartup' -ErrorAction SilentlyContinue)
+$killNames = @('RinCast Streamer', 'RinCast Capture', 'vrserver', 'vrmonitor', 'vrcompositor', 'vrdashboard', 'vrwebhelper', 'vrstartup')
+$running = @(Get-Process $killNames -ErrorAction SilentlyContinue)
 if ($running | Where-Object ProcessName -like 'vr*') { Write-Host '   SteamVR is closing to update its RinCast driver.' }
 if ($running) {
     foreach ($proc in $running) { try { $null = $proc.CloseMainWindow() } catch {} }
     $running | Wait-Process -Timeout 2 -ErrorAction SilentlyContinue
-    $remaining = @(Get-Process 'RinCast Streamer', 'vrserver', 'vrmonitor', 'vrcompositor', 'vrdashboard', 'vrwebhelper', 'vrstartup' -ErrorAction SilentlyContinue)
+    $remaining = @(Get-Process $killNames -ErrorAction SilentlyContinue)
     if ($remaining) {
         $remaining | Stop-Process -Force -ErrorAction SilentlyContinue
         # Windows keeps the exe locked until the process has really gone.
         $remaining | Wait-Process -Timeout 8 -ErrorAction SilentlyContinue
     }
-    $stuck = @(Get-Process 'RinCast Streamer', 'vrserver', 'vrmonitor', 'vrcompositor', 'vrdashboard', 'vrwebhelper', 'vrstartup' -ErrorAction SilentlyContinue)
+    $stuck = @(Get-Process $killNames -ErrorAction SilentlyContinue)
     if ($stuck) {
         $names = ($stuck | Select-Object -ExpandProperty ProcessName -Unique) -join ', '
         throw "Could not close $names (running with administrator rights?). Please quit $names from the system tray, or right-click RinCast Setup and choose Run as Administrator."
@@ -380,14 +384,17 @@ $null = Invoke-Guarded 'Registering the uninstall entry' {
 
 $serviceExe = Join-Path $InstallDir 'RinCast Service.exe'
 $captureExe = Join-Path $InstallDir 'RinCast Capture.exe'
+$serviceRegistered = $false
 if ($isAdmin -and (Test-Path $serviceExe)) {
     Step 'Registering RinCast background service'
     Assert-AdminOnlyPathAcl $InstallDir
     Assert-AdminOnlyPathAcl $serviceExe
     if (Test-Path $captureExe) { Assert-AdminOnlyPathAcl $captureExe }
-    $null = Invoke-Guarded 'Registering RinCast background service' {
+    $serviceRegistered = Invoke-Guarded 'Registering RinCast background service' {
         & $serviceExe --install
         if ($LASTEXITCODE -ne 0) { throw "RinCast Service --install exited with code $LASTEXITCODE" }
+        # Remove per-user HKCU\Run autostart so it does not race the service-managed instance.
+        Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'RinCast Streamer' -ErrorAction SilentlyContinue
         if (-not $NoStart) {
             & $serviceExe --start
             if ($LASTEXITCODE -ne 0) { throw "RinCast Service --start exited with code $LASTEXITCODE" }
@@ -395,18 +402,24 @@ if ($isAdmin -and (Test-Path $serviceExe)) {
     }
 }
 
-# Clean up legacy per-user program folder after successful upgrade to Program Files (user settings in %LOCALAPPDATA%\RinCast are preserved).
+# Clean up legacy per-user program folder and shortcut only if service registration succeeded
+# (user settings in %LOCALAPPDATA%\RinCast are always preserved).
 if ($isAdmin -and $legacyInstallDir -and ($legacyInstallDir -ine $InstallDir)) {
-    $legacySentinel = Join-Path $legacyInstallDir $sentinelName
-    if (Test-Path -LiteralPath $legacySentinel) {
-        try {
-            Remove-Item -LiteralPath $legacyInstallDir -Recurse -Force -ErrorAction Stop
-            Remove-Item -Path $legacyUserUn -Recurse -Force -ErrorAction SilentlyContinue
-        } catch {
-            Warn "Old version remains at $legacyInstallDir; please remove it manually ($($_.Exception.Message))."
+    if ($serviceRegistered -or -not (Test-Path $serviceExe)) {
+        Remove-Item (Join-Path ([Environment]::GetFolderPath('Programs')) 'RinCast Streamer.lnk') -ErrorAction SilentlyContinue
+        $legacySentinel = Join-Path $legacyInstallDir $sentinelName
+        if (Test-Path -LiteralPath $legacySentinel) {
+            try {
+                Remove-Item -LiteralPath $legacyInstallDir -Recurse -Force -ErrorAction Stop
+                Remove-Item -Path $legacyUserUn -Recurse -Force -ErrorAction SilentlyContinue
+            } catch {
+                Warn "Old version remains at $legacyInstallDir; please remove it manually ($($_.Exception.Message))."
+            }
+        } else {
+            Warn "Old version remains at $legacyInstallDir (no installer marker); please remove it manually."
         }
     } else {
-        Warn "Old version remains at $legacyInstallDir (no installer marker); please remove it manually."
+        Warn "Keeping old version at $legacyInstallDir because service registration failed."
     }
 }
 

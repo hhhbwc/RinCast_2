@@ -417,10 +417,24 @@ static int RunStreamer(HINSTANCE instance, PWSTR cmdLine) {
             LocalFree(argv);
         }
     }
+    if (capturePipeName.empty() || captureNonceHex.empty()) {
+        std::vector<uint8_t> bytes;
+        if (ReadFileBytes(DataDir() / L"capture-pipe.json", bytes)) {
+            try {
+                const json j = json::parse(bytes.begin(), bytes.end());
+                if (j.is_object() && j.contains("pipe") && j["pipe"].is_string() && j.contains("nonce") &&
+                    j["nonce"].is_string()) {
+                    capturePipeName = Widen(j["pipe"].get<std::string>());
+                    captureNonceHex = Widen(j["nonce"].get<std::string>());
+                }
+            } catch (...) {
+            }
+        }
+    }
     const bool supervisedByService = !capturePipeName.empty();
     HANDLE singleton = CreateMutexW(nullptr, TRUE, L"Local\\RinCast.Streamer.Singleton");
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
-        if (!supervisedByService) {
+        if (!supervisedByService && !minimized) {
             if (HWND existing = FindWindowW(kWindowClass, nullptr)) PostMessageW(existing, WM_APP_SHOW, 0, 0);
         }
         return 0;

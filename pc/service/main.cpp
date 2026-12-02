@@ -7,6 +7,7 @@
 #include <windows.h>
 #include <bcrypt.h>
 #include <sddl.h>
+#include <shlobj.h>
 #include <userenv.h>
 #include <wtsapi32.h>
 
@@ -41,6 +42,13 @@ std::wstring RandomHex16() {
     BCryptGenRandom(nullptr, bytes, sizeof(bytes), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
     wchar_t out[33]{};
     for (int i = 0; i < 16; ++i) swprintf_s(out + i * 2, 3, L"%02x", bytes[i]);
+    return out;
+}
+
+std::string NarrowAscii(const std::wstring& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (wchar_t c : s) out.push_back(c < 128 ? char(c) : '?');
     return out;
 }
 
@@ -95,27 +103,84 @@ HANDLE CreateChildJobObject() {
     return job;
 }
 
-bool QueryConsoleUserSid(DWORD sessionId, std::wstring& outSid) {
+bool QueryConsoleUserInfo(DWORD sessionId, std::wstring& outSid, std::filesystem::path& outPipeInfoPath) {
     outSid.clear();
+    outPipeInfoPath.clear();
     if (sessionId == 0xFFFFFFFF) return false;
     HANDLE userToken = nullptr;
     if (!WTSQueryUserToken(sessionId, &userToken) || !userToken) return false;
+
     BYTE buf[SECURITY_MAX_SID_SIZE + sizeof(TOKEN_USER)]{};
     DWORD size = 0;
     const BOOL ok = GetTokenInformation(userToken, TokenUser, buf, sizeof(buf), &size);
+    if (ok) {
+        LPWSTR sidStr = nullptr;
+        const auto* tu = reinterpret_cast<const TOKEN_USER*>(buf);
+        if (ConvertSidToStringSidW(tu->User.Sid, &sidStr) && sidStr) {
+            outSid = sidStr;
+            LocalFree(sidStr);
+        }
+    }
+    PWSTR localAppData = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, userToken, &localAppData)) && localAppData) {
+        outPipeInfoPath = std::filesystem::path(localAppData) / L"RinCast" / L"capture-pipe.json";
+        CoTaskMemFree(localAppData);
+    }
     CloseHandle(userToken);
-    if (!ok) return false;
-    LPWSTR sidStr = nullptr;
-    const auto* tu = reinterpret_cast<const TOKEN_USER*>(buf);
-    if (!ConvertSidToStringSidW(tu->User.Sid, &sidStr) || !sidStr) return false;
-    outSid = sidStr;
-    LocalFree(sidStr);
     return !outSid.empty();
 }
 
+// Creates Global\RinCast.Streamer.Stop with explicit SDDL granting SYNCHRONIZE | EVENT_MODIFY_STATE
+// (0x00100002) to the specific logged-in user SID so medium-IL RinCast Streamer can open and wait on it.
+HANDLE CreateUserStreamerStopEvent(const std::wstring& userSid) {
+    const std::wstring sddl = L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100002;;;" + userSid + L")";
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sd, nullptr)) {
+        return nullptr;
+    }
+    SECURITY_ATTRIBUTES sa{sizeof(sa), sd, FALSE};
+    HANDLE ev = CreateEventW(&sa, TRUE, FALSE, kStreamerStopEventName);
+    LocalFree(sd);
+    return ev;
+}
+
+// Writes %LOCALAPPDATA%\RinCast\capture-pipe.json with ACL restricted to SYSTEM, Admins, and the user SID
+// so pipe name + nonce never appear in process command lines (PEB/WMI).
+bool WritePipeInfoFile(const std::filesystem::path& path, const std::wstring& userSid, const std::wstring& pipeName,
+                       const std::wstring& nonceHex, DWORD capturePid) {
+    if (path.empty() || userSid.empty()) return false;
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+
+    const std::wstring sddl = L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;" + userSid + L")";
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sd, nullptr)) {
+        return false;
+    }
+    SECURITY_ATTRIBUTES sa{sizeof(sa), sd, FALSE};
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    LocalFree(sd);
+    if (f == INVALID_HANDLE_VALUE) return false;
+
+    const std::string body = "{\"pipe\":\"" + NarrowAscii(pipeName) + "\",\"nonce\":\"" + NarrowAscii(nonceHex) +
+                             "\",\"pid\":" + std::to_string(capturePid) + "}\n";
+    DWORD written = 0;
+    const BOOL ok = WriteFile(f, body.data(), DWORD(body.size()), &written, nullptr) && written == DWORD(body.size());
+    CloseHandle(f);
+    return ok;
+}
+
+void DeletePipeInfoFile(const std::filesystem::path& path) {
+    if (path.empty()) return;
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
 bool LaunchCaptureHostInSession(DWORD sessionId, HANDLE jobObject, const std::wstring& pipeName,
-                                const std::wstring& nonceHex, const std::wstring& userSid, HANDLE& outProcess) {
+                                const std::wstring& nonceHex, const std::wstring& userSid, HANDLE& outProcess,
+                                DWORD& outPid) {
     outProcess = nullptr;
+    outPid = 0;
     const std::filesystem::path dir = ExeDir();
     const std::filesystem::path exe = dir / L"RinCast Capture.exe";
     if (!std::filesystem::exists(exe)) return false;
@@ -162,11 +227,11 @@ bool LaunchCaptureHostInSession(DWORD sessionId, HANDLE jobObject, const std::ws
     ResumeThread(pi.hThread);
     CloseHandle(pi.hThread);
     outProcess = pi.hProcess;
+    outPid = pi.dwProcessId;
     return true;
 }
 
-bool LaunchUserStreamerInSession(DWORD sessionId, HANDLE jobObject, const std::wstring& pipeName,
-                                 const std::wstring& nonceHex, HANDLE& outProcess) {
+bool LaunchUserStreamerInSession(DWORD sessionId, HANDLE jobObject, HANDLE& outProcess) {
     outProcess = nullptr;
     const std::filesystem::path dir = ExeDir();
     const std::filesystem::path exe = dir / L"RinCast Streamer.exe";
@@ -189,8 +254,9 @@ bool LaunchUserStreamerInSession(DWORD sessionId, HANDLE jobObject, const std::w
     wchar_t desktop[] = L"winsta0\\default";
     si.lpDesktop = desktop;
 
-    std::wstring cmdLine = L"\"" + exe.wstring() + L"\" --minimized --capture-pipe " + pipeName + L" --capture-nonce " +
-                           nonceHex;
+    // Pipe name & nonce are passed via ACL-protected %LOCALAPPDATA%\RinCast\capture-pipe.json,
+    // never on the command line.
+    std::wstring cmdLine = L"\"" + exe.wstring() + L"\" --minimized";
     PROCESS_INFORMATION pi{};
     const DWORD flags = CREATE_SUSPENDED | (env ? CREATE_UNICODE_ENVIRONMENT : 0);
     const BOOL ok = CreateProcessAsUserW(primaryToken, exe.c_str(), cmdLine.data(), nullptr, nullptr, FALSE, flags, env,
@@ -207,10 +273,13 @@ bool LaunchUserStreamerInSession(DWORD sessionId, HANDLE jobObject, const std::w
     return true;
 }
 
-void StopChild(HANDLE& childProcess, HANDLE stopEvent) {
+void StopChild(HANDLE& childProcess, HANDLE stopEvent, const wchar_t* name) {
     if (!childProcess) return;
     if (stopEvent) SetEvent(stopEvent);
     if (WaitForSingleObject(childProcess, 15000) == WAIT_TIMEOUT) {
+        wchar_t msg[160]{};
+        swprintf_s(msg, L"[WARN] RinCastService: %ls did not exit in 15s; calling TerminateProcess\n", name);
+        OutputDebugStringW(msg);
         TerminateProcess(childProcess, 0);
         WaitForSingleObject(childProcess, 2000);
     }
@@ -228,21 +297,20 @@ void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
     g_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     g_sessionEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     HANDLE captureStopEvent = CreateEventW(nullptr, TRUE, FALSE, kCaptureStopEventName);
-    HANDLE streamerStopEvent = CreateEventW(nullptr, TRUE, FALSE, kStreamerStopEventName);
+    HANDLE streamerStopEvent = nullptr;  // Created per-user SID with explicit SDDL.
     HANDLE jobObject = CreateChildJobObject();
     if (!g_stopEvent || !g_sessionEvent) {
         if (jobObject) CloseHandle(jobObject);
         if (captureStopEvent) CloseHandle(captureStopEvent);
-        if (streamerStopEvent) CloseHandle(streamerStopEvent);
         ReportStatus(SERVICE_STOPPED, GetLastError());
         return;
     }
     if (captureStopEvent) ResetEvent(captureStopEvent);
-    if (streamerStopEvent) ResetEvent(streamerStopEvent);
 
     ReportStatus(SERVICE_RUNNING);
 
     HANDLE captureProcess = nullptr;
+    DWORD capturePid = 0;
     DWORD captureSession = 0xFFFFFFFF;
     ULONGLONG captureStartMs = 0;
     DWORD captureBackoffMs = 1000;
@@ -257,6 +325,7 @@ void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
     std::wstring pipeName;
     std::wstring nonceHex;
     std::wstring activeUserSid;
+    std::filesystem::path activePipeInfoPath;
 
     auto rotatePipeSecrets = [&] {
         pipeName = L"RinCast.Capture." + RandomHex16();
@@ -267,14 +336,23 @@ void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
         const ULONGLONG nowMs = GetTickCount64();
         const DWORD activeSession = WTSGetActiveConsoleSessionId();
         std::wstring userSid;
-        const bool userLoggedIn = QueryConsoleUserSid(activeSession, userSid);
+        std::filesystem::path pipeInfoPath;
+        const bool userLoggedIn = QueryConsoleUserInfo(activeSession, userSid, pipeInfoPath);
 
-        // Session or user changed: tear down both children with their dedicated stop events.
+        // Session or user changed: stop old children, clean old pipe-info file, and rebuild per-user stop event.
         if (userLoggedIn && (activeSession != captureSession || userSid != activeUserSid)) {
-            if (userProcess) StopChild(userProcess, streamerStopEvent);
-            if (captureProcess) StopChild(captureProcess, captureStopEvent);
+            if (userProcess) StopChild(userProcess, streamerStopEvent, L"RinCast Streamer");
+            if (captureProcess) StopChild(captureProcess, captureStopEvent, L"RinCast Capture");
+            DeletePipeInfoFile(activePipeInfoPath);
+            if (streamerStopEvent) {
+                CloseHandle(streamerStopEvent);
+                streamerStopEvent = nullptr;
+            }
             captureSession = userSession = 0xFFFFFFFF;
+            capturePid = 0;
             activeUserSid = userSid;
+            activePipeInfoPath = pipeInfoPath;
+            streamerStopEvent = CreateUserStreamerStopEvent(activeUserSid);
             rotatePipeSecrets();
             captureBackoffMs = userBackoffMs = 1000;
             nextCaptureAttemptMs = nextUserAttemptMs = 0;
@@ -283,9 +361,10 @@ void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
         if (!captureProcess && userLoggedIn && nowMs >= nextCaptureAttemptMs) {
             if (pipeName.empty()) rotatePipeSecrets();
             if (LaunchCaptureHostInSession(activeSession, jobObject, pipeName, nonceHex, activeUserSid,
-                                           captureProcess)) {
+                                           captureProcess, capturePid)) {
                 captureSession = activeSession;
                 captureStartMs = nowMs;
+                WritePipeInfoFile(activePipeInfoPath, activeUserSid, pipeName, nonceHex, capturePid);
             } else {
                 nextCaptureAttemptMs = nowMs + captureBackoffMs;
                 captureBackoffMs = std::min<DWORD>(captureBackoffMs * 2, 15000);
@@ -293,8 +372,7 @@ void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
         }
 
         if (!userProcess && userLoggedIn && nowMs >= nextUserAttemptMs) {
-            if (pipeName.empty()) rotatePipeSecrets();
-            if (LaunchUserStreamerInSession(activeSession, jobObject, pipeName, nonceHex, userProcess)) {
+            if (LaunchUserStreamerInSession(activeSession, jobObject, userProcess)) {
                 userSession = activeSession;
                 userStartMs = nowMs;
             } else {
@@ -303,7 +381,6 @@ void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
             }
         }
 
-        // Unified wait: monitors BOTH children without ever skipping capture monitoring on backoff.
         HANDLE waits[4] = {g_stopEvent, g_sessionEvent, nullptr, nullptr};
         DWORD count = 2;
         DWORD capIdx = 0xFFFFFFFF, usrIdx = 0xFFFFFFFF;
@@ -327,6 +404,7 @@ void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
         if (capIdx != 0xFFFFFFFF && res == WAIT_OBJECT_0 + capIdx) {
             CloseHandle(captureProcess);
             captureProcess = nullptr;
+            capturePid = 0;
             captureSession = 0xFFFFFFFF;
             if (GetTickCount64() - captureStartMs > 30000) captureBackoffMs = 1000;
             nextCaptureAttemptMs = GetTickCount64() + captureBackoffMs;
@@ -341,8 +419,9 @@ void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
         }
     }
 
-    StopChild(userProcess, streamerStopEvent);
-    StopChild(captureProcess, captureStopEvent);
+    StopChild(userProcess, streamerStopEvent, L"RinCast Streamer");
+    StopChild(captureProcess, captureStopEvent, L"RinCast Capture");
+    DeletePipeInfoFile(activePipeInfoPath);
     if (jobObject) CloseHandle(jobObject);
     if (streamerStopEvent) CloseHandle(streamerStopEvent);
     if (captureStopEvent) CloseHandle(captureStopEvent);
