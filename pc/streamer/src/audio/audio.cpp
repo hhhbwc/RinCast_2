@@ -494,7 +494,11 @@ void AudioStreamer::Run() {
 
     while (m_running) {
         ComPtr<IMMDevice> device;
-        if (!m_speakerName.empty()) device = FindEndpoint(eRender, m_speakerName.c_str());
+        bool usingPinned = false;
+        if (!m_speakerName.empty()) {
+            device = FindEndpoint(eRender, m_speakerName.c_str());
+            usingPinned = (device != nullptr);
+        }
         if (!device) {
             if (auto e = Enumerator()) e->GetDefaultAudioEndpoint(eRender, eConsole, &device);
         }
@@ -546,9 +550,11 @@ void AudioStreamer::Run() {
 
         while (m_running) {
             rc::SleepMs(3);
-            // Follow default-device changes when not pinned to RinCast Speaker.
-            if (m_speakerName.empty() && rc::NowNs() - lastDeviceCheck > 2'000'000'000LL) {
+            // Follow default-device changes when not pinned to the target speaker, and
+            // switch back promptly if the requested virtual speaker becomes available.
+            if (!usingPinned && rc::NowNs() - lastDeviceCheck > 2'000'000'000LL) {
                 lastDeviceCheck = rc::NowNs();
+                if (!m_speakerName.empty() && FindEndpoint(eRender, m_speakerName.c_str())) break;
                 ComPtr<IMMDevice> def;
                 if (auto e = Enumerator(); e && SUCCEEDED(e->GetDefaultAudioEndpoint(eRender, eConsole, &def)) &&
                                              DeviceId(def.Get()) != deviceId)
@@ -556,11 +562,15 @@ void AudioStreamer::Run() {
             }
             UINT32 packetFrames = 0;
             if (FAILED(capture->GetNextPacketSize(&packetFrames))) break;  // device lost
+            bool deviceLost = false;
             while (packetFrames > 0) {
                 BYTE* data = nullptr;
                 UINT32 frames = 0;
                 DWORD flags = 0;
-                if (FAILED(capture->GetBuffer(&data, &frames, &flags, nullptr, nullptr))) break;
+                if (FAILED(capture->GetBuffer(&data, &frames, &flags, nullptr, nullptr))) {
+                    deviceLost = true;
+                    break;
+                }
                 const bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || !data;
                 volume.Update();
                 // Linear resampling to 48 kHz.
@@ -580,7 +590,18 @@ void AudioStreamer::Run() {
                     lastR = r;
                 }
                 capture->ReleaseBuffer(frames);
-                if (FAILED(capture->GetNextPacketSize(&packetFrames))) break;  // device lost
+                if (FAILED(capture->GetNextPacketSize(&packetFrames))) {
+                    deviceLost = true;
+                    break;
+                }
+            }
+            if (deviceLost) break;
+            // Cap backlog at 100 ms: after a host stall or wake-up burst, drop stale
+            // samples and keep the newest 20 ms so audio latency never stays stuck high.
+            constexpr size_t kMaxBacklogSamples = size_t(kFrame) * 2 * 10;
+            constexpr size_t kKeepSamples = size_t(kFrame) * 2 * 2;
+            if (pcm.size() > kMaxBacklogSamples) {
+                pcm.erase(pcm.begin(), pcm.end() - ptrdiff_t(kKeepSamples));
             }
             while (pcm.size() >= size_t(kFrame) * 2) {
                 rc::AudioPacketHeader h{};

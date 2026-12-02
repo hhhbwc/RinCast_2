@@ -47,6 +47,7 @@ class AudioPlayer {
     std::atomic<float> m_volume{1.f};
     std::atomic<bool> m_restart{false};
     std::atomic<bool> m_enabled{false};
+    int64_t m_lastRestartNs = 0;
     bool m_lowLatencyPath = false;
     uint32_t m_lastSeq = 0;
     mutable std::mutex m_mutex;
