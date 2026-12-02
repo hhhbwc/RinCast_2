@@ -104,18 +104,15 @@ function Assert-AdminOnlyPathAcl([string]$path, [switch]$WalkParents) {
         'S-1-5-32-544',                                                          # BUILTIN\Administrators
         'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'         # NT SERVICE\TrustedInstaller
     )
-    $writeMask = [System.Security.AccessControl.FileSystemRights](
-        [int][System.Security.AccessControl.FileSystemRights]::Write -bor
-        [int][System.Security.AccessControl.FileSystemRights]::Modify -bor
-        [int][System.Security.AccessControl.FileSystemRights]::FullControl -bor
-        [int][System.Security.AccessControl.FileSystemRights]::CreateFiles -bor
-        [int][System.Security.AccessControl.FileSystemRights]::AppendData -bor
-        [int][System.Security.AccessControl.FileSystemRights]::WriteData -bor
-        [int][System.Security.AccessControl.FileSystemRights]::ChangePermissions -bor
-        [int][System.Security.AccessControl.FileSystemRights]::TakeOwnership
-    )
+    # Exact write/delete/ACL-mutation bits only (NEVER include Read/Execute/Synchronize bits from Modify/FullControl).
+    # WriteData(0x2) | AppendData(0x4) | WriteEA(0x10) | DeleteChild(0x40) | WriteAttr(0x100) |
+    # Delete(0x10000) | WRITE_DAC(0x40000) | WRITE_OWNER(0x80000) | GENERIC_ALL(0x10000000) | GENERIC_WRITE(0x40000000)
+    $writeMask = 0x500D0156
+    # Drive root (e.g. C:\) grants Authenticated Users AppendData (create new root folders) by Windows default,
+    # which cannot rename/delete existing protected folders like C:\Program Files.
+    $rootWriteMask = 0x500D0042
     $checkOne = {
-        param([string]$target)
+        param([string]$target, [bool]$isRoot)
         $acl = Get-Acl -LiteralPath $target -ErrorAction Stop
         $ownerSid = $null
         try {
@@ -126,13 +123,16 @@ function Assert-AdminOnlyPathAcl([string]$path, [switch]$WalkParents) {
         if (-not $ownerSid -or ($trustedSids -notcontains $ownerSid)) {
             throw "Refusing to install LocalSystem service in '$target' (owner is '$($acl.Owner)', not Administrators/SYSTEM). Please install to '$env:ProgramFiles\RinCast'."
         }
+        $mask = if ($isRoot) { $rootWriteMask } else { $writeMask }
         foreach ($rule in $acl.Access) {
             if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) { continue }
+            if (($rule.PropagationFlags -band [System.Security.AccessControl.PropagationFlags]::InheritOnly) -ne 0) { continue }
             $sid = $null
             try {
                 $sid = $rule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value
             } catch { continue }
-            if (($trustedSids -notcontains $sid) -and (([int]$rule.FileSystemRights -band [int]$writeMask) -ne 0)) {
+            if ($sid -eq 'S-1-3-0') { continue } # CREATOR OWNER (inherit-only placeholder)
+            if (($trustedSids -notcontains $sid) -and (([int]$rule.FileSystemRights -band $mask) -ne 0)) {
                 throw "Refusing to install LocalSystem service in '$target' (writable by $($rule.IdentityReference)). Please install to '$env:ProgramFiles\RinCast'."
             }
         }
@@ -140,7 +140,7 @@ function Assert-AdminOnlyPathAcl([string]$path, [switch]$WalkParents) {
 
     $cur = $path.TrimEnd('\')
     if (-not $WalkParents) {
-        if (Test-Path -LiteralPath $cur) { & $checkOne $cur }
+        if (Test-Path -LiteralPath $cur) { & $checkOne $cur $false }
         return
     }
     # Walk up to the first existing directory, then validate every directory up to drive root.
@@ -151,9 +151,10 @@ function Assert-AdminOnlyPathAcl([string]$path, [switch]$WalkParents) {
     }
     $root = [IO.Path]::GetPathRoot($path).TrimEnd('\')
     while ($cur) {
-        $probe = if ($cur -eq $root) { "$root\" } else { $cur }
-        if (Test-Path -LiteralPath $probe) { & $checkOne $probe }
-        if ($cur -ieq $root) { break }
+        $isRoot = ($cur -ieq $root)
+        $probe = if ($isRoot) { "$root\" } else { $cur }
+        if (Test-Path -LiteralPath $probe) { & $checkOne $probe $isRoot }
+        if ($isRoot) { break }
         $parent = Split-Path -Parent $cur
         if (-not $parent -or $parent -eq $cur) { break }
         $cur = $parent.TrimEnd('\')
