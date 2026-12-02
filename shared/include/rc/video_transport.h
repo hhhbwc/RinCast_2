@@ -167,6 +167,7 @@ class VideoPacketizer {
     void* m_paceTimer = nullptr;
     void* m_stopEvent = nullptr;
     std::vector<uint8_t> m_frame;
+    std::vector<uint8_t> m_parity;
     std::atomic<uint32_t> m_sendFailures{0};
     int64_t m_lastSendFailLogNs = 0;
 };

@@ -871,19 +871,33 @@ bool SceneRenderer::KeepVideo(GLuint texture, const float* crop, int width, int 
         m_keptValid = false;
         return false;
     }
+    if (width == m_gsrFailedWidth && height == m_gsrFailedHeight) {
+        m_keptValid = false;
+        return false;
+    }
     if (rc::NeedsTextureResize(m_gsrWidth, m_gsrHeight, width, height)) {
-        if (m_gsrFbo) glDeleteFramebuffers(1, &m_gsrFbo);
-        if (m_gsrTexture) glDeleteTextures(1, &m_gsrTexture);
+        m_gsrFailedWidth = m_gsrFailedHeight = 0;
+        if (m_gsrFbo) {
+            glDeleteFramebuffers(1, &m_gsrFbo);
+            m_gsrFbo = 0;
+        }
+        if (m_gsrTexture) {
+            glDeleteTextures(1, &m_gsrTexture);
+            m_gsrTexture = 0;
+        }
+        m_gsrWidth = m_gsrHeight = 0;
         while (glGetError() != GL_NO_ERROR) {}
         glGenTextures(1, &m_gsrTexture);
         glBindTexture(GL_TEXTURE_2D, m_gsrTexture);
         glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, width, height);
         if (glGetError() != GL_NO_ERROR || !m_gsrTexture) {
-            RC_LOGW("KeepVideo tex storage failed (%dx%d), disabling GSR cache", width, height);
+            RC_LOGW("KeepVideo tex storage failed (%dx%d), disabling GSR cache for this size", width, height);
             if (m_gsrTexture) glDeleteTextures(1, &m_gsrTexture);
             m_gsrFbo = 0;
             m_gsrTexture = 0;
             m_gsrWidth = m_gsrHeight = 0;
+            m_gsrFailedWidth = width;
+            m_gsrFailedHeight = height;
             m_keptValid = false;
             return false;
         }
@@ -895,12 +909,14 @@ bool SceneRenderer::KeepVideo(GLuint texture, const float* crop, int width, int 
         glBindFramebuffer(GL_FRAMEBUFFER, m_gsrFbo);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_gsrTexture, 0);
         if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
-            RC_LOGW("KeepVideo FBO incomplete (%dx%d), disabling GSR cache", width, height);
+            RC_LOGW("KeepVideo FBO incomplete (%dx%d), disabling GSR cache for this size", width, height);
             glDeleteFramebuffers(1, &m_gsrFbo);
             glDeleteTextures(1, &m_gsrTexture);
             m_gsrFbo = 0;
             m_gsrTexture = 0;
             m_gsrWidth = m_gsrHeight = 0;
+            m_gsrFailedWidth = width;
+            m_gsrFailedHeight = height;
             m_keptValid = false;
             return false;
         }

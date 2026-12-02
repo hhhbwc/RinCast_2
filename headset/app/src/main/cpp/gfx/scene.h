@@ -110,6 +110,7 @@ class SceneRenderer {
     bool m_foveaDebug = false;  // GL_EXT_sRGB_write_control: video goes into sRGB images as it is
     GLuint m_gsrTexture = 0, m_gsrFbo = 0;
     int m_gsrWidth = 0, m_gsrHeight = 0;
+    int m_gsrFailedWidth = 0, m_gsrFailedHeight = 0;
     bool m_keptValid = false;
     GLuint m_gridVao = 0, m_gridVbo = 0;
     GLuint m_beamVao = 0, m_beamVbo = 0;

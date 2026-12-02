@@ -3152,7 +3152,6 @@ void App::GenerateFrame(const FrameState& frame) {
             }
         }
         bool drew = true;
-        bool released = true;
         for (int eye = 0; eye < 2; eye++) {
             const float u0 = eye * 0.5f, u1 = u0 + 0.5f;
             const int ew = m_vrEyeSwapchains[eye].width, eh = m_vrEyeSwapchains[eye].height;
@@ -3165,8 +3164,11 @@ void App::GenerateFrame(const FrameState& frame) {
                                                     u0, 0.f, u1, 1.f);
             }
             drew = drew && eyeDrew;
-            glBindFramebuffer(GL_FRAMEBUFFER, 0);
-            glFlush();
+        }
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glFlush();
+        bool released = true;
+        for (int eye = 0; eye < 2; eye++) {
             released = m_xr.ReleaseImage(m_vrEyeSwapchains[eye]) && released;
         }
         if (!released) ++m_generationDiag.releaseFailed;

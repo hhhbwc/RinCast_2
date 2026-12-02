@@ -603,17 +603,19 @@ void AudioStreamer::Run() {
             if (pcm.size() > kMaxBacklogSamples) {
                 pcm.erase(pcm.begin(), pcm.end() - ptrdiff_t(kKeepSamples));
             }
-            while (pcm.size() >= size_t(kFrame) * 2) {
+            size_t pcmOff = 0;
+            while (pcmOff + size_t(kFrame) * 2 <= pcm.size()) {
                 rc::AudioPacketHeader h{};
                 h.stream = uint8_t(rc::AudioStream::PcToHeadset);
                 h.channels = 2;
                 h.frameSamples = kFrame;
                 h.sequence = ++seq;
                 h.timestampNs = uint64_t(rc::NowNs());
-                const int n = encoder.Encode(pcm.data(), kFrame, packet, sizeof(packet) - 64);
+                const int n = encoder.Encode(pcm.data() + pcmOff, kFrame, packet, sizeof(packet) - 64);
                 if (n > 0 && m_connection) m_connection->Send2(rc::PacketType::Audio, &h, sizeof(h), packet, size_t(n));
-                pcm.erase(pcm.begin(), pcm.begin() + kFrame * 2);
+                pcmOff += size_t(kFrame) * 2;
             }
+            if (pcmOff > 0) pcm.erase(pcm.begin(), pcm.begin() + ptrdiff_t(pcmOff));
         }
         client->Stop();
     }

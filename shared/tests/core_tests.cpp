@@ -10082,6 +10082,46 @@ static void TestTransportSecurityAndAudioReinit() {
         CHECK(outFrames.size() == 1);
         const auto stats = r.TakeStats();
         CHECK(stats.framesLost >= 1);
+
+        // Single-pass scatter-copy edge case: 2-byte metaSize split across 1-byte frag 0 and frag 1,
+        // plus metadata spanning across frag 1 into frag 2.
+        {
+            // metaSize = 5 (0x0005 LE -> byte0=5, byte1=0), meta={10,11,12,13,14}, bit={20,21,22}
+            std::vector<uint8_t> f0(sizeof(VideoFragmentHeader) + 1);
+            std::vector<uint8_t> f1(sizeof(VideoFragmentHeader) + 3);
+            std::vector<uint8_t> f2(sizeof(VideoFragmentHeader) + 6);
+            VideoFragmentHeader fh{};
+            fh.streamId = kVrStreamId;
+            fh.codec = uint8_t(VideoCodec::HEVC);
+            fh.frameIndex = 12;
+            fh.fragmentCount = 3;
+            fh.fecGroupSize = 0;
+            fh.frameSize = 10;
+            fh.fragmentIndex = 0;
+            std::memcpy(f0.data(), &fh, sizeof(fh));
+            f0[sizeof(fh)] = 5;  // low byte of metaSize
+            fh.fragmentIndex = 1;
+            std::memcpy(f1.data(), &fh, sizeof(fh));
+            f1[sizeof(fh) + 0] = 0;   // high byte of metaSize
+            f1[sizeof(fh) + 1] = 10;  // meta[0]
+            f1[sizeof(fh) + 2] = 11;  // meta[1]
+            fh.fragmentIndex = 2;
+            std::memcpy(f2.data(), &fh, sizeof(fh));
+            f2[sizeof(fh) + 0] = 12;  // meta[2]
+            f2[sizeof(fh) + 1] = 13;  // meta[3]
+            f2[sizeof(fh) + 2] = 14;  // meta[4]
+            f2[sizeof(fh) + 3] = 20;  // bit[0]
+            f2[sizeof(fh) + 4] = 21;  // bit[1]
+            f2[sizeof(fh) + 5] = 22;  // bit[2]
+            r.HandleFragment(f0.data(), f0.size());
+            r.HandleFragment(f1.data(), f1.size());
+            r.HandleFragment(f2.data(), f2.size());
+            CHECK(outFrames.size() == 2);
+            if (outFrames.size() == 2) {
+                CHECK(outFrames[1].metadata == (std::vector<uint8_t>{10, 11, 12, 13, 14}));
+                CHECK(outFrames[1].bitstream == (std::vector<uint8_t>{20, 21, 22}));
+            }
+        }
     }
 
     // 2. AudioEncoder::Init re-initialization destroys old encoder cleanly and cleans up on error.

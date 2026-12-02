@@ -211,6 +211,8 @@ class VrStream {
     std::condition_variable m_sendCv;  // a frame to send, or room for one
     std::optional<SendJob> m_send;     // one at most: frames are never dropped, the encoder waits
                                        // (A26: expired ones are dropped at the take-off - RunSender)
+    std::vector<uint8_t> m_spareBitstream;
+    std::vector<uint8_t> m_spareMeta;
     std::mutex m_jobMutex;
     std::condition_variable m_jobReady;
     std::condition_variable m_jobTaken;
