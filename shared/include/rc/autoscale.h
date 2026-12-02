@@ -20,9 +20,23 @@
 // steps — the encoder rebuild on each rung is a real cost (the 513f150 rebuild-storm
 // precedent) — and with the switch off nothing happens at all.
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 
 namespace rc {
+
+// Computes the per-frame decode latency budget (ms) from the headset's measured
+// decode-fps hint (when reported) and the active stream's target refresh rate.
+// Never falls back to a static 20 ms (50 fps) ceiling for 90/120 Hz headsets that
+// do not report maxFpsAtMaxRes: 1.15x frame period allows normal pipelined decode
+// headroom while catching sustained decode overload (e.g. 17 ms at 90 Hz).
+inline double EffectiveDecodeBudgetMs(uint32_t maxFpsAtMaxRes, double nominalFps) {
+    const double hintBudget = maxFpsAtMaxRes > 0 ? (1000.0 / double(maxFpsAtMaxRes)) * 0.8 : 0.0;
+    const double fpsBudget =
+        (std::isfinite(nominalFps) && nominalFps > 1.0) ? std::min(20.0, (1000.0 / nominalFps) * 1.15) : 20.0;
+    return hintBudget > 0.0 ? std::min(hintBudget, fpsBudget) : fpsBudget;
+}
 
 class L7Autoscale {
 public:

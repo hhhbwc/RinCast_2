@@ -544,7 +544,9 @@ void StreamClient::SendFeedback() {
         m_lastFeedbackNs = now;
         for (auto& [id, s] : m_streams) {
             if (!s.reassembler) continue;
-            const bool lost = s.reassembler->Expire(now, 250'000'000LL);
+            const int64_t expireNs =
+                (id == rc::kVrStreamId && !m_remote && !m_vpn) ? 80'000'000LL : 250'000'000LL;
+            const bool lost = s.reassembler->Expire(now, expireNs);
             const auto st = s.reassembler->TakeStats();
             rc::VideoFeedbackPayload fb{};
             fb.streamId = id;

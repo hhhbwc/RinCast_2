@@ -1010,8 +1010,8 @@ void ClientSession::HandleMessage(const json& m) {
         // ladder back now.
         if (pcAuto.l7Autoscale || pcAuto.encodeScalePct == 0) {
             rc::L7Autoscale::Config c;
-            const double hintMs = m_caps.maxFpsAtMaxRes > 0 ? 1000.0 / m_caps.maxFpsAtMaxRes : 0.0;
-            c.decodeBudgetMs = hintMs > 0 ? hintMs * 0.8 : 20.0;
+            const double nominalFps = m_vr ? double(m_vr->Config().fps) : 0.0;
+            c.decodeBudgetMs = rc::EffectiveDecodeBudgetMs(m_caps.maxFpsAtMaxRes, nominalFps);
             m_autoscale.Configure(c);
             const double decodeMs = NumberField(m_clientStats, "decodeMs", -1.0);
             const double dropped = m_vr ? double(m_vr->Stats().droppedFps) : -1.0;
@@ -1550,8 +1550,8 @@ void ClientSession::RunAutoTune() {
 
     rc::BottleneckSignal sig;
     sig.decodeMs = vs.clientDecodeMs;
-    const double hintMs = m_caps.maxFpsAtMaxRes > 0 ? 1000.0 / m_caps.maxFpsAtMaxRes : 0.0;
-    sig.decodeBudgetMs = hintMs > 0 ? hintMs * 0.8 : 20.0;  // the ladder's own budget formula
+    const double nominalFps = m_vr ? double(m_vr->Config().fps) : 0.0;
+    sig.decodeBudgetMs = rc::EffectiveDecodeBudgetMs(m_caps.maxFpsAtMaxRes, nominalFps);  // the ladder's own budget formula
     sig.droppedFps = m_vr ? double(vs.droppedFps) : -1.0;
     sig.gameFps = double(vs.gameFps);
     sig.nominalFps = double(nominal);
@@ -1885,7 +1885,7 @@ void ClientSession::StartVr() {
     }
 
     int autoscalePct = 100;
-    if (pc.l7Autoscale) {
+    if (pc.l7Autoscale || pc.encodeScalePct == 0) {
         std::lock_guard lock(m_mutex);
         autoscalePct = m_autoscale.Pct();
     }
