@@ -19,6 +19,7 @@ param(
     [string]$InstallDir = (Join-Path $env:ProgramFiles 'RinCast'),
     [switch]$SkipAudio,
     [switch]$NoStart,
+    [switch]$NoServiceStart,
     [switch]$AllowPublic
 )
 
@@ -395,9 +396,23 @@ if ($isAdmin -and (Test-Path $serviceExe)) {
         if ($LASTEXITCODE -ne 0) { throw "RinCast Service --install exited with code $LASTEXITCODE" }
         # Remove per-user HKCU\Run autostart so it does not race the service-managed instance.
         Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'RinCast Streamer' -ErrorAction SilentlyContinue
-        if (-not $NoStart) {
+        if (-not $NoServiceStart) {
             & $serviceExe --start
             if ($LASTEXITCODE -ne 0) { throw "RinCast Service --start exited with code $LASTEXITCODE" }
+            $svc = Get-Service -Name 'RinCastService' -ErrorAction Stop
+            $svc.WaitForStatus('Running', [TimeSpan]::FromSeconds(10))
+            if (Get-Process -Name 'explorer' -ErrorAction SilentlyContinue) {
+                $deadline = (Get-Date).AddSeconds(5)
+                while ((Get-Date) -lt $deadline) {
+                    $m = $null
+                    if ([System.Threading.Mutex]::TryOpenExisting('Local\RinCast.Streamer.Singleton', [ref]$m)) {
+                        $m.Dispose()
+                        break
+                    }
+                    if (Get-Process -Name 'RinCast Streamer' -ErrorAction SilentlyContinue) { break }
+                    Start-Sleep -Milliseconds 200
+                }
+            }
         }
     }
 }

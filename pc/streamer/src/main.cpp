@@ -406,18 +406,20 @@ static int RunStreamer(HINSTANCE instance, PWSTR cmdLine) {
     std::wstring capturePipeName;
     std::wstring captureNonceHex;
     bool minimized = false;
+    bool supervisedByService = false;
     {
         int argc = 0;
         if (wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc)) {
             for (int i = 1; i < argc; ++i) {
                 if (_wcsicmp(argv[i], L"--minimized") == 0) minimized = true;
+                else if (_wcsicmp(argv[i], L"--service-supervised") == 0) supervisedByService = true;
                 else if (_wcsicmp(argv[i], L"--capture-pipe") == 0 && i + 1 < argc) capturePipeName = argv[++i];
                 else if (_wcsicmp(argv[i], L"--capture-nonce") == 0 && i + 1 < argc) captureNonceHex = argv[++i];
             }
             LocalFree(argv);
         }
     }
-    if (capturePipeName.empty() || captureNonceHex.empty()) {
+    if (supervisedByService && (capturePipeName.empty() || captureNonceHex.empty())) {
         std::vector<uint8_t> bytes;
         if (ReadFileBytes(DataDir() / L"capture-pipe.json", bytes)) {
             try {
@@ -431,7 +433,6 @@ static int RunStreamer(HINSTANCE instance, PWSTR cmdLine) {
             }
         }
     }
-    const bool supervisedByService = !capturePipeName.empty();
     HANDLE singleton = CreateMutexW(nullptr, TRUE, L"Local\\RinCast.Streamer.Singleton");
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         if (!minimized) {
