@@ -5,6 +5,7 @@
 //   2. RinCast Streamer.exe (logged-in user token via WTSQueryUserToken + CreateEnvironmentBlock):
 //      UI, tray, WebView2, SteamVR, audio defaults, and user settings under %LOCALAPPDATA%\RinCast.
 #include <windows.h>
+#include <aclapi.h>
 #include <bcrypt.h>
 #include <sddl.h>
 #include <shlobj.h>
@@ -140,6 +141,14 @@ HANDLE CreateUserStreamerStopEvent(const std::wstring& userSid) {
     }
     SECURITY_ATTRIBUTES sa{sizeof(sa), sd, FALSE};
     HANDLE ev = CreateEventW(&sa, TRUE, FALSE, kStreamerStopEventName);
+    if (ev && GetLastError() == ERROR_ALREADY_EXISTS) {
+        OutputDebugStringW(L"[WARN] RinCastService: Streamer stop event already existed; refreshing per-user DACL\n");
+        BOOL daclPresent = FALSE, daclDefaulted = FALSE;
+        PACL dacl = nullptr;
+        if (GetSecurityDescriptorDacl(sd, &daclPresent, &dacl, &daclDefaulted) && daclPresent && dacl) {
+            SetSecurityInfo(ev, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, dacl, nullptr);
+        }
+    }
     LocalFree(sd);
     return ev;
 }
@@ -151,6 +160,8 @@ bool WritePipeInfoFile(const std::filesystem::path& path, const std::wstring& us
     if (path.empty() || userSid.empty()) return false;
     std::error_code ec;
     std::filesystem::create_directories(path.parent_path(), ec);
+    // Remove first so CreateFileW applies the fresh SECURITY_ATTRIBUTES DACL instead of reusing an old file's ACL.
+    std::filesystem::remove(path, ec);
 
     const std::wstring sddl = L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;" + userSid + L")";
     PSECURITY_DESCRIPTOR sd = nullptr;
@@ -354,6 +365,9 @@ void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
             activePipeInfoPath = pipeInfoPath;
             streamerStopEvent = CreateUserStreamerStopEvent(activeUserSid);
             rotatePipeSecrets();
+            // Write pipe secrets before launching Streamer so it configures CaptureHost
+            // even if Capture's first launch attempt fails and retries later.
+            WritePipeInfoFile(activePipeInfoPath, activeUserSid, pipeName, nonceHex, 0);
             captureBackoffMs = userBackoffMs = 1000;
             nextCaptureAttemptMs = nextUserAttemptMs = 0;
         }

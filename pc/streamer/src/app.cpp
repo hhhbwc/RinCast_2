@@ -119,7 +119,12 @@ bool App::Init() {
     RC_LOGI("RinCast Streamer %s (%s) starting on %s", Version().c_str(), RINCAST_BUILD_ID, WindowsVersion().c_str());
     RC_LOGI("PC settings loaded: %s", PcSettingsForLog(settings).dump().c_str());
     if (!settings.recordLogs) RC_LOGI("Diagnostic log recording is disabled in settings");
-    SetStartWithWindows(settings.startWithWindows);
+    if (m_supervised) {
+        // The service owns autostart; keep the per-user Run key from racing it.
+        SetStartWithWindows(false);
+    } else {
+        SetStartWithWindows(settings.startWithWindows);
+    }
     // Default devices a killed streamer left switched to the headset's.
     RunAsync([] { audio::RestoreDefaults(); });
 
@@ -448,7 +453,8 @@ void App::Tick() {
 
 std::string App::ApplySettingSideEffects(const json& changed) {
     std::string error;
-    if (changed.contains("startWithWindows") && !SetStartWithWindows(changed["startWithWindows"].get<bool>())) {
+    if (!m_supervised && changed.contains("startWithWindows") &&
+        !SetStartWithWindows(changed["startWithWindows"].get<bool>())) {
         error = "Windows didn't accept this change.";
         if (!SettingsStore::Get().Update([](Settings& s) { s.startWithWindows = !s.startWithWindows; })) {
             RC_LOGW("Failed to roll back startWithWindows setting");

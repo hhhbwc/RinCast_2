@@ -157,6 +157,7 @@ struct CapturePipeState {
         uint64_t seq = 0;
         DWORD backoffMs = 250;
         ULONGLONG nextConnectMs = 0;
+        int connectFails = 0;
 
         auto releaseHeldOnDisconnect = [&] {
             std::vector<INPUT> rel = BuildHeldReleaseBatch();
@@ -183,6 +184,25 @@ struct CapturePipeState {
             }
         };
 
+        auto reloadPipeInfo = [&] {
+            std::vector<uint8_t> bytes;
+            if (!ReadFileBytes(DataDir() / L"capture-pipe.json", bytes)) return;
+            try {
+                const json j = json::parse(bytes.begin(), bytes.end());
+                if (j.is_object() && j.contains("pipe") && j["pipe"].is_string() && j.contains("nonce") &&
+                    j["nonce"].is_string()) {
+                    const std::wstring newPipe = Widen(j["pipe"].get<std::string>());
+                    uint8_t newNonce[16]{};
+                    if (!newPipe.empty() && ParseHex16(Widen(j["nonce"].get<std::string>()), newNonce)) {
+                        std::lock_guard lock(mutex);
+                        pipePath = L"\\\\.\\pipe\\" + newPipe;
+                        std::memcpy(nonce, newNonce, 16);
+                    }
+                }
+            } catch (...) {
+            }
+        };
+
         auto ensureConnected = [&]() -> bool {
             if (pipe != INVALID_HANDLE_VALUE) return true;
             const ULONGLONG now = GetTickCount64();
@@ -199,6 +219,10 @@ struct CapturePipeState {
 
             HANDLE h = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
             if (h == INVALID_HANDLE_VALUE) {
+                if (++connectFails >= 10) {
+                    connectFails = 0;
+                    reloadPipeInfo();
+                }
                 nextConnectMs = now + backoffMs;
                 backoffMs = std::min<DWORD>(backoffMs * 2, 5000);
                 return false;
@@ -209,6 +233,10 @@ struct CapturePipeState {
             uint32_t authReply = 0;
             if (!WriteAll(h, &hs, sizeof(hs)) || !ReadAll(h, &authReply, sizeof(authReply)) || authReply != 1) {
                 CloseHandle(h);
+                if (++connectFails >= 10) {
+                    connectFails = 0;
+                    reloadPipeInfo();
+                }
                 nextConnectMs = now + backoffMs;
                 backoffMs = std::min<DWORD>(backoffMs * 2, 5000);
                 return false;
@@ -217,6 +245,7 @@ struct CapturePipeState {
             pipe = h;
             seq = 0;
             backoffMs = 250;
+            connectFails = 0;
             return true;
         };
 

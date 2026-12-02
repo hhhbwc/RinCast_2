@@ -434,7 +434,7 @@ static int RunStreamer(HINSTANCE instance, PWSTR cmdLine) {
     const bool supervisedByService = !capturePipeName.empty();
     HANDLE singleton = CreateMutexW(nullptr, TRUE, L"Local\\RinCast.Streamer.Singleton");
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
-        if (!supervisedByService && !minimized) {
+        if (!minimized) {
             if (HWND existing = FindWindowW(kWindowClass, nullptr)) PostMessageW(existing, WM_APP_SHOW, 0, 0);
         }
         return 0;
@@ -447,6 +447,7 @@ static int RunStreamer(HINSTANCE instance, PWSTR cmdLine) {
     if (!capturePipeName.empty() && !captureNonceHex.empty()) {
         input::ConfigureCaptureHost(capturePipeName, captureNonceHex);
     }
+    App::Get().SetSupervised(supervisedByService);
 
     if (!App::Get().Init()) {
         input::ShutdownCaptureHost();
