@@ -4320,7 +4320,7 @@ void App::BuildLayers(const FrameState& frame) {
     // Priority-preserving trim before EndFrame: drop lowest-priority layers (stats=1 -> ui=2 -> keyboard=3)
     // while keeping visual stacking order of all surviving layers intact.
     const uint32_t maxLayers = m_xr.MaxLayerCount();
-    const uint32_t reserved = (m_xr.PassthroughActive() ? 1u : 0u) + 1u;  // passthrough + eye projection
+    const uint32_t reserved = (m_xr.PassthroughActive() ? 1u : 0u) + (m_mode == Mode::Vr ? 1u : 0u);  // passthrough + VR eye projection
     if (maxLayers > reserved) {
         const size_t budget = size_t(maxLayers - reserved);
         std::string droppedRoles;
