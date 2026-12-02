@@ -372,22 +372,24 @@ void MouseButton(int button, bool down) {
 }
 
 void MouseWheel(float dx, float dy) {
-    std::lock_guard lock(g_mutex);
     INPUT ins[2]{};
     UINT count = 0;
-    int32_t stepY = 0;
-    if (ConsumeWheelDelta(g_wheelY, dy, stepY, float(WHEEL_DELTA))) {
-        ins[count].type = INPUT_MOUSE;
-        ins[count].mi.dwFlags = MOUSEEVENTF_WHEEL;
-        ins[count].mi.mouseData = DWORD(LONG(stepY));
-        count++;
-    }
-    int32_t stepX = 0;
-    if (ConsumeWheelDelta(g_wheelX, dx, stepX, float(WHEEL_DELTA))) {
-        ins[count].type = INPUT_MOUSE;
-        ins[count].mi.dwFlags = MOUSEEVENTF_HWHEEL;
-        ins[count].mi.mouseData = DWORD(LONG(stepX));
-        count++;
+    {
+        std::lock_guard lock(g_mutex);
+        int32_t stepY = 0;
+        if (ConsumeWheelDelta(g_wheelY, dy, stepY, float(WHEEL_DELTA))) {
+            ins[count].type = INPUT_MOUSE;
+            ins[count].mi.dwFlags = MOUSEEVENTF_WHEEL;
+            ins[count].mi.mouseData = DWORD(LONG(stepY));
+            count++;
+        }
+        int32_t stepX = 0;
+        if (ConsumeWheelDelta(g_wheelX, dx, stepX, float(WHEEL_DELTA))) {
+            ins[count].type = INPUT_MOUSE;
+            ins[count].mi.dwFlags = MOUSEEVENTF_HWHEEL;
+            ins[count].mi.mouseData = DWORD(LONG(stepX));
+            count++;
+        }
     }
     if (count) Send(ins, count);
 }
@@ -409,24 +411,10 @@ void Key(unsigned short vk, bool down) {
 }
 
 void Text(const std::wstring& text) {
-    std::vector<INPUT> ins;
-    ins.reserve(text.size() * 2);
-    for (wchar_t c : text) {
-        if (c == L'\n' || c == L'\r') {
-            Key(VK_RETURN, true);
-            Key(VK_RETURN, false);
-            continue;
-        }
-        INPUT down{};
-        down.type = INPUT_KEYBOARD;
-        down.ki.wScan = c;
-        down.ki.dwFlags = KEYEVENTF_UNICODE;
-        INPUT up = down;
-        up.ki.dwFlags |= KEYEVENTF_KEYUP;
-        ins.push_back(down);
-        ins.push_back(up);
+    auto batches = BuildTextInputBatches(text, 64);
+    for (auto& batch : batches) {
+        if (!batch.empty()) Send(batch.data(), UINT(batch.size()));
     }
-    if (!ins.empty()) Send(ins.data(), UINT(ins.size()));
 }
 
 void TogglePcKeyboard() {

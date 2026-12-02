@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "../capture/monitors.h"
 
@@ -42,6 +43,45 @@ void MouseWheel(float dx, float dy);
 // Windows virtual key code. Extended keys (arrows, etc.) are detected automatically.
 void Key(unsigned short vk, bool down);
 void Text(const std::wstring& text);
+// Builds ordered SendInput batches (<= maxBatch INPUTs each, preserving newline order)
+// so long or multi-line text never reorders newlines or drops past CaptureHost's 64-INPUT limit.
+inline std::vector<std::vector<INPUT>> BuildTextInputBatches(const std::wstring& text, size_t maxBatch = 64) {
+    const size_t limit = std::max<size_t>(2, maxBatch);
+    std::vector<std::vector<INPUT>> batches;
+    std::vector<INPUT> cur;
+    auto pushPair = [&](const INPUT& down, const INPUT& up) {
+        if (cur.size() + 2 > limit && !cur.empty()) {
+            batches.push_back(std::move(cur));
+            cur.clear();
+        }
+        cur.push_back(down);
+        cur.push_back(up);
+    };
+    const WORD retScan = WORD(MapVirtualKeyW(VK_RETURN, MAPVK_VK_TO_VSC_EX) & 0xFF);
+    for (size_t i = 0; i < text.size(); ++i) {
+        const wchar_t c = text[i];
+        if (c == L'\r' || c == L'\n') {
+            if (c == L'\r' && i + 1 < text.size() && text[i + 1] == L'\n') ++i;  // CRLF = single Return
+            INPUT down{};
+            down.type = INPUT_KEYBOARD;
+            down.ki.wVk = VK_RETURN;
+            down.ki.wScan = retScan;
+            INPUT up = down;
+            up.ki.dwFlags = KEYEVENTF_KEYUP;
+            pushPair(down, up);
+            continue;
+        }
+        INPUT down{};
+        down.type = INPUT_KEYBOARD;
+        down.ki.wScan = c;
+        down.ki.dwFlags = KEYEVENTF_UNICODE;
+        INPUT up = down;
+        up.ki.dwFlags |= KEYEVENTF_KEYUP;
+        pushPair(down, up);
+    }
+    if (!cur.empty()) batches.push_back(std::move(cur));
+    return batches;
+}
 // Configures the authenticated random-named CaptureHost pipe (optional; when unset, local SendInput only).
 void ConfigureCaptureHost(const std::wstring& pipeName, const std::wstring& nonceHex);
 bool GetCaptureHostConfig(std::wstring& outPipePath, uint8_t outNonce[16]);

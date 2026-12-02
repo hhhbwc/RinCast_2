@@ -13,6 +13,19 @@
 
 namespace rcs {
 
+// Determines whether a VR producer process is still alive.
+// Under V2.2 asInvoker Streamer, an elevated SteamVR/game process makes
+// OpenProcess(SYNCHRONIZE) fail with ERROR_ACCESS_DENIED; that means the process
+// is alive (higher privilege), NOT dead — fall back to heartbeat freshness.
+inline bool IsProducerProcessAlive(bool opened, DWORD openErr, DWORD waitResult,
+                                   int64_t nowNs, int64_t heartbeatNs) {
+    if (opened) return waitResult == WAIT_TIMEOUT;
+    if (openErr == ERROR_ACCESS_DENIED) {
+        return heartbeatNs <= 0 || (nowNs - heartbeatNs) <= 5'000'000'000LL;
+    }
+    return false;
+}
+
 class VrBridgeHost {
    public:
     using HapticHandler = std::function<void(const rcvr::HapticEvent&)>;

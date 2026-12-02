@@ -63,8 +63,10 @@ bool VrBridgeHost::Start(const rcvr::BridgeNames& names) {
             c.refreshRate = j.value("refreshRate", 72.f);  // ROUND18 L4; saved value wins
             c.ipd = j.value("ipd", 0.063f);
             const auto fov = j.value("fov", json::array());
-            for (int e = 0; e < 2 && e < int(fov.size()); e++)
+            for (int e = 0; e < 2 && e < int(fov.size()); e++) {
+                if (!fov[e].is_array() || fov[e].size() < 4) continue;
                 for (int k = 0; k < 4; k++) c.fovTan[e][k] = fov[e][k].get<float>();
+            }
             strncpy_s(c.headsetModel, j.value("model", "Quest").c_str(), _TRUNCATE);
             c.renderEyeWidth = j.value("renderEyeWidth", 0u);
             c.renderEyeHeight = j.value("renderEyeHeight", 0u);
@@ -331,8 +333,11 @@ void VrBridgeHost::HeartbeatLoop() {
             lastProducerCheck = now;
             if (const DWORD pid = DWORD(m_shared->producerPid)) {
                 HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, pid);
-                const bool alive = process && WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
+                const DWORD openErr = process ? ERROR_SUCCESS : GetLastError();
+                const DWORD waitRes = process ? WaitForSingleObject(process, 0) : WAIT_FAILED;
                 if (process) CloseHandle(process);
+                const bool alive = IsProducerProcessAlive(process != nullptr, openErr, waitRes, now,
+                                                          m_shared->producerHeartbeatNs);
                 if (!alive) RecoverFromDeadProducer();
             }
         }
