@@ -12,6 +12,20 @@ inline int NextLowerPreset(int preset) {
     return preset;
 }
 
+inline int ChooseInitialNvencPreset(bool desktop, bool isModernRtx, int encoderEngines,
+                                    uint32_t width, uint32_t height, float fps, bool tenBit) {
+    if (desktop) return 4;
+    if (!isModernRtx) return 1;
+    const double safeFps = (std::isfinite(fps) && fps > 0.0f) ? double(fps) : 90.0;
+    const double mpixPerSec = (double(width) * double(height) * safeFps) / 1e6;
+    const double bitDepthFactor = tenBit ? 1.15 : 1.0;
+    const double engineDivisor = encoderEngines >= 2 ? 1.7 : 1.0;
+    const double effectiveLoad = (mpixPerSec * bitDepthFactor) / engineDivisor;
+    if (effectiveLoad >= 950.0) return 1;
+    if (effectiveLoad >= 550.0) return 2;
+    return 3;
+}
+
 inline double PresetLatencyThresholdMs(double targetHz) {
     return targetHz > 0.0 ? 850.0 / targetHz : 0.0;
 }

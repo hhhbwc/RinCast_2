@@ -31,6 +31,7 @@
 #include <tlhelp32.h>
 #endif
 
+#include "rc/adaptive_fec.h"
 #include "rc/audio_codec.h"
 #include "rc/connection.h"
 #include "rc/discovery.h"
@@ -9717,6 +9718,140 @@ void TestDiscoveryAndHandshakeBounds() {
     std::printf("discovery & handshake null/field-length bounds: ok\n");
 }
 
+// Closed-loop offline simulation reproducing the Quest 2 SteamVR entry log (2026-12-02):
+// - baseFec=0%, 3648x1920@90Hz (~95 fragments/frame)
+// - Startup guard protects initial SteamVR entry burst (t=0..8s)
+// - 6.1% burst loss escalates to 8%; drop to 3.9% must NOT fall back to 0%
+// - Subsequent 0.05% micro-loss (like 3/8513 frags) is 100% recovered by XOR parity (0 lost frames)
+// - Sustained 0-loss quiet period steps down cleanly 8% -> 5% -> 0% so clean links waste zero bandwidth.
+static void TestAdaptiveFecClosedLoopSim() {
+    using namespace rc;
+    constexpr int64_t kSec = 1'000'000'000LL;
+    constexpr int64_t kTick = 100'000'000LL;  // 100 ms feedback cadence
+    int64_t now = 100 * kSec;
+
+    // 1) State machine replay of the exact Quest 2 SteamVR entry trace (baseFec=0%).
+    AdaptiveFecState st;
+    st.Init(0, now);
+    CHECK(st.currentPercent == kAdaptiveFecStartupPercent);  // 5% startup guard
+
+    double lossAvg = 0.0;
+    auto stepFb = [&](uint32_t rx, uint32_t lost, uint32_t framesLost) {
+        now += kTick;
+        const double total = double(rx) + double(lost);
+        const double rate = total > 0.0 ? double(lost) / total : 0.0;
+        lossAvg = lossAvg * 0.8 + rate * 0.2;
+        return AdaptiveFecStep(st, lossAvg, rate, lost, framesLost, now);
+    };
+
+    // t=0..1s: clean startup -> stays at 5% startup guard.
+    for (int i = 0; i < 10; ++i) stepFb(850, 0, 0);
+    CHECK(st.currentPercent == 5);
+
+    // t=1.1s: SteamVR entry burst (6.1% window loss) -> immediately escalates to 8%.
+    stepFb(798, 52, 1);
+    CHECK(st.currentPercent == 8);
+
+    // t=1.2..1.8s: window clears, lossAvg drops below 4% (like 3.9% in Quest 2 log) -> MUST stay 8% (never drop to 0%).
+    for (int i = 0; i < 7; ++i) stepFb(850, 0, 0);
+    CHECK(st.currentPercent == 8);
+
+    // t=5.0s: micro-loss episode (3 of 8513 frags = ~0.035% across 1s) -> FEC is still active (>=5%) and protects frame.
+    for (int i = 0; i < 32; ++i) stepFb(850, 0, 0);
+    stepFb(850, 1, 0);
+    CHECK(st.currentPercent >= 5);
+
+    // 2) End-to-end packetizer + lossy wire + reassembler verification at 95 frags/frame under 0.05% micro-loss:
+    //    - With FEC=0% (old stateless fallback), micro-loss drops whole frames.
+    //    - With AdaptiveFec active (>=5%), 100% of single-fragment losses per group are recovered (0 lost frames).
+    auto runMicroLossWireSim = [&](int fecPct, uint32_t& outFramesComplete, uint32_t& outFramesLost,
+                                   uint32_t& outFragsRecovered) {
+        constexpr size_t kFragsPerFrame = 95;
+        constexpr size_t kFragPayload = 1200;
+        constexpr uint32_t kNumFrames = 60;  // 60 frames x 95 frags = 5700 data frags
+        outFramesComplete = 0;
+        outFramesLost = 0;
+        outFragsRecovered = 0;
+
+        VideoReassembler rx([&](ReceivedFrame&&) { ++outFramesComplete; });
+        const uint8_t group = VideoFecGroupSize(fecPct);
+        std::vector<uint8_t> payload(kFragsPerFrame * kFragPayload, 0x5A);
+        // Deterministic micro-loss: drop 1 fragment every ~1900 fragments (~0.05% loss, 3 frames hit).
+        uint64_t fragSeq = 0;
+        for (uint32_t fi = 1; fi <= kNumFrames; ++fi) {
+            std::vector<uint8_t> parity(kFragPayload, 0);
+            for (size_t i = 0; i < kFragsPerFrame; ++i) {
+                const uint8_t* ptr = payload.data() + i * kFragPayload;
+                if (group) {
+                    for (size_t b = 0; b < kFragPayload; ++b) parity[b] ^= ptr[b];
+                }
+                const bool dropThis = (fragSeq == 500 || fragSeq == 2400 || fragSeq == 4300);
+                ++fragSeq;
+                if (!dropThis) {
+                    std::vector<uint8_t> pkt(sizeof(VideoFragmentHeader) + kFragPayload);
+                    VideoFragmentHeader h{};
+                    h.streamId = kVrStreamId;
+                    h.codec = uint8_t(VideoCodec::HEVC);
+                    h.fecGroupSize = group;
+                    h.frameIndex = fi;
+                    h.fragmentIndex = uint16_t(i);
+                    h.fragmentCount = uint16_t(kFragsPerFrame);
+                    h.frameSize = uint32_t(payload.size());
+                    std::memcpy(pkt.data(), &h, sizeof(h));
+                    std::memcpy(pkt.data() + sizeof(h), ptr, kFragPayload);
+                    rx.HandleFragment(pkt.data(), pkt.size());
+                }
+                if (group && (((i + 1) % group == 0) || (i + 1 == kFragsPerFrame))) {
+                    const uint16_t gIdx = uint16_t(i / group);
+                    const size_t members = i - size_t(gIdx) * group + 1;
+                    if (members > 1) {
+                        std::vector<uint8_t> ppkt(sizeof(VideoParityHeader) + kFragPayload);
+                        VideoParityHeader ph{};
+                        ph.streamId = kVrStreamId;
+                        ph.fecGroupSize = group;
+                        ph.groupIndex = gIdx;
+                        ph.frameIndex = fi;
+                        ph.fragmentCount = uint16_t(kFragsPerFrame);
+                        ph.lastFragmentSize = uint16_t(kFragPayload);
+                        ph.frameSize = uint32_t(payload.size());
+                        std::memcpy(ppkt.data(), &ph, sizeof(ph));
+                        std::memcpy(ppkt.data() + sizeof(ph), parity.data(), kFragPayload);
+                        rx.HandleParity(ppkt.data(), ppkt.size());
+                    }
+                    std::fill(parity.begin(), parity.end(), 0);
+                }
+            }
+        }
+        rx.Expire(NowNs() + 500'000'000LL, 250'000'000LL);
+        const ReassemblyStats rs = rx.TakeStats();
+        outFramesLost = rs.framesLost;
+        outFragsRecovered = rs.fragmentsRecovered;
+    };
+
+    uint32_t c0 = 0, l0 = 0, r0 = 0;
+    runMicroLossWireSim(0, c0, l0, r0);
+    CHECK(l0 == 3);  // proves 0.05% micro-loss at FEC=0% drops 3 whole frames (the exact bug)
+
+    uint32_t c5 = 0, l5 = 0, r5 = 0;
+    runMicroLossWireSim(st.currentPercent, c5, l5, r5);
+    CHECK(c5 == 60);
+    CHECK(l5 == 0);
+    CHECK(r5 == 3);
+
+    // 3) Clean link eventually steps down cleanly: 8% -> 5% -> 0% without wasting bandwidth forever.
+    bool saw5 = false;
+    bool saw0 = false;
+    for (int i = 0; i < 300; ++i) {  // 30 s of clean 0-loss ticks
+        stepFb(850, 0, 0);
+        if (st.currentPercent == 5) saw5 = true;
+        if (st.currentPercent == 0) saw0 = true;
+    }
+    CHECK(saw5);
+    CHECK(saw0);
+    CHECK(st.currentPercent == 0);
+    std::printf("adaptive FEC closed-loop sim (Quest2 SteamVR burst + 0.05%% micro-loss + clean decay): ok\n");
+}
+
 int main() {
     setvbuf(stdout, nullptr, _IONBF, 0);
     TestLinkLocalDiscovery();
@@ -9852,6 +9987,7 @@ int main() {
     TestQualityGenerationProduct();
     TestSessionDisconnectReconnect();
     TestFecDeterministic();
+    TestAdaptiveFecClosedLoopSim();
     TestHandshakeHardening();  // A44 (TASK-HANDSHAKE-HARDEN-2026-11-22)
     TestDiscoveryAndHandshakeBounds();
     TestHandshakeAndTransport();

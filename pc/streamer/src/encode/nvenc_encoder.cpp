@@ -122,15 +122,19 @@ class NvencEncoder final : public VideoEncoder {
             }
         }
         // Preset and tuning: built-in is the streaming choice.
-        // On modern RTX GPUs (RTX 30/40/50 series), auto-upgrade VR preset to P3 (Fast) for higher quality.
+        // Choose initial VR preset from pixel throughput, 10-bit overhead, and NVENC engine count
+        // so high-res 90 Hz 10-bit streams on single-engine GPUs start in budget instead of
+        // stuttering through a mid-session P3 -> P2 rebuild.
+        const int engines = GetCap(m_encoder, codec, NV_ENC_CAPS_NUM_ENCODER_ENGINES);
         static const GUID* const kPresets[] = {
             nullptr,
             &NV_ENC_PRESET_P1_GUID, &NV_ENC_PRESET_P2_GUID, &NV_ENC_PRESET_P3_GUID,
             &NV_ENC_PRESET_P4_GUID, &NV_ENC_PRESET_P5_GUID, &NV_ENC_PRESET_P6_GUID,
             &NV_ENC_PRESET_P7_GUID,
         };
-        const GUID autoPreset = config.desktop ? NV_ENC_PRESET_P4_GUID
-                                               : (isModernRtx ? NV_ENC_PRESET_P3_GUID : NV_ENC_PRESET_P1_GUID);
+        const int autoPresetNum = ChooseInitialNvencPreset(config.desktop, isModernRtx, engines,
+                                                           config.width, config.height, config.fps, config.tenBit);
+        const GUID autoPreset = *kPresets[std::clamp(autoPresetNum, 1, 7)];
         const GUID preset = config.preset > 0 && config.preset <= 7 ? *kPresets[config.preset] : autoPreset;
         for (int i = 1; i <= 7; ++i) {
             if (preset == *kPresets[i]) m_config.preset = i;
@@ -183,7 +187,6 @@ class NvencEncoder final : public VideoEncoder {
         // multi-slice HEVC can tear on non-IDR reference invalidation (force IDR instead).
         m_canInvalidate = config.codec != rc::VideoCodec::H264 && config.sliceCount <= 1 &&
                           GetCap(m_encoder, codec, NV_ENC_CAPS_SUPPORT_REF_PIC_INVALIDATION) != 0;
-        const int engines = GetCap(m_encoder, codec, NV_ENC_CAPS_NUM_ENCODER_ENGINES);
         // Two or more NVENC engines encode one frame in strips together: roughly halves
         // the encode time of large VR frames.
         // Strips cost compression, so not when bits are scarce.

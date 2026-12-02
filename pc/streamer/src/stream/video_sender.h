@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "../encode/encoder.h"
+#include "rc/adaptive_fec.h"
 #include "rc/connection.h"
 #include "rc/loss_brake.h"
 #include "rc/queue_guard.h"
@@ -99,7 +100,8 @@ class VideoSender {
     // it can, so the next frame is a normal-sized one flagged kVideoRecovery.
     bool BeginFrame(VideoEncoder& encoder);
 
-    void OnFeedback(const rc::VideoFeedbackPayload& fb);
+    void OnFeedback(const rc::VideoFeedbackPayload& fb, int64_t nowOverrideNs = 0);
+    int CurrentFecPercent() const { return m_dynamicFec.load(std::memory_order_relaxed); }
     // Bitrate the encoder should use now (changes when the guard caps).
     uint32_t TargetBitrateKbps() const {
         const uint32_t cap = m_congestionKbps.load();
@@ -152,7 +154,8 @@ class VideoSender {
     std::atomic<uint32_t> m_congestionKbps{0};  // mirror of m_guard.Cap() for the sender side
     int64_t m_lastDipNs = 0;         // network thread only
     int m_baseFecPercent = -1;       // the setting's FEC; network thread only
-    std::atomic<int> m_dynamicFec{-1};  // what the packetizer currently runs; network thread only
+    rc::AdaptiveFecState m_fecState; // network thread only (startup guard + stepped hold/cooldown)
+    std::atomic<int> m_dynamicFec{-1};  // what the packetizer currently runs; written on network thread
     int64_t m_floorLogNs = 0;        // network thread only
     double m_queueBaselineMs = -1;   // the device's own queue floor; network thread only
     std::atomic<uint32_t> m_maxKbps;  // read from two threads (feedback and send)

@@ -17,10 +17,18 @@ VideoSender::VideoSender(rc::Connection* connection, uint8_t streamId, rc::Video
       m_targetKbps(maxBitrateKbps),
       m_maxKbps(maxBitrateKbps),
       m_adaptive(adaptive) {
-    m_packetizer.SetFecPercent(fecPercent);
     m_baseFecPercent = fecPercent;
+    const int64_t initNow = rc::NowNs();
+    if (fecPercent >= 0) {
+        m_fecState.Init(fecPercent, initNow);
+        m_packetizer.SetFecPercent(m_fecState.currentPercent);
+        m_dynamicFec.store(m_fecState.currentPercent, std::memory_order_relaxed);
+    } else {
+        m_packetizer.SetFecPercent(0);
+        m_dynamicFec.store(0, std::memory_order_relaxed);
+    }
     SetProfile(profile);
-    m_windowStartNs = rc::NowNs();
+    m_windowStartNs = initNow;
 }
 
 void VideoSender::SetProfile(rc::StreamProfile profile) {
@@ -242,7 +250,8 @@ bool VideoSender::BeginFrame(VideoEncoder& encoder) {
     return true;
 }
 
-void VideoSender::OnFeedback(const rc::VideoFeedbackPayload& rawFb) {
+void VideoSender::OnFeedback(const rc::VideoFeedbackPayload& rawFb, int64_t nowOverrideNs) {
+    const int64_t now = nowOverrideNs > 0 ? nowOverrideNs : rc::NowNs();
     rc::VideoFeedbackPayload fb = rawFb;
     if (!std::isfinite(fb.queueDelayMs)) fb.queueDelayMs = -1.0f;
     if (!std::isfinite(fb.decodeMs) || fb.decodeMs < 0.0f) fb.decodeMs = 0.0f;
@@ -261,7 +270,7 @@ void VideoSender::OnFeedback(const rc::VideoFeedbackPayload& rawFb) {
         // one. If that frame got lost, the headset completes newer frames, or the
         // timeout passes, and the request counts again.
         const bool inFlight = m_lastRecovery != 0 && int32_t(fb.lastCompleteFrame - m_lastRecovery) < 0 &&
-                              rc::NowNs() - m_lastRecoveryNs < 300'000'000LL;
+                              now - m_lastRecoveryNs < 300'000'000LL;
         if (!inFlight) {
             m_lossPending = true;
             m_lossGoodFrame = fb.lastGoodFrame;
@@ -278,7 +287,6 @@ void VideoSender::OnFeedback(const rc::VideoFeedbackPayload& rawFb) {
     // (a busy AP or an internet hop queues packets; the delay grows to hundreds of ms
     // before anything drops - loss alone is a late signal). Loss and the arrival rate
     // back it up (headsets that don't measure the delay have only lost frames).
-    const int64_t now = rc::NowNs();
     const uint64_t total = uint64_t(fb.fragmentsReceived) + uint64_t(fb.fragmentsLost);
     const double lossRate = total ? std::clamp(double(fb.fragmentsLost) / double(total), 0.0, 1.0) : 0.0;
     const bool measured = fb.queueDelayMs >= 0;
@@ -312,15 +320,14 @@ void VideoSender::OnFeedback(const rc::VideoFeedbackPayload& rawFb) {
     const double safePrevLoss = std::isfinite(prevLoss) ? std::clamp(prevLoss, 0.0, 1.0) : 0.0;
     const double lossAvg = safePrevLoss * 0.8 + lossRate * 0.2;
     m_lossAvg.store(lossAvg, std::memory_order_relaxed);
-    // Loss-coupled parity: at the edge of a real link the steady state includes small
-    // losses. The recovery frames cover single-frame gaps; a little more parity covers
-    // the rest. Cheaper than the keyframe waits that unrecoverable frames cost. The
-    // extra parity costs wire time, so it steps back down when the link calms.
+    // Loss-coupled parity (rc/adaptive_fec.h): guards the initial SteamVR/stream-start
+    // burst, escalates immediately on even sub-1% fragment loss, and steps down with
+    // hold + quiet hysteresis so micro-loss cannot trigger whole-frame IDR stalls.
     if (m_baseFecPercent >= 0 && measured) {
-        const int fec = lossAvg > 0.10 ? 12 : lossAvg > 0.04 ? 8 : m_baseFecPercent;
-        if (fec != m_dynamicFec.exchange(fec)) {
-            m_packetizer.SetFecPercent(fec);
-            RC_LOGI("Stream %u: FEC %d%% (loss %.1f %%)", m_streamId, fec, lossAvg * 100);
+        const auto fecRes = rc::AdaptiveFecStep(m_fecState, lossAvg, lossRate, fb.fragmentsLost, fb.framesLost, now);
+        if (fecRes.fecPercent != m_dynamicFec.exchange(fecRes.fecPercent)) {
+            m_packetizer.SetFecPercent(fecRes.fecPercent);
+            RC_LOGI("Stream %u: FEC %d%% (loss %.1f %%)", m_streamId, fecRes.fecPercent, lossAvg * 100);
         }
     }
 
