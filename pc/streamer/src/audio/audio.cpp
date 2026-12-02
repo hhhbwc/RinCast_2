@@ -485,7 +485,10 @@ void AudioStreamer::Run() {
     HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIndex);
 
     rc::AudioEncoder encoder;
-    if (!encoder.Init(rc::kAudioSampleRate, 2, m_bitrate, true)) return;
+    if (!encoder.Init(rc::kAudioSampleRate, 2, m_bitrate, true)) {
+        if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
+        return;
+    }
     constexpr int kFrame = 480;  // 10 ms
     std::vector<int16_t> pcm;
     pcm.reserve(kFrame * 2 * 4);

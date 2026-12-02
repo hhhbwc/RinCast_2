@@ -48,6 +48,11 @@ bool VrBridgeHost::Start(const rcvr::BridgeNames& names) {
     m_shared->configGeneration = (hadValidMagic && prevConfigGen >= 0) ? (prevConfigGen + 1) : 0;
     m_frameEvent = CreateEventW(nullptr, FALSE, FALSE, names.frameReady);
     m_trackingEvent = CreateEventW(nullptr, FALSE, FALSE, names.trackingEvent);
+    if (!m_frameEvent || !m_trackingEvent) {
+        RC_LOGE("VR bridge: CreateEvent failed (%lu)", GetLastError());
+        Stop();
+        return false;
+    }
 
     auto adapter = PreferredAdapter();
     m_gpu = DescribeAdapter(adapter.Get());
@@ -107,6 +112,7 @@ void VrBridgeHost::Stop() {
     if (m_trackingEvent) CloseHandle(m_trackingEvent);
     m_shared = nullptr;
     m_mapping = m_frameEvent = m_trackingEvent = nullptr;
+    m_hasConfig = false;
     ClearTrackingCache();
 }
 
@@ -148,7 +154,12 @@ bool VrBridgeHost::CreateTextures(uint32_t width, uint32_t height, bool tenBit) 
         }
         swprintf_s(newNames[i], L"Local\\RinCastVRTex.%u.%lu.%x.%d", generation, GetCurrentProcessId(), uniq, i);
         ComPtr<IDXGIResource1> res;
-        newTextures[i].As(&res);
+        hr = newTextures[i].As(&res);
+        if (FAILED(hr) || !res) {
+            RC_LOGE("VR bridge: QueryInterface(IDXGIResource1) failed %s", HResultString(hr).c_str());
+            cleanupNew();
+            return false;
+        }
         hr = res->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, newNames[i],
                                      &newHandles[i]);
         if (FAILED(hr)) {
