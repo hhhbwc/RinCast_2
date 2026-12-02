@@ -140,7 +140,10 @@ class MfEncoder final : public VideoEncoder {
         }
 
         ComPtr<IMFMediaType> outType;
-        if (FAILED(MFCreateMediaType(&outType)) || !outType) return false;
+        if (FAILED(MFCreateMediaType(&outType)) || !outType) {
+            Shutdown();
+            return false;
+        }
         outType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
         outType->SetGUID(MF_MT_SUBTYPE, Subtype(m_config.codec));
         const MfEncoderParams rate = DeriveMfParams(m_config);
@@ -199,6 +202,7 @@ class MfEncoder final : public VideoEncoder {
         ComPtr<IMFSample> sample;
         if (FAILED(MFCreateSample(&sample)) || !sample) return false;
         sample->AddBuffer(buffer.Get());
+        const uint64_t ts = m_frameCount++;
         sample->SetSampleTime(m_timestamp);
         sample->SetSampleDuration(m_frameDuration);
         m_timestamp += m_frameDuration;
@@ -210,6 +214,7 @@ class MfEncoder final : public VideoEncoder {
         if (FAILED(m_transform->ProcessInput(0, sample.Get(), 0))) return false;
         m_needInput--;
         out.data.clear();
+        out.timestamp = ts;
         m_gotOutput = false;
         // Low-latency encoders emit one output per input.
         for (int i = 0; i < 200 && !m_gotOutput; i++) {
@@ -241,6 +246,7 @@ class MfEncoder final : public VideoEncoder {
         m_needInput = 0;
         m_gotOutput = false;
         m_timestamp = 0;
+        m_frameCount = 0;
     }
 
     void SetCodecValue(const GUID& api, UINT32 value, VARTYPE type) {
@@ -334,6 +340,7 @@ class MfEncoder final : public VideoEncoder {
     int m_needInput = 0;
     bool m_gotOutput = false;
     int64_t m_timestamp = 0;
+    uint64_t m_frameCount = 0;
     int64_t m_frameDuration = 111111;
 };
 

@@ -349,7 +349,7 @@ void HandleVideoClient(HANDLE pipe, ULONG clientPid, VideoWorker* self) {
                 std::lock_guard lock(g_videoWorkersMutex);
                 self->pipe = INVALID_HANDLE_VALUE;
             }
-            FlushFileBuffers(pipe);
+            if (!g_stop.load(std::memory_order_acquire)) FlushFileBuffers(pipe);
             DisconnectNamedPipe(pipe);
             CloseHandle(pipe);
             self->done.store(true, std::memory_order_release);

@@ -10238,6 +10238,109 @@ static void TestConnectionSendPingToRoaming() {
     std::printf("core Connection::SendPingTo AEAD-verified roaming: ok\n");
 }
 
+static void TestParityValidationAndOutOfOrderEviction() {
+    // 1. Data-before-parity: mismatched streamId/frameSize parity must be ignored,
+    //    lying lastFragmentSize must block recovery, and valid parity must recover the tail.
+    std::vector<ReceivedFrame> got;
+    VideoReassembler r([&](ReceivedFrame&& f) { got.push_back(std::move(f)); });
+
+    const size_t fragPayload = 16;
+    const size_t tailSize = 6;
+    const uint32_t frameSize = uint32_t(fragPayload + tailSize);  // 22 bytes total: 2B metaSize(0) + 20B bitstream
+    std::vector<uint8_t> frag0(fragPayload, 0x33);
+    frag0[0] = 0;
+    frag0[1] = 0;  // metadataSize = 0
+    std::vector<uint8_t> frag1(tailSize, 0x5A);
+    std::vector<uint8_t> validParity(fragPayload, 0);
+    for (size_t i = 0; i < fragPayload; ++i) validParity[i] = frag0[i] ^ (i < tailSize ? frag1[i] : 0);
+
+    auto makeFrag = [&](uint8_t streamId, uint32_t frameIdx, uint16_t fragIdx, uint16_t fragCount,
+                        uint32_t fSize, const std::vector<uint8_t>& body) {
+        VideoFragmentHeader h{};
+        h.streamId = streamId;
+        h.codec = uint8_t(VideoCodec::HEVC);
+        h.frameFlags = 1;
+        h.fecGroupSize = 2;
+        h.frameIndex = frameIdx;
+        h.fragmentIndex = fragIdx;
+        h.fragmentCount = fragCount;
+        h.frameSize = fSize;
+        std::vector<uint8_t> pkt(sizeof(h) + body.size());
+        std::memcpy(pkt.data(), &h, sizeof(h));
+        std::memcpy(pkt.data() + sizeof(h), body.data(), body.size());
+        return pkt;
+    };
+    auto makeParity = [&](uint8_t streamId, uint32_t frameIdx, uint16_t fragCount, uint16_t lastSize,
+                          uint32_t fSize, const std::vector<uint8_t>& pBody) {
+        VideoParityHeader ph{};
+        ph.streamId = streamId;
+        ph.fecGroupSize = 2;
+        ph.groupIndex = 0;
+        ph.frameIndex = frameIdx;
+        ph.fragmentCount = fragCount;
+        ph.lastFragmentSize = lastSize;
+        ph.frameSize = fSize;
+        std::vector<uint8_t> pkt(sizeof(ph) + pBody.size());
+        std::memcpy(pkt.data(), &ph, sizeof(ph));
+        std::memcpy(pkt.data() + sizeof(ph), pBody.data(), pBody.size());
+        return pkt;
+    };
+
+    // Deliver fragment 0 first (normal order: data arrives before parity).
+    auto f0Pkt = makeFrag(1, 10, 0, 2, frameSize, frag0);
+    r.HandleFragment(f0Pkt.data(), f0Pkt.size());
+    CHECK(got.empty());
+
+    // Spoofed parity with wrong streamId or wrong frameSize must be rejected without poisoning.
+    std::vector<uint8_t> poisonParity(fragPayload, 0xFF);
+    auto badStreamPkt = makeParity(2, 10, 2, uint16_t(tailSize), frameSize, poisonParity);
+    r.HandleParity(badStreamPkt.data(), badStreamPkt.size());
+    CHECK(got.empty());
+    auto badSizePkt = makeParity(1, 10, 2, uint16_t(tailSize), frameSize + 4, poisonParity);
+    r.HandleParity(badSizePkt.data(), badSizePkt.size());
+    CHECK(got.empty());
+
+    // Valid parity recovers fragment 1 cleanly and completes frame 10.
+    auto goodParityPkt = makeParity(1, 10, 2, uint16_t(tailSize), frameSize, validParity);
+    r.HandleParity(goodParityPkt.data(), goodParityPkt.size());
+    CHECK(got.size() == 1);
+    CHECK(got[0].frameIndex == 10);
+    CHECK(got[0].bitstream.size() == frameSize - 2);
+    for (size_t i = 0; i < tailSize; ++i) {
+        CHECK(got[0].bitstream[fragPayload - 2 + i] == 0x5A);
+    }
+
+    // Frame 11: data arrives first, then a parity packet with a lying lastFragmentSize (must NOT recover).
+    got.clear();
+    auto f11Pkt = makeFrag(1, 11, 0, 2, frameSize, frag0);
+    r.HandleFragment(f11Pkt.data(), f11Pkt.size());
+    auto lyingTailParity = makeParity(1, 11, 2, uint16_t(tailSize + 2), frameSize, validParity);
+    r.HandleParity(lyingTailParity.data(), lyingTailParity.size());
+    CHECK(got.empty());
+
+    // 2. Interleaved out-of-order flood > 64 pending frames must evict oldest and stay bounded.
+    r.Reset();
+    got.clear();
+    for (uint32_t fi = 1; fi <= 80; ++fi) {
+        // Send only fragment 0 of each 2-fragment frame so none completes.
+        auto pkt = makeFrag(1, fi, 0, 2, frameSize, frag0);
+        r.HandleFragment(pkt.data(), pkt.size());
+    }
+    const auto midStats = r.TakeStats();
+    CHECK(midStats.framesLost >= 16);  // 80 - 64 = 16 evicted
+
+    // Complete frame 81 with both fragments -> evicts remaining older incomplete frames.
+    auto f81a = makeFrag(1, 81, 0, 2, frameSize, frag0);
+    auto f81b = makeFrag(1, 81, 1, 2, frameSize, frag1);
+    r.HandleFragment(f81b.data(), f81b.size());  // out-of-order: tail first
+    r.HandleFragment(f81a.data(), f81a.size());
+    CHECK(got.size() == 1 && got[0].frameIndex == 81);
+    const auto endStats = r.TakeStats();
+    CHECK(endStats.framesComplete == 1);
+    CHECK(endStats.framesLost > 0);
+    std::printf("core VideoReassembler parity validation & out-of-order eviction: ok\n");
+}
+
 int main() {
     setvbuf(stdout, nullptr, _IONBF, 0);
     TestLinkLocalDiscovery();
@@ -10381,6 +10484,7 @@ int main() {
     TestHandshakeAndTransport();
     TestTransportSecurityAndAudioReinit();
     TestConnectionSendPingToRoaming();
+    TestParityValidationAndOutOfOrderEviction();
     if (g_failures) std::printf("%d FAILURES\n", g_failures);
     else if (g_skips) std::printf("ALL TESTS PASSED (%d skipped)\n", g_skips);
     else std::printf("ALL TESTS PASSED\n");
