@@ -192,9 +192,9 @@ void App::Shutdown() {
         toJoin.swap(m_asyncThreads);
     }
     m_oscEye.Stop();
-    m_server.Stop();
     m_cloud.Stop();
     m_bridge.Stop();
+    m_server.Stop();
     for (auto& task : toJoin) {
         if (task.thread.joinable()) task.thread.join();
     }
@@ -509,6 +509,7 @@ void App::HandleUiMessage(const std::string& text) {
         payload["requestId"] = requestId;
         PushUi(payload);
     };
+    try {
 
     if (type == "getState") {
         json s = StateJson();
@@ -675,6 +676,13 @@ void App::HandleUiMessage(const std::string& text) {
         const std::string url = m.value("url", "");
         if (url.rfind("https://", 0) == 0 || url.rfind("http://", 0) == 0)
             ShellExecuteW(nullptr, L"open", Widen(url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    }
+    } catch (const std::exception& e) {
+        RC_LOGW("Unhandled UI message error (%s): %s", type.c_str(), e.what());
+        if (!requestId.empty()) reply({{"ok", false}, {"error", e.what()}});
+    } catch (...) {
+        RC_LOGW("Unhandled UI message error (%s)", type.c_str());
+        if (!requestId.empty()) reply({{"ok", false}, {"error", "Internal UI handler error"}});
     }
 }
 

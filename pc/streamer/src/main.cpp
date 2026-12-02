@@ -182,7 +182,8 @@ void InitWebView(HWND hwnd) {
                                   ComPtr<ICoreWebView2_3> wv3;
                                   if (SUCCEEDED(g_webview.As(&wv3))) {
                                       std::filesystem::path ui = ExeDir() / L"ui";
-                                      if (!std::filesystem::exists(ui / L"index.html"))
+                                      std::error_code ec;
+                                      if (!std::filesystem::exists(ui / L"index.html", ec))
                                           ui = ExeDir() / L".." / L".." / L"ui";  // dev tree
                                       wv3->SetVirtualHostNameToFolderMapping(
                                           L"app.rincast", ui.c_str(), COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_DENY_CORS);
@@ -199,14 +200,31 @@ void InitWebView(HWND hwnd) {
                                           })
                                           .Get(),
                                       nullptr);
-                                  // Keep navigation inside the app; open links externally.
+                                  // Only allow internal app.rincast navigations; external links only allow http(s).
+                                  g_webview->add_NavigationStarting(
+                                      Callback<ICoreWebView2NavigationStartingEventHandler>(
+                                          [](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs* args) -> HRESULT {
+                                              LPWSTR uri = nullptr;
+                                              args->get_Uri(&uri);
+                                              const bool allowed = uri && _wcsnicmp(uri, L"https://app.rincast/", 20) == 0;
+                                              if (uri) CoTaskMemFree(uri);
+                                              if (!allowed) args->put_Cancel(TRUE);
+                                              return S_OK;
+                                          })
+                                          .Get(),
+                                      nullptr);
+                                  // Keep navigation inside the app; open http(s) links externally.
                                   g_webview->add_NewWindowRequested(
                                       Callback<ICoreWebView2NewWindowRequestedEventHandler>(
                                           [](ICoreWebView2*, ICoreWebView2NewWindowRequestedEventArgs* args) -> HRESULT {
                                               LPWSTR uri = nullptr;
                                               args->get_Uri(&uri);
                                               if (uri) {
-                                                  ShellExecuteW(nullptr, L"open", uri, nullptr, nullptr, SW_SHOWNORMAL);
+                                                  if (_wcsnicmp(uri, L"https://", 8) == 0 ||
+                                                      _wcsnicmp(uri, L"http://", 7) == 0) {
+                                                      ShellExecuteW(nullptr, L"open", uri, nullptr, nullptr,
+                                                                    SW_SHOWNORMAL);
+                                                  }
                                                   CoTaskMemFree(uri);
                                               }
                                               args->put_Handled(TRUE);
@@ -525,8 +543,8 @@ static int RunStreamer(HINSTANCE instance, PWSTR cmdLine) {
     if (localExitEvent) SetEvent(localExitEvent);
     if (serviceStopWatcher.joinable()) serviceStopWatcher.join();
     if (localExitEvent) CloseHandle(localExitEvent);
-    input::ShutdownCaptureHost();
     App::Get().Shutdown();
+    input::ShutdownCaptureHost();
     CoUninitialize();
     if (singleton) CloseHandle(singleton);
     return 0;

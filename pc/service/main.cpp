@@ -78,11 +78,12 @@ DWORD WINAPI ServiceCtrlHandler(DWORD control, DWORD eventType, LPVOID /*eventDa
     switch (control) {
         case SERVICE_CONTROL_STOP:
         case SERVICE_CONTROL_SHUTDOWN:
-            ReportStatus(SERVICE_STOP_PENDING, NO_ERROR, 16000);
+            ReportStatus(SERVICE_STOP_PENDING, NO_ERROR, 28000);
             if (g_stopEvent) SetEvent(g_stopEvent);
             return NO_ERROR;
         case SERVICE_CONTROL_SESSIONCHANGE:
             if (eventType == WTS_CONSOLE_CONNECT || eventType == WTS_CONSOLE_DISCONNECT ||
+                eventType == WTS_REMOTE_CONNECT || eventType == WTS_REMOTE_DISCONNECT ||
                 eventType == WTS_SESSION_LOGON || eventType == WTS_SESSION_LOGOFF ||
                 eventType == WTS_SESSION_UNLOCK) {
                 if (g_sessionEvent) SetEvent(g_sessionEvent);
@@ -131,7 +132,7 @@ bool QueryConsoleUserInfo(DWORD sessionId, std::wstring& outSid, std::filesystem
         CoTaskMemFree(localAppData);
     }
     CloseHandle(userToken);
-    return !outSid.empty();
+    return !outSid.empty() && !outPipeInfoPath.empty();
 }
 
 // Creates Global\RinCast.Streamer.Stop with explicit SDDL granting SYNCHRONIZE | EVENT_MODIFY_STATE
@@ -180,7 +181,7 @@ bool WritePipeInfoFile(const std::filesystem::path& path, const std::wstring& us
     const DWORD existingAttrs = GetFileAttributesW(path.c_str());
     if (existingAttrs != INVALID_FILE_ATTRIBUTES && (existingAttrs & FILE_ATTRIBUTE_REPARSE_POINT)) return false;
 
-    const std::wstring sddl = L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;" + userSid + L")";
+    const std::wstring sddl = L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;" + userSid + L")";
     PSECURITY_DESCRIPTOR sd = nullptr;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sd, nullptr)) {
         return false;
@@ -449,7 +450,9 @@ void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
             rotatePipeSecrets();
             // Write pipe secrets before launching Streamer so it configures CaptureHost
             // even if Capture's first launch attempt fails and retries later.
-            WritePipeInfoFile(activePipeInfoPath, activeUserSid, pipeName, nonceHex, 0);
+            if (!WritePipeInfoFile(activePipeInfoPath, activeUserSid, pipeName, nonceHex, 0)) {
+                OutputDebugStringW(L"[WARN] RinCastService: initial WritePipeInfoFile failed\n");
+            }
             captureBackoffMs = userBackoffMs = 1000;
             nextCaptureAttemptMs = nextUserAttemptMs = 0;
         }
@@ -459,7 +462,10 @@ void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
             if (LaunchCaptureHostInSession(activeSession, jobObject, pipeName, nonceHex, activeUserSid,
                                            captureProcess, capturePid)) {
                 captureStartMs = nowMs;
-                WritePipeInfoFile(activePipeInfoPath, activeUserSid, pipeName, nonceHex, capturePid);
+                if (!WritePipeInfoFile(activePipeInfoPath, activeUserSid, pipeName, nonceHex, capturePid)) {
+                    Sleep(50);
+                    WritePipeInfoFile(activePipeInfoPath, activeUserSid, pipeName, nonceHex, capturePid);
+                }
             } else {
                 nextCaptureAttemptMs = nowMs + captureBackoffMs;
                 captureBackoffMs = std::min<DWORD>(captureBackoffMs * 2, 15000);
@@ -581,10 +587,11 @@ int ControlExistingService(bool start) {
     } else {
         SERVICE_STATUS st{};
         ControlService(svc, SERVICE_CONTROL_STOP, &st);
-        for (int i = 0; i < 100; ++i) {
+        for (int i = 0; i < 190; ++i) {
             if (!QueryServiceStatus(svc, &st) || st.dwCurrentState == SERVICE_STOPPED) break;
             Sleep(150);
         }
+        if (st.dwCurrentState != SERVICE_STOPPED) rc = 1;
     }
     CloseServiceHandle(svc);
     CloseServiceHandle(scm);

@@ -208,19 +208,23 @@ bool WriteExact(HANDLE pipe, const void* buf, DWORD bytes) {
     return true;
 }
 
-HANDLE CreateRestrictedPipe(const std::wstring& fullPipeName, const std::wstring& userSid, DWORD maxInstances = 1) {
-    // Allow ONLY SYSTEM (SY), Administrators (BA), and the specific logged-in user SID;
-    // never grant IU/Users/Everyone, and reject remote clients.
-    const std::wstring sddl = L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;" + userSid + L")";
+HANDLE CreateRestrictedPipe(const std::wstring& fullPipeName, const std::wstring& userSid, DWORD maxInstances = 1,
+                            bool firstInstance = false) {
+    // Allow ONLY SYSTEM (SY), Administrators (BA), and the specific logged-in user SID.
+    // Explicit access bits 0x0012019B (READ_CONTROL|SYNCHRONIZE|FILE_READ_DATA|FILE_WRITE_DATA|
+    // FILE_READ_EA|FILE_WRITE_EA|FILE_READ_ATTRIBUTES|FILE_WRITE_ATTRIBUTES) exclude
+    // FILE_CREATE_PIPE_INSTANCE (0x4) so the user cannot squat additional pipe instances.
+    const std::wstring sddl = L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019B;;;" + userSid + L")";
     SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, FALSE};
     PSECURITY_DESCRIPTOR sd = nullptr;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sd, nullptr)) {
         return INVALID_HANDLE_VALUE;
     }
     sa.lpSecurityDescriptor = sd;
+    const DWORD openMode = PIPE_ACCESS_DUPLEX | (firstInstance ? FILE_FLAG_FIRST_PIPE_INSTANCE : 0u);
     HANDLE pipe = CreateNamedPipeW(
         fullPipeName.c_str(),
-        PIPE_ACCESS_DUPLEX,
+        openMode,
         PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
         maxInstances,
         8192,
@@ -503,12 +507,10 @@ void HandleVideoClient(HANDLE pipe, ULONG clientPid, VideoWorker* self) {
                 reply.result = rcs::ipc::kCapResultNewFrame;
                 reply.slot = nextSlot;
                 reply.hasDesktop = 1u;
-            } else if (acqHr == WAIT_ABANDONED) {
+            } else {
                 reply.result = rcs::ipc::kCapResultLost;
                 WriteExact(pipe, &reply, sizeof(reply));
                 break;
-            } else {
-                reply.result = rcs::ipc::kCapResultNoChange;
             }
         } else if (res == rcs::DesktopCapture::Result::NoChange) {
             reply.result = rcs::ipc::kCapResultNoChange;
@@ -550,7 +552,7 @@ int wmain(int argc, wchar_t** argv) {
     GetModuleFileNameW(nullptr, selfBuf, MAX_PATH);
     const bool requireSignature = VerifyAuthenticode(selfBuf);
 
-    HANDLE pipe = CreateRestrictedPipe(fullPipeName, userSid, 1);
+    HANDLE pipe = CreateRestrictedPipe(fullPipeName, userSid, 1, true);
     if (pipe == INVALID_HANDLE_VALUE) {
         fwprintf(stderr, L"[ERROR] CaptureHost: CreateNamedPipeW failed (err=%lu)\n", GetLastError());
         return 1;
@@ -558,13 +560,19 @@ int wmain(int argc, wchar_t** argv) {
 
     std::thread videoAcceptThread([videoPipeName, userSid, expectedStreamer, requireSignature, expectedNonce] {
         constexpr DWORD kMaxVideoInstances = 8;
+        bool firstVideoInstance = true;
         while (!g_stop.load(std::memory_order_relaxed)) {
             ReapFinishedVideoWorkers();
-            HANDLE vpipe = CreateRestrictedPipe(videoPipeName, userSid, kMaxVideoInstances);
+            HANDLE vpipe = CreateRestrictedPipe(videoPipeName, userSid, kMaxVideoInstances, firstVideoInstance);
             if (vpipe == INVALID_HANDLE_VALUE) {
+                if (firstVideoInstance && GetLastError() == ERROR_ACCESS_DENIED) {
+                    fwprintf(stderr, L"[ERROR] CaptureHost: video pipe name already squatted\n");
+                    break;
+                }
                 Sleep(200);
                 continue;
             }
+            firstVideoInstance = false;
             const BOOL connected = ConnectNamedPipe(vpipe, nullptr) || GetLastError() == ERROR_PIPE_CONNECTED;
             if (!connected || g_stop.load(std::memory_order_relaxed)) {
                 DisconnectNamedPipe(vpipe);
@@ -622,10 +630,10 @@ int wmain(int argc, wchar_t** argv) {
             CancelIoEx(pipe, nullptr);
             if (videoAcceptHandle) CancelSynchronousIo(videoAcceptHandle);
             HANDLE wakeIn = CreateFileW(fullPipeName.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
-                                        0, nullptr);
+                                        SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
             if (wakeIn != INVALID_HANDLE_VALUE) CloseHandle(wakeIn);
             HANDLE wakeVid = CreateFileW(videoPipeName.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
-                                         0, nullptr);
+                                         SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
             if (wakeVid != INVALID_HANDLE_VALUE) CloseHandle(wakeVid);
             {
                 std::lock_guard lock(g_videoWorkersMutex);
@@ -683,10 +691,12 @@ int wmain(int argc, wchar_t** argv) {
             }
         }
 
-        FlushFileBuffers(pipe);
+        if (!g_stop.load(std::memory_order_acquire)) FlushFileBuffers(pipe);
         DisconnectNamedPipe(pipe);
     }
 
+    // Join stopWatcher before closing pipe or joining threads whose handles stopWatcher may cancel.
+    if (stopWatcher.joinable()) stopWatcher.join();
     CloseHandle(pipe);
     if (videoAcceptThread.joinable()) videoAcceptThread.join();
     {
@@ -699,6 +709,5 @@ int wmain(int argc, wchar_t** argv) {
             if (w->thread.joinable()) w->thread.join();
         }
     }
-    if (stopWatcher.joinable()) stopWatcher.join();
     return 0;
 }

@@ -54,6 +54,7 @@ class RemoteDesktopCapture {
     POINT m_cursorPos{-1, -1};
     std::wstring m_pipeBasePath;
     uint8_t m_nonce[16]{};
+    uint32_t m_expectedServerPid = 0;
     int m_connectFails = 0;
     ULONGLONG m_nextReconnectMs = 0;
     DWORD m_backoffMs = 250;

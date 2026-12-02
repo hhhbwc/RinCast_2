@@ -16,14 +16,15 @@ namespace rcs {
 namespace fs = std::filesystem;
 
 static fs::path FindArt(const fs::path& steam, const std::string& appId) {
+    if (!IsAsciiDigits(appId)) return {};
     const fs::path cache = steam / "appcache" / "librarycache";
+    std::error_code ec;
     // Classic layout: <appid>_library_600x900.jpg, newer: <appid>/library_600x900.jpg (possibly nested).
     for (const char* name : {"_library_600x900.jpg", "_header.jpg"}) {
         const fs::path p = cache / (appId + name);
-        if (fs::exists(p)) return p;
+        if (fs::exists(p, ec)) return p;
     }
     const fs::path dir = cache / appId;
-    std::error_code ec;
     if (fs::is_directory(dir, ec)) {
         fs::path header;
         for (const auto& e : fs::recursive_directory_iterator(dir, ec)) {

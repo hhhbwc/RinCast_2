@@ -148,9 +148,13 @@ bool RemoteDesktopCapture::ReloadPipeInfoFromDisk() {
             uint8_t newNonce[16]{};
             if (!newPipe.empty() && ParseHex16(Widen(j["nonce"].get<std::string>()), newNonce)) {
                 const std::wstring newPath = L"\\\\.\\pipe\\" + newPipe;
-                const bool changed = (newPath != m_pipeBasePath) || (std::memcmp(m_nonce, newNonce, 16) != 0);
+                uint32_t newPid = 0;
+                if (j.contains("pid") && j["pid"].is_number_unsigned()) newPid = j["pid"].get<uint32_t>();
+                const bool changed = (newPath != m_pipeBasePath) || (std::memcmp(m_nonce, newNonce, 16) != 0) ||
+                                     (newPid != 0 && newPid != m_expectedServerPid);
                 m_pipeBasePath = newPath;
                 std::memcpy(m_nonce, newNonce, 16);
+                m_expectedServerPid = newPid;
                 return changed;
             }
         }
@@ -162,16 +166,29 @@ bool RemoteDesktopCapture::ReloadPipeInfoFromDisk() {
 bool RemoteDesktopCapture::ConnectAndInit() {
     Disconnect();
     if (!m_device || m_pipeBasePath.empty()) return false;
+    if (m_expectedServerPid == 0) ReloadPipeInfoFromDisk();
 
     ComPtr<ID3D11Device1> dev1;
     if (FAILED(m_device.As(&dev1)) || !dev1) return false;
 
     const std::wstring videoPipe = m_pipeBasePath + L".video";
-    HANDLE h = CreateFileW(videoPipe.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    HANDLE h = CreateFileW(videoPipe.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                           SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
         ++m_connectFails;
         if (ReloadPipeInfoFromDisk()) m_fastRetryUsed = false;
         return false;
+    }
+    if (m_expectedServerPid != 0) {
+        ULONG serverPid = 0;
+        if (!GetNamedPipeServerProcessId(h, &serverPid) || serverPid != m_expectedServerPid) {
+            RC_LOGW("RemoteDesktopCapture: unexpected pipe server pid=%lu (expected=%u); rejecting",
+                    serverPid, m_expectedServerPid);
+            CloseHandle(h);
+            ++m_connectFails;
+            if (ReloadPipeInfoFromDisk()) m_fastRetryUsed = false;
+            return false;
+        }
     }
 
     ipc::VideoAuthReq authReq{ipc::kVideoIpcMagic, ipc::kOpVideoAuth, {}};
@@ -290,12 +307,10 @@ DesktopCapture::Result RemoteDesktopCapture::Capture(UINT timeoutMs) {
             m_ringMutex[reply.slot]->ReleaseSync(0);
             return DesktopCapture::Result::NewFrame;
         }
-        if (hr == WAIT_ABANDONED) {
-            RC_LOGW("RemoteDesktopCapture: KeyedMutex abandoned on slot %d; rebuilding ring", reply.slot);
-            Disconnect();
-            return DesktopCapture::Result::Lost;
-        }
-        return DesktopCapture::Result::NoChange;
+        RC_LOGW("RemoteDesktopCapture: KeyedMutex acquire failed (hr=0x%08lX) on slot %d; rebuilding ring",
+                static_cast<unsigned long>(hr), reply.slot);
+        Disconnect();
+        return DesktopCapture::Result::Lost;
     }
     if (reply.result == ipc::kCapResultNoChange) return DesktopCapture::Result::NoChange;
     if (reply.result == ipc::kCapResultLost) return DesktopCapture::Result::Lost;
