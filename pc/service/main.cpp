@@ -267,7 +267,7 @@ bool LaunchUserStreamerInSession(DWORD sessionId, HANDLE jobObject, HANDLE& outP
 
     // Pipe name & nonce are passed via ACL-protected %LOCALAPPDATA%\RinCast\capture-pipe.json,
     // never on the command line.
-    std::wstring cmdLine = L"\"" + exe.wstring() + L"\" --minimized";
+    std::wstring cmdLine = L"\"" + exe.wstring() + L"\" --minimized --service-supervised";
     PROCESS_INFORMATION pi{};
     const DWORD flags = CREATE_SUSPENDED | (env ? CREATE_UNICODE_ENVIRONMENT : 0);
     const BOOL ok = CreateProcessAsUserW(primaryToken, exe.c_str(), cmdLine.data(), nullptr, nullptr, FALSE, flags, env,

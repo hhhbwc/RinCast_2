@@ -89,6 +89,46 @@ void OpenAsUser(const std::wstring& target) {
     ShellExecuteW(nullptr, L"open", L"explorer.exe", (L"\"" + target + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
 }
 
+bool IsServiceRunning(const wchar_t* serviceName) {
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm) return false;
+    SC_HANDLE svc = OpenServiceW(scm, serviceName, SERVICE_QUERY_STATUS);
+    bool running = false;
+    if (svc) {
+        SERVICE_STATUS_PROCESS ssp{};
+        DWORD bytesNeeded = 0;
+        if (QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, reinterpret_cast<LPBYTE>(&ssp), sizeof(ssp),
+                                 &bytesNeeded)) {
+            running = (ssp.dwCurrentState == SERVICE_RUNNING);
+        }
+        CloseServiceHandle(svc);
+    }
+    CloseServiceHandle(scm);
+    return running;
+}
+
+void OpenOrWakeStreamer(const std::wstring& exePath) {
+    constexpr wchar_t kStreamerWindowClass[] = L"RinCastStreamerWindow";
+    constexpr UINT WM_STREAMER_SHOW = WM_APP + 3;
+    if (IsServiceRunning(L"RinCastService")) {
+        for (int i = 0; i < 25; ++i) {
+            if (HWND existing = FindWindowW(kStreamerWindowClass, nullptr)) {
+                PostMessageW(existing, WM_STREAMER_SHOW, 0, 0);
+                return;
+            }
+            Sleep(200);
+        }
+        HANDLE mutex = OpenMutexW(SYNCHRONIZE, FALSE, L"Local\\RinCast.Streamer.Singleton");
+        if (mutex) {
+            CloseHandle(mutex);
+            OpenAsUser(exePath);
+        }
+        // Service is running; never race it to claim Local\RinCast.Streamer.Singleton.
+        return;
+    }
+    OpenAsUser(exePath);
+}
+
 // ---- the payload: files appended to this program ----------------------------------------
 // [file]... then [u64 start][u32 count][magic]. Each file: u32 path length, UTF-8 path with
 // '/', u64 size, bytes.
@@ -456,7 +496,7 @@ void Paint(HDC dc, const RECT& client) {
                 const RECT close{open.left - g.S(12) - bw, by, open.left - g.S(12), by + bh};
                 AddButton(L"Close", 0, close, Close);
                 AddButton(L"Open RinCast Streamer", 1, open, [] {
-                    OpenAsUser((fs::path(g.options.dir) / L"RinCast Streamer.exe").wstring());
+                    OpenOrWakeStreamer((fs::path(g.options.dir) / L"RinCast Streamer.exe").wstring());
                     Close();
                 });
             } else {
@@ -648,7 +688,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (g.worker.joinable()) g.worker.join();
             g.page = wp == 0 ? Page::Done : Page::Failed;
             if (g.page == Page::Done && g.mode == Mode::Install && g.openWhenDone)
-                OpenAsUser((fs::path(g.options.dir) / L"RinCast Streamer.exe").wstring());
+                OpenOrWakeStreamer((fs::path(g.options.dir) / L"RinCast Streamer.exe").wstring());
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
