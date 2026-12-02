@@ -210,8 +210,17 @@ void AudioPlayer::PushPacket(const uint8_t* data, size_t size) {
     int16_t pcm[5760 * 2];
     std::lock_guard lock(m_mutex);
     if (!m_enabled) return;
-    if (m_restart.exchange(false)) {
-        if (!StartLocked()) return;
+    if (m_restart.load() || !m_stream) {
+        const int64_t now = rc::NowNs();
+        if (m_lastRestartNs && now - m_lastRestartNs < 500'000'000LL) return;
+        m_lastRestartNs = now;
+        m_restart.store(false);
+        if (!StartLocked()) {
+            // Keep retry armed so transient Android audio route switches (BT/USB-C)
+            // never leave the session permanently silent.
+            m_restart.store(true);
+            return;
+        }
     }
     // Too late (a newer packet was already played): playing it now would scramble the
     // sound. A big jump back means the PC restarted its stream.
