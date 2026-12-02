@@ -20,12 +20,13 @@ namespace rcs::steamvr {
 namespace fs = std::filesystem;
 
 std::optional<fs::path> SteamPath() {
+    std::error_code ec;
     if (auto p = RegReadString(HKEY_CURRENT_USER, L"Software\\Valve\\Steam", L"SteamPath")) {
         fs::path path(*p);
-        if (fs::exists(path)) return path.make_preferred();
+        if (fs::exists(path, ec)) return path.make_preferred();
     }
     if (auto p = RegReadString(HKEY_LOCAL_MACHINE, L"SOFTWARE\\WOW6432Node\\Valve\\Steam", L"InstallPath")) {
-        if (fs::exists(*p)) return fs::path(*p);
+        if (fs::exists(*p, ec)) return fs::path(*p);
     }
     return std::nullopt;
 }
@@ -41,20 +42,21 @@ std::vector<fs::path> SteamLibraries() {
     ss << f.rdbuf();
     for (const std::string& unescaped : ParseSteamLibraryVdfPaths(ss.str())) {
         fs::path lib = fs::path(Widen(unescaped));
+        std::error_code ec;
         bool dup = false;
         for (const auto& l : libs) {
-            std::error_code ec;
             if (fs::equivalent(l, lib, ec)) dup = true;
         }
-        if (!dup && fs::exists(lib)) libs.push_back(lib);
+        if (!dup && fs::exists(lib, ec)) libs.push_back(lib);
     }
     return libs;
 }
 
 std::optional<fs::path> SteamVrPath() {
     for (const auto& lib : SteamLibraries()) {
+        std::error_code ec;
         const auto p = lib / "steamapps" / "common" / "SteamVR";
-        if (fs::exists(p / "bin" / "win64" / "vrserver.exe")) return p;
+        if (fs::exists(p / "bin" / "win64" / "vrserver.exe", ec)) return p;
     }
     return std::nullopt;
 }
@@ -100,12 +102,16 @@ void Restart() {
 }
 
 fs::path DriverDirectory() {
+    std::error_code ec;
     // Installed layout: <install>\RinCast Streamer.exe and <install>\steamvr\rincast\driver.vrdrivermanifest
     const fs::path installed = ExeDir() / "driver" / "rincast";
-    if (fs::exists(installed / "driver.vrdrivermanifest")) return installed;
+    if (fs::exists(installed / "driver.vrdrivermanifest", ec)) return installed;
     // Development build layout.
     const fs::path dev = ExeDir() / ".." / "driver" / "rincast";
-    if (fs::exists(dev / "driver.vrdrivermanifest")) return fs::weakly_canonical(dev);
+    if (fs::exists(dev / "driver.vrdrivermanifest", ec)) {
+        const fs::path canonical = fs::weakly_canonical(dev, ec);
+        return ec ? dev : canonical;
+    }
     return installed;
 }
 
@@ -352,15 +358,19 @@ namespace fs = std::filesystem;
 static const wchar_t* kKey = L"SOFTWARE\\Khronos\\OpenXR\\1";
 
 fs::path RinCastManifest() {
+    std::error_code ec;
     const fs::path installed = ExeDir() / "openxr" / "rincast-openxr.json";
-    if (fs::exists(installed)) return installed;
-    return fs::weakly_canonical(ExeDir() / ".." / "openxr" / "rincast-openxr.json");
+    if (fs::exists(installed, ec)) return installed;
+    const fs::path dev = ExeDir() / ".." / "openxr" / "rincast-openxr.json";
+    const fs::path canonical = fs::weakly_canonical(dev, ec);
+    return ec ? dev : canonical;
 }
 
 std::optional<fs::path> SteamVrManifest() {
     if (auto svr = steamvr::SteamVrPath()) {
+        std::error_code ec;
         const auto p = *svr / "steamxr_win64.json";
-        if (fs::exists(p)) return p;
+        if (fs::exists(p, ec)) return p;
     }
     return std::nullopt;
 }

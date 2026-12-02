@@ -182,6 +182,7 @@ class ClientSession : public std::enable_shared_from_this<ClientSession> {
     bool m_vpn;       // no account, but through a tunnel
     bool m_slowPath;  // either way: smaller packets, a careful bitrate
     std::atomic<bool> m_closed{false};
+    std::mutex m_lifecycleMutex;
     // AUTO LogOnly line throttle (same classification flapping across a tier edge).
     std::string m_lastAutoLogKey;
     int64_t m_lastAutoLogNs = 0;

@@ -236,6 +236,21 @@ bool HasPayload() {
     return f && std::equal(magic, magic + 8, kMagic);
 }
 
+bool IsSafeRelativePayloadPath(const std::string& rel) {
+    if (rel.empty() || rel.size() > 4096) return false;
+    if (rel.front() == '/' || rel.front() == '\\') return false;
+    for (unsigned char c : rel) {
+        if (c == '\0' || c == '\\' || c == ':') return false;
+        if (c < 0x20) return false;
+    }
+    const fs::path p = fs::path(Widen(rel));
+    if (p.has_root_path() || p.has_root_name()) return false;
+    for (const auto& part : p) {
+        if (part == L".." || part == L".") return false;
+    }
+    return true;
+}
+
 bool Extract(const fs::path& to) {
     std::ifstream f(SelfPath(), std::ios::binary);
     uint64_t start = 0;
@@ -246,6 +261,7 @@ bool Extract(const fs::path& to) {
     if (!f) return false;
     f.seekg(std::streamoff(start));
     std::vector<char> buf(1 << 20);
+    std::error_code ec;
     for (uint32_t i = 0; i < count; i++) {
         uint32_t len = 0;
         uint64_t size = 0;
@@ -254,10 +270,10 @@ bool Extract(const fs::path& to) {
         std::string rel(len, '\0');
         f.read(rel.data(), len);
         f.read(reinterpret_cast<char*>(&size), 8);
+        if (!f || !IsSafeRelativePayloadPath(rel)) return false;
         const fs::path path = to / fs::path(Widen(rel));
-        // Nothing outside the folder it's unpacked to.
-        if (rel.find("..") != std::string::npos || !f) return false;
-        fs::create_directories(path.parent_path());
+        fs::create_directories(path.parent_path(), ec);
+        if (ec) return false;
         std::ofstream o(path, std::ios::binary | std::ios::trunc);
         for (uint64_t left = size; left > 0;) {
             const size_t n = size_t(std::min<uint64_t>(left, buf.size()));
@@ -266,6 +282,9 @@ bool Extract(const fs::path& to) {
             if (!f || !o) return false;
             left -= n;
         }
+        o.flush();
+        o.close();
+        if (o.fail()) return false;
     }
     return true;
 }
@@ -333,14 +352,71 @@ struct Options {
     bool keepSettings = false;
 };
 
+bool IsSafeInstallDirArg(const std::wstring& dir) {
+    if (dir.empty()) return false;
+    for (wchar_t c : dir) {
+        if (c < 0x20 || c == L'"') return false;
+    }
+    return true;
+}
+
+bool CreateAdminStagingDir(const wchar_t* prefix, fs::path& outDir) {
+    wchar_t base[MAX_PATH]{};
+    fs::path root;
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_COMMON_APPDATA, nullptr, 0, base)) && base[0]) {
+        root = fs::path(base) / L"RinCastSetup";
+        PSECURITY_DESCRIPTOR rootSd = nullptr;
+        SECURITY_ATTRIBUTES rootSa{sizeof(rootSa), nullptr, FALSE};
+        if (ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)",
+                                                               SDDL_REVISION_1, &rootSd, nullptr)) {
+            rootSa.lpSecurityDescriptor = rootSd;
+            CreateDirectoryW(root.c_str(), &rootSa);
+            LocalFree(rootSd);
+        }
+    }
+    if (root.empty() || !IsAdminOnlyPathAcl(root)) {
+        wchar_t temp[MAX_PATH]{};
+        GetTempPathW(MAX_PATH, temp);
+        root = fs::path(temp);
+    }
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)",
+                                                           SDDL_REVISION_1, &sd, nullptr)) {
+        return false;
+    }
+    SECURITY_ATTRIBUTES sa{sizeof(sa), sd, FALSE};
+    const ULONGLONG tick = GetTickCount64();
+    const DWORD pid = GetCurrentProcessId();
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        const fs::path cand = root / (std::wstring(prefix) + std::to_wstring(pid) + L"-" + std::to_wstring(tick) +
+                                      L"-" + std::to_wstring(attempt));
+        if (CreateDirectoryW(cand.c_str(), &sa)) {
+            const DWORD attrs = GetFileAttributesW(cand.c_str());
+            if (attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_REPARSE_POINT)) {
+                LocalFree(sd);
+                outDir = cand;
+                return true;
+            }
+        }
+    }
+    LocalFree(sd);
+    return false;
+}
+
 int Install(const Options& o, const Progress& p, std::wstring& error, std::wstring& log) {
-    wchar_t temp[MAX_PATH];
-    GetTempPathW(MAX_PATH, temp);
-    const fs::path work = fs::path(temp) / (L"RinCast-Setup-" + std::to_wstring(GetCurrentProcessId()));
+    if (!IsSafeInstallDirArg(o.dir)) {
+        error = L"Invalid install directory path.";
+        return 1;
+    }
+    fs::path work;
+    if (!CreateAdminStagingDir(L"RinCast-Setup-", work)) {
+        error = L"Could not create a secure temporary setup folder.";
+        return 1;
+    }
     std::error_code ec;
-    fs::remove_all(work, ec);
     p.step(L"Unpacking");
     if (!Extract(work)) {
+        fs::remove_all(work, ec);
         error = L"This setup file is damaged. Download it again.";
         return 1;
     }
@@ -357,11 +433,12 @@ int Uninstall(const Options& o, const Progress& p, std::wstring& error, std::wst
     const fs::path dir(o.dir);
     const fs::path script = dir / L"uninstall.ps1";
     const fs::path sentinel = dir / L".rincast-install";
-    if (!fs::exists(script)) {
+    std::error_code ec;
+    if (!fs::exists(script, ec)) {
         error = L"RinCast's uninstaller is missing from " + o.dir + L".";
         return 1;
     }
-    if (!fs::exists(sentinel) || !IsAdminOnlyPathAcl(dir) || !IsAdminOnlyPathAcl(script)) {
+    if (!fs::exists(sentinel, ec) || !IsAdminOnlyPathAcl(dir) || !IsAdminOnlyPathAcl(script)) {
         error = L"Refusing to run elevated uninstaller from untrusted directory: " + o.dir;
         return 1;
     }
@@ -959,8 +1036,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         if (has(L"--from-temp") && !value(L"--dir").empty()) {
             g.options.dir = value(L"--dir");
         } else {
+            std::error_code ec;
             const fs::path selfDir = self.parent_path();
-            if (fs::exists(selfDir / L"uninstall.ps1") && fs::exists(selfDir / L".rincast-install")) {
+            if (fs::exists(selfDir / L"uninstall.ps1", ec) && fs::exists(selfDir / L".rincast-install", ec)) {
                 g.options.dir = selfDir.wstring();
             } else {
                 const std::wstring hklmLoc = RegStringIn(HKEY_LOCAL_MACHINE, L"InstallLocation");
@@ -980,28 +1058,31 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     if (g.mode == Mode::Uninstall) {
         // The uninstaller lives in the folder it removes: run from a copy outside it.
         if (!has(L"--from-temp")) {
-            wchar_t temp[MAX_PATH];
-            GetTempPathW(MAX_PATH, temp);
-            const fs::path copy = fs::path(temp) / L"Uninstall RinCast.exe";
+            fs::path copyDir;
             std::error_code ec;
-            fs::copy_file(self, copy, fs::copy_options::overwrite_existing, ec);
-            if (!ec) {
-                std::wstring cmd = L"\"" + copy.wstring() + L"\" --uninstall --from-temp --dir \"" + g.options.dir + L"\"";
-                if (quiet) cmd += L" --quiet";
-                if (g.options.keepSettings) cmd += L" --keep-settings";
-                STARTUPINFOW si{sizeof(si)};
-                PROCESS_INFORMATION pi{};
-                if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
-                    WaitForSingleObject(pi.hProcess, quiet ? INFINITE : 0);
-                    DWORD code = 0;
-                    GetExitCodeProcess(pi.hProcess, &code);
-                    CloseHandle(pi.hProcess);
-                    CloseHandle(pi.hThread);
-                    return quiet ? int(code) : 0;
+            if (CreateAdminStagingDir(L"RinCast-Uninstall-", copyDir)) {
+                const fs::path copy = copyDir / L"Uninstall RinCast.exe";
+                fs::copy_file(self, copy, fs::copy_options::overwrite_existing, ec);
+                if (!ec && IsSafeInstallDirArg(g.options.dir)) {
+                    std::wstring cmd =
+                        L"\"" + copy.wstring() + L"\" --uninstall --from-temp --dir \"" + g.options.dir + L"\"";
+                    if (quiet) cmd += L" --quiet";
+                    if (g.options.keepSettings) cmd += L" --keep-settings";
+                    STARTUPINFOW si{sizeof(si)};
+                    PROCESS_INFORMATION pi{};
+                    if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+                        WaitForSingleObject(pi.hProcess, quiet ? INFINITE : 0);
+                        DWORD code = 0;
+                        GetExitCodeProcess(pi.hProcess, &code);
+                        CloseHandle(pi.hProcess);
+                        CloseHandle(pi.hThread);
+                        return quiet ? int(code) : 0;
+                    }
                 }
             }
         } else {
             MoveFileExW(self.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);  // the copy goes on the next restart
+            MoveFileExW(self.parent_path().c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
         }
     }
 

@@ -300,7 +300,21 @@ std::string VrBridgeHost::ApplicationName() const {
     char name[sizeof(m_shared->applicationName)];
     std::memcpy(name, m_shared->applicationName, sizeof(name));
     name[sizeof(name) - 1] = 0;
-    return name;
+    size_t len = std::strlen(name);
+    // If truncated inside a multi-byte UTF-8 sequence, trim trailing incomplete bytes so json::dump() never throws.
+    if (len > 0) {
+        size_t i = len;
+        while (i > 0 && (uint8_t(name[i - 1]) & 0xC0u) == 0x80u) --i;
+        if (i > 0) {
+            const uint8_t lead = uint8_t(name[i - 1]);
+            size_t seqLen = 1;
+            if ((lead & 0xE0u) == 0xC0u) seqLen = 2;
+            else if ((lead & 0xF0u) == 0xE0u) seqLen = 3;
+            else if ((lead & 0xF8u) == 0xF0u) seqLen = 4;
+            if (i - 1 + seqLen > len) len = i - 1;
+        }
+    }
+    return std::string(name, len);
 }
 
 // A producer (vrserver or a game) that dies mid-frame leaves a slot in the

@@ -177,14 +177,25 @@ bool ReadFileBytes(const std::filesystem::path& path, std::vector<uint8_t>& out)
 }
 
 bool WriteFileAtomic(const std::filesystem::path& path, const std::string& data) {
-    const auto tmp = path.wstring() + L".tmp";
+    static std::atomic<uint64_t> seq{0};
+    const auto tmp = path.wstring() + L".tmp." + std::to_wstring(GetCurrentProcessId()) + L"." +
+                     std::to_wstring(seq.fetch_add(1, std::memory_order_relaxed));
     {
         std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
         if (!f) return false;
         f.write(data.data(), std::streamsize(data.size()));
-        if (!f) return false;
+        f.flush();
+        f.close();
+        if (f.fail()) {
+            DeleteFileW(tmp.c_str());
+            return false;
+        }
     }
-    return MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+    if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
+    return true;
 }
 
 std::string ComputerName() {

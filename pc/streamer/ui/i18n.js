@@ -322,7 +322,7 @@ const STRINGS = {
     "confirm.public.title": "Allow headsets on Public networks?",
     "confirm.public.text": "On a network set as Public, such as in a café or hotel, anyone can then see this PC's name, graphics card and RinCast account name in RinCast, and ask to connect. {risk} Windows asks for your permission next.",
     "confirm.public.riskGuarded": "A new headset still has to be allowed on this PC.",
-    "confirm.public.riskUnguarded": "\\",
+    "confirm.public.riskUnguarded": "Asking before a new headset connects is off, so anyone on such a network could see your screen and control this PC. Turn it on under Headsets first.",
     "confirm.restartSteamvr.title": "Restart SteamVR?",
     "confirm.restartSteamvr.text": "Any running VR game closes.",
     "confirm.restartSteamvr.action": "Restart",

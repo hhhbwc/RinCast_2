@@ -296,8 +296,9 @@ function submitSetting(key) {
     () => settingError(intent.el, t("err.noResponse"))).then((r) => {
     if (r.settings) acceptSettings(r.settings);
     const failed = r.ok === false || !r.settings;
-    settingError(intent.el, failed ? r.error || t("err.save") : "");
-    if (intent.value !== sent || (intent.generation !== generation && confirmedSettings[key] !== intent.value)) submitSetting(key);
+    if (failed) settingError(intent.el, r.error || t("err.save"));
+    else settingError(intent.el, "");
+    if (!failed && (intent.value !== sent || (intent.generation !== generation && confirmedSettings?.[key] !== intent.value))) submitSetting(key);
     else settingIntents.delete(key);
     overlaySettings();
     if (!state) return;
@@ -735,10 +736,16 @@ function button(label, kind, onClick) {
 const dialog = $("#approval");
 let approvalFor = null;
 function showApproval(a) {
+  if (dialog.open) {
+    if (approvalFor && approvalFor.deviceId !== a.deviceId) return;  // never swap identity mid-decision
+    approvalFor = a;
+    $("#approvalTitle").textContent = t("home.allowDevice", { name: a.deviceName });
+    $("#approvalText").textContent = t("home.approvalText", { model: a.model || t("home.aHeadset"), address: a.address });
+    return;
+  }
   approvalFor = a;
   $("#approvalTitle").textContent = t("home.allowDevice", { name: a.deviceName });
   $("#approvalText").textContent = t("home.approvalText", { model: a.model || t("home.aHeadset"), address: a.address });
-  if (dialog.open) return;  // state updates must not move focus
   dialog.returnValue = "";
   dialog.showModal();
   $("#denyBtn").focus();
@@ -1182,6 +1189,7 @@ function renderAll() {
   renderStatus();
   renderFirewall();
   renderDependents();
+  renderAutoscale();
   renderAudio();
   renderVr();
   renderDevices();

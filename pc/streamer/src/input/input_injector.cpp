@@ -108,6 +108,7 @@ struct CapturePipeState {
     std::deque<std::vector<INPUT>> queue;
     std::wstring pipePath;
     uint8_t nonce[16]{};
+    uint32_t expectedServerPid = 0;
     bool configured = false;
     bool stop = false;
     bool workerDone = true;
@@ -176,11 +177,18 @@ struct CapturePipeState {
             g_inReleaseAll = false;
             if (localSent == 0) {
                 // Likely on a secure desktop where local SendInput is blocked: prepend key-ups
-                // so they are sent immediately once CaptureHost reconnects.
+                // in chunks <= 64 so they are never dropped even under queue pressure.
                 std::lock_guard lock(mutex);
                 if (!stop && generation == myGen) {
-                    if (rel.size() > 64) rel.resize(64);
-                    queue.push_front(std::move(rel));
+                    std::vector<std::vector<INPUT>> chunks;
+                    for (size_t off = 0; off < rel.size(); off += 64) {
+                        const size_t n = std::min<size_t>(64, rel.size() - off);
+                        chunks.emplace_back(rel.begin() + off, rel.begin() + off + n);
+                    }
+                    for (auto it = chunks.rbegin(); it != chunks.rend(); ++it) {
+                        if (queue.size() >= kQueueCap) queue.pop_back();
+                        queue.push_front(std::move(*it));
+                    }
                 }
             }
         };
@@ -204,10 +212,14 @@ struct CapturePipeState {
                     uint8_t newNonce[16]{};
                     if (!newPipe.empty() && ParseHex16(Widen(j["nonce"].get<std::string>()), newNonce)) {
                         const std::wstring newPath = L"\\\\.\\pipe\\" + newPipe;
+                        uint32_t newPid = 0;
+                        if (j.contains("pid") && j["pid"].is_number_unsigned()) newPid = j["pid"].get<uint32_t>();
                         std::lock_guard lock(mutex);
-                        const bool changed = (newPath != pipePath) || (std::memcmp(nonce, newNonce, 16) != 0);
+                        const bool changed = (newPath != pipePath) || (std::memcmp(nonce, newNonce, 16) != 0) ||
+                                             (newPid != 0 && newPid != expectedServerPid);
                         pipePath = newPath;
                         std::memcpy(nonce, newNonce, 16);
+                        expectedServerPid = newPid;
                         return changed;
                     }
                 }
@@ -223,11 +235,20 @@ struct CapturePipeState {
 
             std::wstring path;
             uint8_t nonceCopy[16]{};
+            uint32_t expectedPidCopy = 0;
             {
                 std::lock_guard lock(mutex);
                 if (!configured || stop) return false;
                 path = pipePath;
                 std::memcpy(nonceCopy, nonce, 16);
+                expectedPidCopy = expectedServerPid;
+            }
+            if (expectedPidCopy == 0) {
+                reloadPipeInfo();
+                std::lock_guard lock(mutex);
+                path = pipePath;
+                std::memcpy(nonceCopy, nonce, 16);
+                expectedPidCopy = expectedServerPid;
             }
 
             auto handleFail = [&] {
@@ -238,10 +259,21 @@ struct CapturePipeState {
                 nextConnectMs = now + delay;
             };
 
-            HANDLE h = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+            HANDLE h = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                                   SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
             if (h == INVALID_HANDLE_VALUE) {
                 handleFail();
                 return false;
+            }
+            if (expectedPidCopy != 0) {
+                ULONG serverPid = 0;
+                if (!GetNamedPipeServerProcessId(h, &serverPid) || serverPid != expectedPidCopy) {
+                    RC_LOGW("InputInjector: unexpected pipe server pid=%lu (expected=%u); rejecting",
+                            serverPid, expectedPidCopy);
+                    CloseHandle(h);
+                    handleFail();
+                    return false;
+                }
             }
 
             IpcHandshake hs{kIpcMagic, kOpAuth, {}};
@@ -416,6 +448,7 @@ void MouseWheel(float dx, float dy) {
 }
 
 void Key(unsigned short vk, bool down) {
+    if (vk == 0 || vk > 254) return;
     INPUT in{};
     in.type = INPUT_KEYBOARD;
     in.ki.wVk = vk;
@@ -466,7 +499,12 @@ void TogglePcKeyboard() {
         nullptr, L"open", L"C:\\Program Files\\Common Files\\microsoft shared\\ink\\TabTip.exe",
         nullptr, nullptr, SW_SHOWNORMAL);
     if (reinterpret_cast<INT_PTR>(r1) > 32) return;
-    ShellExecuteW(nullptr, L"open", L"osk.exe", nullptr, nullptr, SW_SHOWNORMAL);
+    wchar_t sysDir[MAX_PATH]{};
+    const UINT n = GetSystemDirectoryW(sysDir, MAX_PATH);
+    if (n > 0 && n < MAX_PATH) {
+        const std::wstring oskPath = std::wstring(sysDir) + L"\\osk.exe";
+        ShellExecuteW(nullptr, L"open", oskPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    }
 }
 
 void ReleaseAll() {

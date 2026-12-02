@@ -309,19 +309,32 @@ void ClientSession::ApplyInputSetting(bool announce) {
 ClientSession::~ClientSession() { Close("destroyed"); }
 
 void ClientSession::Start() {
+    std::lock_guard lock(m_lifecycleMutex);
+    if (m_closed.load() || m_worker.joinable()) return;
     m_worker = std::thread([this] { WorkerLoop(); });
 }
 
 void ClientSession::Close(const std::string& reason) {
-    if (m_closed.exchange(true)) return;
-    RC_LOGI("Session with %s closed (%s)", m_hello.deviceName.c_str(), reason.c_str());
-    m_connection->SendDisconnect();
+    std::thread workerToJoin;
+    bool firstClose = false;
     {
-        std::lock_guard lock(m_queueMutex);
-        m_queue.clear();
+        std::lock_guard lock(m_lifecycleMutex);
+        firstClose = !m_closed.exchange(true);
+        if (m_worker.joinable() && m_worker.get_id() != std::this_thread::get_id()) {
+            workerToJoin = std::move(m_worker);
+        }
     }
-    m_queueCv.notify_all();
-    if (m_worker.joinable() && m_worker.get_id() != std::this_thread::get_id()) m_worker.join();
+    if (firstClose) {
+        RC_LOGI("Session with %s closed (%s)", m_hello.deviceName.c_str(), reason.c_str());
+        m_connection->SendDisconnect();
+        {
+            std::lock_guard lock(m_queueMutex);
+            m_queue.clear();
+        }
+        m_queueCv.notify_all();
+    }
+    if (workerToJoin.joinable()) workerToJoin.join();
+    if (!firstClose) return;
 
     std::map<uint8_t, std::unique_ptr<DesktopStream>> desktop;
     std::unique_ptr<VrStream> vr;
