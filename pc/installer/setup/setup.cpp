@@ -9,7 +9,9 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <aclapi.h>
 #include <dwmapi.h>
+#include <sddl.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
@@ -66,11 +68,76 @@ std::wstring SelfPath() {
     return p;
 }
 
-std::wstring RegString(const wchar_t* name) {
+std::wstring RegStringIn(HKEY root, const wchar_t* name) {
     wchar_t buf[1024];
     DWORD size = sizeof(buf);
-    if (RegGetValueW(HKEY_CURRENT_USER, kUninstallKey, name, RRF_RT_REG_SZ, nullptr, buf, &size) != ERROR_SUCCESS) return {};
+    if (RegGetValueW(root, kUninstallKey, name, RRF_RT_REG_SZ, nullptr, buf, &size) != ERROR_SUCCESS) return {};
     return buf;
+}
+
+std::wstring RegString(const wchar_t* name) {
+    // Prefer HKLM (system-wide admin install) before falling back to legacy HKCU per-user install.
+    std::wstring v = RegStringIn(HKEY_LOCAL_MACHINE, name);
+    if (!v.empty()) return v;
+    return RegStringIn(HKEY_CURRENT_USER, name);
+}
+
+bool IsAllowedAdminSid(PSID sid, bool allowCreatorOwner) {
+    if (!sid || !IsValidSid(sid)) return false;
+    LPWSTR str = nullptr;
+    if (!ConvertSidToStringSidW(sid, &str) || !str) return false;
+    const bool ok = _wcsicmp(str, L"S-1-5-18") == 0 || _wcsicmp(str, L"S-1-5-32-544") == 0 ||
+                    _wcsicmp(str, L"S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464") == 0 ||
+                    (allowCreatorOwner && _wcsicmp(str, L"S-1-3-0") == 0);
+    LocalFree(str);
+    return ok;
+}
+
+bool IsAdminOnlyPathAcl(const fs::path& path) {
+    std::error_code ec;
+    fs::path cur = fs::absolute(path, ec);
+    if (ec || cur.empty()) return false;
+    const fs::path root = cur.root_path();
+    while (!cur.empty()) {
+        const DWORD attrs = GetFileAttributesW(cur.c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) return false;
+        PSID owner = nullptr;
+        PACL dacl = nullptr;
+        PSECURITY_DESCRIPTOR sd = nullptr;
+        if (GetNamedSecurityInfoW(cur.c_str(), SE_FILE_OBJECT,
+                                  OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner, nullptr, &dacl,
+                                  nullptr, &sd) != ERROR_SUCCESS) {
+            return false;
+        }
+        bool ok = IsAllowedAdminSid(owner, false) && dacl != nullptr;
+        if (ok) {
+            const bool isRoot = (_wcsicmp(cur.c_str(), root.c_str()) == 0);
+            const DWORD writeMask = isRoot ? 0x500D0042u : 0x500D0156u;
+            ACL_SIZE_INFORMATION asi{};
+            if (GetAclInformation(dacl, &asi, sizeof(asi), AclSizeInformation)) {
+                for (DWORD i = 0; i < asi.AceCount && ok; ++i) {
+                    LPVOID rawAce = nullptr;
+                    if (!GetAce(dacl, i, &rawAce) || !rawAce) continue;
+                    const auto* hdr = static_cast<const ACE_HEADER*>(rawAce);
+                    if (hdr->AceType != ACCESS_ALLOWED_ACE_TYPE) continue;
+                    if (hdr->AceFlags & INHERIT_ONLY_ACE) continue;
+                    const auto* ace = static_cast<const ACCESS_ALLOWED_ACE*>(rawAce);
+                    PSID sid = reinterpret_cast<PSID>(const_cast<DWORD*>(&ace->SidStart));
+                    if (IsAllowedAdminSid(sid, true)) continue;
+                    if (ace->Mask & writeMask) ok = false;
+                }
+            } else {
+                ok = false;
+            }
+        }
+        if (sd) LocalFree(sd);
+        if (!ok) return false;
+        if (_wcsicmp(cur.c_str(), root.c_str()) == 0) break;
+        const fs::path parent = cur.parent_path();
+        if (parent == cur) break;
+        cur = parent;
+    }
+    return true;
 }
 
 bool ProcessRunning(const wchar_t* exe) {
@@ -107,26 +174,28 @@ bool IsServiceRunning(const wchar_t* serviceName) {
     return running;
 }
 
-void OpenOrWakeStreamer(const std::wstring& exePath) {
-    constexpr wchar_t kStreamerWindowClass[] = L"RinCastStreamerWindow";
-    constexpr UINT WM_STREAMER_SHOW = WM_APP + 3;
-    if (IsServiceRunning(L"RinCastService")) {
-        for (int i = 0; i < 25; ++i) {
-            if (HWND existing = FindWindowW(kStreamerWindowClass, nullptr)) {
-                PostMessageW(existing, WM_STREAMER_SHOW, 0, 0);
-                return;
+void OpenOrWakeStreamerAsync(const std::wstring& exePath) {
+    // Run the service-window wait on a short background thread so Setup's UI thread never stalls.
+    std::thread([exePath] {
+        constexpr wchar_t kStreamerWindowClass[] = L"RinCastStreamerWindow";
+        constexpr UINT WM_STREAMER_SHOW = WM_APP + 3;
+        if (IsServiceRunning(L"RinCastService")) {
+            for (int i = 0; i < 25; ++i) {
+                if (HWND existing = FindWindowW(kStreamerWindowClass, nullptr)) {
+                    PostMessageW(existing, WM_STREAMER_SHOW, 0, 0);
+                    return;
+                }
+                Sleep(200);
             }
-            Sleep(200);
+            HANDLE mutex = OpenMutexW(SYNCHRONIZE, FALSE, L"Local\\RinCast.Streamer.Singleton");
+            if (mutex) {
+                CloseHandle(mutex);
+                OpenAsUser(exePath);
+            }
+            return;
         }
-        HANDLE mutex = OpenMutexW(SYNCHRONIZE, FALSE, L"Local\\RinCast.Streamer.Singleton");
-        if (mutex) {
-            CloseHandle(mutex);
-            OpenAsUser(exePath);
-        }
-        // Service is running; never race it to claim Local\RinCast.Streamer.Singleton.
-        return;
-    }
-    OpenAsUser(exePath);
+        OpenAsUser(exePath);
+    }).detach();
 }
 
 // ---- the payload: files appended to this program ----------------------------------------
@@ -285,9 +354,15 @@ int Install(const Options& o, const Progress& p, std::wstring& error, std::wstri
 
 int Uninstall(const Options& o, const Progress& p, std::wstring& error, std::wstring& log) {
     p.step(L"Removing RinCast");
-    const fs::path script = fs::path(o.dir) / L"uninstall.ps1";
+    const fs::path dir(o.dir);
+    const fs::path script = dir / L"uninstall.ps1";
+    const fs::path sentinel = dir / L".rincast-install";
     if (!fs::exists(script)) {
         error = L"RinCast's uninstaller is missing from " + o.dir + L".";
+        return 1;
+    }
+    if (!fs::exists(sentinel) || !IsAdminOnlyPathAcl(dir) || !IsAdminOnlyPathAcl(script)) {
+        error = L"Refusing to run elevated uninstaller from untrusted directory: " + o.dir;
         return 1;
     }
     return RunScript(script, o.keepSettings ? L"-KeepSettings" : L"", p, error, log);
@@ -496,7 +571,7 @@ void Paint(HDC dc, const RECT& client) {
                 const RECT close{open.left - g.S(12) - bw, by, open.left - g.S(12), by + bh};
                 AddButton(L"Close", 0, close, Close);
                 AddButton(L"Open RinCast Streamer", 1, open, [] {
-                    OpenOrWakeStreamer((fs::path(g.options.dir) / L"RinCast Streamer.exe").wstring());
+                    OpenOrWakeStreamerAsync((fs::path(g.options.dir) / L"RinCast Streamer.exe").wstring());
                     Close();
                 });
             } else {
@@ -688,7 +763,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (g.worker.joinable()) g.worker.join();
             g.page = wp == 0 ? Page::Done : Page::Failed;
             if (g.page == Page::Done && g.mode == Mode::Install && g.openWhenDone)
-                OpenOrWakeStreamer((fs::path(g.options.dir) / L"RinCast Streamer.exe").wstring());
+                OpenOrWakeStreamerAsync((fs::path(g.options.dir) / L"RinCast Streamer.exe").wstring());
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
@@ -880,10 +955,25 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     };
     // Legacy 2.0/2.1.x installs lived in user-writable %LOCALAPPDATA%\Programs\RinCast;
     // migrate them to %ProgramFiles%\RinCast during upgrade so RinCastService never runs from a user-writable path.
-    g.options.dir = (g.mode == Mode::Install && !isUnderProgramFiles(installedAt))
-                        ? defaultProgDir
-                        : (!installedAt.empty() ? installedAt : defaultProgDir);
-    if (!value(L"--dir").empty()) g.options.dir = value(L"--dir");
+    if (g.mode == Mode::Uninstall) {
+        if (has(L"--from-temp") && !value(L"--dir").empty()) {
+            g.options.dir = value(L"--dir");
+        } else {
+            const fs::path selfDir = self.parent_path();
+            if (fs::exists(selfDir / L"uninstall.ps1") && fs::exists(selfDir / L".rincast-install")) {
+                g.options.dir = selfDir.wstring();
+            } else {
+                const std::wstring hklmLoc = RegStringIn(HKEY_LOCAL_MACHINE, L"InstallLocation");
+                g.options.dir = !hklmLoc.empty() ? hklmLoc : defaultProgDir;
+            }
+            if (!value(L"--dir").empty()) g.options.dir = value(L"--dir");
+        }
+    } else {
+        g.options.dir = !isUnderProgramFiles(installedAt)
+                            ? defaultProgDir
+                            : (!installedAt.empty() ? installedAt : defaultProgDir);
+        if (!value(L"--dir").empty()) g.options.dir = value(L"--dir");
+    }
     g.options.allowPublic = has(L"--allow-public");
     g.options.keepSettings = has(L"--keep-settings");
 
