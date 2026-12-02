@@ -326,20 +326,32 @@ void Settings::FromJson(const json& j) {
         }
     }
     // Clamp to sane ranges (rc::bounds; the headset enforces the same window).
+    auto finiteFloat = [](float& v, float lo, float hi, float defVal) {
+        if (!std::isfinite(v)) v = defVal;
+        v = std::clamp(v, lo, hi);
+    };
     vrBitrateMbps = std::clamp(vrBitrateMbps, rc::bounds::kVrBitrateMin, rc::bounds::kVrBitrateMax);
     desktopBitrateMbps = std::clamp(desktopBitrateMbps, rc::bounds::kDesktopBitrateMin, rc::bounds::kDesktopBitrateMax);
+    desktopMaxHeight = desktopMaxHeight > 0 ? std::clamp(desktopMaxHeight, 480, 4320) : 0;
+    desktopFps = desktopFps > 0 ? std::clamp(desktopFps, 15, 240) : 0;
     fecPercent = std::clamp(fecPercent, 0, 25);
     externalEyeOscPort = std::clamp(externalEyeOscPort, 1024, 65535);
-    externalEyeOffsetX = std::clamp(externalEyeOffsetX, -20.0f, 20.0f);
-    externalEyeOffsetY = std::clamp(externalEyeOffsetY, -20.0f, 20.0f);
-    externalEyeGainX = std::clamp(externalEyeGainX, 0.2f, 3.0f);
-    externalEyeGainY = std::clamp(externalEyeGainY, 0.2f, 3.0f);
+    finiteFloat(externalEyeOffsetX, -20.0f, 20.0f, 0.0f);
+    finiteFloat(externalEyeOffsetY, -20.0f, 20.0f, 0.0f);
+    finiteFloat(externalEyeGainX, 0.2f, 3.0f, 1.0f);
+    finiteFloat(externalEyeGainY, 0.2f, 3.0f, 1.0f);
+    if (!std::isfinite(foveaSize)) foveaSize = 0.0f;
+    if (!std::isfinite(foveaPeriphery)) foveaPeriphery = 0.0f;
     if (foveaSize > 1.0f) foveaSize /= 100.0f;
     if (foveaPeriphery > 1.0f) foveaPeriphery /= 100.0f;
     if (foveaSize > 0.01f)
         foveaSize = std::clamp(foveaSize, rc::bounds::kFoveaSizeMin, rc::bounds::kFoveaSizeMax);
+    else if (foveaSize < 0.0f)
+        foveaSize = 0.0f;
     if (foveaPeriphery > 0.01f)
         foveaPeriphery = std::clamp(foveaPeriphery, rc::bounds::kFoveaPeripheryMin, rc::bounds::kFoveaPeripheryMax);
+    else if (foveaPeriphery < 0.0f)
+        foveaPeriphery = 0.0f;
     streamProfile = std::clamp(streamProfile, 0, 2);
     // 0 = follow the profile; otherwise clamp to the supported range.
     encodeScalePct = encodeScalePct > 0 ? std::clamp(encodeScalePct, 50, 100) : 0;
@@ -347,6 +359,80 @@ void Settings::FromJson(const json& j) {
     if (openxrRuntime != "rincast" && openxrRuntime != "steamvr") openxrRuntime = "steamvr";
     if (audioDevices != "auto" && audioDevices != "rincast" && audioDevices != "steam" && audioDevices != "system")
         audioDevices = "auto";
+    // Self-contained inside FromJson so the standalone test-setting-sync harness compiles it cleanly:
+    // enforce https:// on non-local cloud URLs while allowing loopback / RFC1918 LAN dev servers.
+    auto isLocalCloudUrl = [](const std::string& url) {
+        const size_t scheme = url.find("://");
+        if (scheme == std::string::npos) return false;
+        const size_t hostStart = scheme + 3;
+        const size_t slash = url.find('/', hostStart);
+        std::string host = slash == std::string::npos ? url.substr(hostStart) : url.substr(hostStart, slash - hostStart);
+        if (host.empty()) return false;
+        if (host.front() == '[') {
+            const size_t rb = host.find(']');
+            if (rb == std::string::npos) return false;
+            host = host.substr(1, rb - 1);
+        } else if (const size_t colon = host.rfind(':'); colon != std::string::npos) {
+            host = host.substr(0, colon);
+        }
+        for (char& c : host) {
+            if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+        }
+        if (host == "localhost" || host == "127.0.0.1" || host == "::1" ||
+            (host.size() > 6 && host.rfind(".local") == host.size() - 6)) {
+            return true;
+        }
+        int octets[4]{};
+        int parts = 0;
+        size_t pos = 0;
+        while (parts < 4 && pos < host.size()) {
+            int val = 0;
+            size_t digits = 0;
+            while (pos < host.size() && host[pos] >= '0' && host[pos] <= '9') {
+                val = val * 10 + (host[pos] - '0');
+                if (val > 255) return false;
+                ++pos;
+                ++digits;
+            }
+            if (digits == 0) break;
+            octets[parts++] = val;
+            if (pos < host.size()) {
+                if (host[pos] != '.' || parts == 4) {
+                    parts = -1;
+                    break;
+                }
+                ++pos;
+            }
+        }
+        if (parts == 4 && pos == host.size()) {
+            if (octets[0] == 10 || octets[0] == 127) return true;
+            if (octets[0] == 192 && octets[1] == 168) return true;
+            if (octets[0] == 172 && octets[1] >= 16 && octets[1] <= 31) return true;
+        }
+        return false;
+    };
+    while (!cloudUrl.empty() && (cloudUrl.back() == '/' || cloudUrl.back() == ' ' || cloudUrl.back() == '\t'))
+        cloudUrl.pop_back();
+    while (!cloudUrl.empty() && (cloudUrl.front() == ' ' || cloudUrl.front() == '\t')) cloudUrl.erase(cloudUrl.begin());
+    bool badChars = cloudUrl.empty();
+    for (unsigned char c : cloudUrl) {
+        if (c < 0x20 || c == 0x7F) badChars = true;
+    }
+    if (badChars) {
+        cloudUrl = "https://rincast.com";
+    } else {
+        std::string lowUrl = cloudUrl;
+        for (char& c : lowUrl) {
+            if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+        }
+        if (lowUrl.rfind("https" "://", 0) == 0) {
+            // already https
+        } else if (lowUrl.rfind("http" "://", 0) == 0) {
+            if (!isLocalCloudUrl(cloudUrl)) cloudUrl = "https" "://" + cloudUrl.substr(7);
+        } else {
+            cloudUrl = "https://rincast.com";
+        }
+    }
 }
 
 void MarkPcOwnedSyncedSettings(Settings& settings, const json& changed) {

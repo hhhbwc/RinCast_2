@@ -75,7 +75,14 @@ bool Connection::Send2(PacketType type, const void* a, size_t aSize, const void*
     return SendRaw(type, a, aSize, b, bSize);
 }
 
-bool Connection::SendRaw(PacketType type, const void* a, size_t aSize, const void* b, size_t bSize) {
+bool Connection::SendPingTo(const NetAddress& to) {
+    if (!to.valid()) return false;
+    PingPayload ping{uint64_t(NowNs()), m_pingId++};
+    return SendRaw(PacketType::Ping, &ping, sizeof(ping), nullptr, 0, &to);
+}
+
+bool Connection::SendRaw(PacketType type, const void* a, size_t aSize, const void* b, size_t bSize,
+                         const NetAddress* destOverride) {
     // A49: each part is checked against the budget BEFORE summing. aSize + bSize used to
     // wrap, slip past the bound, and the memcpys below then overran plain[kMaxDatagram].
     if (aSize > m_maxDatagram || bSize > m_maxDatagram - aSize ||
@@ -98,7 +105,8 @@ bool Connection::SendRaw(PacketType type, const void* a, size_t aSize, const voi
     crypto::Seal(m_sendKey, header.sequence, m_sendDirection, datagram, sizeof(header), plain, aSize + bSize,
                  datagram + sizeof(header));
     const size_t total = sizeof(header) + aSize + bSize + kMacSize;
-    const bool ok = m_socket->SendTo(Remote(), datagram, total);
+    const NetAddress dest = destOverride ? *destOverride : Remote();
+    const bool ok = m_socket->SendTo(dest, datagram, total);
     // A49: a datagram the socket refused never reached the wire, so it must not show up
     // in bytesSent/packetsSent (VideoPacketizer counts these as loss the sender can't see).
     if (ok) {

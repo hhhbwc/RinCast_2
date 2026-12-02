@@ -128,7 +128,7 @@ static bool FromSockaddr(const sockaddr* sa, NetAddress& out) {
     return false;
 }
 
-bool NetAddress::Parse(const std::string& host, uint16_t p, NetAddress& out) {
+bool NetAddress::ParseLiteral(const std::string& host, uint16_t p, NetAddress& out) {
     NetInit();
     std::string h = host;
     if (h.size() > 2 && h.front() == '[' && h.back() == ']') h = h.substr(1, h.size() - 2);
@@ -156,6 +156,14 @@ bool NetAddress::Parse(const std::string& host, uint16_t p, NetAddress& out) {
         }
         return true;
     }
+    return false;
+}
+
+bool NetAddress::Parse(const std::string& host, uint16_t p, NetAddress& out) {
+    if (ParseLiteral(host, p, out)) return true;
+    std::string h = host;
+    if (h.size() > 2 && h.front() == '[' && h.back() == ']') h = h.substr(1, h.size() - 2);
+    if (h.empty()) return false;
     const auto all = ResolveAll(h, p);
     for (const auto& a : all)
         if (!a.v6) {
@@ -169,19 +177,33 @@ bool NetAddress::Parse(const std::string& host, uint16_t p, NetAddress& out) {
     return false;
 }
 
-bool NetAddress::ParseEndpoint(const std::string& hostPort, NetAddress& out) {
+static bool SplitEndpoint(const std::string& hostPort, std::string& outHost, uint16_t& outPort) {
     const auto colon = hostPort.rfind(':');
     if (colon == std::string::npos || colon + 1 >= hostPort.size()) return false;
-    std::string host = hostPort.substr(0, colon);
+    outHost = hostPort.substr(0, colon);
     // A bare IPv6 literal without brackets has more than one colon and no port.
-    if (host.find(':') != std::string::npos && !(host.front() == '[' && host.back() == ']')) return false;
+    if (outHost.find(':') != std::string::npos && !(outHost.front() == '[' && outHost.back() == ']')) return false;
     int port = 0;
     for (size_t i = colon + 1; i < hostPort.size(); i++) {
         if (!std::isdigit(static_cast<unsigned char>(hostPort[i]))) return false;
         port = port * 10 + (hostPort[i] - '0');
         if (port > 65535) return false;
     }
-    return port > 0 && Parse(host, uint16_t(port), out);
+    if (port <= 0) return false;
+    outPort = uint16_t(port);
+    return true;
+}
+
+bool NetAddress::ParseEndpoint(const std::string& hostPort, NetAddress& out) {
+    std::string host;
+    uint16_t port = 0;
+    return SplitEndpoint(hostPort, host, port) && Parse(host, port, out);
+}
+
+bool NetAddress::ParseLiteralEndpoint(const std::string& hostPort, NetAddress& out) {
+    std::string host;
+    uint16_t port = 0;
+    return SplitEndpoint(hostPort, host, port) && ParseLiteral(host, port, out);
 }
 
 std::vector<NetAddress> NetAddress::ResolveAll(const std::string& host, uint16_t p) {

@@ -165,6 +165,7 @@ void Cloud::CancelSignIn() {
 }
 
 void Cloud::SignOut() {
+    std::lock_guard refreshLock(m_refreshMutex);
     std::string refresh;
     std::function<void(const std::string&, const std::string&)> persist;
     {
@@ -173,8 +174,11 @@ void Cloud::SignOut() {
         persist = m_persist;
         m_refresh.clear();
         m_access.clear();
+        m_accessExpiry = 0;
         m_userName.clear();
         m_pcs.clear();
+        m_deviceCode.clear();
+        m_userCode.clear();
     }
     m_state = SignInState::SignedOut;
     if (persist && m_running) persist("", "");
@@ -203,28 +207,48 @@ json Cloud::Api(const std::string& method, const std::string& path, const json& 
     }
 }
 
-bool Cloud::EnsureAccess() {
+void Cloud::ClearAccess() {
+    std::lock_guard lock(m_mutex);
+    m_access.clear();
+    m_accessExpiry = 0;
+}
+
+bool Cloud::EnsureAccess(bool forceRefresh) {
+    std::lock_guard refreshLock(m_refreshMutex);
     std::string refresh;
     {
         std::lock_guard lock(m_mutex);
-        if (!m_access.empty() && rc::NowNs() < m_accessExpiry) return true;
+        if (!forceRefresh && !m_access.empty() && rc::NowNs() < m_accessExpiry) return true;
         refresh = m_refresh;
     }
     if (refresh.empty()) return false;
     int status = 0;
     const json r = Api("POST", "/auth/refresh", json{{"refreshToken", refresh}}, &status);
     if (status == 401) {
-        SignOut();
-        std::lock_guard lock(m_mutex);
-        m_error = "Your sign-in expired. Sign in again to reach PCs on other networks.";
+        std::function<void(const std::string&, const std::string&)> persist;
+        {
+            std::lock_guard lock(m_mutex);
+            if (m_refresh != refresh) return false;
+            persist = m_persist;
+            m_refresh.clear();
+            m_access.clear();
+            m_accessExpiry = 0;
+            m_userName.clear();
+            m_pcs.clear();
+            m_deviceCode.clear();
+            m_userCode.clear();
+            m_error = "Your sign-in expired. Sign in again to reach PCs on other networks.";
+        }
+        m_state = SignInState::SignedOut;
+        if (persist && m_running) persist("", "");
+        if (!refresh.empty())
+            EnqueueRequest([this, refresh] { Api("POST", "/auth/logout", json{{"refreshToken", refresh}}); });
         return false;
     }
     if (status != 200) return false;
     const std::string access = JsonStr(r, "accessToken");
     if (access.empty()) {
-        std::lock_guard lock(m_mutex);
-        m_access.clear();
-        m_accessExpiry = 0;
+        ClearAccess();
         return false;
     }
     std::string newRefresh, name;
@@ -260,6 +284,7 @@ void Cloud::Run() {
                                     {"model", Platform::DeviceModel()}},
                                &status);
             std::lock_guard lock(m_mutex);
+            if (m_state != SignInState::RequestingCode) continue;
             if (status == 200) {
                 m_deviceCode = JsonStr(r, "deviceCode");
                 m_userCode = JsonStr(r, "userCode");
@@ -326,8 +351,10 @@ void Cloud::Run() {
                 }
             } else if (JsonStr(r, "error") == "expired_token") {
                 std::lock_guard lock(m_mutex);
-                m_state = SignInState::Error;
-                m_error = "The code expired. Try again.";
+                if (m_state == SignInState::WaitingForApproval && m_deviceCode == deviceCode) {
+                    m_state = SignInState::Error;
+                    m_error = "The code expired. Try again.";
+                }
             } else if (JsonStr(r, "error") == "slow_down") {
                 m_pollInterval = std::min(m_pollInterval + 1, 60);
             }
@@ -337,7 +364,10 @@ void Cloud::Run() {
             lastList = now;
             if (!EnsureAccess()) continue;
             int status = 0;
-            const json r = Api("GET", "/pcs", json(), &status);
+            json r = Api("GET", "/pcs", json(), &status);
+            if (status == 401 && EnsureAccess(true)) {
+                r = Api("GET", "/pcs", json(), &status);
+            }
             if (status == 200) {
                 std::vector<CloudPc> pcs;
                 for (const auto& p : JsonArr(r, "pcs")) {
@@ -361,7 +391,10 @@ void Cloud::Connect(const std::string& pcId, const std::string& pcName,
         }
         if (!m_running) return;
         int status = 0;
-        const json r = Api("POST", "/connect", json{{"pcId", pcId}}, &status, 20000);
+        json r = Api("POST", "/connect", json{{"pcId", pcId}}, &status, 20000);
+        if (status == 401 && m_running && EnsureAccess(true)) {
+            r = Api("POST", "/connect", json{{"pcId", pcId}}, &status, 20000);
+        }
         if (!m_running) return;
         if (status != 200) {
             if (done)
@@ -388,7 +421,8 @@ void Cloud::Connect(const std::string& pcId, const std::string& pcName,
         }
         for (const auto& a : JsonArr(r, "pcLocalAddrs")) {
             rc::NetAddress addr;
-            if (a.is_string() && rc::NetAddress::ParseEndpoint(a.get<std::string>(), addr)) t.pcLocalAddrs.push_back(addr);
+            if (a.is_string() && rc::NetAddress::ParseLiteralEndpoint(a.get<std::string>(), addr))
+                t.pcLocalAddrs.push_back(addr);
         }
         if (m_running && done) done(true, t, "");
     });

@@ -71,6 +71,43 @@ inline bool SanitizeDecodeSampleUs(double decodeMs, uint32_t& outUs) {
     return true;
 }
 
+// Verifies that an incoming RCRV rendezvous control packet came from one of the configured
+// rendezvous server endpoints (prevents off-path / LAN peer injection during remote setup).
+inline bool IsAllowedRendezvousSource(const rc::NetAddress& from, const std::vector<rc::NetAddress>& rendezvous) {
+    if (!from.valid()) return false;
+    for (const auto& rv : rendezvous) {
+        if (from == rv) return true;
+    }
+    return false;
+}
+
+// Verifies whether a candidate connection endpoint (port/IP) matches a known target endpoint
+// (direct target, PC local addresses, or rendezvous-supplied peers).
+inline bool IsKnownCandidateEndpoint(const rc::NetAddress& from, const rc::NetAddress& direct,
+                                     const std::vector<rc::NetAddress>& pcLocalAddrs,
+                                     const std::vector<rc::NetAddress>& peers) {
+    if (!from.valid()) return false;
+    if (direct.valid() && from == direct) return true;
+    auto matchesList = [&](const std::vector<rc::NetAddress>& list) {
+        for (const auto& a : list) {
+            if (a == from) return true;
+            if (a.valid() && a.v6 == from.v6 &&
+                (a.v6 ? std::memcmp(a.ip6, from.ip6, 16) == 0 && a.scope == from.scope : a.ip == from.ip)) {
+                return true;
+            }
+        }
+        return false;
+    };
+    return matchesList(pcLocalAddrs) || matchesList(peers);
+}
+
+// Bounds handshake wait deadline extensions (WaitApproval / Welcome keepalives) to at most 150 s
+// from initial Connect(), preventing infinite connection hangs from repeated WaitApproval replies.
+inline int64_t ExtendConnectDeadlineNs(int64_t startNs, int64_t nowNs, int64_t extensionNs) {
+    constexpr int64_t kMaxConnectDurationNs = 150'000'000'000LL;
+    return std::min(nowNs + extensionNs, startNs + kMaxConnectDurationNs);
+}
+
 struct DiscoveredPc {
     bool viaVpn = false;  // it answered through a VPN, not on this network
     bool viaUsb = false;  // it answered over a USB cable
@@ -189,7 +226,7 @@ class StreamClient {
 
    private:
     void Run(ConnectTarget target, json hello);
-    void HandleRendezvous(const uint8_t* data, size_t size, const ConnectTarget& target);
+    void HandleRendezvous(const uint8_t* data, size_t size, const rc::NetAddress& from, const ConnectTarget& target);
     void OnPacket(rc::PacketType type, const uint8_t* payload, size_t size);
 
     Callbacks m_cb;
@@ -259,12 +296,13 @@ class StreamClient {
     // clock offset and its sign may be negative: exactly the fact the log must show.
     double m_rxDiagBaseMs = 0;
     bool m_rxDiagBaseSeen = false;  // false until a window actually measured one
-    // ROUND20 L17: the decode-time sample ring behind the diag line's p50/p95 (atomic,
-    // lock-free - the receive thread writes and the app's diag tick reads).
+    // Converts a decode duration in milliseconds to bounded microseconds, and guards the ring with
+    // m_decodeMutex so writers and TakeDecodeQuantiles() cannot race on indices or sample slots.
     static constexpr size_t kDecodeRing = 512;
-    std::atomic<uint32_t> m_decodeIdx{0}, m_decodeCount{0};
+    std::mutex m_decodeMutex;
+    uint32_t m_decodeIdx = 0, m_decodeCount = 0;
     std::atomic<bool> m_decodeQuantilesOn{false};
-    std::array<std::atomic<uint32_t>, kDecodeRing> m_decodeRing{};  // decode cost, microseconds
+    std::array<uint32_t, kDecodeRing> m_decodeRing{};  // decode cost, microseconds
 
    public:
     // Reported by the app for the feedback packets.

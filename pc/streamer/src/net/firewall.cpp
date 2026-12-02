@@ -90,7 +90,13 @@ std::wstring Base64(const std::wstring& text) {
 
 std::wstring Quote(const std::wstring& s) {
     std::wstring out = L"'";
-    for (wchar_t c : s) out += c == L'\'' ? std::wstring(L"''") : std::wstring(1, c);
+    for (wchar_t c : s) {
+        if (c == L'\'' || c == L'\x2018' || c == L'\x2019' || c == L'\x201A' || c == L'\x201B') {
+            out.append(2, c);
+        } else {
+            out += c;
+        }
+    }
     return out + L"'";
 }
 

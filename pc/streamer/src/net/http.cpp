@@ -47,6 +47,10 @@ HttpResponse HttpRequest(const std::string& method, const std::string& url, cons
                                      WINHTTP_DEFAULT_ACCEPT_TYPES, https ? WINHTTP_FLAG_SECURE : 0);
     }
     if (request) {
+        // Never follow HTTP redirects for bearer-authenticated cloud calls or LAN UPnP endpoints
+        // so tokens cannot be leaked and SSDP/UPnP cannot redirect into loopback/metadata services.
+        DWORD disableRedirects = WINHTTP_DISABLE_REDIRECTS;
+        WinHttpSetOption(request, WINHTTP_OPTION_DISABLE_FEATURE, &disableRedirects, sizeof(disableRedirects));
         std::wstring headers = extraHeaders.empty() ? std::wstring(L"Content-Type: application/json\r\nAccept: application/json\r\n")
                                                     : Widen(extraHeaders);
         if (!bearer.empty()) headers += L"Authorization: Bearer " + Widen(bearer) + L"\r\n";
