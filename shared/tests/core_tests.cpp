@@ -10019,6 +10019,118 @@ static void TestVrClosedLoop60sSim() {
                 sentFrames, droppedFrames, fecOscillations);
 }
 
+static void TestTransportSecurityAndAudioReinit() {
+    // 1. VideoReassembler rejects conflicting fragment metadata for an active frame assembly,
+    //    and TryComplete triggers MarkLost when an assembled frame has invalid/empty payload.
+    {
+        std::vector<ReceivedFrame> outFrames;
+        VideoReassembler r([&](ReceivedFrame&& f) { outFrames.push_back(std::move(f)); });
+
+        // First fragment of frame 10 sets valid geometry: 2 frags, fecGroup=2, 16 bytes total (metaSize=0).
+        std::vector<uint8_t> pkt1(sizeof(VideoFragmentHeader) + 8, 0xAA);
+        pkt1[sizeof(VideoFragmentHeader)] = 0;
+        pkt1[sizeof(VideoFragmentHeader) + 1] = 0;
+        VideoFragmentHeader h1{};
+        h1.streamId = kVrStreamId;
+        h1.codec = uint8_t(VideoCodec::HEVC);
+        h1.frameIndex = 10;
+        h1.fragmentIndex = 0;
+        h1.fragmentCount = 2;
+        h1.fecGroupSize = 2;
+        h1.frameSize = 16;
+        std::memcpy(pkt1.data(), &h1, sizeof(h1));
+        r.HandleFragment(pkt1.data(), pkt1.size());
+
+        // Rogue conflicting fragment claiming frameSize=4096 or fragmentCount=5 must be ignored.
+        std::vector<uint8_t> badPkt(sizeof(VideoFragmentHeader) + 8, 0xBB);
+        VideoFragmentHeader badH = h1;
+        badH.fragmentIndex = 1;
+        badH.frameSize = 4096;
+        std::memcpy(badPkt.data(), &badH, sizeof(badH));
+        r.HandleFragment(badPkt.data(), badPkt.size());
+        badH.frameSize = 16;
+        badH.fragmentCount = 5;
+        std::memcpy(badPkt.data(), &badH, sizeof(badH));
+        r.HandleFragment(badPkt.data(), badPkt.size());
+        CHECK(outFrames.empty());
+
+        // Real fragment 1 completes frame 10 cleanly with intact geometry.
+        VideoFragmentHeader h2 = h1;
+        h2.fragmentIndex = 1;
+        std::vector<uint8_t> pkt2(sizeof(VideoFragmentHeader) + 8, 0xCC);
+        std::memcpy(pkt2.data(), &h2, sizeof(h2));
+        r.HandleFragment(pkt2.data(), pkt2.size());
+        CHECK(outFrames.size() == 1);
+        if (outFrames.size() == 1) {
+            CHECK(outFrames[0].frameIndex == 10 && outFrames[0].bitstream.size() == 14);
+        }
+        (void)r.TakeStats();
+
+        // Next, frame 11 has matching header frameSize=32 but truncated single fragment (< 32 bytes) ->
+        // TryComplete must increment framesLost rather than delivering corrupt bytes or silently dropping.
+        std::vector<uint8_t> truncPkt(sizeof(VideoFragmentHeader) + 4, 0xDD);
+        VideoFragmentHeader h11{};
+        h11.streamId = kVrStreamId;
+        h11.codec = uint8_t(VideoCodec::HEVC);
+        h11.frameIndex = 11;
+        h11.fragmentIndex = 0;
+        h11.fragmentCount = 1;
+        h11.fecGroupSize = 1;
+        h11.frameSize = 32;
+        std::memcpy(truncPkt.data(), &h11, sizeof(h11));
+        r.HandleFragment(truncPkt.data(), truncPkt.size());
+        CHECK(outFrames.size() == 1);
+        const auto stats = r.TakeStats();
+        CHECK(stats.framesLost >= 1);
+    }
+
+    // 2. AudioEncoder::Init re-initialization destroys old encoder cleanly and cleans up on error.
+    {
+        AudioEncoder enc;
+        CHECK(enc.Init(48000, 2, 128000, true));
+        CHECK(enc.Init(48000, 1, 64000, false));
+        std::vector<int16_t> mono(480, 1234);
+        uint8_t pkt[1500];
+        CHECK(enc.Encode(mono.data(), 480, pkt, sizeof(pkt)) > 0);
+        // Failed re-init (invalid rate/channels) must reset m_enc cleanly so Encode fails safely.
+        CHECK(!enc.Init(12345, 2, 64000, false));
+        CHECK(enc.Encode(mono.data(), 480, pkt, sizeof(pkt)) < 0);
+    }
+    std::printf("core transport geometry/MarkLost & AudioEncoder re-init hardening: ok\n");
+}
+
+static void TestConnectionSendPingToRoaming() {
+    UdpSocket sockA, sockB, sockAlt;
+    CHECK(sockA.Open(0) && sockB.Open(0) && sockAlt.Open(0));
+    const NetAddress addrA{0x7F000001, sockA.LocalPort()};
+    const NetAddress addrB{0x7F000001, sockB.LocalPort()};
+    const NetAddress addrAlt{0x7F000001, sockAlt.LocalPort()};
+    const auto ka = crypto::KeyPair::Generate();
+    const auto kb = crypto::KeyPair::Generate();
+    const auto keysA = crypto::DeriveSessionKeys(ka.secretKey, kb.publicKey, ka.publicKey, kb.publicKey, "ping-test");
+    const auto keysB = crypto::DeriveSessionKeys(kb.secretKey, ka.publicKey, ka.publicKey, kb.publicKey, "ping-test");
+    Connection connA(&sockA, addrB, 0x42420001u, keysA, false, 1200);
+    Connection connB(&sockB, addrA, 0x42420001u, keysB, true, 1200);
+
+    // SendPingTo(addrAlt) must send an encrypted Ping to addrAlt without mutating connA.Remote().
+    CHECK(connA.SendPingTo(addrAlt));
+    CHECK(connA.Remote() == addrB);
+
+    uint8_t buf[2048];
+    NetAddress from;
+    const int n = sockAlt.RecvFrom(buf, sizeof(buf), from, 200);
+    CHECK(n > 0);
+    // Authentic packet from addrAlt handled by connA roams Remote() only after AEAD verification.
+    Connection connBAlt(&sockAlt, addrA, 0x42420001u, keysB, true, 1200);
+    PingPayload ping{123456ULL, 7};
+    CHECK(connBAlt.Send(PacketType::Ping, &ping, sizeof(ping)));
+    const int m = sockA.RecvFrom(buf, sizeof(buf), from, 200);
+    CHECK(m > 0 && from == addrAlt);
+    CHECK(connA.HandleDatagram(buf, size_t(m), from));
+    CHECK(connA.Remote() == addrAlt);
+    std::printf("core Connection::SendPingTo AEAD-verified roaming: ok\n");
+}
+
 int main() {
     setvbuf(stdout, nullptr, _IONBF, 0);
     TestLinkLocalDiscovery();
@@ -10160,6 +10272,8 @@ int main() {
     TestHandshakeHardening();  // A44 (TASK-HANDSHAKE-HARDEN-2026-11-22)
     TestDiscoveryAndHandshakeBounds();
     TestHandshakeAndTransport();
+    TestTransportSecurityAndAudioReinit();
+    TestConnectionSendPingToRoaming();
     if (g_failures) std::printf("%d FAILURES\n", g_failures);
     else if (g_skips) std::printf("ALL TESTS PASSED (%d skipped)\n", g_skips);
     else std::printf("ALL TESTS PASSED\n");
