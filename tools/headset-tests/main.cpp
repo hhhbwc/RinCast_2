@@ -17,6 +17,10 @@
 #include <vector>
 
 #include "app/settings.h"
+#include "input/desktop_mouse_logic.h"
+#include "keyboard/keyboard_logic.h"
+#include "media/audio_recovery.h"
+#include "xr/xr_session_logic.h"
 #include "app/strings.h"
 #include "gfx/math.h"
 #include "media/video_decoder.h"
@@ -1188,6 +1192,160 @@ void TestStreamClientParsingAndBounds() {
     std::printf("headset StreamClient: no-throw JSON, port-guess bounds, and decode sample guards ok\n");
 }
 
+void TestVrIdleTrackerAndPassthroughState() {
+    // 1. VrIdleExitTracker must NOT accumulate non-running intervals across blips, sleep/wake, or VR sessions.
+    rv::VrIdleExitTracker tracker;
+    // Before 3s grace period in VR mode, idle time must stay 0.
+    CHECK(!tracker.Update(true, true, false, 1.5f, 1.5f));
+    CHECK(tracker.idleSeconds == 0.0f);
+    // Past 3s grace period: accumulate 1.5s non-running, then running resumes -> resets back to 0!
+    CHECK(!tracker.Update(true, true, false, 4.0f, 1.5f));
+    CHECK(tracker.idleSeconds == 1.5f);
+    CHECK(!tracker.Update(true, true, true, 4.5f, 0.5f));
+    CHECK(tracker.idleSeconds == 0.0f);
+    // Another 1.5s blip must NOT add to the old 1.5s and trigger >2.0s prematurely.
+    CHECK(!tracker.Update(true, true, false, 5.5f, 1.5f));
+    CHECK(tracker.idleSeconds == 1.5f);
+    // Sleep / XR pause resets idle accumulator cleanly.
+    CHECK(!tracker.Update(true, false, false, 6.0f, 1.0f));
+    CHECK(tracker.idleSeconds == 0.0f);
+    // Continuous >2.0s non-running after 3s triggers ExitVr exactly once and resets.
+    CHECK(!tracker.Update(true, true, false, 5.0f, 1.2f));
+    CHECK(tracker.Update(true, true, false, 6.1f, 0.9f));
+    CHECK(tracker.idleSeconds == 0.0f);
+
+    // 2. Passthrough transitions only flip active when runtime calls succeed, and roll back partial Start on Resume fail.
+    {
+        const auto partialFail = rv::ComputePassthroughTransition(false, true, true, false, false, false);
+        CHECK(!partialFail.nextActive && partialFail.rollbackPause);
+        const auto bothOk = rv::ComputePassthroughTransition(false, true, true, true, false, false);
+        CHECK(bothOk.nextActive && !bothOk.rollbackPause);
+        const auto disableFail = rv::ComputePassthroughTransition(true, false, false, false, true, false);
+        CHECK(disableFail.nextActive && !disableFail.rollbackPause);
+        const auto disableOk = rv::ComputePassthroughTransition(true, false, false, false, true, true);
+        CHECK(!disableOk.nextActive && !disableOk.rollbackPause);
+    }
+    std::printf("headset VR idle exit tracker & passthrough state transitions ok\n");
+}
+
+void TestDesktopMouseAndKeyboardLogic() {
+    // 1. Desktop mouse hand switches, controller->hand switches, and drag/mode exits must never leak held buttons.
+    {
+        rv::DesktopMouseButtonState hs[2];
+        rv::DesktopMouseButtonState* ptrs[2] = {&hs[0], &hs[1]};
+        std::vector<int> released;
+        auto sendUp = [&](int btn) { released.push_back(btn); };
+
+        // Controller holds LMB + RMB on hand 0, then switches directly to hand 1 without passing through -1.
+        hs[0].wasHand = false;
+        hs[0].trigger = true;
+        hs[0].secondary = true;
+        hs[0].clickLocked = true;
+        rv::SyncDesktopMouseHands(ptrs, 0, 1, false, sendUp);
+        CHECK(released.size() == 2 && released[0] == 0 && released[1] == 1);
+        CHECK(!hs[0].trigger && !hs[0].secondary && !hs[0].clickLocked);
+
+        // Hand 1 holds middle click via controller, then tracking switches controller -> hand on hand 1.
+        released.clear();
+        hs[1].trigger = true;
+        hs[1].stickClick = true;
+        rv::SyncDesktopMouseHands(ptrs, 1, 1, true, sendUp);
+        CHECK(released.size() == 2 && released[0] == 0 && released[1] == 2);
+        CHECK(hs[1].wasHand && !hs[1].trigger && !hs[1].stickClick);
+
+        // When hand tracking is active with pinch down state and pointer leaves monitor (-1), NO unmatched LMB up is sent.
+        released.clear();
+        hs[1].trigger = true;  // pinch down tracking (instant clicks only)
+        rv::SyncDesktopMouseHands(ptrs, 1, -1, false, sendUp);
+        CHECK(released.empty());
+        CHECK(!hs[1].trigger);
+    }
+
+    // 2. Hand aim invalidation clears residual pinch values so clicks cannot stick.
+    {
+        rv::HandPinchSample sample{true, 0.95f, 0.5f, 0.25f, 0.95f, true};
+        rv::ClearStaleHandPinch(sample);
+        CHECK(!sample.aimValid && sample.pinch == 0.f && sample.pinchMiddle == 0.f &&
+              sample.pinchRing == 0.f && sample.trigger == 0.f && !sample.menu);
+    }
+
+    // 3. Keyboard slot auto-release, ShiftHeld without hover==held, transient mod reset, and empty UTF-8 guard.
+    {
+        CHECK(rv::kb::ShouldAutoReleaseMissingReleaseEvent(false, false, false, true));
+        CHECK(!rv::kb::ShouldAutoReleaseMissingReleaseEvent(true, false, false, true));
+        CHECK(!rv::kb::ShouldAutoReleaseMissingReleaseEvent(false, true, false, true));
+        CHECK(!rv::kb::ShouldAutoReleaseMissingReleaseEvent(false, false, true, true));
+        CHECK(!rv::kb::ShouldAutoReleaseMissingReleaseEvent(false, false, false, false));
+
+        struct MockSlot { int hover = -1; int held = -1; };
+        MockSlot slots[2]{{-1, 7}, {-1, -1}};  // ray drifted off key 7 (hover != held) while still held
+        CHECK(rv::kb::IsShiftSlotHeld(slots, 2, [](int idx) { return idx == 7; }));
+        CHECK(!rv::kb::IsShiftSlotHeld(slots, 2, [](int idx) { return idx == 9; }));
+
+        bool shift = true, ctrl = true, altm = true, meta = true, fn = true, shiftTyped = true;
+        std::set<std::string> locks = {"ctrl"};
+        rv::kb::ResetTransientMods(false, locks, shift, ctrl, altm, meta, fn, shiftTyped);
+        CHECK(!shift && ctrl && !altm && !meta && !fn && !shiftTyped);
+        shift = true;
+        rv::kb::ResetTransientMods(true, locks, shift, ctrl, altm, meta, fn, shiftTyped);
+        CHECK(shift);  // caps keeps shift
+
+        std::string empty;
+        CHECK(!rv::kb::UppercaseFirstCharSafe(empty, [](const std::string&) { return std::vector<std::string>{}; },
+                                              [](const std::string& c) { return c; }));
+        std::string word = "hello";
+        CHECK(rv::kb::UppercaseFirstCharSafe(word,
+                                             [](const std::string& s) {
+                                                 std::vector<std::string> v;
+                                                 for (char c : s) v.emplace_back(1, c);
+                                                 return v;
+                                             },
+                                             [](const std::string& c) {
+                                                 std::string u = c;
+                                                 if (!u.empty() && u[0] >= 'a' && u[0] <= 'z') u[0] = char(u[0] - 'a' + 'A');
+                                                 return u;
+                                             }));
+        CHECK(word == "Hello");
+    }
+    std::printf("headset desktop mouse transitions, hand aim clear & keyboard logic ok\n");
+}
+
+void TestAudioRecoveryAndSequencePolicy() {
+    constexpr int64_t kMs = 1'000'000LL;
+    // 1. AudioPlayer restart backoff: bounded exponential backoff & Stop/Start Reset.
+    {
+        rv::AudioRestartBackoff b{500 * kMs, 5000 * kMs};
+        int64_t now = 10'000 * kMs;
+        b.Schedule();
+        CHECK(b.ShouldAttemptRestart(now, false));
+        b.OnRestartResult(now, false);  // fail #1 -> delay becomes 1000 ms
+        CHECK(!b.ShouldAttemptRestart(now + 500 * kMs, false));
+        CHECK(b.ShouldAttemptRestart(now + 1000 * kMs, false));
+        now += 1000 * kMs;
+        b.OnRestartResult(now, false);  // fail #2 -> delay becomes 2000 ms
+        CHECK(!b.ShouldAttemptRestart(now + 1500 * kMs, false));
+        CHECK(b.ShouldAttemptRestart(now + 2000 * kMs, false));
+        // Even while stream appears stopped, Reset() clears lastAttemptNs so fresh Start retries immediately.
+        b.Reset();
+        CHECK(b.ShouldAttemptRestart(now + 10 * kMs, false));
+        // Successful restart clears failures & retryPending.
+        b.OnRestartResult(now + 10 * kMs, true);
+        CHECK(!b.ShouldAttemptRestart(now + 20 * kMs, true));
+    }
+
+    // 2. Sequence classification: drops late packets, triggers PLC up to 4 missing, triggers StreamRestart on -500+ jump.
+    {
+        CHECK(rv::ClassifyAudioSequence(0, 1).action == rv::AudioSeqAction::Accept);
+        const auto ok = rv::ClassifyAudioSequence(10, 13);
+        CHECK(ok.action == rv::AudioSeqAction::Accept && ok.missingFrames == 2u);
+        const auto late = rv::ClassifyAudioSequence(50, 48);
+        CHECK(late.action == rv::AudioSeqAction::DropLate);
+        const auto restart = rv::ClassifyAudioSequence(1000, 1);
+        CHECK(restart.action == rv::AudioSeqAction::StreamRestart && restart.missingFrames == 0u);
+    }
+    std::printf("headset audio restart backoff & sequence reset policy ok\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1203,6 +1361,9 @@ int main() {
     TestCloudMalformedJsonResponses();
     TestStreamClientParsingAndBounds();
     TestStreamClientConcurrencyAndLoopback();
+    TestVrIdleTrackerAndPassthroughState();
+    TestDesktopMouseAndKeyboardLogic();
+    TestAudioRecoveryAndSequencePolicy();
     if (g_failures) {
         std::printf("FAILED: %d check(s)\n", g_failures);
         return 1;

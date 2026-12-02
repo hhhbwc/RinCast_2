@@ -181,14 +181,14 @@ def main():
 
     failed = [r for r in results if r["status"] == "FAIL"]
     skipped = [r for r in results if r["status"] == "SKIP"]
-    required_skips = skipped if full and not args.allow_skip else []
+    required_skips = skipped if not args.allow_skip else []
     width = max(len(r["name"]) for r in results)
     for r in results:
         print(f"{r['status']:4} {r['seconds']:7.1f}s  {r['name']:{width}}  {r['log'] if r['status'] != 'PASS' else ''}")
     print(f"\n{len(results) - len(failed) - len(skipped)} passed, {len(failed)} failed, {len(skipped)} skipped"
           f"  ({'--full' if full else '--fast'})")
     if required_skips:
-        print("--full failed: required checks skipped (use --allow-skip only for an explicitly partial run)")
+        print(f"{'--full' if full else '--fast'} failed: required checks skipped (use --allow-skip only for an explicitly partial run)")
     summary = {"status": "FAIL" if failed or required_skips else "PASS", "results": results,
                "allowSkip": args.allow_skip}
     args.out.parent.mkdir(parents=True, exist_ok=True)

@@ -67,6 +67,8 @@
 #include "vr/vr_bridge_host.h"
 #include "vr_bridge.h"
 #include "layer_reproj.h"
+#include "driver_timing.h"
+#include "pipe_reconnect_policy.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -2485,12 +2487,67 @@ void TestMfEncoderBounds() {
         rcs::EncoderConfig zeroH = cfg;
         zeroH.height = 0;
         CHECK(!enc->Init(dev.Get(), zeroH));
+        rcs::EncoderConfig oddW = cfg;
+        oddW.width = 1281;
+        CHECK(!enc->Init(dev.Get(), oddW));
+        rcs::EncoderConfig oddH = cfg;
+        oddH.height = 721;
+        CHECK(!enc->Init(dev.Get(), oddH));
     }
     rcs::EncodedFrame out;
     CHECK(!enc->Encode(nullptr, false, out));
     enc->SetBitrate(10'000'000u);
     CHECK(enc->Config().bitrateKbps <= 4'000'000u);
-    std::printf("streamer MF encoder boundary guards: ok\n");
+
+    // Non-NVENC/AMF/NVENC config sanitization & AMF rate bounds.
+    {
+        rcs::EncoderConfig bad = cfg;
+        bad.width = 1921;
+        CHECK(!rcs::ValidateAndSanitizeEncoderConfig(bad));
+
+        rcs::EncoderConfig h264Ten = cfg;
+        h264Ten.codec = rc::VideoCodec::H264;
+        h264Ten.tenBit = true;
+        h264Ten.fps = std::numeric_limits<float>::quiet_NaN();
+        h264Ten.bitrateKbps = 9'000'000u;
+        CHECK(rcs::ValidateAndSanitizeEncoderConfig(h264Ten));
+        CHECK(!h264Ten.tenBit && h264Ten.fps == 60.0f && h264Ten.bitrateKbps == 4'000'000u);
+
+        rcs::EncoderConfig amfIn{};
+        amfIn.width = 1920;
+        amfIn.height = 1080;
+        amfIn.fps = 0.0f;
+        amfIn.bitrateKbps = 0u;
+        const rcs::AmfRateParams ap = rcs::DeriveAmfParams(amfIn);
+        CHECK(ap.frameRateNum == 60000u && ap.vbvBufferBytes >= 1000 && ap.targetBps == 0);
+
+        auto amf = rcs::CreateAmfEncoder();
+        CHECK(amf != nullptr);
+        if (amf) {
+            CHECK(!amf->Init(nullptr, cfg));
+            if (dev) {
+                rcs::EncoderConfig odd = cfg;
+                odd.width = 1281;
+                CHECK(!amf->Init(dev.Get(), odd));
+            }
+            CHECK(!amf->Encode(nullptr, false, out));
+            amf->SetBitrate(9'000'000u);
+            CHECK(amf->Config().bitrateKbps == 4'000'000u);
+        }
+
+        auto nvenc = rcs::CreateNvencEncoder();
+        CHECK(nvenc != nullptr);
+        if (nvenc) {
+            CHECK(!nvenc->Init(nullptr, cfg));
+            if (dev) {
+                rcs::EncoderConfig odd = cfg;
+                odd.height = 721;
+                CHECK(!nvenc->Init(dev.Get(), odd));
+            }
+            CHECK(!nvenc->Encode(nullptr, false, out));
+        }
+    }
+    std::printf("streamer MF/AMF/NVENC encoder boundary & sanitization guards: ok\n");
 }
 
 // Verify ConsumeWheelDelta resists NaN/Inf/huge deltas and SanitizeFaceGaze clears non-finite rays.
@@ -2825,6 +2882,161 @@ void TestTextBatchingAndProducerLiveness() {
     std::printf("streamer text input batching & elevated producer liveness: ok\n");
 }
 
+void TestVrBridgeRestartAndDriverTiming() {
+    // 1. Euclidean floor NextVsyncNs must not skip a vsync when now < epoch (e.g. forward vsync shift).
+    {
+        constexpr int64_t kEpoch = 1'000'000'000LL;
+        constexpr int64_t kPeriod = 11'111'111LL;
+        CHECK(rcvr::NextVsyncNs(kEpoch - 5'000'000LL, kEpoch, kPeriod, 0) == kEpoch);
+        CHECK(rcvr::NextVsyncNs(kEpoch - 1, kEpoch, kPeriod, 0) == kEpoch);
+        CHECK(rcvr::NextVsyncNs(kEpoch - kPeriod, kEpoch, kPeriod, 0) == kEpoch);
+        CHECK(rcvr::NextVsyncNs(kEpoch - kPeriod - 1, kEpoch, kPeriod, 0) == kEpoch - kPeriod);
+        CHECK(rcvr::NextVsyncNs(kEpoch, kEpoch, kPeriod, 0) == kEpoch + kPeriod);
+        CHECK(rcvr::NextVsyncNs(kEpoch + 5'000'000LL, kEpoch, kPeriod, 0) == kEpoch + kPeriod);
+        CHECK(rcvr::NextVsyncNs(kEpoch - 5'000'000LL, kEpoch, kPeriod, kEpoch - 1'000'000LL) == kEpoch + kPeriod);
+        CHECK(rcvr::NextVsyncNs(kEpoch, kEpoch, 0, 0) > kEpoch);
+    }
+
+    // 2. DisplayConfig validation and refresh-rate sanitization must reject NaN/Inf/zero/extreme inputs.
+    {
+        float fov[8] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+        CHECK(rcvr::IsValidLiveDisplayConfig(1920, 1920, 90.0f, 0.063f, fov));
+        CHECK(!rcvr::IsValidLiveDisplayConfig(0, 1920, 90.0f, 0.063f, fov));
+        CHECK(!rcvr::IsValidLiveDisplayConfig(1920, 0, 90.0f, 0.063f, fov));
+        CHECK(!rcvr::IsValidLiveDisplayConfig(1920, 1920, 0.0f, 0.063f, fov));
+        CHECK(!rcvr::IsValidLiveDisplayConfig(1920, 1920, std::numeric_limits<float>::quiet_NaN(), 0.063f, fov));
+        CHECK(!rcvr::IsValidLiveDisplayConfig(1920, 1920, std::numeric_limits<float>::infinity(), 0.063f, fov));
+        CHECK(!rcvr::IsValidLiveDisplayConfig(1920, 1920, 90.0f, -0.1f, fov));
+        fov[3] = std::numeric_limits<float>::quiet_NaN();
+        CHECK(!rcvr::IsValidLiveDisplayConfig(1920, 1920, 90.0f, 0.063f, fov));
+        CHECK(rcvr::SanitizeRefreshRate(0.0f, 72.0f) == 72.0f);
+        CHECK(rcvr::SanitizeRefreshRate(std::numeric_limits<float>::quiet_NaN(), 90.0f) == 90.0f);
+        CHECK(rcvr::VsyncPeriodNsFromHz(0.0f, 90.0f) > 0);
+        CHECK(rcvr::VsyncPeriodNsFromHz(120.0f, 90.0f) == 8'333'333LL);
+    }
+
+    // 3. VrBridgeHost restart while BridgeClient holds shared memory open must preserve monotonic
+    //    configGeneration (> previous) and refresh shared texture names so drivers never get stuck at 1 == 1.
+    {
+        const std::wstring pid = std::to_wstring(GetCurrentProcessId());
+        const std::wstring shmName = L"Local\\RinCastVRBridge.RestartTest." + pid;
+        const std::wstring frameEvtName = L"Local\\RinCastVRFrameReady.RestartTest." + pid;
+        const std::wstring trackEvtName = L"Local\\RinCastVRTracking.RestartTest." + pid;
+        const rcvr::BridgeNames names{shmName.c_str(), frameEvtName.c_str(), trackEvtName.c_str()};
+
+        std::error_code ec;
+        std::filesystem::remove(rcs::DataDir() / L"display.json", ec);
+
+        rcvr::DisplayConfig cfg{};
+        cfg.eyeWidth = 1024;
+        cfg.eyeHeight = 1024;
+        cfg.refreshRate = 90.0f;
+        cfg.ipd = 0.063f;
+        cfg.fovTan[0][0] = cfg.fovTan[0][1] = cfg.fovTan[0][2] = cfg.fovTan[0][3] = 1.0f;
+        cfg.fovTan[1][0] = cfg.fovTan[1][1] = cfg.fovTan[1][2] = cfg.fovTan[1][3] = 1.0f;
+
+        auto adapter = rcs::PreferredAdapter();
+        auto driverDevice = rcs::CreateDevice(adapter.Get());
+        ComPtr<ID3D11Device1> driverDev1;
+        if (driverDevice) driverDevice.As(&driverDev1);
+
+        rcvr::BridgeClient persistentDriver;
+        LONG genAfterFirst = 0;
+        std::wstring firstTex0;
+        ComPtr<ID3D11Texture2D> heldOldTex0;
+        {
+            rcs::VrBridgeHost host1;
+            CHECK(host1.Start(names));
+            CHECK(host1.Shared()->configGeneration == 0);
+            CHECK(!host1.Configure(cfg, false));  // false = no SteamVR restart required
+            CHECK(persistentDriver.Open(names));
+            genAfterFirst = persistentDriver.shared()->configGeneration;
+            CHECK(genAfterFirst == 1);
+            firstTex0 = persistentDriver.shared()->textureNames[0];
+            CHECK(!firstTex0.empty());
+            if (driverDev1) {
+                CHECK(SUCCEEDED(driverDev1->OpenSharedResourceByName(
+                    firstTex0.c_str(), DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE,
+                    IID_PPV_ARGS(&heldOldTex0))));
+            }
+            host1.Stop();
+        }
+        // persistentDriver still holds the mapping AND heldOldTex0 still holds firstTex0's NT handle open!
+        {
+            // Remove display.json first so Start() does not immediately auto-Configure: verify
+            // Start() itself bumps configGeneration past genAfterFirst so the driver drops stale textures.
+            std::filesystem::remove(rcs::DataDir() / L"display.json", ec);
+            rcs::VrBridgeHost host2;
+            CHECK(host2.Start(names));
+            const LONG genAfterRestart = persistentDriver.shared()->configGeneration;
+            CHECK(genAfterRestart > genAfterFirst);
+            CHECK(persistentDriver.shared()->latestReadySlot == -1);
+            CHECK(persistentDriver.shared()->textureNames[0][0] == L'\0');
+            CHECK(!host2.Configure(cfg, false));
+            const LONG genAfterReconfig = persistentDriver.shared()->configGeneration;
+            CHECK(genAfterReconfig > genAfterRestart);
+            const std::wstring secondTex0 = persistentDriver.shared()->textureNames[0];
+            CHECK(!secondTex0.empty() && secondTex0 != firstTex0);
+            if (driverDev1) {
+                ComPtr<ID3D11Texture2D> newTex0;
+                CHECK(SUCCEEDED(driverDev1->OpenSharedResourceByName(
+                    secondTex0.c_str(), DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE,
+                    IID_PPV_ARGS(&newTex0))));
+            }
+            host2.Stop();
+        }
+        heldOldTex0.Reset();
+        persistentDriver.Close();
+        std::filesystem::remove(rcs::DataDir() / L"display.json", ec);
+    }
+    std::printf("streamer vr bridge restart & driver timing: ok\n");
+}
+
+void TestServiceSessionAndCaptureReconnectPolicy() {
+    // 1. Service session transition: logoff/disconnect must tear down even when activeSessionId becomes invalid.
+    {
+        using Action = rc_ipc::ServiceSessionAction;
+        CHECK(rc_ipc::EvaluateServiceSessionTransition(false, 0xFFFFFFFFu, L"", 1u, L"S-1-5-21-1", true) ==
+              Action::Teardown);
+        CHECK(rc_ipc::EvaluateServiceSessionTransition(false, 0xFFFFFFFFu, L"", 1u, L"", false) == Action::Teardown);
+        CHECK(rc_ipc::EvaluateServiceSessionTransition(false, 0xFFFFFFFFu, L"", 0xFFFFFFFFu, L"", false) == Action::Keep);
+        CHECK(rc_ipc::EvaluateServiceSessionTransition(true, 1u, L"S-1-5-21-1", 0xFFFFFFFFu, L"", false) ==
+              Action::SwitchSession);
+        CHECK(rc_ipc::EvaluateServiceSessionTransition(true, 1u, L"S-1-5-21-1", 1u, L"S-1-5-21-1", true) == Action::Keep);
+        CHECK(rc_ipc::EvaluateServiceSessionTransition(true, 2u, L"S-1-5-21-1", 1u, L"S-1-5-21-1", true) ==
+              Action::SwitchSession);
+        CHECK(rc_ipc::EvaluateServiceSessionTransition(true, 1u, L"S-1-5-21-2", 1u, L"S-1-5-21-1", true) ==
+              Action::SwitchSession);
+    }
+
+    // 2. Pipe reconnect policy: immediate 0ms retry on newly discovered pipe config, bounded <= 1500ms backoff.
+    {
+        uint32_t backoff = 250;
+        bool fastUsed = false;
+        CHECK(rc_ipc::ComputePipeRetryDelayMs(backoff, false, fastUsed) == 250u && backoff == 500u);
+        CHECK(rc_ipc::ComputePipeRetryDelayMs(backoff, false, fastUsed) == 500u && backoff == 1000u);
+        CHECK(rc_ipc::ComputePipeRetryDelayMs(backoff, false, fastUsed) == 1000u && backoff == 1500u);
+        CHECK(rc_ipc::ComputePipeRetryDelayMs(backoff, false, fastUsed) == 1500u && backoff == 1500u);
+        // Rotated pipe/nonce found on disk: resets backoff and grants one 0ms fast retry, no spin afterward.
+        CHECK(rc_ipc::ComputePipeRetryDelayMs(backoff, true, fastUsed) == 0u && backoff == 250u && fastUsed);
+        CHECK(rc_ipc::ComputePipeRetryDelayMs(backoff, true, fastUsed) == 250u && backoff == 500u && !fastUsed);
+    }
+
+    // 3. DesktopCapture duplication desc sync updates monitor logical width/height and rotation angle.
+    {
+        int w = 1920, h = 1080, rot = 0;
+        rc_ipc::SyncMonitorFromDuplicationDesc(w, h, rot, 1080, 1920, 2);  // DXGI_MODE_ROTATION_ROTATE90
+        CHECK(w == 1080 && h == 1920 && rot == 90);
+        rc_ipc::SyncMonitorFromDuplicationDesc(w, h, rot, 1080, 1920, 4);  // DXGI_MODE_ROTATION_ROTATE270
+        CHECK(w == 1080 && h == 1920 && rot == 270);
+        rc_ipc::SyncMonitorFromDuplicationDesc(w, h, rot, 1920, 1080, 3);  // DXGI_MODE_ROTATION_ROTATE180
+        CHECK(w == 1920 && h == 1080 && rot == 180);
+        rc_ipc::SyncMonitorFromDuplicationDesc(w, h, rot, 0, 0, 1);
+        CHECK(w == 1920 && h == 1080 && rot == 0);
+    }
+    std::printf("streamer service session, pipe reconnect & desktop duplication sync policy: ok\n");
+}
+
 int main() {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     InitIsolatedDataDir();
@@ -2854,6 +3066,8 @@ int main() {
     TestUtilBoundsAndBase64();
     TestSteamVrParsingGuards();
     TestTextBatchingAndProducerLiveness();
+    TestVrBridgeRestartAndDriverTiming();
+    TestServiceSessionAndCaptureReconnectPolicy();
     CoUninitialize();
 
     std::error_code ec;
