@@ -39,6 +39,8 @@ class App {
     const GpuInfo& Gpu() const { return m_gpu; }
     const EncoderCaps& Caps() const { return m_caps; }
     std::string Version() const;
+    void SetSupervised(bool on) { m_supervised = on; }
+    bool Supervised() const { return m_supervised; }
 
     // Events from services (any thread)
     void OnSessionStarted(ClientSession* session);
@@ -79,6 +81,7 @@ class App {
     std::atomic<bool> m_firewallChecking{false};
     int m_firewallTicks = 0;
     bool m_lastInputBlocked = false;
+    bool m_supervised = false;
     void CheckFirewall();
     GameLibrary m_games;
     GpuInfo m_gpu;
