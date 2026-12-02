@@ -191,11 +191,16 @@ bool WriteFileAtomic(const std::filesystem::path& path, const std::string& data)
             return false;
         }
     }
-    if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        DeleteFileW(tmp.c_str());
-        return false;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        if (MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            return true;
+        }
+        const DWORD err = GetLastError();
+        if (err != ERROR_ACCESS_DENIED && err != ERROR_SHARING_VIOLATION) break;
+        Sleep(1);
     }
-    return true;
+    DeleteFileW(tmp.c_str());
+    return false;
 }
 
 std::string ComputerName() {
