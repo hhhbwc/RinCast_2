@@ -102,7 +102,7 @@ inline VrStreamBuild BuildVrStreamConfig(const Settings& pc, const ClientStreamS
     // ROUND19 T3: the autoscale ladder multiplies the base above (never raises it);
     // the level survives until the user's manual reset. The frame size itself still
     // comes out of ScaledEncodeSize, the one formula shared with the foveation config.
-    if (pc.l7Autoscale) {
+    if (pc.l7Autoscale || pc.encodeScalePct == 0) {
         cfg.encodeScale = rc::ClampEncodeScale(cfg.encodeScale * autoscalePct / 100.0f);
     }
     // ROUND20 L17: the headset's force_encode_scale debug switch overrides the composed

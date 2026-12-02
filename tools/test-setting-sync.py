@@ -91,6 +91,11 @@ namespace synced {
 constexpr auto kCodec="codec", kTenBit="tenBit", kAdaptiveBitrate="adaptiveBitrate", kDesktopFps="desktopFps", kStreamProfile="streamProfile";
 constexpr const char* kAll[]={kCodec,kTenBit,kAdaptiveBitrate,kDesktopFps,kStreamProfile};
 }
+inline double EffectiveDecodeBudgetMs(uint32_t maxFpsAtMaxRes, double nominalFps) {
+    const double hintBudget = maxFpsAtMaxRes > 0 ? (1000.0 / double(maxFpsAtMaxRes)) * 0.8 : 0.0;
+    const double fpsBudget = (std::isfinite(nominalFps) && nominalFps > 1.0) ? std::min(20.0, (1000.0 / nominalFps) * 1.15) : 20.0;
+    return hintBudget > 0.0 ? std::min(hintBudget, fpsBudget) : fpsBudget;
+}
 struct L7Autoscale {
     struct Config { double decodeBudgetMs=20, droppedFps=3; int64_t overNs=0, cooldownNs=0; };
     struct Result { int level=0; bool changed=false; };

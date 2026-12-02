@@ -5429,6 +5429,31 @@ static void TestL7Autoscale() {
         r = g.Update(30.0, -1.0, 9 * S);   // 9 - 4 = 5 s real elapsed: the jump never counted
         CHECK(r.changed && g.Level() == 1);
     }
+    // 11. EffectiveDecodeBudgetMs: high-refresh headsets without maxFpsAtMaxRes must not fall back to 20 ms.
+    {
+        const double b90 = rc::EffectiveDecodeBudgetMs(0, 90.0);
+        const double b120 = rc::EffectiveDecodeBudgetMs(0, 120.0);
+        const double b72 = rc::EffectiveDecodeBudgetMs(0, 72.0);
+        const double bPico90 = rc::EffectiveDecodeBudgetMs(45, 90.0);
+        const double bUnknown = rc::EffectiveDecodeBudgetMs(0, 0.0);
+        CHECK(b90 > 12.0 && b90 < 13.5);       // ~12.78 ms catches 17 ms overload at 90 Hz
+        CHECK(b120 > 9.0 && b120 < 10.0);      // ~9.58 ms
+        CHECK(b72 > 15.5 && b72 < 16.5);       // ~15.97 ms
+        CHECK(std::fabs(bPico90 - b90) < 1e-6);  // min(17.78, 12.78) == 12.78 ms
+        CHECK(std::fabs(bUnknown - 20.0) < 1e-6);
+    }
+    // 12. BuildVrStreamConfig applies autoscalePct when encodeScalePct==0 (auto), ignores when user locked scale.
+    {
+        rcs::Settings pc{};
+        pc.l7Autoscale = false;
+        pc.encodeScalePct = 0;  // auto
+        rcs::ClientStreamSettings st{};
+        const auto autoBuilt = rcs::BuildVrStreamConfig(pc, st, rc::VideoCodec::HEVC, false, false, 85, 1824, 1920, 90.0f);
+        CHECK(std::fabs(autoBuilt.cfg.encodeScale - 0.85f) < 1e-4f);
+        pc.encodeScalePct = 100;  // manually locked by user
+        const auto lockedBuilt = rcs::BuildVrStreamConfig(pc, st, rc::VideoCodec::HEVC, false, false, 85, 1824, 1920, 90.0f);
+        CHECK(std::fabs(lockedBuilt.cfg.encodeScale - 1.0f) < 1e-4f);
+    }
     std::printf("ok\n");
 }
 

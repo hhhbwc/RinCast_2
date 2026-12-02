@@ -1629,14 +1629,15 @@ void App::OnVideoFrame(rc::ReceivedFrame&& f) {
     // only a real keyframe reaching Submit clears that. The old code cleared here, so a
     // 1-4 frame drop streak interleaved with passing frames never asked for a keyframe.
     m_queueDropStreak = 0;
-    it->second->Submit(f.frameIndex, isKeyframe, (f.flags & rc::kVideoRecovery) != 0,
+    const bool isRecovery = (f.flags & rc::kVideoRecovery) != 0;
+    it->second->Submit(f.frameIndex, isKeyframe, isRecovery,
                        std::move(f.bitstream), std::move(f.metadata), f.completeNs);
     m_client.SetLastGoodFrame(f.streamId, it->second->LastGoodFrame());
-    if (isKeyframe) m_refChainBroken[f.streamId] = false;
     // While broken, actively re-request on every passing frame. NeedsKeyframe() is the
-    // decoder's one-shot gap flag (kept as double insurance); OR-ing the persistent
-    // state means recovery no longer depends on that flag being re-armed.
+    // decoder's one-shot gap flag (kept as double insurance). A valid kVideoRecovery frame
+    // that resumed the decoder also repairs the reference chain and clears m_refChainBroken.
     const bool decoderNeedsKeyframe = it->second->NeedsKeyframe();
+    if (isKeyframe || (isRecovery && !decoderNeedsKeyframe)) m_refChainBroken[f.streamId] = false;
     if (m_refChainBroken[f.streamId] || decoderNeedsKeyframe)
         m_client.RequestKeyframe(f.streamId);
 }
