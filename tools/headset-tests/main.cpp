@@ -639,16 +639,31 @@ void TestHeadsetSettings() {
 
     // Legacy pre-1.2 migration: missing vrScale should map vrQuality preset ("medium" -> 0.75)
     // and ignored streamProfile must not break Load/FromJson.
+    // Also verify V2.2 one-time migration: legacy usePcKeyboard=true without migration flag
+    // resets to false (BetterFrame 3D keyboard default) and persists the flag so subsequent
+    // explicit user opt-in to usePcKeyboard=true is preserved.
     {
         std::ofstream f(path);
-        f << R"({"vrQuality":"medium","streamProfile":2,"micVolume":9.5,"vrScaleOfPanel":false,"codec":"hevc"})";
+        f << R"({"vrQuality":"medium","streamProfile":2,"micVolume":9.5,"vrScaleOfPanel":false,"codec":"hevc","usePcKeyboard":true})";
     }
     const rv::HeadsetSettings loaded = rv::HeadsetSettings::Load(path);
     CHECK(std::fabs(loaded.vrScale - 0.75f) < 1e-4f);
     CHECK(loaded.vrScaleOfPanel == false);
     CHECK(loaded.micVolume == 2.0f);
     CHECK(loaded.codec == "hevc");
+    CHECK(loaded.usePcKeyboard == false);
+    CHECK(loaded.usePcKeyboardV22Migrated == true);
     CHECK(loaded.leftStickDeadzone == 0.f && loaded.rightStickDeadzone == 0.f && loaded.linkStickDeadzone);
+
+    // Post-migration explicit opt-in to Windows touch keyboard must stick across Load().
+    {
+        rv::HeadsetSettings optIn = loaded;
+        optIn.usePcKeyboard = true;
+        CHECK(optIn.Save(path));
+        const rv::HeadsetSettings reloaded = rv::HeadsetSettings::Load(path);
+        CHECK(reloaded.usePcKeyboard == true);
+        CHECK(reloaded.usePcKeyboardV22Migrated == true);
+    }
 
     // Step quantization + clamp bounds.
     rv::HeadsetSettings s;
