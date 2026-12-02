@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 
 #include "../../../common/capture_video_ipc.h"
@@ -23,6 +24,8 @@ class RemoteDesktopCapture {
 
     bool Init(ID3D11Device* device, const MonitorInfo& monitor, UINT outWidth, UINT outHeight);
     void Shutdown();
+    // Cancels any blocking synchronous pipe ReadFile/WriteFile from another thread (e.g. DesktopStream::Stop).
+    void CancelIo();
 
     DesktopCapture::Result Capture(UINT timeoutMs);
     void Recompose();
@@ -42,7 +45,9 @@ class RemoteDesktopCapture {
     ComPtr<ID3D11Texture2D> m_localTex;
     ComPtr<ID3D11Texture2D> m_ringTex[ipc::kVideoRingSlots];
     ComPtr<IDXGIKeyedMutex> m_ringMutex[ipc::kVideoRingSlots];
+    std::mutex m_ioMutex;
     HANDLE m_pipe = INVALID_HANDLE_VALUE;
+    HANDLE m_ioThread = nullptr;
     UINT m_outWidth = 0;
     UINT m_outHeight = 0;
     bool m_hasDesktop = false;
@@ -60,6 +65,7 @@ class DesktopCaptureSource {
    public:
     bool Init(ID3D11Device* device, const MonitorInfo& monitor, UINT outWidth, UINT outHeight);
     void Shutdown();
+    void CancelIo();
 
     DesktopCapture::Result Capture(UINT timeoutMs);
     void Recompose();

@@ -46,7 +46,11 @@ bool DesktopStream::Start() {
 
 void DesktopStream::Stop() {
     m_running = false;
-    if (m_thread.joinable()) m_thread.join();
+    if (m_thread.joinable()) {
+        // Wake any blocking synchronous pipe ReadFile/WriteFile in RemoteDesktopCapture immediately.
+        CancelSynchronousIo(reinterpret_cast<HANDLE>(m_thread.native_handle()));
+        m_thread.join();
+    }
 }
 
 void DesktopStream::Run() {

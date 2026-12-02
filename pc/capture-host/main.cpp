@@ -451,23 +451,30 @@ void HandleVideoClient(HANDLE pipe, ULONG clientPid, VideoWorker* self) {
         initReply.peerHandles[i] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(peerHandle));
     }
 
-    if (!ringOk) {
+    auto closeDupedPeerHandles = [&] {
         for (uint32_t i = 0; i < rcs::ipc::kVideoRingSlots; ++i) {
             if (dupedPeer[i]) {
                 DuplicateHandle(clientProc, dupedPeer[i], nullptr, nullptr, 0, FALSE, DUPLICATE_CLOSE_SOURCE);
+                dupedPeer[i] = nullptr;
             }
         }
+    };
+
+    if (!ringOk) {
+        closeDupedPeerHandles();
         CloseHandle(clientProc);
         sendInitFail();
         return;
     }
-    CloseHandle(clientProc);
 
     initReply.ok = 1;
     if (!WriteExact(pipe, &initReply, sizeof(initReply))) {
+        closeDupedPeerHandles();
+        CloseHandle(clientProc);
         capture.Shutdown();
         return;
     }
+    CloseHandle(clientProc);
 
     int lastSlot = 1;
     while (!g_stop.load(std::memory_order_relaxed)) {
@@ -591,30 +598,45 @@ int wmain(int argc, wchar_t** argv) {
             worker->pipe = vpipe;
             VideoWorker* raw = worker.get();
             worker->thread = std::thread([vpipe, clientPid, raw] { HandleVideoClient(vpipe, clientPid, raw); });
-            std::lock_guard lock(g_videoWorkersMutex);
-            g_videoWorkers.push_back(std::move(worker));
+            {
+                std::lock_guard lock(g_videoWorkersMutex);
+                if (g_stop.load(std::memory_order_acquire)) {
+                    if (worker->pipe != INVALID_HANDLE_VALUE) CancelIoEx(worker->pipe, nullptr);
+                    if (worker->thread.joinable()) {
+                        CancelSynchronousIo(reinterpret_cast<HANDLE>(worker->thread.native_handle()));
+                    }
+                }
+                g_videoWorkers.push_back(std::move(worker));
+            }
         }
     });
 
-    std::thread stopWatcher([fullPipeName, videoPipeName, pipe] {
+    HANDLE videoAcceptHandle = reinterpret_cast<HANDLE>(videoAcceptThread.native_handle());
+    std::thread stopWatcher([fullPipeName, videoPipeName, pipe, videoAcceptHandle] {
         HANDLE ev = OpenEventW(SYNCHRONIZE, FALSE, kStopEventName);
         if (!ev) return;
         WaitForSingleObject(ev, INFINITE);
         CloseHandle(ev);
-        g_stop.store(true, std::memory_order_relaxed);
-        CancelIoEx(pipe, nullptr);
-        HANDLE wakeIn = CreateFileW(fullPipeName.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0,
-                                    nullptr);
-        if (wakeIn != INVALID_HANDLE_VALUE) CloseHandle(wakeIn);
-        HANDLE wakeVid = CreateFileW(videoPipeName.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0,
-                                     nullptr);
-        if (wakeVid != INVALID_HANDLE_VALUE) CloseHandle(wakeVid);
-        std::lock_guard lock(g_videoWorkersMutex);
-        for (auto& w : g_videoWorkers) {
-            if (w->pipe != INVALID_HANDLE_VALUE) CancelIoEx(w->pipe, nullptr);
-            if (w->thread.joinable()) {
-                CancelSynchronousIo(reinterpret_cast<HANDLE>(w->thread.native_handle()));
+        g_stop.store(true, std::memory_order_release);
+        for (int attempt = 0; attempt < 5; ++attempt) {
+            CancelIoEx(pipe, nullptr);
+            if (videoAcceptHandle) CancelSynchronousIo(videoAcceptHandle);
+            HANDLE wakeIn = CreateFileW(fullPipeName.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                                        0, nullptr);
+            if (wakeIn != INVALID_HANDLE_VALUE) CloseHandle(wakeIn);
+            HANDLE wakeVid = CreateFileW(videoPipeName.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                                         0, nullptr);
+            if (wakeVid != INVALID_HANDLE_VALUE) CloseHandle(wakeVid);
+            {
+                std::lock_guard lock(g_videoWorkersMutex);
+                for (auto& w : g_videoWorkers) {
+                    if (w->pipe != INVALID_HANDLE_VALUE) CancelIoEx(w->pipe, nullptr);
+                    if (w->thread.joinable()) {
+                        CancelSynchronousIo(reinterpret_cast<HANDLE>(w->thread.native_handle()));
+                    }
+                }
             }
+            Sleep(50);
         }
     });
 

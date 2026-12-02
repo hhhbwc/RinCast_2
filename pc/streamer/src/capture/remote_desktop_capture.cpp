@@ -81,14 +81,38 @@ bool RemoteDesktopCapture::Init(ID3D11Device* device, const MonitorInfo& monitor
         m_ctx->ClearRenderTargetView(rtv.Get(), black);
     }
 
+    {
+        std::lock_guard lock(m_ioMutex);
+        if (m_ioThread) {
+            CloseHandle(m_ioThread);
+            m_ioThread = nullptr;
+        }
+        DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &m_ioThread,
+                        THREAD_TERMINATE | THREAD_SET_CONTEXT | SYNCHRONIZE, FALSE, 0);
+    }
+
     if (!input::GetCaptureHostConfig(m_pipeBasePath, m_nonce)) {
         if (!ReloadPipeInfoFromDisk()) return false;
     }
     return ConnectAndInit();
 }
 
+void RemoteDesktopCapture::CancelIo() {
+    std::lock_guard lock(m_ioMutex);
+    if (m_pipe != INVALID_HANDLE_VALUE) CancelIoEx(m_pipe, nullptr);
+    if (m_ioThread) CancelSynchronousIo(m_ioThread);
+}
+
 void RemoteDesktopCapture::Shutdown() {
+    CancelIo();
     Disconnect();
+    {
+        std::lock_guard lock(m_ioMutex);
+        if (m_ioThread) {
+            CloseHandle(m_ioThread);
+            m_ioThread = nullptr;
+        }
+    }
     m_localTex.Reset();
     m_ctx.Reset();
     m_device.Reset();
@@ -97,9 +121,14 @@ void RemoteDesktopCapture::Shutdown() {
 }
 
 void RemoteDesktopCapture::Disconnect() {
-    if (m_pipe != INVALID_HANDLE_VALUE) {
-        CloseHandle(m_pipe);
+    HANDLE p = INVALID_HANDLE_VALUE;
+    {
+        std::lock_guard lock(m_ioMutex);
+        p = m_pipe;
         m_pipe = INVALID_HANDLE_VALUE;
+    }
+    if (p != INVALID_HANDLE_VALUE) {
+        CloseHandle(p);
     }
     for (uint32_t i = 0; i < ipc::kVideoRingSlots; ++i) {
         m_ringMutex[i].Reset();
@@ -194,7 +223,10 @@ bool RemoteDesktopCapture::ConnectAndInit() {
         return false;
     }
 
-    m_pipe = h;
+    {
+        std::lock_guard lock(m_ioMutex);
+        m_pipe = h;
+    }
     m_connectFails = 0;
     m_backoffMs = 250;
     RC_LOGI("RemoteDesktopCapture: connected to CaptureHost video pipe for %s (%ux%u)", m_monitor.id.c_str(), m_outWidth,
@@ -280,6 +312,10 @@ void DesktopCaptureSource::Shutdown() {
     if (m_local) m_local->Shutdown();
     m_remote.reset();
     m_local.reset();
+}
+
+void DesktopCaptureSource::CancelIo() {
+    if (m_remote) m_remote->CancelIo();
 }
 
 DesktopCapture::Result DesktopCaptureSource::Capture(UINT timeoutMs) {
