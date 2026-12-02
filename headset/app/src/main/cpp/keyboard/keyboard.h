@@ -24,6 +24,7 @@
 #include "kb_layout.h"
 #include "kb_sound.h"
 #include "kb_swipe.h"
+#include "keyboard_logic.h"
 
 namespace rv {
 class Assets;
@@ -115,6 +116,7 @@ class Keyboard {
     int ItemAt(float x, float y) const;
     void Pressed(int slot, int h, float now);
     void Release(int slot, float now);
+    void CancelSlot(int slot);
     void Timers(float now);
 
     // ---- what keys do (_press and friends)
@@ -160,6 +162,7 @@ class Keyboard {
 
     void Save();
     bool m_scaleDirty = false;  // resized by hand: saved once it settles
+    float m_lastSetWidthM = 0.0f;
     void SizeWindow(Window& w);
 
     Output m_out;

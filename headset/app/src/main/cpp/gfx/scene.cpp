@@ -857,7 +857,11 @@ void SceneRenderer::BlitExternalUpscaled(GLuint dstFbo, GLuint texture, int dstW
     glDrawArrays(GL_TRIANGLES, 0, 3);
 }
 
-void SceneRenderer::KeepVideo(GLuint texture, const float* crop, int width, int height, const VideoFoveation* foveation) {
+bool SceneRenderer::KeepVideo(GLuint texture, const float* crop, int width, int height, const VideoFoveation* foveation) {
+    if (!texture || width <= 0 || height <= 0) {
+        m_keptValid = false;
+        return false;
+    }
     m_keptFoveated = foveation != nullptr;
     if (foveation) m_keptFoveation = *foveation;
     static const float kFull[4] = {0, 0, 1, 1};
@@ -881,10 +885,15 @@ void SceneRenderer::KeepVideo(GLuint texture, const float* crop, int width, int 
             m_gsrFbo = 0;
             m_gsrTexture = 0;
             m_gsrWidth = m_gsrHeight = 0;
-            return;
+            m_keptValid = false;
+            return false;
         }
         m_gsrWidth = width;
         m_gsrHeight = height;
+    }
+    if (!m_gsrFbo || !m_gsrTexture) {
+        m_keptValid = false;
+        return false;
     }
     glDisable(GL_BLEND);
     glDisable(GL_DEPTH_TEST);
@@ -900,9 +909,12 @@ void SceneRenderer::KeepVideo(GLuint texture, const float* crop, int width, int 
     glBindTexture(GL_TEXTURE_EXTERNAL_OES, texture);
     glUniform1i(m_blitExtGamma.Uniform("uTex"), 0);
     glDrawArrays(GL_TRIANGLES, 0, 3);
+    m_keptValid = true;
+    return true;
 }
 
 void SceneRenderer::DrawKeptUpscaled(GLuint dstFbo, int dstW, int dstH, float u0, float v0, float u1, float v1) {
+    if (!dstFbo || !m_gsrTexture || m_gsrWidth <= 0 || m_gsrHeight <= 0) return;
     glBindFramebuffer(GL_FRAMEBUFFER, dstFbo);
     glViewport(0, 0, dstW, dstH);
     glDisable(GL_BLEND);

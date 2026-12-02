@@ -102,14 +102,25 @@ void Keyboard::ReleaseDirectShift() {
     m_directShiftDown = false;
 }
 
+void Keyboard::CancelSlot(int sl) {
+    Slot& s = m_slots[sl];
+    s.hover = s.held = s.ehold = s.flick = -1;
+    s.eholdDone = false;
+    s.pressedUntil = 0.0f;
+    s.swipe.reset();
+}
+
 void Keyboard::SetVisible(bool visible) {
     if (visible == m_visible) return;
     m_visible = visible;
     m_clicks.SetOpen(visible && m_conf.sound != "off");
     if (!visible) {
-        for (int s = 0; s < 2; s++) Release(s, m_now);
+        for (int s = 0; s < 2; s++) CancelSlot(s);
         ReleaseDirectShift();
+        kb::ResetTransientMods(m_st.caps, m_st.locks, m_st.shift, m_st.ctrl, m_st.altm, m_st.meta, m_st.fn, m_shiftTyped);
         m_repeat.reset();
+        m_shiftLock.reset();
+        m_previewWord.clear();
     }
 }
 
@@ -117,7 +128,11 @@ void Keyboard::SetDirectVk(bool on) {
     if (m_directVk == on) return;
     m_directVk = on;
     m_layoutKey.clear();
-    if (!on) ReleaseDirectShift();
+    for (int s = 0; s < 2; s++) CancelSlot(s);
+    ReleaseDirectShift();
+    kb::ResetTransientMods(m_st.caps, m_st.locks, m_st.shift, m_st.ctrl, m_st.altm, m_st.meta, m_st.fn, m_shiftTyped);
+    m_repeat.reset();
+    m_shiftLock.reset();
 }
 
 bool Keyboard::DirectVkActive() const {
@@ -324,8 +339,7 @@ void Keyboard::SizeWindow(Window& w) {
     const Data& d = Data::Get();
     const auto& pitch = m_st.layout == "minimal" ? d.pitchMinimal : m_st.layout == "advanced" ? d.pitchAdvanced : d.pitchFull;
     const float natural = m_W / m_upx * pitch[0];
-    static float lastSet = 0;
-    if (lastSet > 0 && std::fabs(w.widthM - lastSet) > 1e-4f) {  // resized by hand
+    if (m_lastSetWidthM > 0 && std::fabs(w.widthM - m_lastSetWidthM) > 1e-4f) {  // resized by hand
         m_conf.scale = std::clamp(w.widthM / natural, 0.25f, 2.0f);
         m_widthM = natural * m_conf.scale;
         m_scaleDirty = true;
@@ -344,7 +358,7 @@ void Keyboard::SizeWindow(Window& w) {
         // the top edge stays where it is
         w.pose.position = w.pose.position + w.pose.orientation.Rotate({0, (oldH - w.HeightM()) / 2, 0});
     }
-    lastSet = w.widthM;
+    m_lastSetWidthM = w.widthM;
     w.rtScale = 1.0f;  // BetterFrame's own pixels
     w.curveRadius = m_st.curved ? 0.95f : 0;
 }
@@ -735,11 +749,9 @@ void Keyboard::Size(Window& w) {
                             std::to_string(m_st.swipe) + std::to_string(m_st.curved) + std::to_string(m_st.panel);
     if (key != m_layoutKey) {
         // a new layout: no key is held across it
-        for (Slot& s : m_slots) {
-            s.hover = s.held = s.ehold = s.flick = -1;
-            s.swipe.reset();
-        }
+        for (int sl = 0; sl < 2; sl++) CancelSlot(sl);
         ReleaseDirectShift();
+        kb::ResetTransientMods(m_st.caps, m_st.locks, m_st.shift, m_st.ctrl, m_st.altm, m_st.meta, m_st.fn, m_shiftTyped);
         m_repeat.reset();
         m_shiftLock.reset();
         Layout();
@@ -762,7 +774,7 @@ void Keyboard::Input(const PointerState* hands, float now) {
         Slot& s = m_slots[sl];
         const int h = p.hovering ? ItemAt(p.pos.x, p.pos.y) : -1;
         if (p.hovering && !p.pressed) {
-            if (s.flick >= 0) {  // flicking: where the ray goes picks the kana
+            if (s.flick >= 0 && s.flick < int(m_items.size())) {  // flicking: where the ray goes picks the kana
                 const Item& it = m_items[s.flick];
                 const float dx = p.pos.x - s.flickAt.x, dy = p.pos.y - s.flickAt.y;
                 int dir = 0;
@@ -781,9 +793,13 @@ void Keyboard::Input(const PointerState* hands, float now) {
                 s.hover = h;
             }
         }
-        if (!p.hovering && s.held < 0 && !s.swipe) s.hover = -1;
         if (p.pressed) Pressed(sl, h, now);
-        if (p.released) Release(sl, now);
+        if (p.released ||
+            kb::ShouldAutoReleaseMissingReleaseEvent(p.down, p.pressed, p.released,
+                                                     s.held >= 0 || s.ehold >= 0 || s.flick >= 0 || bool(s.swipe))) {
+            Release(sl, now);
+        }
+        if (!p.hovering && s.held < 0 && !s.swipe) s.hover = -1;
     }
 }
 
@@ -1043,10 +1059,9 @@ void Keyboard::ModsUsed() {
 }
 
 bool Keyboard::ShiftHeld() const {
-    // a hand holding Shift down right now, while still pointing at it
-    for (const Slot& s : m_slots)
-        if (s.held >= 0 && s.held < int(m_items.size()) && m_items[s.held].k.act == "shift" && s.hover == s.held) return true;
-    return false;
+    return kb::IsShiftSlotHeld(m_slots, 2, [&](int itemIdx) {
+        return itemIdx >= 0 && itemIdx < int(m_items.size()) && m_items[itemIdx].k.act == "shift";
+    });
 }
 
 void Keyboard::Flash(const std::string& msg, float secs) {
@@ -1700,10 +1715,8 @@ void Keyboard::FinishSwipe(int sl, float now) {
         if (sw->caps) {
             w = d.UpperWord(w, lang);
         } else if (sw->shift) {
-            auto cs = Chars(w);
-            cs[0] = d.Upper(cs[0], lang);
-            w.clear();
-            for (auto& c : cs) w += c;
+            kb::UppercaseFirstCharSafe(w, [&](const std::string& s) { return Chars(s); },
+                                       [&](const std::string& c) { return d.Upper(c, lang); });
         }
     }
     // a word typed by tapping just before: a space between it and the swiped one
@@ -1788,10 +1801,8 @@ void Keyboard::UpdateWords(float now) {
                 const Lang& lang = d.Language(m_st.lang);
                 if (!w.empty() && sw->caps) w = d.UpperWord(w, lang);
                 else if (!w.empty() && sw->shift) {
-                    auto cs = Chars(w);
-                    cs[0] = d.Upper(cs[0], lang);
-                    w.clear();
-                    for (auto& c : cs) w += c;
+                    kb::UppercaseFirstCharSafe(w, [&](const std::string& s) { return Chars(s); },
+                                               [&](const std::string& c) { return d.Upper(c, lang); });
                 }
                 m_previewWord = w;
             }
@@ -1808,16 +1819,15 @@ void Keyboard::UpdateWords(float now) {
             const Lang& lang = d.Language(m_st.lang);
             const std::string low = d.LowerWord(m_curWord);
             const bool allUpper = Length(m_curWord) > 1 && d.UpperWord(m_curWord, lang) == m_curWord && low != m_curWord;
-            const std::string first = Chars(m_curWord)[0];
-            const bool firstUpper = d.LowerWord(first) != first;
+            const auto curCs = Chars(m_curWord);
+            const std::string first = curCs.empty() ? std::string{} : curCs[0];
+            const bool firstUpper = !first.empty() && d.LowerWord(first) != first;
             for (std::string w : m_decoder->Completions(lang2, low, 2)) {
                 if (allUpper) {
                     w = d.UpperWord(w, lang);
                 } else if (firstUpper) {
-                    auto cs = Chars(w);
-                    cs[0] = d.Upper(cs[0], lang);
-                    w.clear();
-                    for (auto& c : cs) w += c;
+                    kb::UppercaseFirstCharSafe(w, [&](const std::string& s) { return Chars(s); },
+                                               [&](const std::string& c) { return d.Upper(c, lang); });
                 }
                 if (w != m_curWord && std::find(comps.begin(), comps.end(), w) == comps.end()) comps.push_back(w);
             }

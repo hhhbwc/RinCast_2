@@ -18,6 +18,7 @@
 #include "../gfx/math.h"
 
 #include "ixr_backend.h"  // IXrBackend: the runtime seam (see the header for why it's inert)
+#include "xr_session_logic.h"
 
 struct android_app;
 

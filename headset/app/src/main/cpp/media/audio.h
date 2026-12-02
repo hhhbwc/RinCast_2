@@ -14,6 +14,7 @@
 #include <mutex>
 #include <vector>
 
+#include "audio_recovery.h"
 #include "rc/audio_codec.h"
 
 namespace rv {
@@ -47,7 +48,7 @@ class AudioPlayer {
     std::atomic<float> m_volume{1.f};
     std::atomic<bool> m_restart{false};
     std::atomic<bool> m_enabled{false};
-    int64_t m_lastRestartNs = 0;
+    AudioRestartBackoff m_recovery{500'000'000LL, 5'000'000'000LL};
     bool m_lowLatencyPath = false;
     uint32_t m_lastSeq = 0;
     mutable std::mutex m_mutex;
@@ -66,6 +67,8 @@ class MicCapture {
     void SetGain(float g) { m_gain = std::isfinite(g) ? std::clamp(g, 0.f, 2.f) : 1.f; }  // microphone volume, 0 .. 2
 
    private:
+    bool StartImpl(PacketSink sink);
+    void StopImpl(bool disableAndReset);
     // Converts what the microphone delivers to 48 kHz mono and sends it in 10 ms packets.
     void OnSamples(const void* audio, int32_t frames);
 #ifdef __ANDROID__
@@ -91,7 +94,7 @@ class MicCapture {
     int16_t m_prevSample = 0;
     std::atomic<bool> m_restart{false};
     std::atomic<bool> m_enabled{false};
-    int64_t m_lastRestartNs = 0;
+    AudioRestartBackoff m_recovery{1'000'000'000LL, 5'000'000'000LL};
     std::atomic<bool> m_muted{false};
     std::atomic<float> m_gain{1.f};
     // Voice cleanup: 80 Hz high-pass filter + adaptive soft-knee noise gate.

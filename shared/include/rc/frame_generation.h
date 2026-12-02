@@ -84,6 +84,7 @@ struct GenerationInput {
     double motionIntervalSmoothNs = 0;
     bool upscaled = false;
     bool externalReady = false;
+    bool keptReady = true;  // callers set SceneRenderer::KeptGenerationReady(); defaults true for legacy unit inputs
     float fieldWidth = 0;
     float fieldHeight = 0;
     // Steady-cadence mode: keep the hard dependencies, but stop treating "the field isn't
@@ -234,7 +235,11 @@ inline GenerationDecision DecideFrameGeneration(FrameGenerationQuota& quota, con
         else out.reason = GenerationRejectReason::AmountAboveCap;
     }
     if (out.reason == GenerationRejectReason::None) {
-        if (in.upscaled) out.path = GenerationPath::Kept;
+        if (in.upscaled) {
+            if (in.keptReady) out.path = GenerationPath::Kept;
+            else if (in.externalReady) out.path = GenerationPath::External;
+            else out.reason = GenerationRejectReason::TextureUnavailable;
+        }
         else if (in.externalReady) out.path = GenerationPath::External;
         else out.reason = GenerationRejectReason::TextureUnavailable;
     }

@@ -1,4 +1,5 @@
 #include "xr_input.h"
+#include "../input/desktop_mouse_logic.h"
 
 #include <algorithm>
 #include <cmath>
@@ -412,6 +413,9 @@ void XrInput::UpdateHandTracking(XrTime time) {
              (controllerInput || (now - m_lastControllerActivityNs[i] < 3'000'000'000LL)));
         if (controllerBusy) {  // the controller is what plays; only its fingers are wanted
             m_hands[i].isHand = false;
+            m_hands[i].pinch = 0.f;
+            m_hands[i].pinchMiddle = 0.f;
+            m_hands[i].pinchRing = 0.f;
             continue;
         }
         XrHandJointLocationEXT joints[XR_HAND_JOINT_COUNT_EXT];
@@ -425,6 +429,9 @@ void XrInput::UpdateHandTracking(XrTime time) {
         li.time = time;
         if (XR_FAILED(m_locateJoints(m_trackers[i], &li, &locs)) || !locs.isActive) {
             m_hands[i].isHand = false;
+            m_hands[i].pinch = 0.f;
+            m_hands[i].pinchMiddle = 0.f;
+            m_hands[i].pinchRing = 0.f;
             continue;
         }
         HandInput& h = m_hands[i];
@@ -453,6 +460,8 @@ void XrInput::UpdateHandTracking(XrTime time) {
             h.pinchMiddle = pinch(XR_HAND_JOINT_MIDDLE_TIP_EXT);
             h.pinchRing = pinch(XR_HAND_JOINT_RING_TIP_EXT);
             h.trigger = h.pinch;
+        } else {
+            ClearStaleHandPinch(h);
         }
         const auto& palm = joints[XR_HAND_JOINT_PALM_EXT];
         if (palm.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) {
