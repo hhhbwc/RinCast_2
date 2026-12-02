@@ -155,6 +155,9 @@ public class MainActivity extends NativeActivity {
         final int[] result = new int[]{1, 1, 0, 0, 0, 4096, 4096};
         try {
             int maxW = 0, maxH = 0;
+            int hevcMaxW = 0, hevcMaxH = 0;
+            int av1MaxW = 0, av1MaxH = 0;
+            int h264MaxW = 0, h264MaxH = 0;
             boolean anyHw = false;
             boolean hasH264 = false, hasHevc = false, hasHevc10 = false, hasAv1 = false, hasAv110 = false;
             MediaCodecList list = new MediaCodecList(MediaCodecList.REGULAR_CODECS);
@@ -182,8 +185,8 @@ public class MainActivity extends NativeActivity {
                             try {
                                 MediaCodecInfo.CodecCapabilities caps = info.getCapabilitiesForType(type);
                                 if (caps != null && caps.getVideoCapabilities() != null) {
-                                    maxW = Math.max(maxW, caps.getVideoCapabilities().getSupportedWidths().getUpper());
-                                    maxH = Math.max(maxH, caps.getVideoCapabilities().getSupportedHeights().getUpper());
+                                    h264MaxW = Math.max(h264MaxW, caps.getVideoCapabilities().getSupportedWidths().getUpper());
+                                    h264MaxH = Math.max(h264MaxH, caps.getVideoCapabilities().getSupportedHeights().getUpper());
                                 }
                             } catch (Throwable ignored) {}
                         } else if (type.equalsIgnoreCase("video/hevc")) {
@@ -202,8 +205,8 @@ public class MainActivity extends NativeActivity {
                                         }
                                     }
                                     if (caps.getVideoCapabilities() != null) {
-                                        maxW = Math.max(maxW, caps.getVideoCapabilities().getSupportedWidths().getUpper());
-                                        maxH = Math.max(maxH, caps.getVideoCapabilities().getSupportedHeights().getUpper());
+                                        hevcMaxW = Math.max(hevcMaxW, caps.getVideoCapabilities().getSupportedWidths().getUpper());
+                                        hevcMaxH = Math.max(hevcMaxH, caps.getVideoCapabilities().getSupportedHeights().getUpper());
                                     }
                                 }
                             } catch (Throwable ignored) {}
@@ -223,8 +226,8 @@ public class MainActivity extends NativeActivity {
                                         }
                                     }
                                     if (caps.getVideoCapabilities() != null) {
-                                        maxW = Math.max(maxW, caps.getVideoCapabilities().getSupportedWidths().getUpper());
-                                        maxH = Math.max(maxH, caps.getVideoCapabilities().getSupportedHeights().getUpper());
+                                        av1MaxW = Math.max(av1MaxW, caps.getVideoCapabilities().getSupportedWidths().getUpper());
+                                        av1MaxH = Math.max(av1MaxH, caps.getVideoCapabilities().getSupportedHeights().getUpper());
                                     }
                                 }
                             } catch (Throwable ignored) {}
@@ -235,6 +238,16 @@ public class MainActivity extends NativeActivity {
             if (anyHw) {
                 result[0] = hasH264 ? 1 : 0;
                 result[1] = hasHevc ? 1 : 0;
+            }
+            if (hasHevc && hevcMaxW > 0 && hevcMaxH > 0) {
+                maxW = hevcMaxW;
+                maxH = hevcMaxH;
+            } else if (hasAv1 && av1MaxW > 0 && av1MaxH > 0) {
+                maxW = av1MaxW;
+                maxH = av1MaxH;
+            } else {
+                maxW = h264MaxW;
+                maxH = h264MaxH;
             }
             if (hasHevc10) result[2] = 1;
             if (hasAv1) result[3] = 1;
@@ -435,6 +448,7 @@ public class MainActivity extends NativeActivity {
                 throw new java.io.IOException("This server needs an https:// address.");
             }
             conn = (HttpURLConnection) parsed.openConnection();
+            conn.setInstanceFollowRedirects(false);
             conn.setRequestMethod(method);
             conn.setConnectTimeout(timeoutMs);
             conn.setReadTimeout(timeoutMs);

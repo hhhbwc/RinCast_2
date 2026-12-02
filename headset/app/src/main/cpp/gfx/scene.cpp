@@ -865,12 +865,28 @@ bool SceneRenderer::KeepVideo(GLuint texture, const float* crop, int width, int 
     m_keptFoveated = foveation != nullptr;
     if (foveation) m_keptFoveation = *foveation;
     static const float kFull[4] = {0, 0, 1, 1};
+    GLint maxTexSize = 4096;
+    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maxTexSize);
+    if (width > maxTexSize || height > maxTexSize) {
+        m_keptValid = false;
+        return false;
+    }
     if (rc::NeedsTextureResize(m_gsrWidth, m_gsrHeight, width, height)) {
         if (m_gsrFbo) glDeleteFramebuffers(1, &m_gsrFbo);
         if (m_gsrTexture) glDeleteTextures(1, &m_gsrTexture);
+        while (glGetError() != GL_NO_ERROR) {}
         glGenTextures(1, &m_gsrTexture);
         glBindTexture(GL_TEXTURE_2D, m_gsrTexture);
         glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, width, height);
+        if (glGetError() != GL_NO_ERROR || !m_gsrTexture) {
+            RC_LOGW("KeepVideo tex storage failed (%dx%d), disabling GSR cache", width, height);
+            if (m_gsrTexture) glDeleteTextures(1, &m_gsrTexture);
+            m_gsrFbo = 0;
+            m_gsrTexture = 0;
+            m_gsrWidth = m_gsrHeight = 0;
+            m_keptValid = false;
+            return false;
+        }
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);

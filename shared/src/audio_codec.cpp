@@ -14,12 +14,20 @@ AudioEncoder::~AudioEncoder() {
 }
 
 bool AudioEncoder::Init(int sampleRate, int channels, int bitrate, bool lowDelay) {
+    if (m_enc) {
+        opus_encoder_destroy(m_enc);
+        m_enc = nullptr;
+    }
     int err = 0;
     m_channels = channels;
     m_enc = opus_encoder_create(sampleRate, channels, lowDelay ? OPUS_APPLICATION_RESTRICTED_LOWDELAY : OPUS_APPLICATION_AUDIO,
                                 &err);
     if (err != OPUS_OK || !m_enc) {
         RC_LOGE("opus_encoder_create failed: %d", err);
+        if (m_enc) {
+            opus_encoder_destroy(m_enc);
+            m_enc = nullptr;
+        }
         return false;
     }
     opus_encoder_ctl(m_enc, OPUS_SET_BITRATE(bitrate));

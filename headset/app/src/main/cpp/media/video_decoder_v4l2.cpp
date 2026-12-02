@@ -475,15 +475,18 @@ void VideoDecoder::InputLoop() {
             Warn("no free bitstream buffer for 100 ms, the decoder is falling behind");
             std::lock_guard lock(m_mutex);
             m_queue.clear();
-            m_seenKeyframe = false;
-            m_lastFrameIndex = m_lastQueued;
+            m_chain.OnQueueEviction();
             m_needKeyframe = true;
             continue;
         }
         const Plane& dst = m_bitstream[size_t(index)];
         if (p.data.size() > dst.length) {
-            Warn("a frame is bigger than a bitstream buffer; it's cut off");
-            p.data.resize(dst.length);
+            Warn("a frame is bigger than a bitstream buffer; dropping and requesting keyframe");
+            std::lock_guard lock(m_mutex);
+            m_queue.clear();
+            m_chain.OnQueueEviction();
+            m_needKeyframe = true;
+            continue;
         }
         std::memcpy(dst.data, p.data.data(), p.data.size());
         v4l2_plane plane{};
@@ -505,6 +508,10 @@ void VideoDecoder::InputLoop() {
             continue;
         }
         m_bitstreamFree[size_t(index)] = false;
+        {
+            std::lock_guard lock(m_mutex);
+            m_chain.OnCodecQueued(p.frameIndex);
+        }
         m_lastQueued = p.frameIndex;
     }
 }
