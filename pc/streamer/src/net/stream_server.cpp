@@ -369,6 +369,7 @@ void StreamServer::HandleHello(const uint8_t* data, size_t size, const rc::NetAd
                                                     hs.serverKeys.publicKey,
                                                     rc::SessionContext(clientNonce, hs.serverNonce, connectSecret));
     if (!keys.valid) {
+        m_handshakes.erase(pkHex);
         RC_LOGW("Rejecting Hello with low-order X25519 public key");
         return;
     }

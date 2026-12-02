@@ -328,6 +328,7 @@ void MicCapture::StopImpl(bool disableAndReset) {
 }
 
 aaudio_data_callback_result_t MicCapture::Callback(AAudioStream*, void* user, void* audio, int32_t frames) {
+    if (!user || !audio || frames <= 0) return AAUDIO_CALLBACK_RESULT_CONTINUE;
     static_cast<MicCapture*>(user)->OnSamples(audio, frames);
     return AAUDIO_CALLBACK_RESULT_CONTINUE;
 }

@@ -910,8 +910,18 @@ void StreamClient::Run(ConnectTarget target, json hello) {
     // from a better path we switch to it. The PC follows automatically (it tracks the
     // source of authenticated packets).
     const int64_t sessionStart = rc::NowNs();
+    {
+        std::lock_guard lock(m_streamsMutex);
+        m_lastFeedbackNs = sessionStart;
+        m_rxDiagStartNs = sessionStart;
+        m_rxDiagBytes = m_rxDiagFragRecv = m_rxDiagFragRecovered = m_rxDiagFragLost = 0;
+        m_rxDiagFramesLost = m_rxDiagSamples = 0;
+        m_rxDiagQueueMs = m_rxDiagDecodeMs = m_rxDiagNetworkMs = m_rxDiagLatencyMs = 0;
+        m_rxDiagBaseMs = 0;
+        m_rxDiagBaseSeen = false;
+    }
     int64_t lastProbe = 0;
-    int64_t lastFeedback = 0;
+    int64_t lastFeedback = sessionStart;
     while (m_running) {
         const int n = m_socket.RecvFrom(buf, sizeof(buf), from, 2);
         if (n > 0) {
