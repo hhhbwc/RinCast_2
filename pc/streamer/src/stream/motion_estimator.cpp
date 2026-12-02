@@ -326,6 +326,7 @@ bool MotionEstimator::MakeLevel(DXGI_FORMAT format, uint32_t w, uint32_t h, Leve
 }
 
 bool MotionEstimator::Init(ID3D11Device* device, uint32_t width, uint32_t height) {
+    if (!device || width < kBlockSize * 2 || height < kBlockSize) return false;
     m_device = device;
     m_width = width;
     m_height = height;
