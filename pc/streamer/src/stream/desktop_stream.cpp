@@ -46,6 +46,10 @@ bool DesktopStream::Start() {
 
 void DesktopStream::Stop() {
     m_running = false;
+    {
+        std::lock_guard lock(m_captureMutex);
+        if (m_activeCapture) m_activeCapture->CancelIo();
+    }
     if (m_thread.joinable()) {
         // Wake any blocking synchronous pipe ReadFile/WriteFile in RemoteDesktopCapture immediately.
         CancelSynchronousIo(reinterpret_cast<HANDLE>(m_thread.native_handle()));
@@ -83,6 +87,18 @@ void DesktopStream::Run() {
     device->GetImmediateContext(&ctx);
 
     DesktopCaptureSource capture;
+    struct ActiveCaptureGuard {
+        std::mutex& mu;
+        DesktopCaptureSource*& slot;
+        ActiveCaptureGuard(std::mutex& m, DesktopCaptureSource*& s, DesktopCaptureSource* c) : mu(m), slot(s) {
+            std::lock_guard lock(mu);
+            slot = c;
+        }
+        ~ActiveCaptureGuard() {
+            std::lock_guard lock(mu);
+            slot = nullptr;
+        }
+    } activeGuard{m_captureMutex, m_activeCapture, &capture};
     ColorConverter converter;
     std::unique_ptr<VideoEncoder> encoder;
     auto initAll = [&]() -> bool {

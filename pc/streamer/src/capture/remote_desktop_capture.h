@@ -57,6 +57,7 @@ class RemoteDesktopCapture {
     int m_connectFails = 0;
     ULONGLONG m_nextReconnectMs = 0;
     DWORD m_backoffMs = 250;
+    bool m_fastRetryUsed = false;
 };
 
 // Selects RemoteDesktopCapture when CaptureHost is configured (service-supervised mode),

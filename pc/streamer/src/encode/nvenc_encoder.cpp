@@ -98,7 +98,13 @@ class NvencEncoder final : public VideoEncoder {
     float AverageQp() const override { return m_qpStats.Mean(); }
 
     bool Init(ID3D11Device* device, const EncoderConfig& config) override {
-        m_config = config;
+        Destroy();
+        EncoderConfig sanitized = config;
+        if (!device || !ValidateAndSanitizeEncoderConfig(sanitized)) {
+            RC_LOGE("NVENC: invalid device or dimensions (%ux%u)", config.width, config.height);
+            return false;
+        }
+        m_config = sanitized;
         m_fillGate.Reset();
         m_device = device;
         auto& api = NvencLib::Get().api;
@@ -153,6 +159,7 @@ class NvencEncoder final : public VideoEncoder {
         presetConfig.presetCfg.version = NV_ENC_CONFIG_VER;
         if (api.nvEncGetEncodePresetConfigEx(m_encoder, codec, preset, tuning, &presetConfig) != NV_ENC_SUCCESS) {
             RC_LOGE("NVENC: preset query failed (codec unsupported?)");
+            Destroy();
             return false;
         }
         m_encodeConfig = presetConfig.presetCfg;
@@ -326,13 +333,18 @@ class NvencEncoder final : public VideoEncoder {
         }
         if (st != NV_ENC_SUCCESS) {
             RC_LOGE("NVENC: initialize failed (%d): %s", int(st), api.nvEncGetLastErrorString(m_encoder));
+            Destroy();
             return false;
         }
+        m_initialized = true;
         m_split = m_init.splitEncodeMode == NV_ENC_SPLIT_AUTO_FORCED_MODE;
         m_foveated = m_encodeConfig.rcParams.qpMapMode == NV_ENC_QP_MAP_DELTA;
         NV_ENC_CREATE_BITSTREAM_BUFFER bb{};
         bb.version = NV_ENC_CREATE_BITSTREAM_BUFFER_VER;
-        if (api.nvEncCreateBitstreamBuffer(m_encoder, &bb) != NV_ENC_SUCCESS) return false;
+        if (api.nvEncCreateBitstreamBuffer(m_encoder, &bb) != NV_ENC_SUCCESS) {
+            Destroy();
+            return false;
+        }
         m_bitstream = bb.bitstreamBuffer;
         m_rateState.applied = RatePlan(0);
         const auto budget = m_rateState.applied.budget;
@@ -365,6 +377,7 @@ class NvencEncoder final : public VideoEncoder {
     }
 
     bool Encode(ID3D11Texture2D* input, bool forceKeyframe, EncodedFrame& out) override {
+        if (!input || !m_encoder || !m_initialized || !m_bitstream) return false;
         TrackFrameInterval();
         auto& api = NvencLib::Get().api;
         NV_ENC_REGISTERED_PTR reg = Register(input);
@@ -744,19 +757,26 @@ class NvencEncoder final : public VideoEncoder {
     void Destroy() {
         if (!m_encoder) return;
         auto& api = NvencLib::Get().api;
-        // Flush.
-        NV_ENC_PIC_PARAMS eos{};
-        eos.version = NV_ENC_PIC_PARAMS_VER;
-        eos.encodePicFlags = NV_ENC_PIC_FLAG_EOS;
-        api.nvEncEncodePicture(m_encoder, &eos);
+        if (m_initialized) {
+            // Flush only when initialization succeeded; otherwise EOS on an uninitialized session is invalid.
+            NV_ENC_PIC_PARAMS eos{};
+            eos.version = NV_ENC_PIC_PARAMS_VER;
+            eos.encodePicFlags = NV_ENC_PIC_FLAG_EOS;
+            api.nvEncEncodePicture(m_encoder, &eos);
+            m_initialized = false;
+        }
         UnregisterAll();
-        if (m_bitstream) api.nvEncDestroyBitstreamBuffer(m_encoder, m_bitstream);
+        if (m_bitstream) {
+            api.nvEncDestroyBitstreamBuffer(m_encoder, m_bitstream);
+            m_bitstream = nullptr;
+        }
         api.nvEncDestroyEncoder(m_encoder);
         m_encoder = nullptr;
     }
 
     ComPtr<ID3D11Device> m_device;
     void* m_encoder = nullptr;
+    bool m_initialized = false;
     NV_ENC_OUTPUT_PTR m_bitstream = nullptr;
     NV_ENC_CONFIG m_encodeConfig{};
     NV_ENC_INITIALIZE_PARAMS m_init{};

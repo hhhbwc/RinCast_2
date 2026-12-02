@@ -5,6 +5,7 @@
 
 #include "../input/input_injector.h"
 #include "../util.h"
+#include "pipe_reconnect_policy.h"
 #include "rc/platform.h"
 
 namespace rcs {
@@ -146,9 +147,11 @@ bool RemoteDesktopCapture::ReloadPipeInfoFromDisk() {
             const std::wstring newPipe = Widen(j["pipe"].get<std::string>());
             uint8_t newNonce[16]{};
             if (!newPipe.empty() && ParseHex16(Widen(j["nonce"].get<std::string>()), newNonce)) {
-                m_pipeBasePath = L"\\\\.\\pipe\\" + newPipe;
+                const std::wstring newPath = L"\\\\.\\pipe\\" + newPipe;
+                const bool changed = (newPath != m_pipeBasePath) || (std::memcmp(m_nonce, newNonce, 16) != 0);
+                m_pipeBasePath = newPath;
                 std::memcpy(m_nonce, newNonce, 16);
-                return true;
+                return changed;
             }
         }
     } catch (...) {
@@ -166,10 +169,8 @@ bool RemoteDesktopCapture::ConnectAndInit() {
     const std::wstring videoPipe = m_pipeBasePath + L".video";
     HANDLE h = CreateFileW(videoPipe.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
-        if (++m_connectFails >= 5) {
-            m_connectFails = 0;
-            ReloadPipeInfoFromDisk();
-        }
+        ++m_connectFails;
+        if (ReloadPipeInfoFromDisk()) m_fastRetryUsed = false;
         return false;
     }
 
@@ -178,10 +179,8 @@ bool RemoteDesktopCapture::ConnectAndInit() {
     ipc::VideoAuthReply authReply{};
     if (!WriteAll(h, &authReq, sizeof(authReq)) || !ReadAll(h, &authReply, sizeof(authReply)) || authReply.ok != 1) {
         CloseHandle(h);
-        if (++m_connectFails >= 5) {
-            m_connectFails = 0;
-            ReloadPipeInfoFromDisk();
-        }
+        ++m_connectFails;
+        if (ReloadPipeInfoFromDisk()) m_fastRetryUsed = false;
         return false;
     }
 
@@ -229,6 +228,7 @@ bool RemoteDesktopCapture::ConnectAndInit() {
     }
     m_connectFails = 0;
     m_backoffMs = 250;
+    m_fastRetryUsed = false;
     RC_LOGI("RemoteDesktopCapture: connected to CaptureHost video pipe for %s (%ux%u)", m_monitor.id.c_str(), m_outWidth,
             m_outHeight);
     return true;
@@ -238,11 +238,24 @@ DesktopCapture::Result RemoteDesktopCapture::Capture(UINT timeoutMs) {
     if (m_pipe == INVALID_HANDLE_VALUE) {
         const ULONGLONG now = GetTickCount64();
         if (now >= m_nextReconnectMs) {
-            // Pick up any rotated pipe/nonce from input_injector or disk.
+            // Pick up any rotated pipe/nonce from input_injector or disk immediately.
+            std::wstring prevPipe = m_pipeBasePath;
+            uint8_t prevNonce[16]{};
+            std::memcpy(prevNonce, m_nonce, 16);
             input::GetCaptureHostConfig(m_pipeBasePath, m_nonce);
+            const bool diskChanged = ReloadPipeInfoFromDisk();
+            const bool cfgChanged = diskChanged || (m_pipeBasePath != prevPipe) ||
+                                    (std::memcmp(m_nonce, prevNonce, 16) != 0);
+            if (cfgChanged) {
+                m_backoffMs = 250;
+                m_fastRetryUsed = false;
+            }
             if (!ConnectAndInit()) {
-                m_nextReconnectMs = now + m_backoffMs;
-                m_backoffMs = std::min<DWORD>(m_backoffMs * 2, 2000);
+                const bool postFailDiskChanged =
+                    (m_pipeBasePath != prevPipe) || (std::memcmp(m_nonce, prevNonce, 16) != 0);
+                const uint32_t delay = rc_ipc::ComputePipeRetryDelayMs(
+                    reinterpret_cast<uint32_t&>(m_backoffMs), postFailDiskChanged, m_fastRetryUsed, 250, 1500);
+                m_nextReconnectMs = now + delay;
                 Sleep(std::max<UINT>(timeoutMs, 100));
                 return DesktopCapture::Result::Lost;
             }

@@ -93,6 +93,31 @@ inline MfEncoderParams DeriveMfParams(const EncoderConfig& c) {
     return p;
 }
 
+inline bool ValidateAndSanitizeEncoderConfig(EncoderConfig& config) {
+    if (config.width < 2 || config.height < 2 || (config.width & 1u) != 0 || (config.height & 1u) != 0) {
+        return false;
+    }
+    if (!std::isfinite(config.fps) || config.fps <= 0.0f) config.fps = 60.0f;
+    config.bitrateKbps = std::min<uint32_t>(config.bitrateKbps, 4'000'000u);
+    if (config.codec == rc::VideoCodec::H264) config.tenBit = false;
+    return true;
+}
+
+struct AmfRateParams {
+    int64_t targetBps = 0;
+    int64_t vbvBufferBytes = 0;
+    uint32_t frameRateNum = 0;
+};
+
+inline AmfRateParams DeriveAmfParams(const EncoderConfig& c) {
+    const double safeFps = (std::isfinite(c.fps) && c.fps > 0.0f) ? double(c.fps) : 60.0;
+    const uint32_t clampedKbps = std::min<uint32_t>(c.bitrateKbps, 4'000'000u);
+    const int64_t bps = int64_t(clampedKbps) * 1000LL;
+    const int64_t vbv = std::max<int64_t>(1000LL, int64_t(double(bps) / safeFps) * (c.desktop ? 2 : 1));
+    const uint32_t rateNum = uint32_t(std::lround(safeFps * 1000.0));
+    return {bps, vbv, rateNum};
+}
+
 class VideoEncoder {
    public:
     virtual ~VideoEncoder() = default;

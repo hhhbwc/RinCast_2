@@ -2,6 +2,7 @@
 
 #include <algorithm>
 
+#include "../../../common/pipe_reconnect_policy.h"
 #include "rc/platform.h"
 
 namespace rcs {
@@ -90,6 +91,8 @@ bool DesktopCapture::CreateDuplication() {
     }
     m_dup->GetDesc(&m_dupDesc);
     m_dupFailures = 0;
+    rc_ipc::SyncMonitorFromDuplicationDesc(m_monitor.width, m_monitor.height, m_monitor.rotation,
+                                           m_dupDesc.ModeDesc.Width, m_dupDesc.ModeDesc.Height, int(m_dupDesc.Rotation));
     // ModeDesc is the desktop's size as it appears, rotated, but the frames come unrotated: a
     // portrait monitor (rotated 90 or 270) sends them landscape. Comparing against ModeDesc
     // turned every frame of one away, and the monitor never showed.
@@ -135,10 +138,12 @@ DesktopCapture::Result DesktopCapture::Capture(UINT timeoutMs) {
     HRESULT hr = m_dup->AcquireNextFrame(timeoutMs, &info, &resource);
     if (hr == DXGI_ERROR_WAIT_TIMEOUT) return Result::NoChange;
     if (hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_INVALID_CALL) {
+        m_haveDesktop = false;
         m_dup.Reset();
         return Result::Lost;
     }
     if (FAILED(hr)) {
+        m_haveDesktop = false;
         m_dup.Reset();
         return Result::Error;
     }
@@ -157,6 +162,7 @@ DesktopCapture::Result DesktopCapture::Capture(UINT timeoutMs) {
             } else {
                 RC_LOGW("Desktop frame %ux%u format %d differs from %ux%u; recreating duplication", fd.Width, fd.Height,
                         int(fd.Format), m_frameWidth, m_frameHeight);
+                m_haveDesktop = false;
                 m_dup->ReleaseFrame();
                 m_dup.Reset();
                 return Result::Lost;
