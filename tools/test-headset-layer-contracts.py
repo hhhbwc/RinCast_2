@@ -120,6 +120,27 @@ def check_sky_and_fov_hygiene(app_src: str, sky_src: str, xr_src: str) -> bool:
     )
 
 
+def check_ui_below_eye_projection(app_src: str, xr_src: str) -> bool:
+    update_ui = compact(extract_function(app_src, "void App::UpdateUiLayers("))
+    render_eyes = compact(extract_function(app_src, "void App::RenderEyes("))
+    end_frame = compact(extract_function(xr_src, "void XrContext::EndFrame("))
+    # Interactive UI quad layers must stay in underlays (w.layerOverlay = false) so the
+    # eye projection layer's controller beam and aiming dot composite on top of VR menus.
+    no_vr_overlay = (
+        "w.layerOverlay=(m_mode==Mode::Vr)" not in update_ui
+        and "w.layerOverlay=true" not in update_ui
+        and update_ui.count("w.layerOverlay=false;") >= 3
+    )
+    has_pointer_in_eye = "m_scene.Beam(" in render_eyes and "m_scene.Dot(" in render_eyes
+    u_pos = end_frame.find("layers.insert(layers.end(),underlays.begin(),underlays.end());")
+    p_pos = end_frame.find("if(projectionReady)layers.push_back(reinterpret_cast<constXrCompositionLayerBaseHeader*>(&proj));")
+    if p_pos < 0:
+        p_pos = end_frame.find("if(projectionReady)layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&proj));")
+    o_pos = end_frame.find("layers.insert(layers.end(),overlays.begin(),overlays.end());")
+    valid_order = u_pos >= 0 and p_pos > u_pos and o_pos > p_pos
+    return no_vr_overlay and has_pointer_in_eye and valid_order
+
+
 def main() -> int:
     app_src = APP.read_text(encoding="utf-8")
     window_src = WINDOW.read_text(encoding="utf-8")
@@ -133,6 +154,7 @@ def main() -> int:
         ("stats_canvas_exclusivity", check_stats_canvas_exclusivity(app_src, window_src)),
         ("cas_ext_y_clamp", check_cas_ext_y_clamp(scene_src)),
         ("sky_and_fov_hygiene", check_sky_and_fov_hygiene(app_src, sky_src, xr_src)),
+        ("ui_below_eye_projection", check_ui_below_eye_projection(app_src, xr_src)),
     ]
     for name, ok in checks:
         if not ok:
@@ -175,13 +197,16 @@ def main() -> int:
         ("sky_and_fov_hygiene:maxLayers", check_sky_and_fov_hygiene(
             app_src, sky_src, xr_src.replace("layers.resize(m_maxLayerCount);", "", 1)
         )),
+        ("ui_below_eye_projection:vrOverlay", check_ui_below_eye_projection(
+            app_src.replace("w.layerOverlay = false;", "w.layerOverlay = (m_mode == Mode::Vr);", 2), xr_src
+        )),
     ]
     for name, still_passed in mutations:
         if still_passed:
             print(f"FAIL: mutation '{name}' was not rejected")
             return 1
 
-    print("PASS: headset layer, flush-before-release, stats exclusivity, CAS/DiscardTarget, and cross-device XR contracts enforced; 11 regressions rejected")
+    print("PASS: headset layer, flush-before-release, stats exclusivity, CAS/DiscardTarget, UI pointer visibility, and cross-device XR contracts enforced; 12 regressions rejected")
     print("Scope: source contract only; OpenXR runtime and Adreno GPU execution were not run")
     return 0
 
