@@ -116,6 +116,7 @@ class WindowManager {
     // Overlaps are settled per pixel by depth, so windows that cross look right too.
     void Draw(SceneRenderer& scene);
     bool Dragging() const { return m_drag.window != nullptr; }
+    const Window* DraggedWindow() const { return m_drag.window; }
     Ui& UiContext() { return *m_ui; }
     bool ConsumeHaptic() {
         const bool h = m_hapticPending;

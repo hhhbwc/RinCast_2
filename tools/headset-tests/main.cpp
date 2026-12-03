@@ -2081,7 +2081,21 @@ void TestMonitorLayoutNonOverlap() {
             }
         }
     }
-    std::printf("monitor multi-window non-overlap layout & relayout policy: ok\n");
+    // 3. Manual resize overlap resolution: enlarging monitor 0 nudges monitor 1 outward while keeping anchor fixed.
+    {
+        std::vector<float> yaws = {-20.f, 20.f};
+        const std::vector<float> widths = {2.2f, 1.45f};
+        const std::vector<float> dists = {1.35f, 1.35f};
+        const bool moved = rv::ResolveMonitorArcOverlap(yaws, widths, dists, 0.10f, 0);
+        CHECK(moved);
+        CHECK(std::fabs(yaws[0] - (-20.f)) < 1e-4f);  // anchor stayed put
+        const float deltaRad = (yaws[1] - yaws[0]) * kDegToRad;
+        const float arcNeed = (widths[0] * 0.5f + widths[1] * 0.5f) / 1.35f;
+        CHECK(deltaRad > arcNeed + 0.05f / 1.35f);
+        // Second call is a no-op once separated.
+        CHECK(!rv::ResolveMonitorArcOverlap(yaws, widths, dists, 0.10f, 0));
+    }
+    std::printf("monitor multi-window non-overlap layout, relayout & resize-separation policy: ok\n");
 }
 
 void TestDesktopClickStabilizerAndHeadlessUi() {

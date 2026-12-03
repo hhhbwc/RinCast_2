@@ -2642,7 +2642,52 @@ void App::UpdateInput(const FrameState& frame, float dt) {
         }
     }
 
+    const Window* prevDragged = m_windows.DraggedWindow();
     m_windows.Update(m_rays, m_head, dt, m_time, m_hits);
+    if (prevDragged && !m_windows.Dragging() && m_mode == Mode::Desktop &&
+        prevDragged->id.rfind("monitor-", 0) == 0 && m_desktopStreams.size() >= 2) {
+        // After manually dragging or resizing a desktop monitor, nudge overlapping neighbors
+        // outward along the horizontal arc while keeping the user's edited monitor stationary.
+        struct MonEntry {
+            Window* w;
+            float yawDeg;
+            float dist;
+            float heightOff;
+            bool isAnchor;
+        };
+        Vec3 fwd = m_head.Forward();
+        fwd.y = 0;
+        fwd = Length(fwd) > 1e-4f ? Normalize(fwd) : Vec3{0, 0, -1};
+        const Vec3 rightAxis = Normalize(Cross(fwd, Vec3{0, 1, 0}));
+        std::vector<MonEntry> mons;
+        for (const auto& [id, d] : m_desktopStreams) {
+            Window* w = m_windows.Find("monitor-" + std::to_string(id));
+            if (!w || !w->visible) continue;
+            const Vec3 delta = w->pose.position - m_head.position;
+            const Vec3 horiz{delta.x, 0.f, delta.z};
+            const float dist = std::max(0.35f, Length(horiz));
+            const float yawRad = std::atan2(Dot(horiz, rightAxis), Dot(horiz, fwd));
+            mons.push_back({w, yawRad * 180.f / kPi, dist, delta.y, w == prevDragged});
+        }
+        if (mons.size() >= 2) {
+            std::sort(mons.begin(), mons.end(), [](const MonEntry& a, const MonEntry& b) { return a.yawDeg < b.yawDeg; });
+            std::vector<float> yaws, widths, dists;
+            int anchorIdx = -1;
+            for (size_t i = 0; i < mons.size(); ++i) {
+                yaws.push_back(mons[i].yawDeg);
+                widths.push_back(mons[i].w->widthM);
+                dists.push_back(mons[i].dist);
+                if (mons[i].isAnchor) anchorIdx = int(i);
+            }
+            if (ResolveMonitorArcOverlap(yaws, widths, dists, 0.10f, anchorIdx)) {
+                for (size_t i = 0; i < mons.size(); ++i) {
+                    if (std::fabs(yaws[i] - mons[i].yawDeg) > 0.05f) {
+                        mons[i].w->pose = WindowManager::PlaceInFront(m_head, mons[i].dist, yaws[i], mons[i].heightOff);
+                    }
+                }
+            }
+        }
+    }
     if (m_settings.haptics && m_windows.ConsumeHaptic()) m_input.Vibrate(m_windows.HapticHand(), 0.15f, 0.015f);
     if (m_windows.UiContext().ConsumeHoverChange() && m_settings.haptics) m_input.Vibrate(m_windows.HapticHand(), 0.06f, 0.008f);
     if (const std::string speech = m_windows.UiContext().ConsumeSpeech(); m_settings.readAloud && !speech.empty()) Platform::Speak(speech);
