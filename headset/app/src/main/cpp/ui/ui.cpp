@@ -291,12 +291,18 @@ float Ui::BeginScroll(const char* id, const Rect& r, float contentHeight, bool d
     m_r.PushClip(r);
     m_clipStack.push_back(r);
     m_scrollOffset.push_back(offset);
-    // Scrollbar
+    // Defer vertical scrollbar drawing to EndScroll() outside the content rect's right edge
+    // so right-aligned buttons/sliders never paint over or collide with the scrollbar.
+    ScrollBar sb;
     if (maxOffset > 0) {
+        sb.visible = true;
+        const float barX = r.Right() + 12.f;
         const float barH = std::max(40.f, r.h * r.h / contentHeight);
         const float barY = r.y + (r.h - barH) * (offset / maxOffset);
-        m_r.RectFill({r.Right() - 8, barY, 6, barH}, theme::kEdge, 2);
+        sb.track = {barX, r.y, 6.f, r.h};
+        sb.thumb = {barX, barY, 6.f, barH};
     }
+    m_scrollBars.push_back(sb);
     return offset;
 }
 
@@ -304,6 +310,14 @@ void Ui::EndScroll() {
     m_r.PopClip();
     m_clipStack.pop_back();
     m_scrollOffset.pop_back();
+    if (!m_scrollBars.empty()) {
+        const ScrollBar sb = m_scrollBars.back();
+        m_scrollBars.pop_back();
+        if (sb.visible) {
+            m_r.RectFill(sb.track, theme::kLine.WithAlpha(0.35f), 3.f);
+            m_r.RectFill(sb.thumb, theme::kEdge, 3.f);
+        }
+    }
 }
 
 }  // namespace rv

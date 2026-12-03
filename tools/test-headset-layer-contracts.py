@@ -182,12 +182,17 @@ def check_desktop_monitor_relayout(app_src: str) -> bool:
 def check_ui_overlap_guards(screens_src: str, ui_src: str) -> bool:
     vr_overlay = compact(extract_function(screens_src, "void BuildVrOverlay("))
     btn = compact(extract_function(ui_src, "bool Ui::Button("))
+    begin_scroll = compact(extract_function(ui_src, "float Ui::BeginScroll("))
+    end_scroll = compact(extract_function(ui_src, "void Ui::EndScroll("))
     ctrl = compact(extract_function(screens_src, "void PageControllers("))
     env = compact(extract_function(screens_src, "bool PageEnvironment("))
     help_fn = compact(extract_function(screens_src, "void PageHelp("))
     return (
         "if(sum>avail)" in vr_overlay
         and "constfloatmaxTextW=std::max(0.f,br.w-16.f-(icon?iconSize+gap:0.f));" in btn
+        and "constfloatbarX=r.Right()+12.f;" in begin_scroll
+        and "m_r.RectFill(" not in begin_scroll
+        and "m_r.RectFill(sb.thumb,theme::kEdge,3.f);" in end_scroll
         and 'ui.BeginScroll("controllers",' in ctrl
         and 'ui.BeginScroll("environment",' in env
         and 'ui.BeginScroll("help",' in help_fn
@@ -271,13 +276,16 @@ def main() -> int:
         ("ui_overlap_guards:vrOverlay", check_ui_overlap_guards(
             screens_src.replace("if (sum > avail)", "if (false)", 1), ui_src
         )),
+        ("ui_overlap_guards:scrollbar", check_ui_overlap_guards(
+            screens_src, ui_src.replace("const float barX = r.Right() + 12.f;", "const float barX = r.Right() - 8.f;", 1)
+        )),
     ]
     for name, still_passed in mutations:
         if still_passed:
             print(f"FAIL: mutation '{name}' was not rejected")
             return 1
 
-    print("PASS: headset layer, flush-before-release, stats exclusivity, curved UI cylinder, mode stats persistence, monitor relayout, UI overlap, and cross-device XR contracts enforced; 16 regressions rejected")
+    print("PASS: headset layer, flush-before-release, stats exclusivity, curved UI cylinder, mode stats persistence, monitor relayout, UI overlap & scrollbar gutter, and cross-device XR contracts enforced; 17 regressions rejected")
     print("Scope: source contract only; OpenXR runtime and Adreno GPU execution were not run")
     return 0
 
