@@ -49,7 +49,7 @@ GATE_ARGS = {
 }
 NODE_CHECKS = ["app.js", "i18n.js"]
 PC_EXES = ["rincast-streamer-tests", "rincast-core-tests", "rincast-headset-tests",
-           "json-field-test", "hello-trust-test", "portmap-test"]
+           "vr-motion-test", "json-field-test", "hello-trust-test", "portmap-test"]
 
 
 def run_item(name, cmd, cwd, results, log_dir, timeout=1200, advisory=False, env=None):
@@ -131,9 +131,10 @@ def main():
     log_dir.mkdir(parents=True, exist_ok=True)
     results = []
 
-    # Build the PC tests and all shipping PC executables once; missing build tree turns the exe items into SKIPs.
+    # Build the PC tests and all shipping PC executables/drivers once; missing build tree turns the exe items into SKIPs.
     if BUILD.exists():
-        targets = [*PC_EXES, "rincast-streamer", "rincast-service", "rincast-capture-host", "rincast-setup"]
+        targets = [*PC_EXES, "rincast-streamer", "rincast-service", "rincast-capture-host",
+                   "rincast-setup", "driver_rincast"]
         run_item("build-pc-tests",
                  ["cmake", "--build", str(BUILD), "--config", "Release", "--parallel", "--target", *targets],
                  REPO, results, log_dir, timeout=1800)
@@ -178,6 +179,11 @@ def main():
         else:
             results.append({"name": "apk:integrity", "status": "SKIP", "seconds": 0,
                             "log": "skipped: Android build failed"})
+        run_item("android:assembleCompatDebug",
+                 ["cmd", "/c", "gradlew.bat", "--no-daemon", ":app:assembleQuest1Debug",
+                  ":app:assembleNeo2Debug", "--offline", "--console=plain"],
+                 REPO / "headset", results, log_dir, timeout=1800, env=env)
+        results[-1]["cmd_env"] = f"JAVA_HOME={JAVA_HOME}"
 
     failed = [r for r in results if r["status"] == "FAIL"]
     skipped = [r for r in results if r["status"] == "SKIP"]
