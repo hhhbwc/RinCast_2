@@ -4175,9 +4175,11 @@ void App::UpdateUiLayers() {
         }
         // A layer shows the image last released into it: an unchanged canvas needn't be copied
         // again every frame.
+        // Keep interactive UI quad layers in underlays (above m_vrLayer, below the eye projection
+        // layer) so controller laser beams and aiming dots render on top of the VR menu bar.
         if (w.layerCurrent && !w.canvasRedrawn && !sc.imageAcquired) {
             w.layerBacked = true;
-            w.layerOverlay = (m_mode == Mode::Vr);
+            w.layerOverlay = false;
             used++;
             continue;
         }
@@ -4204,7 +4206,7 @@ void App::UpdateUiLayers() {
             continue;
         }
         w.layerBacked = true;
-        w.layerOverlay = (m_mode == Mode::Vr);
+        w.layerOverlay = false;
         w.layerCurrent = w.appear >= 0.995f;
         used++;
     }
