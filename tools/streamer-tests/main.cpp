@@ -3150,6 +3150,213 @@ void TestStreamerSettingsAndAtomicWriteHardening() {
     std::printf("streamer Settings NaN/bounds/cloudUrl & WriteFileAtomic hardening: ok\n");
 }
 
+void TestVrBridgeConcurrentStressAndRecovery() {
+    const std::wstring pid = std::to_wstring(GetCurrentProcessId());
+    const std::wstring shmName = L"Local\\RinCastVRBridge.Stress." + pid;
+    const std::wstring frameEvtName = L"Local\\RinCastVRFrameReady.Stress." + pid;
+    const std::wstring trackEvtName = L"Local\\RinCastVRTracking.Stress." + pid;
+    const rcvr::BridgeNames names{shmName.c_str(), frameEvtName.c_str(), trackEvtName.c_str()};
+
+    rcs::VrBridgeHost host;
+    CHECK(host.Start(names));
+    rcvr::BridgeClient client;
+    CHECK(client.Open(names));
+
+    std::atomic<uint32_t> hapticsReceived{0};
+    host.SetHapticHandler([&](const rcvr::HapticEvent&) { hapticsReceived.fetch_add(1, std::memory_order_relaxed); });
+
+    rcvr::DisplayConfig cfg{};
+    cfg.eyeWidth = 1024;
+    cfg.eyeHeight = 1024;
+    cfg.refreshRate = 90.f;
+    cfg.ipd = 0.063f;
+    for (int e = 0; e < 2; ++e)
+        for (int k = 0; k < 4; ++k) cfg.fovTan[e][k] = 1.0f;
+    host.Configure(cfg, false);
+
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> trackingPublished{0};
+
+    // Thread 1: High-rate tracking publish + lookup concurrency.
+    std::thread trackThread([&] {
+        uint64_t seq = 1;
+        while (!stop.load(std::memory_order_relaxed)) {
+            rcvr::TrackingSnapshot snap{};
+            snap.sequence = seq;
+            snap.targetDisplayPcNs = int64_t(seq) * 11'111'111LL;
+            host.PublishTracking(snap, true);
+            int64_t targetNs = 0;
+            bool valid = false;
+            CHECK(host.LookupTracking(seq, targetNs, valid));
+            CHECK(valid && targetNs == snap.targetDisplayPcNs);
+            trackingPublished.fetch_add(1, std::memory_order_relaxed);
+            ++seq;
+            if ((seq & 63u) == 0) Sleep(0);
+        }
+    });
+
+    // Thread 2: Burst haptics ring writer (including ring wrap-around > kHapticsRing).
+    std::thread hapticsThread([&] {
+        LONG w = 0;
+        while (!stop.load(std::memory_order_relaxed)) {
+            auto* sh = client.shared();
+            if (!sh) break;
+            for (int b = 0; b < 8; ++b) {
+                const uint32_t seq = uint32_t(w) + 1u;
+                auto& slot = sh->haptics[uint32_t(w) % uint32_t(rcvr::kHapticsRing)];
+                slot.hand = uint8_t(seq & 1u);
+                slot.durationS = 0.01f;
+                slot.frequency = 160.f;
+                slot.amplitude = 0.5f;
+                MemoryBarrier();
+                slot.sequence = seq;
+                MemoryBarrier();
+                w = LONG(seq);
+                InterlockedExchange(&sh->hapticsWrite, w);
+            }
+            Sleep(2);
+        }
+    });
+
+    // Main thread: concurrent 8-bit/10-bit resolution toggles + vsync phase shifts.
+    for (int i = 0; i < 16; ++i) {
+        cfg.eyeWidth = (i & 1) ? 1280 : 1024;
+        cfg.eyeHeight = (i & 1) ? 1280 : 1024;
+        const bool tenBit = (i % 3) == 0;
+        host.Configure(cfg, tenBit);
+        host.ShiftVsync((i & 1) ? 1'500'000LL : -1'200'000LL);
+        host.SlipVsync(2'000'000LL);
+        const auto last = host.LastConfig();
+        CHECK(last.eyeWidth == cfg.eyeWidth && last.eyeHeight == cfg.eyeHeight);
+        Sleep(15);
+    }
+
+    stop.store(true, std::memory_order_relaxed);
+    trackThread.join();
+    hapticsThread.join();
+    CHECK(trackingPublished.load() > 200);
+    CHECK(hapticsReceived.load() > 10);
+
+    // Stop -> Start restart must reset m_hasConfig cleanly so Configure() rebuilds fresh textures.
+    host.Stop();
+    client.Close();
+    CHECK(host.Start(names));
+    const uint32_t genBefore = host.TextureGeneration();
+    host.Configure(cfg, true);
+    CHECK(host.TextureGeneration() > genBefore);
+    CHECK(host.SlotTexture(0) != nullptr);
+    host.Stop();
+    std::printf("streamer VrBridgeHost concurrent tracking/haptics/reconfig & restart stress (%llu tracking, %u haptics): ok\n",
+                static_cast<unsigned long long>(trackingPublished.load()), hapticsReceived.load());
+}
+
+void TestNamedPipeRestartRotationStress() {
+    // Dynamic real Windows Named Pipe stress: 10 rapid server-restart cycles with
+    // FILE_FLAG_FIRST_PIPE_INSTANCE, rotated pipe names + 16-byte nonces, PID check,
+    // concurrent client IPC bursts, mid-stream drop, and fast-retry backoff policy.
+    constexpr uint32_t kMagic = 0x52434348u;
+    constexpr uint32_t kOpAuth = 2;
+    constexpr uint32_t kOpBatch = 1;
+#pragma pack(push, 1)
+    struct Hs {
+        uint32_t magic;
+        uint32_t op;
+        uint8_t nonce[16];
+    };
+    struct BatchHdr {
+        uint32_t magic;
+        uint32_t op;
+        uint64_t seq;
+        uint32_t count;
+    };
+#pragma pack(pop)
+
+    const DWORD myPid = GetCurrentProcessId();
+    uint64_t totalBatchesAcked = 0;
+
+    for (int cycle = 0; cycle < 10; ++cycle) {
+        const std::wstring pipeName =
+            L"\\\\.\\pipe\\rincast-stress-" + std::to_wstring(myPid) + L"-" + std::to_wstring(cycle);
+        uint8_t nonce[16]{};
+        for (int i = 0; i < 16; ++i) nonce[i] = uint8_t((cycle * 29 + i * 7 + 3) & 0xFF);
+
+        HANDLE serverPipe = CreateNamedPipeW(
+            pipeName.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            1, 65536, 65536, 0, nullptr);
+        CHECK(serverPipe != INVALID_HANDLE_VALUE);
+        if (serverPipe == INVALID_HANDLE_VALUE) break;
+
+        std::atomic<bool> serverOk{false};
+        std::atomic<int> serverReceived{0};
+        std::thread serverThread([&] {
+            if (!ConnectNamedPipe(serverPipe, nullptr) && GetLastError() != ERROR_PIPE_CONNECTED) {
+                CloseHandle(serverPipe);
+                return;
+            }
+            Hs hs{};
+            DWORD got = 0;
+            if (!ReadFile(serverPipe, &hs, sizeof(hs), &got, nullptr) || got != sizeof(hs) ||
+                hs.magic != kMagic || hs.op != kOpAuth || std::memcmp(hs.nonce, nonce, 16) != 0) {
+                CloseHandle(serverPipe);
+                return;
+            }
+            uint32_t reply = 1;
+            DWORD wr = 0;
+            if (!WriteFile(serverPipe, &reply, sizeof(reply), &wr, nullptr) || wr != sizeof(reply)) {
+                CloseHandle(serverPipe);
+                return;
+            }
+            // Handle 100 IPC batches, then drop connection cleanly (simulating CaptureHost restart).
+            for (int b = 0; b < 100; ++b) {
+                BatchHdr hdr{};
+                if (!ReadFile(serverPipe, &hdr, sizeof(hdr), &got, nullptr) || got != sizeof(hdr) ||
+                    hdr.magic != kMagic || hdr.op != kOpBatch) {
+                    break;
+                }
+                uint32_t sent = hdr.count;
+                if (!WriteFile(serverPipe, &sent, sizeof(sent), &wr, nullptr) || wr != sizeof(sent)) break;
+                serverReceived.fetch_add(1, std::memory_order_relaxed);
+            }
+            serverOk.store(serverReceived.load() == 100, std::memory_order_relaxed);
+            DisconnectNamedPipe(serverPipe);
+            CloseHandle(serverPipe);
+        });
+
+        HANDLE clientPipe = CreateFileW(pipeName.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                                        SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
+        CHECK(clientPipe != INVALID_HANDLE_VALUE);
+        if (clientPipe != INVALID_HANDLE_VALUE) {
+            ULONG serverPid = 0;
+            CHECK(GetNamedPipeServerProcessId(clientPipe, &serverPid) && serverPid == myPid);
+            Hs hs{kMagic, kOpAuth, {}};
+            std::memcpy(hs.nonce, nonce, 16);
+            DWORD wr = 0, rd = 0;
+            uint32_t authReply = 0;
+            CHECK(WriteFile(clientPipe, &hs, sizeof(hs), &wr, nullptr) && wr == sizeof(hs));
+            CHECK(ReadFile(clientPipe, &authReply, sizeof(authReply), &rd, nullptr) && rd == sizeof(authReply) &&
+                  authReply == 1);
+            for (int b = 0; b < 100; ++b) {
+                BatchHdr hdr{kMagic, kOpBatch, uint64_t(b + 1), 4};
+                uint32_t ack = 0;
+                CHECK(WriteFile(clientPipe, &hdr, sizeof(hdr), &wr, nullptr) && wr == sizeof(hdr));
+                CHECK(ReadFile(clientPipe, &ack, sizeof(ack), &rd, nullptr) && rd == sizeof(ack) && ack == 4);
+                totalBatchesAcked++;
+            }
+            // Verify reconnect backoff fast-retry triggers immediately (0 ms) on rotated pipe info.
+            uint32_t backoff = 1500;
+            bool fastUsed = false;
+            CHECK(rc_ipc::ComputePipeRetryDelayMs(backoff, true, fastUsed, 250, 1500) == 0);
+            CHECK(fastUsed && backoff == 250);
+            CloseHandle(clientPipe);
+        }
+        serverThread.join();
+        CHECK(serverOk.load());
+    }
+    CHECK(totalBatchesAcked == 1000);
+    std::printf("streamer Named Pipe 10-cycle rotation/auth/PID & 1000-batch IPC stress: ok\n");
+}
+
 int main() {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     InitIsolatedDataDir();
@@ -3183,6 +3390,8 @@ int main() {
     TestServiceSessionAndCaptureReconnectPolicy();
     TestHttpUrlAndPortMapperGatewayGuards();
     TestStreamerSettingsAndAtomicWriteHardening();
+    TestVrBridgeConcurrentStressAndRecovery();
+    TestNamedPipeRestartRotationStress();
     CoUninitialize();
 
     std::error_code ec;

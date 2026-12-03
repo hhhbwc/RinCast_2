@@ -10341,6 +10341,175 @@ static void TestParityValidationAndOutOfOrderEviction() {
     std::printf("core VideoReassembler parity validation & out-of-order eviction: ok\n");
 }
 
+static void TestVideoTransportChaosStress() {
+    // Dynamic chaos stress: 1,200 frames with varying payload sizes, FEC group sizes,
+    // out-of-order shuffling, deterministic single-packet loss (must recover 100% via FEC),
+    // multi-packet burst loss, duplicates, poisoned parity, and streamId switch.
+    uint64_t rng = 0x9E3779B97F4A7C15ULL;
+    auto nextRand = [&]() -> uint64_t {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        return rng;
+    };
+
+    struct QueuedPkt {
+        bool parity;
+        std::vector<uint8_t> bytes;
+    };
+
+    std::map<uint32_t, std::vector<uint8_t>> expectedPayloads;
+    std::set<uint32_t> singleLossFrames;
+    size_t completedTotal = 0;
+    size_t fecSingleLossTotal = 0;
+    size_t fecSingleLossRecovered = 0;
+    size_t payloadMismatches = 0;
+
+    VideoReassembler r([&](ReceivedFrame&& f) {
+        completedTotal++;
+        auto it = expectedPayloads.find(f.frameIndex);
+        if (it != expectedPayloads.end()) {
+            if (f.bitstream != it->second) payloadMismatches++;
+            if (singleLossFrames.count(f.frameIndex)) fecSingleLossRecovered++;
+        }
+    });
+
+    const size_t kChunk = 1100;
+    for (uint32_t fi = 1; fi <= 1200; ++fi) {
+        const uint8_t streamId = fi <= 600 ? 1 : 2;
+        if (fi == 601) r.Reset();
+        const uint16_t fecGroup = (fi % 4 == 0) ? 4 : ((fi % 4 == 1) ? 2 : ((fi % 4 == 2) ? 6 : 0));
+        const size_t bitstreamLen = 1200 + size_t(nextRand() % 24000);
+        std::vector<uint8_t> bitstream(bitstreamLen);
+        for (size_t i = 0; i < bitstreamLen; ++i) {
+            bitstream[i] = uint8_t((fi * 31u + i * 17u + (nextRand() & 0xFFu)) & 0xFFu);
+        }
+        expectedPayloads[fi] = bitstream;
+        if (expectedPayloads.size() > 128) expectedPayloads.erase(expectedPayloads.begin());
+
+        // Frame payload format: 2-byte metadata size (0) + bitstream.
+        std::vector<uint8_t> frameBuf(2 + bitstreamLen);
+        frameBuf[0] = 0;
+        frameBuf[1] = 0;
+        std::memcpy(frameBuf.data() + 2, bitstream.data(), bitstreamLen);
+
+        const uint16_t fragCount = uint16_t((frameBuf.size() + kChunk - 1) / kChunk);
+        const uint16_t lastSize = uint16_t(frameBuf.size() - size_t(fragCount - 1) * kChunk);
+        std::vector<QueuedPkt> pkts;
+        pkts.reserve(fragCount * 2);
+
+        for (uint16_t idx = 0; idx < fragCount; ++idx) {
+            const size_t off = size_t(idx) * kChunk;
+            const size_t len = std::min(kChunk, frameBuf.size() - off);
+            VideoFragmentHeader h{};
+            h.streamId = streamId;
+            h.codec = uint8_t(VideoCodec::HEVC);
+            h.frameFlags = (fi % 30 == 1) ? 1 : 0;
+            h.fecGroupSize = uint8_t(fecGroup);
+            h.frameIndex = fi;
+            h.fragmentIndex = idx;
+            h.fragmentCount = fragCount;
+            h.frameSize = uint32_t(frameBuf.size());
+            std::vector<uint8_t> pkt(sizeof(h) + len);
+            std::memcpy(pkt.data(), &h, sizeof(h));
+            std::memcpy(pkt.data() + sizeof(h), frameBuf.data() + off, len);
+            pkts.push_back({false, std::move(pkt)});
+        }
+
+        if (fecGroup >= 2) {
+            const uint16_t groups = uint16_t((fragCount + fecGroup - 1) / fecGroup);
+            for (uint16_t g = 0; g < groups; ++g) {
+                const uint16_t start = uint16_t(g * fecGroup);
+                const uint16_t end = std::min<uint16_t>(fragCount, uint16_t(start + fecGroup));
+                size_t pLen = 0;
+                for (uint16_t idx = start; idx < end; ++idx) {
+                    const size_t off = size_t(idx) * kChunk;
+                    pLen = std::max(pLen, std::min(kChunk, frameBuf.size() - off));
+                }
+                std::vector<uint8_t> pBody(pLen, 0);
+                for (uint16_t idx = start; idx < end; ++idx) {
+                    const size_t off = size_t(idx) * kChunk;
+                    const size_t len = std::min(kChunk, frameBuf.size() - off);
+                    for (size_t b = 0; b < len; ++b) pBody[b] ^= frameBuf[off + b];
+                }
+                VideoParityHeader ph{};
+                ph.streamId = streamId;
+                ph.fecGroupSize = uint8_t(fecGroup);
+                ph.groupIndex = uint8_t(g);
+                ph.frameIndex = fi;
+                ph.fragmentCount = fragCount;
+                ph.lastFragmentSize = lastSize;
+                ph.frameSize = uint32_t(frameBuf.size());
+                std::vector<uint8_t> pkt(sizeof(ph) + pLen);
+                std::memcpy(pkt.data(), &ph, sizeof(ph));
+                std::memcpy(pkt.data() + sizeof(ph), pBody.data(), pLen);
+                pkts.push_back({true, std::move(pkt)});
+            }
+        }
+
+        // Chaos mode per frame:
+        //   fi % 5 == 1 (with FEC): drop exactly 1 data fragment in group 0 -> MUST recover via FEC.
+        //   fi % 11 == 0: drop 2 data fragments in same group -> unrecoverable burst loss.
+        //   Otherwise: deliver all with random shuffle + occasional duplicate + poisoned parity.
+        int dropIdxA = -1, dropIdxB = -1;
+        if (fi % 5 == 1 && fecGroup >= 2 && fragCount >= 2) {
+            dropIdxA = int(nextRand() % std::min<uint16_t>(fragCount, fecGroup));
+            singleLossFrames.insert(fi);
+            fecSingleLossTotal++;
+        } else if (fi % 11 == 0 && fragCount >= 2) {
+            dropIdxA = 0;
+            dropIdxB = 1;
+        }
+
+        // Deterministic Fisher-Yates shuffle on delivery order.
+        std::vector<size_t> order(pkts.size());
+        for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+        for (size_t i = order.size(); i > 1; --i) {
+            const size_t j = size_t(nextRand() % i);
+            std::swap(order[i - 1], order[j]);
+        }
+
+        for (size_t idx : order) {
+            if (!pkts[idx].parity && (int(idx) == dropIdxA || int(idx) == dropIdxB)) continue;
+            if (pkts[idx].parity) {
+                r.HandleParity(pkts[idx].bytes.data(), pkts[idx].bytes.size());
+                if ((nextRand() & 7u) == 0) {
+                    // Duplicate parity delivery.
+                    r.HandleParity(pkts[idx].bytes.data(), pkts[idx].bytes.size());
+                }
+            } else {
+                r.HandleFragment(pkts[idx].bytes.data(), pkts[idx].bytes.size());
+                if ((nextRand() & 15u) == 0) {
+                    // Duplicate data fragment delivery.
+                    r.HandleFragment(pkts[idx].bytes.data(), pkts[idx].bytes.size());
+                }
+            }
+        }
+
+        // Inject occasional malformed/poisoned parity (wrong streamId or truncated) that must be ignored.
+        if ((fi % 13) == 0) {
+            VideoParityHeader bad{};
+            bad.streamId = uint8_t(streamId ^ 1u);
+            bad.fecGroupSize = 2;
+            bad.frameIndex = fi;
+            bad.fragmentCount = fragCount;
+            bad.lastFragmentSize = lastSize;
+            bad.frameSize = uint32_t(frameBuf.size());
+            std::vector<uint8_t> poison(sizeof(bad) + 16, 0xEE);
+            std::memcpy(poison.data(), &bad, sizeof(bad));
+            r.HandleParity(poison.data(), poison.size());
+            r.HandleParity(poison.data(), sizeof(bad) - 2);  // truncated
+        }
+    }
+
+    CHECK(payloadMismatches == 0);
+    CHECK(fecSingleLossTotal > 100);
+    CHECK(fecSingleLossRecovered == fecSingleLossTotal);
+    CHECK(completedTotal >= 1000);
+    std::printf("core VideoReassembler 1200-frame chaos & FEC stress (%zu completed, %zu/%zu FEC recovered): ok\n",
+                completedTotal, fecSingleLossRecovered, fecSingleLossTotal);
+}
+
 int main() {
     setvbuf(stdout, nullptr, _IONBF, 0);
     TestLinkLocalDiscovery();
@@ -10485,6 +10654,7 @@ int main() {
     TestTransportSecurityAndAudioReinit();
     TestConnectionSendPingToRoaming();
     TestParityValidationAndOutOfOrderEviction();
+    TestVideoTransportChaosStress();
     if (g_failures) std::printf("%d FAILURES\n", g_failures);
     else if (g_skips) std::printf("ALL TESTS PASSED (%d skipped)\n", g_skips);
     else std::printf("ALL TESTS PASSED\n");

@@ -1640,6 +1640,96 @@ void TestCloudCancelAnd401RetryGuards() {
     std::printf("headset Cloud: cancel-during-device-code race & /pcs 401 refresh-retry ok\n");
 }
 
+void TestStreamClientReconnectChurnStress() {
+    // Dynamic reconnect churn + malformed control flood stress on rv::StreamClient:
+    // 6 full Connect -> Connected -> control burst -> Disconnect cycles plus 3 immediate
+    // mid-handshake Disconnect cancels on the same instance.
+    rc::UdpSocket serverSock;
+    CHECK(serverSock.Open(0));
+    const uint16_t serverPort = serverSock.LocalPort();
+    const std::string secret = "fedcba9876543210fedcba9876543210";
+    const auto serverKp = rc::crypto::KeyPair::Generate();
+
+    std::atomic<bool> stop{false};
+    std::atomic<uint32_t> sessionsAccepted{0};
+    std::thread serverThread{[&]() {
+        std::unique_ptr<rc::Connection> conn;
+        uint32_t nextSid = 0x70010000u;
+        uint8_t buf[2048];
+        rc::NetAddress from;
+        while (!stop.load(std::memory_order_relaxed)) {
+            const int n = serverSock.RecvFrom(buf, sizeof(buf), from, 5);
+            if (n > 0 && rc::IsHandshakeDatagram(buf, size_t(n))) {
+                rc::HandshakePacket hs;
+                if (rc::ParseHandshake(buf, size_t(n), hs) && hs.type == rc::PacketType::Hello) {
+                    const uint32_t sid = ++nextSid;
+                    uint8_t sn[16]{};
+                    std::memset(sn, uint8_t(sid & 0xFFu), sizeof(sn));
+                    const std::string sNonce = rc::HexEncode(sn, sizeof(sn));
+                    const nlohmann::json hj = nlohmann::json::parse(hs.json);
+                    const auto sk = rc::crypto::DeriveSessionKeys(
+                        serverKp.secretKey, hs.publicKey, hs.publicKey, serverKp.publicKey,
+                        rc::SessionContext(hj.at("nonce").get<std::string>(), sNonce, secret));
+                    conn = std::make_unique<rc::Connection>(&serverSock, from, sid, sk, true, 1200);
+                    rc::HandshakePacket welcome;
+                    welcome.type = rc::PacketType::Welcome;
+                    welcome.sessionId = sid;
+                    welcome.publicKey = serverKp.publicKey;
+                    welcome.json = nlohmann::json{{"name", "ChurnHost"},
+                                                  {"nonce", sNonce},
+                                                  {"proof", rc::WelcomeProof(secret, serverKp.publicKey, hs.publicKey)}}
+                                       .dump();
+                    const auto wb = rc::BuildHandshake(welcome);
+                    serverSock.SendTo(from, wb.data(), wb.size());
+                    sessionsAccepted.fetch_add(1, std::memory_order_relaxed);
+                    // Flood malformed / bad-type JSON control frames right after handshake.
+                    conn->SendControl("{not valid json");
+                    conn->SendControl(nlohmann::json{{"type", 12345}, {"fps", "nan"}}.dump());
+                    conn->SendControl(nlohmann::json{{"type", "server.info"}, {"monitors", "bad"}}.dump());
+                }
+            } else if (n > 0 && conn) {
+                conn->HandleDatagram(buf, size_t(n), from);
+            }
+            if (conn) conn->Tick(rc::NowNs());
+        }
+    }};
+
+    rv::StreamClient client;
+    rv::ConnectTarget target;
+    target.name = "ChurnHost";
+    target.cloudSession = "sess-churn";
+    target.connectSecret = secret;
+    target.pcLocalAddrs.push_back(rc::NetAddress{0x7F000001u, serverPort});
+
+    // 3 rapid mid-handshake cancels (must never hang or deadlock).
+    for (int c = 0; c < 3; ++c) {
+        client.Connect(target, {{"deviceId", "hs-churn"}, {"deviceName", "ChurnTest"}});
+        rc::SleepMs(2);
+        client.Disconnect();
+        CHECK(client.GetState() != rv::StreamClient::State::Connected);
+    }
+
+    // 6 full connect -> burst control -> disconnect cycles.
+    for (int cycle = 0; cycle < 6; ++cycle) {
+        client.Connect(target, {{"deviceId", "hs-churn"}, {"deviceName", "ChurnTest"}});
+        const int64_t deadline = rc::NowNs() + 2'500'000'000LL;
+        while (client.GetState() != rv::StreamClient::State::Connected && rc::NowNs() < deadline) rc::SleepMs(5);
+        CHECK(client.GetState() == rv::StreamClient::State::Connected);
+        for (int m = 0; m < 10; ++m) {
+            client.SendControl({{"type", "client.ping"}, {"cycle", cycle}, {"seq", m}});
+        }
+        rc::SleepMs(15);
+        client.Disconnect();
+        CHECK(client.GetState() != rv::StreamClient::State::Connected);
+    }
+
+    stop.store(true, std::memory_order_relaxed);
+    serverThread.join();
+    CHECK(sessionsAccepted.load() >= 6);
+    std::printf("headset StreamClient 9-cycle reconnect churn & malformed control stress (%u sessions): ok\n",
+                sessionsAccepted.load());
+}
+
 }  // namespace
 
 int main() {
@@ -1658,6 +1748,7 @@ int main() {
     TestStreamClientParsingAndBounds();
     TestStreamClientConcurrencyAndLoopback();
     TestStreamClientSecurityHardening();
+    TestStreamClientReconnectChurnStress();
     TestVrIdleTrackerAndPassthroughState();
     TestDesktopMouseAndKeyboardLogic();
     TestAudioRecoveryAndSequencePolicy();
