@@ -703,9 +703,9 @@ bool PageVrQuality(Ui& ui, const Rect& body) {
     Section(ui, c, Tr("vr.foveationSection"));
     changed |= CheckRow(ui, c, "foveated", Tr("vr.foveated"), s.gazeFoveation,
                         Tr(app.GazeSupported() ? "vr.foveatedHint" : "vr.foveatedFixedHint"));
-    changed |= CheckRow(ui, c, "foveadebug", Tr("vr.foveaDebug"), s.foveaDebug,
-                        Tr("vr.foveaDebugHint"));
     const bool foveaControlsActive = s.gazeFoveation || app.ServerInfo().value("externalEyeTracking", false);
+    changed |= CheckRow(ui, c, "foveadebug", Tr("vr.foveaDebug"), s.foveaDebug,
+                        Tr("vr.foveaDebugHint"), foveaControlsActive);
     static float dragFoveaSize = -1.f;
     static float dragFoveaPeriph = -1.f;
     static float lastFoveaPageSec = -1.f;
