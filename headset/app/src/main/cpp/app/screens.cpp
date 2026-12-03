@@ -124,13 +124,14 @@ bool RadioLine(Ui& ui, Column& c, const char* id, const std::string& name, const
     float x = c.x;
     for (size_t i = 0; i < options.size(); i++) {
         const float w = 50 + ui.R().Measure(options[i], 21, Face::Medium) + 28;
-        if (x + w - 28 > c.x + c.w) {
+        if (x > c.x && x + w - 28 > c.x + c.w) {
             x = c.x;
             c.y += 48;
         }
+        const float rectW = std::max(60.f, std::min(w - 20, c.x + c.w - (x - 8)));
         const std::string cid = std::string(id) + "#" + std::to_string(i);
         ui.NextLabel(name);
-        if (ui.Radio(cid.c_str(), {x - 8, c.y, w - 20, 46}, options[i], selected == int(i))) {
+        if (ui.Radio(cid.c_str(), {x - 8, c.y, rectW, 46}, options[i], selected == int(i))) {
             selected = int(i);
             changed = true;
         }
@@ -141,7 +142,8 @@ bool RadioLine(Ui& ui, Column& c, const char* id, const std::string& name, const
 }
 
 bool BarRow(Ui& ui, Column& c, const char* id, const std::string& name, float& value, float min, float max, float step, const std::string& text, bool enabled = true, float mark = -1) {
-    ui.R().Text(name, c.x, c.y, 21, kMuted, Face::Medium);
+    const float valW = ui.R().Measure(text, 21, Face::SemiBold);
+    ui.R().TextIn(name, {c.x, c.y, std::max(60.f, c.w - valW - 12.f), 26}, 21, kMuted, Face::Medium);
     ui.R().Text(text, c.x + c.w, c.y, 21, enabled ? kText : kMuted, Face::SemiBold, Align::Right);
     ui.NextLabel(name);
     const bool changed = ui.Bar(id, {c.x, c.y + 22, c.w, 50}, value, min, max, step, text, enabled, mark);
@@ -204,11 +206,12 @@ float Message(Ui& ui, const Rect& b, const std::string& title, const std::string
 constexpr float kPcRowH = 104;
 Rect PcAction(const Rect& row, float w = 170) { return {row.Right() - 8 - w, row.y + 25, w, 54}; }
 
-void PcText(Ui& ui, const Rect& row, const char* icon, const std::string& name, const std::string& detail, const Color& detailColor, bool enabled = true) {
+void PcText(Ui& ui, const Rect& row, const char* icon, const std::string& name, const std::string& detail, const Color& detailColor, bool enabled = true, float actionW = 200.f) {
     UiRenderer& R = ui.R();
+    const float textW = std::max(120.f, row.w - 96.f - actionW);
     R.Icon(icon, row.x + 30, row.y + kPcRowH / 2, 56, enabled ? kText : kFaint);
-    R.TextIn(name, {row.x + 76, row.y + 18, row.w - 300, 36}, 26, enabled ? kText : kMuted, Face::SemiBold);
-    R.TextIn(detail, {row.x + 76, row.y + 56, row.w - 300, 30}, 21, detailColor);
+    R.TextIn(name, {row.x + 76, row.y + 18, textW, 36}, 26, enabled ? kText : kMuted, Face::SemiBold);
+    R.TextIn(detail, {row.x + 76, row.y + 56, textW, 30}, 21, detailColor);
 }
 
 float g_disconnectArmed = -100;
@@ -223,12 +226,14 @@ void PageComputers(Ui& ui, const Rect& body) {
     if (Connected(app)) {
         const Rect row{body.x - 8, body.y - 8, body.w + 16, kPcRowH};
         const bool slowLink = PoorLatency(app.LatencyDisplayMs());  // A22: the smoothed value
+        const bool armed = ui.Time() - g_disconnectArmed < 4.f;
+        const std::string disLabel = armed ? Tr("btn.disconnectAgain") : Tr("btn.disconnect");
+        const float disW = std::min(row.w * 0.48f, std::max(170.f, ButtonWidth(ui, disLabel)));
         PcText(ui, row, "desktop_windows", app.Client().ServerName(),
                slowLink ? (app.Client().IsVpn() ? Tr("net.slowVpn") : app.Client().IsRemote() ? Tr("net.slowInternet") : Tr("net.slowLocal"))
                         : app.Client().IsVpn() ? Tr("net.throughVpn") : app.Client().IsRemote() ? Tr("net.overInternet") : Tr("net.connected"),
-               slowLink ? kWarn : kGood);
-        const bool armed = ui.Time() - g_disconnectArmed < 4.f;
-        if (ui.Button("pc-disconnect", PcAction(row, armed ? 320 : 170), armed ? Tr("btn.disconnectAgain") : Tr("btn.disconnect"), nullptr, armed ? ButtonStyle::Danger : ButtonStyle::Secondary)) {
+               slowLink ? kWarn : kGood, true, disW);
+        if (ui.Button("pc-disconnect", PcAction(row, disW), disLabel, nullptr, armed ? ButtonStyle::Danger : ButtonStyle::Secondary)) {
             if (armed) app.Disconnect();
             else g_disconnectArmed = ui.Time();
         }
@@ -275,11 +280,15 @@ void PageComputers(Ui& ui, const Rect& body) {
     Rect list = body;
     // What went wrong with the last connection stays until it's dealt with.
     if (!app.ConnectionProblem().empty()) {
-        R.Text(Tr("computers.couldntConnect"), body.x, body.y, 28, kDanger, Face::SemiBold);
-        const float h = R.WrapText(app.ConnectionProblem(), {body.x, body.y + 44, body.w - 330, 60}, 21, kText, Face::Medium, 28);
         const float right = body.Right();
-        if (ui.Button("dismiss", {right - 130, body.y + 6, 130, 54}, Tr("btn.dismiss"))) app.DismissProblem();
-        if (app.CanRetry() && ui.Button("retry", {right - 130 - 10 - 160, body.y + 6, 160, 54}, Tr("btn.tryAgain"), nullptr, ButtonStyle::Primary)) app.RetryConnection();
+        const float dismissW = std::max(130.f, ButtonWidth(ui, Tr("btn.dismiss")));
+        const float retryW = app.CanRetry() ? std::max(150.f, ButtonWidth(ui, Tr("btn.tryAgain"))) : 0.f;
+        const float btnsW = dismissW + (retryW > 0.f ? retryW + 10.f : 0.f);
+        const float textW = std::max(220.f, body.w - btnsW - 24.f);
+        R.Text(Tr("computers.couldntConnect"), body.x, body.y, 28, kDanger, Face::SemiBold);
+        const float h = R.WrapText(app.ConnectionProblem(), {body.x, body.y + 44, textW, 60}, 21, kText, Face::Medium, 28);
+        if (ui.Button("dismiss", {right - dismissW, body.y + 6, dismissW, 54}, Tr("btn.dismiss"))) app.DismissProblem();
+        if (app.CanRetry() && ui.Button("retry", {right - dismissW - 10.f - retryW, body.y + 6, retryW, 54}, Tr("btn.tryAgain"), nullptr, ButtonStyle::Primary)) app.RetryConnection();
         const float used = std::max(70.f, 44 + h) + 28;
         ui.Divider(body.x, body.y + used - 14, body.w);
         list.y += used;
@@ -819,8 +828,8 @@ void KeyboardSettings(Ui& ui, Column& l, Column& c) {
     Section(ui, c, Tr("kbd.typingSection"));
     auto picker = [&](const char* id, const char* label, const std::string& value, const char* page) {
         Label(ui, c, Tr(label));
-        ui.R().Text(value, c.x, c.y + 14, 24, kText, Face::SemiBold);
         const float bw = ButtonWidth(ui, Tr("kbd.change"));
+        ui.R().TextIn(value, {c.x, c.y, std::max(60.f, c.w - bw - 16.f), 54}, 22, kText, Face::SemiBold);
         ui.NextLabel(std::string(Tr(label)) + ", " + value);
         if (ui.Button(id, {c.x + c.w - bw, c.y, bw, 54}, Tr("kbd.change"))) {
             app.ToggleWindow("keyboard", true);
@@ -912,13 +921,15 @@ bool PageEnvironment(Ui& ui, const Rect& body) {
     HeadsetSettings& s = app.Settings();
     UiRenderer& R = ui.R();
     bool changed = false;
+    static float contentBottom = 0;
+    const float scroll = ui.BeginScroll("environment", body, std::max(0.f, contentBottom - body.y), false);
     const auto& envs = Environments();
     const float gap = 16, cardW = (body.w - 2 * gap) / 3, cardH = 186;
     int shown = 0;
-    float y = body.y;
+    float y = body.y - scroll;
     for (const EnvironmentInfo& e : envs) {
         if (e.id == Environment::Passthrough && !app.Xr().PassthroughSupported()) continue;
-        const Rect card{body.x + (shown % 3) * (cardW + gap), body.y + (shown / 3) * (cardH + gap), cardW, cardH};
+        const Rect card{body.x + (shown % 3) * (cardW + gap), body.y - scroll + (shown / 3) * (cardH + gap), cardW, cardH};
         y = card.Bottom();
         shown++;
         const std::string id = std::string("env-") + e.key;
@@ -951,6 +962,8 @@ bool PageEnvironment(Ui& ui, const Rect& body) {
         s.skyBrightness = b;
         changed = true;
     }
+    contentBottom = c.y + scroll;
+    ui.EndScroll();
     return changed;
 }
 
@@ -1026,12 +1039,15 @@ void PageControllers(Ui& ui, const Rect& body) {
     App& app = *g_app;
     HeadsetSettings& s = app.Settings();
     UiRenderer& R = ui.R();
-    R.Text(Tr("ctrl.title"), body.x, body.y, 28, kText, Face::SemiBold);
-    R.WrapText(Tr("ctrl.subtitle"), {body.x, body.y + 40, body.w, 40}, 19, kMuted, Face::Medium, 26);
+    static float contentBottom = 0;
+    const float scroll = ui.BeginScroll("controllers", body, std::max(0.f, contentBottom - body.y), false);
+    const float topY = body.y - scroll;
+    R.Text(Tr("ctrl.title"), body.x, topY, 28, kText, Face::SemiBold);
+    R.WrapText(Tr("ctrl.subtitle"), {body.x, topY + 40, body.w, 40}, 19, kMuted, Face::Medium, 26);
 
     const float gap = 24.f;
     const float cardW = (body.w - gap) * 0.5f;
-    const Rect card{body.x, body.y + 80, cardW, 314};
+    const Rect card{body.x, topY + 80, cardW, 314};
     const HandInput& leftHand = app.Input().Hand(0);
     const HandInput& rightHand = app.Input().Hand(1);
     const bool calibrating = app.StickCalibrationActive();
@@ -1086,6 +1102,8 @@ void PageControllers(Ui& ui, const Rect& body) {
             dirty = true;
         }
     }
+    contentBottom = c.y + scroll;
+    ui.EndScroll();
     if (dirty) app.SaveSettings();
 }
 
@@ -1277,7 +1295,9 @@ void PageAccount(Ui& ui, const Rect& body) {
 void PageHelp(Ui& ui, const Rect& body) {
     App& app = *g_app;
     UiRenderer& R = ui.R();
-    Column l{body.x, body.y, body.w};
+    static float contentBottom = 0;
+    const float scroll = ui.BeginScroll("help", body, std::max(0.f, contentBottom - body.y), false);
+    Column l{body.x, body.y - scroll, body.w};
     Section(ui, l, Tr("help.section"));
     struct Line {
         const char* input;
@@ -1293,7 +1313,7 @@ void PageHelp(Ui& ui, const Rect& body) {
                                  {"help.input8", "help.action8"}};
     for (const Line& line : lines) {
         ui.Divider(l.x, l.y, l.w);
-        R.Text(Tr(line.action), l.x, l.y + 10, 21, kText);
+        R.TextIn(Tr(line.action), {l.x, l.y + 6, 256.f, 34}, 21, kText);
         const float h = R.WrapText(Tr(line.input), {l.x + 270, l.y + 10, l.w - 270, 60}, 21, kMuted, Face::Medium, 28);
         l.y += h + 19;
     }
@@ -1312,6 +1332,8 @@ void PageHelp(Ui& ui, const Rect& body) {
         R.Text(std::string("'") + t.title + "' by Scott Buckley - released under CC-BY 4.0. www.scottbuckley.com.au", l.x, l.y, 18, kMuted);
         l.y += 26;
     }
+    contentBottom = l.y + scroll;
+    ui.EndScroll();
 }
 
 void BuildMain(Ui& ui, const Rect& r) {
@@ -1346,7 +1368,11 @@ void BuildMain(Ui& ui, const Rect& r) {
         const auto st = app.CurrentStats();
         const double latencyEma = app.LatencyDisplayMs();  // A22: the panels show the smoothed value
         const float sx = r.Right() - 36;
-        if (g_page != kComputers) Stat(ui, r.x + 28, statusY + 14, Tr("stat.connectedTo"), app.Client().ServerName());
+        if (g_page != kComputers) {
+            const float nameMaxW = std::max(160.f, (sx - 360 - 160) - (r.x + 28));
+            R.TextIn(Tr("stat.connectedTo"), {r.x + 28, statusY + 14, nameMaxW, 24}, 20, kMuted, Face::Medium);
+            R.TextIn(app.Client().ServerName(), {r.x + 28, statusY + 40, nameMaxW, 26}, 21, kText, Face::SemiBold);
+        }
         Stat(ui, sx, statusY + 14, Tr("stat.bitrate"), st.mbps > 0 ? FormatMs(st.mbps) + " Mbps" : "–", Align::Right);
         Stat(ui, sx - 180, statusY + 14, Tr("stat.fps"), st.fps > 0 ? FormatMs(st.fps) + " fps" : "–", Align::Right, app.CurrentMode() == Mode::Vr && PoorFrameRate(st, app.Settings().refreshRate));
         Stat(ui, sx - 360, statusY + 14, Tr("stat.latency"), latencyEma >= 0 ? FormatMs(latencyEma) + " ms" : "–", Align::Right, PoorLatency(latencyEma));
@@ -1540,15 +1566,25 @@ void BuildNotices(Ui& ui, const Rect& r) {
     // Something to do: the action, and a way to say no to it.
     const bool actions = !n.action.empty();
     const bool stays = actions || n.level == "error";
-    const Rect text{r.x + 76, r.y, r.w - (actions ? 390 : stays ? 240 : 100), r.h};
+    const std::string actionLabel =
+        actions ? std::string(n.action == "vr.retry" ? Tr("btn.tryAgain")
+                                                     : n.action.find("estart") != std::string::npos ? Tr("btn.restart")
+                                                                                                     : Tr("btn.open"))
+                : std::string();
+    const float dismissOnlyW = (stays && !actions) ? std::max(114.f, ButtonWidth(ui, Tr("btn.dismiss"))) : 0.f;
+    const float actionW = actions ? std::max(130.f, ButtonWidth(ui, actionLabel)) : 0.f;
+    const float notNowW = actions ? std::max(114.f, ButtonWidth(ui, Tr("btn.notNow"))) : 0.f;
+    const float reserveRight = actions ? (actionW + notNowW + 44.f) : stays ? (dismissOnlyW + 36.f) : 24.f;
+    const Rect text{r.x + 76, r.y, std::max(140.f, r.w - 76.f - reserveRight), r.h};
     const float h = WrapHeight(ui, n.text, text.w, 20, 27);
     R.WrapText(n.text, {text.x, r.y + (r.h - h) / 2, text.w, h}, 20, kText.WithAlpha(fade), Face::Medium, 27);
-    if (stays && !actions && ui.Button("dismiss", {r.Right() - 134, r.y + 22, 114, r.h - 44}, Tr("btn.dismiss"))) app.DismissNotice();
+    if (stays && !actions && ui.Button("dismiss", {r.Right() - 20.f - dismissOnlyW, r.y + 22, dismissOnlyW, r.h - 44}, Tr("btn.dismiss"))) app.DismissNotice();
     if (actions) {
-        const std::string label = std::string(n.action == "vr.retry" ? Tr("btn.tryAgain") : n.action.find("estart") != std::string::npos ? Tr("btn.restart") : Tr("btn.open"));
         const std::string action = n.action;
-        if (ui.Button("dismiss", {r.Right() - 170 - 8 - 114, r.y + 22, 114, r.h - 44}, Tr("btn.notNow"))) app.DismissNotice();
-        else if (ui.Button("action", {r.Right() - 170, r.y + 22, 150, r.h - 44}, label, nullptr, label == Tr("btn.restart") ? ButtonStyle::Danger : ButtonStyle::Primary)) {
+        const float actionX = r.Right() - 20.f - actionW;
+        const float notNowX = actionX - 10.f - notNowW;
+        if (ui.Button("dismiss", {notNowX, r.y + 22, notNowW, r.h - 44}, Tr("btn.notNow"))) app.DismissNotice();
+        else if (ui.Button("action", {actionX, r.y + 22, actionW, r.h - 44}, actionLabel, nullptr, actionLabel == Tr("btn.restart") ? ButtonStyle::Danger : ButtonStyle::Primary)) {
             app.DismissNotice();
             app.RunAction(action);
         }
@@ -1562,10 +1598,12 @@ void BuildLaunch(Ui& ui, const Rect& r) {
     UiRenderer& R = ui.R();
     Background(ui, r);
     ui.Spinner(r.x + 44, r.y + r.h / 2, 20, kText);
-    R.TextIn(app.VrStateText(), {r.x + 80, r.y + 18, r.w - 320, 40}, 26, kText, Face::SemiBold);
-    R.TextIn(Tr("launch.takeTime"), {r.x + 80, r.y + 58, r.w - 320, 30}, 20, kMuted);
+    const float cancelW = std::max(180.f, ButtonWidth(ui, Tr("btn.backToDesktop")));
+    const float textW = std::max(180.f, r.w - 80.f - cancelW - 40.f);
+    R.TextIn(app.VrStateText(), {r.x + 80, r.y + 18, textW, 40}, 26, kText, Face::SemiBold);
+    R.TextIn(Tr("launch.takeTime"), {r.x + 80, r.y + 58, textW, 30}, 20, kMuted);
     // SteamVR keeps starting on the PC; this only stops waiting for it here.
-    if (ui.Button("launch-cancel", {r.Right() - 24 - 200, r.y + (r.h - 54) / 2, 200, 54}, Tr("btn.backToDesktop"))) app.ExitVr(true);
+    if (ui.Button("launch-cancel", {r.Right() - 24 - cancelW, r.y + (r.h - 54) / 2, cancelW, 54}, Tr("btn.backToDesktop"))) app.ExitVr(true);
 }
 
 // ---- VR overlay ---------------------------------------------------------------------------
@@ -1575,31 +1613,57 @@ void BuildVrOverlay(Ui& ui, const Rect& r) {
     UiRenderer& R = ui.R();
     Background(ui, r);
     const float pad = 24;
-    R.TextIn(app.VrStateText(), {r.x + pad, r.y + 14, r.w - 400, 54}, 30, kText, Face::SemiBold);
     // The same menu opens on the desktop while SteamVR runs (double-press the menu button),
     // with the way back to VR in place of the way out of it.
     const bool inVr = app.CurrentMode() == Mode::Vr;
     const std::string close = inVr ? Tr("btn.resume") : Tr("btn.hideMenu");
     const float cw = std::max(120.f, ButtonWidth(ui, close));
+    const float closeX = r.Right() - pad - cw;
     const double latencyEma = app.LatencyDisplayMs();  // A22: the panels show the smoothed value
-    if (latencyEma >= 0) R.TextIn(Trf("dock.latency", {{"ms", FormatMs(latencyEma)}}), {r.Right() - pad - cw - 246, r.y + 14, 230, 54}, 21, kMuted, Face::Medium, Align::Right);
-    if (ui.Button("close", {r.Right() - pad - cw, r.y + 14, cw, 54}, close, nullptr, ButtonStyle::Primary))
+    const float latencyW = 210.f;
+    const float latencyX = closeX - 16.f - latencyW;
+    const float titleMaxW = std::max(140.f, (latencyEma >= 0 ? latencyX - 16.f : closeX - 16.f) - (r.x + pad));
+    R.TextIn(app.VrStateText(), {r.x + pad, r.y + 14, titleMaxW, 54}, 30, kText, Face::SemiBold);
+    if (latencyEma >= 0) R.TextIn(Trf("dock.latency", {{"ms", FormatMs(latencyEma)}}), {latencyX, r.y + 14, latencyW, 54}, 21, kMuted, Face::Medium, Align::Right);
+    if (ui.Button("close", {closeX, r.y + 14, cw, 54}, close, nullptr, ButtonStyle::Primary))
         app.ToggleWindow("vr-overlay", false);
-    // Left-aligned with the title, in the order you're likely to need them.
-    ButtonRow b{r.x + pad, r.y + 88};
-    if (inVr ? b.Add(ui, "desktop", Tr("btn.backToDesktop")) : b.Add(ui, "back-to-vr", app.VrRunning() ? Tr("btn.backToVr") : Tr("btn.startSteamvr"))) {
+
+    // Bottom action row: size disconnect dynamically on the right and constrain the three left
+    // action buttons inside [r.x + pad, dis.x - 16] so buttons never overlap in any locale.
+    const bool armed = ui.Time() - g_disconnectArmed < 4.f;
+    const std::string disLabel = armed ? Tr("btn.pressAgain") : Tr("btn.disconnect");
+    const float disW = std::min(280.f, std::max(150.f, ButtonWidth(ui, disLabel)));
+    const Rect dis{r.Right() - pad - disW, r.y + 88, disW, 54};
+
+    const std::string modeLabel = inVr ? Tr("btn.backToDesktop") : (app.VrRunning() ? Tr("btn.backToVr") : Tr("btn.startSteamvr"));
+    const std::string recenterLabel = Tr("btn.recenter");
+    const std::string statsLabel = app.Settings().showStats ? Tr("vrOverlay.hidePerf") : Tr("vrOverlay.showPerf");
+    float w0 = ButtonWidth(ui, modeLabel);
+    float w1 = ButtonWidth(ui, recenterLabel);
+    float w2 = ButtonWidth(ui, statsLabel);
+    const float gap = 10.f;
+    const float avail = std::max(300.f, (dis.x - 16.f) - (r.x + pad) - 2.f * gap);
+    const float sum = w0 + w1 + w2;
+    if (sum > avail) {
+        const float scale = avail / sum;
+        w0 *= scale;
+        w1 *= scale;
+        w2 *= scale;
+    }
+    float bx = r.x + pad;
+    if (ui.Button(inVr ? "desktop" : "back-to-vr", {bx, r.y + 88, w0, 54}, modeLabel)) {
         if (inVr) app.ExitVr(true);
         else app.LaunchSteamVr();
     }
-    if (b.Add(ui, "recenter", Tr("btn.recenter"))) app.Recenter();
-    if (b.Add(ui, "stats", app.Settings().showStats ? Tr("vrOverlay.hidePerf") : Tr("vrOverlay.showPerf"))) {
+    bx += w0 + gap;
+    if (ui.Button("recenter", {bx, r.y + 88, w1, 54}, recenterLabel)) app.Recenter();
+    bx += w1 + gap;
+    if (ui.Button("stats", {bx, r.y + 88, w2, 54}, statsLabel)) {
         app.Settings().showStats = !app.Settings().showStats;
         app.SaveSettings();
         app.ToggleWindow("stats", app.Settings().showStats);
     }
-    const bool armed = ui.Time() - g_disconnectArmed < 4.f;
-    const Rect dis{r.Right() - pad - 180, r.y + 88, 180, 54};
-    if (ui.Button("disconnect", dis, armed ? Tr("btn.pressAgain") : Tr("btn.disconnect"), nullptr, armed ? ButtonStyle::Danger : ButtonStyle::Secondary)) {
+    if (ui.Button("disconnect", dis, disLabel, nullptr, armed ? ButtonStyle::Danger : ButtonStyle::Secondary)) {
         if (armed) app.Disconnect();
         else g_disconnectArmed = ui.Time();
     }
@@ -1649,7 +1713,7 @@ void Build(App& app, WindowManager& wm) {
     Window* launch = make("launch", 760, 108, 0.65f, false, BuildLaunch);
     launch->showChrome = false;
     launch->movable = false;
-    make("vr-overlay", 960, 166, 0.94f, false, BuildVrOverlay);
+    make("vr-overlay", 1040, 166, 1.02f, false, BuildVrOverlay);
 }
 
 }  // namespace rv::screens

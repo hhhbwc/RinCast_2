@@ -7,6 +7,8 @@ import sys
 
 REPO = Path(__file__).resolve().parent.parent
 APP = REPO / "headset/app/src/main/cpp/app/app.cpp"
+SCREENS = REPO / "headset/app/src/main/cpp/app/screens.cpp"
+UI = REPO / "headset/app/src/main/cpp/ui/ui.cpp"
 WINDOW = REPO / "headset/app/src/main/cpp/ui/window.cpp"
 SCENE = REPO / "headset/app/src/main/cpp/gfx/scene.cpp"
 SKY = REPO / "headset/app/src/main/cpp/gfx/sky.cpp"
@@ -141,8 +143,61 @@ def check_ui_below_eye_projection(app_src: str, xr_src: str) -> bool:
     return no_vr_overlay and has_pointer_in_eye and valid_order
 
 
+def check_curved_ui_cylinder_layer(app_src: str) -> bool:
+    update_ui = compact(extract_function(app_src, "void App::UpdateUiLayers("))
+    build_layers = compact(extract_function(app_src, "void App::BuildLayers("))
+    frame_fn = compact(extract_function(app_src, "void App::Frame("))
+    return (
+        "(w.curveRadius==0||m_xr.CylinderLayers())" in update_ui
+        and "(w->curveRadius==0||m_xr.CylinderLayers())" in frame_fn
+        and "if(w->curveRadius>0){XrCompositionLayerCylinderKHRc{XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR};" in build_layers
+        and "c.layerFlags=XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;" in build_layers
+    )
+
+
+def check_stats_mode_persistence(app_src: str) -> bool:
+    enter_mode = compact(extract_function(app_src, "void App::EnterMode("))
+    vr_idx = enter_mode.find("caseMode::Vr:")
+    desktop_idx = enter_mode.find("caseMode::Desktop:")
+    if vr_idx < 0 or desktop_idx < 0:
+        return False
+    vr_branch = enter_mode[vr_idx:]
+    desktop_branch = enter_mode[desktop_idx:enter_mode.find("caseMode::LaunchingVr:")]
+    return (
+        'if(m_settings.showStats)ToggleWindow("stats",true);' in vr_branch
+        and 'ToggleWindow("stats",true);' in desktop_branch
+    )
+
+
+def check_desktop_monitor_relayout(app_src: str) -> bool:
+    cfg = compact(extract_function(app_src, "void App::ConfigureDesktopStreams("))
+    layout = compact(extract_function(app_src, "void App::LayoutMonitors("))
+    return (
+        "ShouldRelayoutMonitors(m_monitorsLaidOut," in cfg
+        and "LayoutMonitors(relayout);" in cfg
+        and "ComputeMonitorArcYawDeg(widths,distance,gapM);" in layout
+    )
+
+
+def check_ui_overlap_guards(screens_src: str, ui_src: str) -> bool:
+    vr_overlay = compact(extract_function(screens_src, "void BuildVrOverlay("))
+    btn = compact(extract_function(ui_src, "bool Ui::Button("))
+    ctrl = compact(extract_function(screens_src, "void PageControllers("))
+    env = compact(extract_function(screens_src, "bool PageEnvironment("))
+    help_fn = compact(extract_function(screens_src, "void PageHelp("))
+    return (
+        "if(sum>avail)" in vr_overlay
+        and "constfloatmaxTextW=std::max(0.f,br.w-16.f-(icon?iconSize+gap:0.f));" in btn
+        and 'ui.BeginScroll("controllers",' in ctrl
+        and 'ui.BeginScroll("environment",' in env
+        and 'ui.BeginScroll("help",' in help_fn
+    )
+
+
 def main() -> int:
     app_src = APP.read_text(encoding="utf-8")
+    screens_src = SCREENS.read_text(encoding="utf-8")
+    ui_src = UI.read_text(encoding="utf-8")
     window_src = WINDOW.read_text(encoding="utf-8")
     scene_src = SCENE.read_text(encoding="utf-8")
     sky_src = SKY.read_text(encoding="utf-8")
@@ -155,6 +210,10 @@ def main() -> int:
         ("cas_ext_y_clamp", check_cas_ext_y_clamp(scene_src)),
         ("sky_and_fov_hygiene", check_sky_and_fov_hygiene(app_src, sky_src, xr_src)),
         ("ui_below_eye_projection", check_ui_below_eye_projection(app_src, xr_src)),
+        ("curved_ui_cylinder_layer", check_curved_ui_cylinder_layer(app_src)),
+        ("stats_mode_persistence", check_stats_mode_persistence(app_src)),
+        ("desktop_monitor_relayout", check_desktop_monitor_relayout(app_src)),
+        ("ui_overlap_guards", check_ui_overlap_guards(screens_src, ui_src)),
     ]
     for name, ok in checks:
         if not ok:
@@ -200,13 +259,25 @@ def main() -> int:
         ("ui_below_eye_projection:vrOverlay", check_ui_below_eye_projection(
             app_src.replace("w.layerOverlay = false;", "w.layerOverlay = (m_mode == Mode::Vr);", 2), xr_src
         )),
+        ("curved_ui_cylinder_layer:gate", check_curved_ui_cylinder_layer(
+            app_src.replace("(w.curveRadius == 0 || m_xr.CylinderLayers())", "w.curveRadius == 0", 1)
+        )),
+        ("stats_mode_persistence:vr", check_stats_mode_persistence(
+            app_src.replace('if (m_settings.showStats) ToggleWindow("stats", true);', "", 1)
+        )),
+        ("desktop_monitor_relayout:gate", check_desktop_monitor_relayout(
+            app_src.replace("LayoutMonitors(relayout);", "LayoutMonitors(!m_monitorsLaidOut);", 1)
+        )),
+        ("ui_overlap_guards:vrOverlay", check_ui_overlap_guards(
+            screens_src.replace("if (sum > avail)", "if (false)", 1), ui_src
+        )),
     ]
     for name, still_passed in mutations:
         if still_passed:
             print(f"FAIL: mutation '{name}' was not rejected")
             return 1
 
-    print("PASS: headset layer, flush-before-release, stats exclusivity, CAS/DiscardTarget, UI pointer visibility, and cross-device XR contracts enforced; 12 regressions rejected")
+    print("PASS: headset layer, flush-before-release, stats exclusivity, curved UI cylinder, mode stats persistence, monitor relayout, UI overlap, and cross-device XR contracts enforced; 16 regressions rejected")
     print("Scope: source contract only; OpenXR runtime and Adreno GPU execution were not run")
     return 0
 

@@ -107,13 +107,15 @@ bool Ui::Button(const char* id, const Rect& r, const std::string& label, const c
     const float iconSize = 26.f;
     const float textW = label.empty() ? 0 : m_r.Measure(label, size, Face::SemiBold);
     const float gap = icon && !label.empty() ? 10.f : 0.f;
-    const float total = (icon ? iconSize : 0) + gap + textW;
-    float x = br.x + (br.w - total) / 2;
+    const float maxTextW = std::max(0.f, br.w - 16.f - (icon ? iconSize + gap : 0.f));
+    const float drawTextW = std::min(textW, maxTextW);
+    const float total = (icon ? iconSize : 0) + gap + drawTextW;
+    float x = br.x + std::max(8.f, (br.w - total) / 2);
     if (icon) {
         m_r.Icon(icon, x + iconSize / 2, br.y + br.h / 2, iconSize, fg);
         x += iconSize + gap;
     }
-    if (!label.empty()) m_r.TextIn(label, {x, br.y, textW + 2, br.h}, size, fg, Face::SemiBold);
+    if (!label.empty() && drawTextW > 0.f) m_r.TextIn(label, {x, br.y, drawTextW + 2, br.h}, size, fg, Face::SemiBold);
     return clicked;
 }
 

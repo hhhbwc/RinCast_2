@@ -25,6 +25,7 @@
 #include <thread>
 #include <vector>
 
+#include "app/monitor_layout_logic.h"
 #include "app/settings.h"
 #include "input/desktop_mouse_logic.h"
 #include "keyboard/keyboard_logic.h"
@@ -2041,6 +2042,48 @@ void TestOpenXrCompositorSimulation() {
     std::printf("headset OpenXR compositor simulator (6 scenarios: VR/menu-pointer/kbd/desktop/trim/passthrough): ok\n");
 }
 
+void TestMonitorLayoutNonOverlap() {
+    // 1. Re-layout trigger policy: must relayout on first run, monitor add/remove, ID change, or dimension change.
+    const std::map<uint8_t, rv::MonitorLayoutDesc> one{{1, {1920, 1080}}};
+    const std::map<uint8_t, rv::MonitorLayoutDesc> two{{1, {1920, 1080}}, {2, {2560, 1440}}};
+    const std::map<uint8_t, rv::MonitorLayoutDesc> twoResized{{1, {1920, 1080}}, {2, {1440, 2560}}};
+    const std::map<uint8_t, rv::MonitorLayoutDesc> swappedId{{1, {1920, 1080}}, {3, {2560, 1440}}};
+    CHECK(rv::ShouldRelayoutMonitors(false, one, one));
+    CHECK(!rv::ShouldRelayoutMonitors(true, one, one));
+    CHECK(rv::ShouldRelayoutMonitors(true, one, two));
+    CHECK(rv::ShouldRelayoutMonitors(true, two, one));
+    CHECK(rv::ShouldRelayoutMonitors(true, two, twoResized));
+    CHECK(rv::ShouldRelayoutMonitors(true, two, swappedId));
+    CHECK(!rv::ShouldRelayoutMonitors(true, two, two));
+
+    // 2. Angular spacing guarantees zero geometric overlap for flat AND curved monitors across distances.
+    constexpr float kDegToRad = 0.017453292519943295f;
+    for (float distance : {0.8f, 1.35f, 2.2f}) {
+        const float w = 1.45f * distance / 1.35f;
+        const std::vector<std::vector<float>> configs = {
+            {w},
+            {w, w},
+            {w, w * 0.625f},
+            {w, w, w},
+        };
+        for (const auto& widths : configs) {
+            const auto yaws = rv::ComputeMonitorArcYawDeg(widths, distance, 0.10f);
+            CHECK(yaws.size() == widths.size());
+            if (widths.size() == 1) CHECK(std::fabs(yaws[0]) < 1e-4f);
+            for (size_t i = 0; i + 1 < widths.size(); ++i) {
+                const float deltaRad = (yaws[i + 1] - yaws[i]) * kDegToRad;
+                // Flat tangent half-angles and curved arc half-angles must both fit with positive clearance.
+                const float flatNeed = std::atan((widths[i] * 0.5f) / distance) +
+                                       std::atan((widths[i + 1] * 0.5f) / distance);
+                const float arcNeed = (widths[i] * 0.5f + widths[i + 1] * 0.5f) / distance;
+                CHECK(deltaRad > flatNeed + 0.05f / distance);
+                CHECK(deltaRad > arcNeed + 0.05f / distance);
+            }
+        }
+    }
+    std::printf("monitor multi-window non-overlap layout & relayout policy: ok\n");
+}
+
 }  // namespace
 
 int main() {
@@ -2062,6 +2105,7 @@ int main() {
     TestStreamClientReconnectChurnStress();
     TestExtremeStreamClientAndCloudChurnStress();
     TestOpenXrCompositorSimulation();
+    TestMonitorLayoutNonOverlap();
     TestVrIdleTrackerAndPassthroughState();
     TestDesktopMouseAndKeyboardLogic();
     TestAudioRecoveryAndSequencePolicy();
