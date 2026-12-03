@@ -10510,6 +10510,178 @@ static void TestVideoTransportChaosStress() {
                 completedTotal, fecSingleLossRecovered, fecSingleLossTotal);
 }
 
+static void TestExtremeFuzzAndThroughputStress() {
+    const char* stressEnv = std::getenv("RINCAST_STRESS");
+    if (!stressEnv || std::strcmp(stressEnv, "1") != 0) return;
+
+#ifdef _WIN32
+    DWORD handlesBefore = 0;
+    GetProcessHandleCount(GetCurrentProcess(), &handlesBefore);
+#endif
+
+    uint64_t rng = 0xD1B54A32D192ED03ULL;
+    auto nextRand = [&]() -> uint64_t {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        return rng;
+    };
+
+    // 1. 40,000 mutated / truncated / random packets into VideoReassembler.
+    {
+        size_t fuzzCompleted = 0;
+        VideoReassembler r([&](ReceivedFrame&&) { fuzzCompleted++; });
+        std::vector<uint8_t> buf(1500);
+        for (int i = 0; i < 40000; ++i) {
+            const size_t len = size_t(nextRand() % 1480);
+            for (size_t b = 0; b < std::min<size_t>(len, 48); ++b) buf[b] = uint8_t(nextRand() & 0xFFu);
+            if ((i & 1) == 0)
+                r.HandleFragment(buf.data(), len);
+            else
+                r.HandleParity(buf.data(), len);
+            if ((i % 4096) == 4095) r.Reset();
+        }
+        (void)fuzzCompleted;
+    }
+
+    // 2. 30,000 random / mutated handshake datagrams into ParseHandshake.
+    {
+        std::vector<uint8_t> buf(1500);
+        for (int i = 0; i < 30000; ++i) {
+            const size_t len = size_t(nextRand() % 1480);
+            for (size_t b = 0; b < std::min<size_t>(len, 96); ++b) buf[b] = uint8_t(nextRand() & 0xFFu);
+            if ((i % 3) == 0 && len >= 4) {
+                // Force handshake magic prefix to exercise deeper JSON / key parsing.
+                buf[0] = 'R'; buf[1] = 'C'; buf[2] = 'H'; buf[3] = 'S';
+            }
+            HandshakePacket hs;
+            (void)IsHandshakeDatagram(buf.data(), len);
+            (void)ParseHandshake(buf.data(), len, hs);
+        }
+    }
+
+    // 3. 30,000 random / mutated AEAD datagrams into a live Connection::HandleDatagram.
+    {
+        UdpSocket sock;
+        CHECK(sock.Open(0));
+        const auto kpA = crypto::KeyPair::Generate();
+        const auto kpB = crypto::KeyPair::Generate();
+        const auto sk = crypto::DeriveSessionKeys(kpA.secretKey, kpB.publicKey, kpA.publicKey, kpB.publicKey,
+                                                  "stress-fuzz-ctx");
+        const NetAddress peer{0x7F000001u, sock.LocalPort()};
+        Connection conn(&sock, peer, 0xCAFE0001u, sk, true, 1200);
+        std::vector<uint8_t> buf(1500);
+        for (int i = 0; i < 30000; ++i) {
+            const size_t len = size_t(nextRand() % 1480);
+            for (size_t b = 0; b < std::min<size_t>(len, 64); ++b) buf[b] = uint8_t(nextRand() & 0xFFu);
+            NetAddress from = (i % 7 == 0) ? NetAddress{0x7F000001u, uint16_t(10000 + (i % 500))} : peer;
+            conn.HandleDatagram(buf.data(), len, from);
+        }
+    }
+
+    // 4. 10,000-frame high-throughput chaos soak on VideoReassembler (out-of-order + FEC + drops).
+    {
+        size_t completed = 0;
+        size_t fecRecovered = 0;
+        size_t fecExpected = 0;
+        size_t mismatches = 0;
+        std::map<uint32_t, std::vector<uint8_t>> expected;
+        std::set<uint32_t> singleLoss;
+        VideoReassembler r([&](ReceivedFrame&& f) {
+            completed++;
+            auto it = expected.find(f.frameIndex);
+            if (it != expected.end()) {
+                if (f.bitstream != it->second) mismatches++;
+                if (singleLoss.count(f.frameIndex)) fecRecovered++;
+            }
+        });
+        constexpr size_t kChunk = 1150;
+        for (uint32_t fi = 1; fi <= 10000; ++fi) {
+            const uint8_t streamId = uint8_t(1 + (fi / 2500));
+            if (fi % 2500 == 1 && fi > 1) r.Reset();
+            const uint16_t fecGroup = (fi % 3 == 0) ? 4 : ((fi % 3 == 1) ? 2 : 0);
+            const size_t bsLen = 900 + size_t(nextRand() % 14000);
+            std::vector<uint8_t> bs(bsLen);
+            for (size_t i = 0; i < bsLen; ++i) bs[i] = uint8_t((fi * 13u + i * 7u) & 0xFFu);
+            expected[fi] = bs;
+            if (expected.size() > 96) expected.erase(expected.begin());
+            std::vector<uint8_t> fb(2 + bsLen);
+            fb[0] = 0; fb[1] = 0;
+            std::memcpy(fb.data() + 2, bs.data(), bsLen);
+            const uint16_t fragCount = uint16_t((fb.size() + kChunk - 1) / kChunk);
+            const uint16_t lastSize = uint16_t(fb.size() - size_t(fragCount - 1) * kChunk);
+            int dropIdx = -1;
+            if (fi % 7 == 0 && fecGroup >= 2 && fragCount >= 2) {
+                dropIdx = int(nextRand() % std::min<uint16_t>(fragCount, fecGroup));
+                singleLoss.insert(fi);
+                fecExpected++;
+            }
+            // Deliver in reversed order to stress out-of-order reassembly.
+            for (int idx = int(fragCount) - 1; idx >= 0; --idx) {
+                if (idx == dropIdx) continue;
+                const size_t off = size_t(idx) * kChunk;
+                const size_t len = std::min(kChunk, fb.size() - off);
+                VideoFragmentHeader h{};
+                h.streamId = streamId;
+                h.codec = uint8_t(VideoCodec::HEVC);
+                h.frameFlags = (fi % 60 == 1) ? 1 : 0;
+                h.fecGroupSize = uint8_t(fecGroup);
+                h.frameIndex = fi;
+                h.fragmentIndex = uint16_t(idx);
+                h.fragmentCount = fragCount;
+                h.frameSize = uint32_t(fb.size());
+                uint8_t pkt[sizeof(h) + kChunk];
+                std::memcpy(pkt, &h, sizeof(h));
+                std::memcpy(pkt + sizeof(h), fb.data() + off, len);
+                r.HandleFragment(pkt, sizeof(h) + len);
+            }
+            if (fecGroup >= 2) {
+                const uint16_t groups = uint16_t((fragCount + fecGroup - 1) / fecGroup);
+                for (uint16_t g = 0; g < groups; ++g) {
+                    const uint16_t start = uint16_t(g * fecGroup);
+                    const uint16_t end = std::min<uint16_t>(fragCount, uint16_t(start + fecGroup));
+                    size_t pLen = 0;
+                    for (uint16_t idx = start; idx < end; ++idx) {
+                        const size_t off = size_t(idx) * kChunk;
+                        pLen = std::max(pLen, std::min(kChunk, fb.size() - off));
+                    }
+                    uint8_t pkt[sizeof(VideoParityHeader) + kChunk]{};
+                    VideoParityHeader ph{};
+                    ph.streamId = streamId;
+                    ph.fecGroupSize = uint8_t(fecGroup);
+                    ph.groupIndex = uint8_t(g);
+                    ph.frameIndex = fi;
+                    ph.fragmentCount = fragCount;
+                    ph.lastFragmentSize = lastSize;
+                    ph.frameSize = uint32_t(fb.size());
+                    std::memcpy(pkt, &ph, sizeof(ph));
+                    for (uint16_t idx = start; idx < end; ++idx) {
+                        const size_t off = size_t(idx) * kChunk;
+                        const size_t len = std::min(kChunk, fb.size() - off);
+                        for (size_t b = 0; b < len; ++b) pkt[sizeof(ph) + b] ^= fb[off + b];
+                    }
+                    r.HandleParity(pkt, sizeof(ph) + pLen);
+                }
+            }
+        }
+        CHECK(mismatches == 0);
+        CHECK(fecExpected > 500);
+        CHECK(fecRecovered == fecExpected);
+        CHECK(completed == 10000);
+    }
+
+#ifdef _WIN32
+    DWORD handlesAfter = 0;
+    GetProcessHandleCount(GetCurrentProcess(), &handlesAfter);
+    const int64_t handleDelta = int64_t(handlesAfter) - int64_t(handlesBefore);
+    CHECK(handleDelta <= 8);
+    std::printf("core EXTREME stress (100k fuzz + 10k-frame soak, handleDelta=%lld): ok\n",
+                static_cast<long long>(handleDelta));
+#else
+    std::printf("core EXTREME stress (100k fuzz + 10k-frame soak): ok\n");
+#endif
+}
+
 int main() {
     setvbuf(stdout, nullptr, _IONBF, 0);
     TestLinkLocalDiscovery();
@@ -10655,6 +10827,7 @@ int main() {
     TestConnectionSendPingToRoaming();
     TestParityValidationAndOutOfOrderEviction();
     TestVideoTransportChaosStress();
+    TestExtremeFuzzAndThroughputStress();
     if (g_failures) std::printf("%d FAILURES\n", g_failures);
     else if (g_skips) std::printf("ALL TESTS PASSED (%d skipped)\n", g_skips);
     else std::printf("ALL TESTS PASSED\n");

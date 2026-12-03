@@ -122,10 +122,13 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--fast", action="store_true", help="contracts + PC tests, no Android/browser")
     parser.add_argument("--full", action="store_true", help="everything (default when neither flag given)")
+    parser.add_argument("--stress", action="store_true", help="enable high-intensity fuzz, soak & leak stress (RINCAST_STRESS=1)")
+    parser.add_argument("--asan", action="store_true", help="also build & run core C++ test binaries with MSVC AddressSanitizer")
     parser.add_argument("--allow-skip", action="store_true", help="allow SKIP results to pass --full")
     parser.add_argument("--out", type=Path, default=OUT / "offline-gates-summary.json")
     args = parser.parse_args()
     full = args.full or not args.fast
+    test_env = dict(os.environ, RINCAST_STRESS="1") if args.stress else None
 
     log_dir = OUT / "offline-gates"
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -158,10 +161,66 @@ def main():
     for exe in PC_EXES:
         bin_path = BIN / f"{exe}.exe"
         if bin_path.exists():
-            run_item(f"exe:{exe}", [str(bin_path)], BIN, results, log_dir, timeout=900)
+            run_item(f"exe:{exe}", [str(bin_path)], BIN, results, log_dir, timeout=900, env=test_env)
         else:
             results.append({"name": f"exe:{exe}", "status": "SKIP", "seconds": 0,
                             "log": f"{bin_path} not built"})
+
+    if args.asan:
+        asan_build = REPO / "build/pc-asan"
+        asan_bin = asan_build / "bin/Release"
+        asan_targets = ["rincast-core-tests", "rincast-fuzz", "rincast-headset-tests",
+                        "rincast-streamer-tests", "json-field-test", "hello-trust-test"]
+        cfg_ok = True
+        cache_file = asan_build / "CMakeCache.txt"
+        cache_txt = cache_file.read_text(encoding="utf-8", errors="ignore") if cache_file.exists() else ""
+        need_cfg = ("RINCAST_CORE_TESTS:BOOL=ON" not in cache_txt) or ("/EHsc /fsanitize=address" not in cache_txt)
+        if need_cfg:
+            cfg_ok = run_item("asan:configure",
+                              ["cmake", "-S", str(REPO / "pc"), "-B", str(asan_build),
+                               "-DRINCAST_CORE_TESTS=ON",
+                               "-DRINCAST_SANITIZE=address",
+                               "-DRINCAST_FUZZ=ON",
+                               "-DCMAKE_CXX_FLAGS=/EHsc /fsanitize=address",
+                               "-DCMAKE_C_FLAGS=/fsanitize=address"],
+                              REPO, results, log_dir, timeout=600)
+        if cfg_ok and run_item("asan:build",
+                               ["cmake", "--build", str(asan_build), "--config", "Release",
+                                "--parallel", "--target", *asan_targets],
+                               REPO, results, log_dir, timeout=1800):
+            asan_env = dict(os.environ, ASAN_OPTIONS="detect_leaks=0:halt_on_error=1")
+            if args.stress:
+                asan_env["RINCAST_STRESS"] = "1"
+            if os.name == "nt":
+                # Prepend MSVC Hostx64/x64 runtime dir so clang_rt.asan_dynamic-x86_64.dll resolves.
+                vswhere = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / \
+                    "Microsoft Visual Studio/Installer/vswhere.exe"
+                asan_dirs = []
+                if vswhere.exists():
+                    try:
+                        vs = subprocess.check_output(
+                            [str(vswhere), "-latest", "-products", "*", "-property", "installationPath"],
+                            encoding="utf-8", errors="replace", timeout=15).strip()
+                        if vs:
+                            for dll in sorted((Path(vs) / "VC/Tools/MSVC").glob("*/bin/Hostx64/x64/clang_rt.asan_dynamic-x86_64.dll"), reverse=True):
+                                asan_dirs.append(str(dll.parent))
+                                break
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+                if asan_dirs:
+                    asan_env["PATH"] = os.pathsep.join(asan_dirs + [asan_env.get("PATH", "")])
+            for exe in asan_targets:
+                p = asan_bin / f"{exe}.exe"
+                if not p.exists():
+                    results.append({"name": f"asan:{exe}", "status": "SKIP", "seconds": 0,
+                                    "log": f"{p} not built"})
+                elif exe == "rincast-fuzz":
+                    iters = "50000" if args.stress else "10000"
+                    for mode in ("msg", "fec", "pacing", "chunk", "conn", "motion"):
+                        run_item(f"asan:fuzz:{mode}", [str(p), mode, iters], asan_bin, results, log_dir,
+                                 timeout=900, env=asan_env)
+                else:
+                    run_item(f"asan:{exe}", [str(p)], asan_bin, results, log_dir, timeout=900, env=asan_env)
 
     if full:
         run_item("node:setting-browser", ["node", "tools/test-setting-browser.mjs", str(OUT)],
