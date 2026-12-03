@@ -542,7 +542,7 @@ void PageGames(Ui& ui, const Rect& body) {
     const float cardW = (body.w - gap * (cols - 1)) / cols;
     const float cardH = cardW * 1.5f + 66;
     const int rows = int((games.size() + cols - 1) / cols);
-    const float scroll = ui.BeginScroll("games", {body.x - 6, body.y, body.w + 16, body.h}, rows * (cardH + gap));
+    const float scroll = ui.BeginScroll("games", {body.x - 6, body.y, body.w + 12, body.h}, rows * (cardH + gap));
     for (size_t i = 0; i < games.size(); i++) {
         GameInfo& g = games[i];
         const Rect card{body.x + (i % cols) * (cardW + gap), body.y + (i / cols) * (cardH + gap) - scroll, cardW, cardH};

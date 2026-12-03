@@ -153,6 +153,12 @@ class Ui {
     std::unordered_map<uint64_t, float> m_scroll;
     std::vector<Rect> m_clipStack;
     std::vector<float> m_scrollOffset;
+    struct ScrollBar {
+        bool visible = false;
+        Rect track;
+        Rect thumb;
+    };
+    std::vector<ScrollBar> m_scrollBars;
     bool m_animating = false;
     bool m_clicked = false;
     bool m_hoverChanged = false;
