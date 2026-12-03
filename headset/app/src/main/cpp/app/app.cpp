@@ -32,6 +32,7 @@
 #include "rc/vr_queue_policy.h"
 #include "stb/stb_image.h"
 #include "file_log.h"
+#include "monitor_layout_logic.h"
 #include "strings.h"
 
 namespace rv {
@@ -918,6 +919,10 @@ void App::ExitVr(bool byUser) {
 void App::Recenter() {
     LayoutMonitors(true);
     LayoutHome(true);
+    if (Window* stats = m_windows.Find("stats"); stats && stats->visible) {
+        stats->pose = WindowManager::PlaceInFront(m_head, 1.1f, 38.f, 0.18f, 0);
+        m_placed.insert("stats");
+    }
 }
 
 void App::UpdateScreenShape(float previousDistance) {
@@ -1108,7 +1113,14 @@ void App::EnterMode(Mode m) {
             ToggleWindow("launch", false);
             ToggleWindow("vr-overlay", false);
             ToggleWindow("dock", true);
-            if (m_settings.showStats) ToggleWindow("stats", true);
+            if (m_settings.showStats) {
+                // Re-anchor stats in front of the user when returning from VR/LaunchingVr so a head turn
+                // during the game doesn't leave the panel behind the user on Desktop.
+                if (prev == Mode::Vr || prev == Mode::LaunchingVr) {
+                    if (Window* sw = m_windows.Find("stats")) sw->visible = false;
+                }
+                ToggleWindow("stats", true);
+            }
             m_arrival = 0;
             m_vrIdleTracker.Reset();
             if (prev == Mode::Vr || prev == Mode::LaunchingVr) {
@@ -1157,6 +1169,7 @@ void App::EnterMode(Mode m) {
         case Mode::Vr:
             m_vrIdleTracker.Reset();
             for (auto& w : m_windows.All()) w->visible = false;
+            if (m_settings.showStats) ToggleWindow("stats", true);
             // Free bandwidth for the game.
             m_client.SendControl({{"type", rc::msg::kStopDesktop}});
             if (m_settings.vrMenuHints < 3) {
@@ -1788,8 +1801,13 @@ void App::ConfigureDesktopStreams(const json& streams) {
             }
         }
     }
+    std::map<uint8_t, MonitorLayoutDesc> prevLayout;
+    for (const auto& [id, d] : m_desktopStreams) prevLayout[id] = {d.width, d.height};
+    std::map<uint8_t, MonitorLayoutDesc> nextLayout;
+    for (const auto& [id, d] : next) nextLayout[id] = {d.width, d.height};
+    const bool relayout = ShouldRelayoutMonitors(m_monitorsLaidOut, prevLayout, nextLayout);
     m_desktopStreams = next;
-    LayoutMonitors(!m_monitorsLaidOut);
+    LayoutMonitors(relayout);
     m_monitorsLaidOut = true;
     ShowMonitors(m_monitorsVisible);
 }
@@ -1963,21 +1981,17 @@ void App::LayoutMonitors(bool force) {
     for (auto& [id, d] : m_desktopStreams) order.push_back(id);
     const float distance = m_settings.screenDistance;
     const float width = 1.45f * distance / 1.35f;
-    const float gapM = 0.06f;
+    const float gapM = 0.10f;
     // A portrait monitor is a landscape one turned on its side: as tall as the others are
     // wide, not as wide (that made a 16:10 one 2.3 m tall).
     std::vector<float> widths(order.size(), width);
-    float total = gapM * (float(order.size()) - 1);
     for (size_t i = 0; i < order.size(); i++) {
         if (Window* w = m_windows.Find("monitor-" + std::to_string(order[i])); w && w->aspect > 1.f)
             widths[i] = width / w->aspect;
-        total += widths[i];
     }
-    float along = -total / 2;  // metres along the arc, left edge of the next monitor
+    const std::vector<float> yaws = ComputeMonitorArcYawDeg(widths, distance, gapM);
     for (size_t i = 0; i < order.size(); i++) {
         Window* w = m_windows.Find("monitor-" + std::to_string(order[i]));
-        const float centre = along + widths[i] / 2;
-        along += widths[i] + gapM;
         if (!w) continue;
         w->widthM = widths[i];
         w->curveRadius = m_settings.curvature > 0.02f ? distance / std::max(0.05f, m_settings.curvature) : 0.f;
@@ -1986,7 +2000,7 @@ void App::LayoutMonitors(bool force) {
 #else
         w->layerBacked = m_settings.sharpLayers && (w->curveRadius == 0 || m_xr.CylinderLayers());
 #endif
-        w->pose = WindowManager::PlaceInFront(m_head, distance, centre / distance * 180.f / kPi, 0.05f);
+        w->pose = WindowManager::PlaceInFront(m_head, distance, yaws[i], 0.05f);
     }
     if (Window* dock = m_windows.Find("dock")) {
         dock->pose = WindowManager::PlaceInFront(m_head, 0.9f, 0, -0.50f, 0);
@@ -2089,7 +2103,7 @@ void App::Frame() {
         const bool shown = w->visible || w->appear > 0.01f;
         anyWindow = anyWindow || shown;
         const bool uiLayerCandidate = m_settings.sharpLayers && w->kind == WindowKind::Ui &&
-                                      w->curveRadius == 0 && w->rt.fbo && !w->removed;
+                                      (w->curveRadius == 0 || m_xr.CylinderLayers()) && w->rt.fbo && !w->removed;
         if (shown && !uiLayerCandidate) anyNonLayerWindow = true;
     }
     const bool vrClear = m_mode == Mode::Vr && m_vrHasFrame && !m_vrOverlay && m_warp <= 0.001f && !anyWindow;
@@ -4151,7 +4165,7 @@ void App::UpdateUiLayers() {
         // Layered from the first frame it is visible: drawn into the eye images while it faded,
         // a window was soft until it became a layer, then popped sharp. The fade is the layer's.
         const bool layer = m_settings.sharpLayers && !w.canvasLayer && !w.removed && w.visible && w.appear > 0.01f &&
-                           w.curveRadius == 0 && w.rt.fbo && used < kMaxUiLayers;
+                           (w.curveRadius == 0 || m_xr.CylinderLayers()) && w.rt.fbo && used < kMaxUiLayers;
         w.layerBacked = false;
         w.layerOverlay = false;
         if (!layer) {
@@ -4319,18 +4333,36 @@ void App::BuildLayers(const FrameState& frame, bool hasEyeProjection) {
                 m_layerSettings.push_back(s);
                 next = &m_layerSettings.back();
             }
-            XrCompositionLayerQuad q{XR_TYPE_COMPOSITION_LAYER_QUAD};
-            q.next = next;
-            // Premultiplied, with see-through rounded corners (as the overlay above).
-            q.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
-            q.space = m_xr.AppSpace();
-            q.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
-            q.subImage.swapchain = it->second.handle;
-            q.subImage.imageRect.extent = {it->second.width, it->second.height};
-            q.pose = ToXr(w->pose);
-            q.size = {w->widthM, w->HeightM()};
-            m_quadLayers.push_back(q);
-            auto* hdr = reinterpret_cast<XrCompositionLayerBaseHeader*>(&m_quadLayers.back());
+            XrCompositionLayerBaseHeader* hdr = nullptr;
+            if (w->curveRadius > 0) {
+                XrCompositionLayerCylinderKHR c{XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR};
+                c.next = next;
+                // Premultiplied, with see-through rounded corners (keeps curved keyboard razor sharp).
+                c.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+                c.space = m_xr.AppSpace();
+                c.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+                c.subImage.swapchain = it->second.handle;
+                c.subImage.imageRect.extent = {it->second.width, it->second.height};
+                c.pose = ToXr({w->pose.orientation, w->pose.Transform({0, 0, w->curveRadius})});
+                c.radius = w->curveRadius;
+                c.centralAngle = std::clamp(w->widthM / w->curveRadius, 0.01f, 2.f * kPi - 0.01f);
+                c.aspectRatio = w->widthM / w->HeightM();
+                m_cylinderLayers.push_back(c);
+                hdr = reinterpret_cast<XrCompositionLayerBaseHeader*>(&m_cylinderLayers.back());
+            } else {
+                XrCompositionLayerQuad q{XR_TYPE_COMPOSITION_LAYER_QUAD};
+                q.next = next;
+                // Premultiplied, with see-through rounded corners (as the overlay above).
+                q.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+                q.space = m_xr.AppSpace();
+                q.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+                q.subImage.swapchain = it->second.handle;
+                q.subImage.imageRect.extent = {it->second.width, it->second.height};
+                q.pose = ToXr(w->pose);
+                q.size = {w->widthM, w->HeightM()};
+                m_quadLayers.push_back(q);
+                hdr = reinterpret_cast<XrCompositionLayerBaseHeader*>(&m_quadLayers.back());
+            }
             const LayerMeta meta = (w->id == "keyboard") ? LayerMeta{3, "keyboard"} : LayerMeta{2, "ui"};
             if (w->layerOverlay) {
                 m_overlays.push_back(hdr);
