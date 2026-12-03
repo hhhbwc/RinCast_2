@@ -1844,6 +1844,190 @@ void TestExtremeStreamClientAndCloudChurnStress() {
 #endif
 }
 
+void TestOpenXrCompositorSimulation() {
+    // Software OpenXR compositor simulator: mirrors XrContext::EndFrame premultiplied-alpha
+    // layer compositing (Passthrough -> underlays -> Eye Projection -> overlays) and
+    // App::BuildLayers priority-preserving maxLayerCount trim across 6 real headset scenarios.
+    constexpr int kW = 64, kH = 64;
+    struct Rgba {
+        float r = 0, g = 0, b = 0, a = 0;  // premultiplied
+    };
+    struct SimLayer {
+        std::string role;
+        int priority = 2;  // 4=stream/monitor, 3=keyboard, 2=ui, 1=stats
+        bool isOverlay = false;
+        bool blendAlpha = true;
+        std::vector<Rgba> px;
+    };
+
+    auto makeSolid = [&](const std::string& role, int prio, bool overlay, bool blend, Rgba c) {
+        SimLayer l;
+        l.role = role;
+        l.priority = prio;
+        l.isOverlay = overlay;
+        l.blendAlpha = blend;
+        l.px.assign(size_t(kW) * kH, c);
+        return l;
+    };
+    auto fillRect = [&](SimLayer& l, int x0, int y0, int x1, int y1, Rgba c) {
+        for (int y = std::max(0, y0); y < std::min(kH, y1); ++y)
+            for (int x = std::max(0, x0); x < std::min(kW, x1); ++x) l.px[size_t(y) * kW + x] = c;
+    };
+    auto composite = [&](const std::vector<SimLayer>& underlays, const SimLayer* eyeProj,
+                         const std::vector<SimLayer>& overlays, const SimLayer* passthrough) {
+        std::vector<Rgba> fb(size_t(kW) * kH, {0, 0, 0, 1});
+        auto blendOver = [&](const SimLayer& src) {
+            for (size_t i = 0; i < fb.size(); ++i) {
+                const Rgba& s = src.px[i];
+                if (!src.blendAlpha) {
+                    fb[i] = {s.r, s.g, s.b, 1.f};
+                } else {
+                    const float inv = 1.f - s.a;
+                    fb[i].r = s.r + fb[i].r * inv;
+                    fb[i].g = s.g + fb[i].g * inv;
+                    fb[i].b = s.b + fb[i].b * inv;
+                    fb[i].a = s.a + fb[i].a * inv;
+                }
+            }
+        };
+        if (passthrough) blendOver(*passthrough);
+        for (const auto& u : underlays) blendOver(u);
+        if (eyeProj) blendOver(*eyeProj);
+        for (const auto& o : overlays) blendOver(o);
+        return fb;
+    };
+    auto at = [&](const std::vector<Rgba>& fb, int x, int y) -> Rgba { return fb[size_t(y) * kW + x]; };
+    auto approx = [](float a, float b) { return std::fabs(a - b) < 0.03f; };
+
+    const Rgba kGame{0.10f, 0.55f, 0.20f, 1.0f};       // green VR game
+    const Rgba kMenu{0.12f, 0.14f, 0.18f, 0.96f};      // dark opaque VR menu bar
+    const Rgba kKeyboard{0.18f, 0.20f, 0.26f, 0.96f};  // dark keyboard quad
+    const Rgba kStats{0.05f, 0.05f, 0.05f, 0.85f};     // stats HUD
+    const Rgba kSky{0.08f, 0.12f, 0.28f, 1.0f};        // desktop skybox
+    const Rgba kPassthrough{0.60f, 0.50f, 0.40f, 1.0f};
+    const Rgba kPointerDot{0.95f, 0.95f, 0.95f, 0.95f};  // premultiplied white aiming dot
+
+    // Scenario 1: VR Pure Game (no UI overlay, eye projection skipped for zero latency overhead).
+    {
+        std::vector<SimLayer> underlays{makeSolid("vr-game", 4, false, false, kGame)};
+        const auto fb = composite(underlays, nullptr, {}, nullptr);
+        const Rgba c = at(fb, 32, 32);
+        CHECK(approx(c.r, kGame.r) && approx(c.g, kGame.g) && approx(c.b, kGame.b));
+    }
+
+    // Scenario 2: VR + A+B Menu Bar Summoned -> menu in underlays (above game, below eyeProj),
+    //             controller aiming dot in eyeProj MUST be visible on top of menu bar!
+    {
+        SimLayer vrGame = makeSolid("vr-game", 4, false, false, kGame);
+        SimLayer menu = makeSolid("vr-overlay", 2, false, true, {0, 0, 0, 0});
+        fillRect(menu, 12, 20, 52, 44, kMenu);
+        SimLayer eyeProj = makeSolid("eye-proj", 4, false, true, {0, 0, 0, 0});
+        fillRect(eyeProj, 30, 30, 34, 34, kPointerDot);  // aiming dot at menu center (32, 32)
+
+        const auto fb = composite({vrGame, menu}, &eyeProj, {}, nullptr);
+        const Rgba dotPx = at(fb, 32, 32);
+        const Rgba menuPx = at(fb, 18, 32);
+        const Rgba gamePx = at(fb, 4, 4);
+        CHECK(dotPx.r > 0.90f && dotPx.g > 0.90f && dotPx.b > 0.90f);  // pointer dot clearly visible
+        CHECK(approx(menuPx.r, kMenu.r) && approx(menuPx.b, kMenu.b));  // menu covers game
+        CHECK(approx(gamePx.g, kGame.g));                                // game visible outside menu
+
+        // Regression negative check: placing menu in overlays (old bug) MUST occlude the pointer dot.
+        const auto buggyFb = composite({vrGame}, &eyeProj, {menu}, nullptr);
+        const Rgba occludedDot = at(buggyFb, 32, 32);
+        CHECK(occludedDot.r < 0.25f && occludedDot.g < 0.25f);
+    }
+
+    // Scenario 3: VR + Menu + Keyboard + Stats HUD (stats in overlays top-right, keyboard/menu in underlays).
+    {
+        SimLayer vrGame = makeSolid("vr-game", 4, false, false, kGame);
+        SimLayer menu = makeSolid("vr-overlay", 2, false, true, {0, 0, 0, 0});
+        fillRect(menu, 8, 12, 56, 30, kMenu);
+        SimLayer kbd = makeSolid("keyboard", 3, false, true, {0, 0, 0, 0});
+        fillRect(kbd, 10, 34, 54, 58, kKeyboard);
+        SimLayer eyeProj = makeSolid("eye-proj", 4, false, true, {0, 0, 0, 0});
+        fillRect(eyeProj, 30, 44, 34, 48, kPointerDot);  // aiming dot on keyboard
+        SimLayer stats = makeSolid("stats", 1, true, true, {0, 0, 0, 0});
+        fillRect(stats, 48, 2, 62, 10, kStats);
+
+        const auto fb = composite({vrGame, menu, kbd}, &eyeProj, {stats}, nullptr);
+        const Rgba kbdDot = at(fb, 32, 46);
+        const Rgba statsPx = at(fb, 54, 6);
+        CHECK(kbdDot.r > 0.90f && kbdDot.g > 0.90f && kbdDot.b > 0.90f);
+        CHECK(statsPx.r < 0.15f && statsPx.g < 0.20f);
+    }
+
+    // Scenario 4: Desktop Mode with Skybox + Hole-Punch for Monitor Underlay + Pointer Dot on top.
+    {
+        SimLayer monitor = makeSolid("monitor-0", 4, false, false, {0.20f, 0.40f, 0.80f, 1.0f});
+        SimLayer eyeProj = makeSolid("eye-proj", 4, false, true, kSky);
+        // WindowManager::Draw punches transparent alpha hole where monitor sits, then draws pointer dot.
+        fillRect(eyeProj, 10, 10, 54, 54, {0, 0, 0, 0});
+        fillRect(eyeProj, 30, 30, 34, 34, kPointerDot);
+
+        const auto fb = composite({monitor}, &eyeProj, {}, nullptr);
+        CHECK(approx(at(fb, 2, 2).b, kSky.b));             // skybox outside monitor
+        CHECK(approx(at(fb, 20, 20).b, 0.80f));            // monitor visible through hole punch
+        CHECK(at(fb, 32, 32).r > 0.90f && at(fb, 32, 32).g > 0.90f);  // pointer dot on top
+    }
+
+    // Scenario 5: Tight maxLayerCount runtime trim (priority: projection(4) > keyboard(3) > ui(2) > stats(1)).
+    {
+        std::vector<SimLayer> underlays{
+            makeSolid("vr-game", 4, false, false, kGame),
+            makeSolid("vr-overlay", 2, false, true, kMenu),
+            makeSolid("settings", 2, false, true, kMenu),
+            makeSolid("keyboard", 3, false, true, kKeyboard),
+        };
+        std::vector<SimLayer> overlays{makeSolid("stats", 1, true, true, kStats)};
+        const size_t maxLayers = 4;  // 1 reserved for eyeProj -> budget = 3
+        const size_t budget = maxLayers - 1;
+        while (underlays.size() + overlays.size() > budget) {
+            int minPrio = 4;
+            bool inOverlay = false;
+            size_t dropIdx = SIZE_MAX;
+            for (size_t i = overlays.size(); i-- > 0;) {
+                if (overlays[i].priority < minPrio) {
+                    minPrio = overlays[i].priority;
+                    inOverlay = true;
+                    dropIdx = i;
+                }
+            }
+            for (size_t i = underlays.size(); i-- > 0;) {
+                if (underlays[i].priority < minPrio) {
+                    minPrio = underlays[i].priority;
+                    inOverlay = false;
+                    dropIdx = i;
+                }
+            }
+            if (dropIdx == SIZE_MAX) break;
+            if (inOverlay) overlays.erase(overlays.begin() + ptrdiff_t(dropIdx));
+            else underlays.erase(underlays.begin() + ptrdiff_t(dropIdx));
+        }
+        CHECK(overlays.empty());         // stats(1) dropped first
+        CHECK(underlays.size() == 3);    // vr-game(4), vr-overlay(2), keyboard(3) survive
+        CHECK(underlays[0].role == "vr-game");
+        CHECK(underlays[1].role == "vr-overlay");
+        CHECK(underlays[2].role == "keyboard");
+    }
+
+    // Scenario 6: Passthrough background shows through transparent eyeProj while UI & pointer stay visible.
+    {
+        SimLayer pt = makeSolid("passthrough", 4, false, false, kPassthrough);
+        SimLayer ui = makeSolid("dock", 2, false, true, {0, 0, 0, 0});
+        fillRect(ui, 16, 40, 48, 56, kMenu);
+        SimLayer eyeProj = makeSolid("eye-proj", 4, false, true, {0, 0, 0, 0});
+        fillRect(eyeProj, 30, 46, 34, 50, kPointerDot);
+
+        const auto fb = composite({ui}, &eyeProj, {}, &pt);
+        CHECK(approx(at(fb, 4, 4).r, kPassthrough.r));
+        CHECK(approx(at(fb, 20, 48).r, kMenu.r));
+        CHECK(at(fb, 32, 48).r > 0.90f);
+    }
+
+    std::printf("headset OpenXR compositor simulator (6 scenarios: VR/menu-pointer/kbd/desktop/trim/passthrough): ok\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1864,6 +2048,7 @@ int main() {
     TestStreamClientSecurityHardening();
     TestStreamClientReconnectChurnStress();
     TestExtremeStreamClientAndCloudChurnStress();
+    TestOpenXrCompositorSimulation();
     TestVrIdleTrackerAndPassthroughState();
     TestDesktopMouseAndKeyboardLogic();
     TestAudioRecoveryAndSequencePolicy();
