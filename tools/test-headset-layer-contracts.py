@@ -191,11 +191,22 @@ def check_ui_overlap_guards(screens_src: str, ui_src: str) -> bool:
         "if(sum>avail)" in vr_overlay
         and "constfloatmaxTextW=std::max(0.f,br.w-16.f-(icon?iconSize+gap:0.f));" in btn
         and "constfloatbarX=r.Right()+12.f;" in begin_scroll
+        and "m_scrollBarDrag=key;" in begin_scroll
         and "m_r.RectFill(" not in begin_scroll
-        and "m_r.RectFill(sb.thumb,theme::kEdge,3.f);" in end_scroll
+        and "m_r.RectFill(sb.thumb,thumbColor,3.f);" in end_scroll
         and 'ui.BeginScroll("controllers",' in ctrl
         and 'ui.BeginScroll("environment",' in env
         and 'ui.BeginScroll("help",' in help_fn
+    )
+
+
+def check_desktop_mouse_and_secondary_aim(app_src: str) -> bool:
+    app_code = compact(app_src)
+    render_eyes = compact(extract_function(app_src, "void App::RenderEyes("))
+    return (
+        "rv::ApplyDesktopClickStabilizer(st,m_rays[mouseHand].triggerPressed,m_rays[mouseHand].triggerDown,dt," in app_code
+        and "constboolsecondaryOnMonitor=onMonitor&&m_mode==Mode::Desktop&&h!=m_lastMouseHand;" in render_eyes
+        and "if(secondaryOnMonitor){" in render_eyes
     )
 
 
@@ -219,6 +230,7 @@ def main() -> int:
         ("stats_mode_persistence", check_stats_mode_persistence(app_src)),
         ("desktop_monitor_relayout", check_desktop_monitor_relayout(app_src)),
         ("ui_overlap_guards", check_ui_overlap_guards(screens_src, ui_src)),
+        ("desktop_mouse_and_secondary_aim", check_desktop_mouse_and_secondary_aim(app_src)),
     ]
     for name, ok in checks:
         if not ok:
@@ -279,13 +291,19 @@ def main() -> int:
         ("ui_overlap_guards:scrollbar", check_ui_overlap_guards(
             screens_src, ui_src.replace("const float barX = r.Right() + 12.f;", "const float barX = r.Right() - 8.f;", 1)
         )),
+        ("desktop_mouse_and_secondary_aim:click", check_desktop_mouse_and_secondary_aim(
+            app_src.replace("rv::ApplyDesktopClickStabilizer(", "/*removed*/(", 1)
+        )),
+        ("desktop_mouse_and_secondary_aim:secondaryDot", check_desktop_mouse_and_secondary_aim(
+            app_src.replace("if (secondaryOnMonitor) {", "if (false) {", 1)
+        )),
     ]
     for name, still_passed in mutations:
         if still_passed:
             print(f"FAIL: mutation '{name}' was not rejected")
             return 1
 
-    print("PASS: headset layer, flush-before-release, stats exclusivity, curved UI cylinder, mode stats persistence, monitor relayout, UI overlap & scrollbar gutter, and cross-device XR contracts enforced; 17 regressions rejected")
+    print("PASS: headset layer, flush-before-release, stats exclusivity, curved UI cylinder, mode stats persistence, monitor relayout, UI overlap & scrollbar drag, desktop mouse click stabilizer & secondary aim, and cross-device XR contracts enforced; 19 regressions rejected")
     print("Scope: source contract only; OpenXR runtime and Adreno GPU execution were not run")
     return 0
 

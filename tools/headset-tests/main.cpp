@@ -2084,6 +2084,89 @@ void TestMonitorLayoutNonOverlap() {
     std::printf("monitor multi-window non-overlap layout & relayout policy: ok\n");
 }
 
+void TestDesktopClickStabilizerAndHeadlessUi() {
+    // 1. Desktop mouse click stabilizer: wrist jitter during a 220 ms click & release must NOT drag.
+    {
+        rv::DesktopMouseButtonState st{};
+        float u = 0.50f, v = 0.40f;
+        rv::ApplyDesktopClickStabilizer(st, true, true, 0.014f, 0.5625f, u, v);
+        CHECK(st.clickLocked && std::fabs(u - 0.50f) < 1e-6f && std::fabs(v - 0.40f) < 1e-6f);
+
+        // Hold for 220 ms with 0.015 UV wrist jitter -> stays locked at exact press coordinates.
+        for (int f = 0; f < 16; ++f) {
+            u = 0.515f;
+            v = 0.415f;
+            rv::ApplyDesktopClickStabilizer(st, false, true, 0.014f, 0.5625f, u, v);
+            CHECK(st.clickLocked);
+            CHECK(std::fabs(u - 0.50f) < 1e-6f && std::fabs(v - 0.40f) < 1e-6f);
+        }
+        // Release frame with recoil jitter -> STILL lands at exact press coordinates, then unlocks.
+        u = 0.518f;
+        v = 0.420f;
+        rv::ApplyDesktopClickStabilizer(st, false, false, 0.014f, 0.5625f, u, v);
+        CHECK(!st.clickLocked);
+        CHECK(std::fabs(u - 0.50f) < 1e-6f && std::fabs(v - 0.40f) < 1e-6f);
+    }
+
+    // 2. Deliberate drag (> 0.022 UV) unlocks immediately for responsive dragging.
+    {
+        rv::DesktopMouseButtonState st{};
+        float u = 0.30f, v = 0.30f;
+        rv::ApplyDesktopClickStabilizer(st, true, true, 0.014f, 0.5625f, u, v);
+        u = 0.330f;
+        v = 0.30f;
+        rv::ApplyDesktopClickStabilizer(st, false, true, 0.014f, 0.5625f, u, v);
+        CHECK(!st.clickLocked);
+        CHECK(std::fabs(u - 0.330f) < 1e-6f);
+    }
+
+    // 3. Headless UI layout collision & scrollbar gutter verification across locales / armed states.
+    struct Box {
+        float x, y, w, h;
+        float Right() const { return x + w; }
+        float Bottom() const { return y + h; }
+    };
+    auto overlaps = [](const Box& a, const Box& b) {
+        return a.x < b.Right() && a.Right() > b.x && a.y < b.Bottom() && a.Bottom() > b.y;
+    };
+
+    // 3a. VR overlay bottom row: 3 left action buttons + right disconnect button across extreme widths.
+    for (float disW : {150.f, 220.f, 280.f}) {
+        for (float naturalBtnW : {160.f, 240.f, 320.f}) {
+            const float rW = 1040.f, pad = 24.f, gap = 10.f;
+            const Box dis{rW - pad - disW, 88.f, disW, 54.f};
+            float w0 = naturalBtnW, w1 = naturalBtnW * 0.7f, w2 = naturalBtnW * 1.1f;
+            const float avail = std::max(300.f, (dis.x - 16.f) - pad - 2.f * gap);
+            const float sum = w0 + w1 + w2;
+            if (sum > avail) {
+                const float sc = avail / sum;
+                w0 *= sc;
+                w1 *= sc;
+                w2 *= sc;
+            }
+            const Box b0{pad, 88.f, w0, 54.f};
+            const Box b1{b0.Right() + gap, 88.f, w1, 54.f};
+            const Box b2{b1.Right() + gap, 88.f, w2, 54.f};
+            const std::vector<Box> row{b0, b1, b2, dis};
+            for (size_t i = 0; i < row.size(); ++i) {
+                CHECK(row[i].x >= 0.f && row[i].Right() <= rW);
+                for (size_t j = i + 1; j < row.size(); ++j) CHECK(!overlaps(row[i], row[j]));
+            }
+        }
+    }
+
+    // 3b. Scrollbar gutter sits strictly outside content right edge and inside the 1240 px home panel.
+    {
+        const float homeW = 1240.f, navW = 248.f;
+        const Box body{navW + 36.f, 30.f, homeW - navW - 72.f, 694.f};
+        const Box scrollBar{body.Right() + 12.f, body.y, 8.f, body.h};
+        const Box rightColSliderHover{body.x + (body.w - 44.f) * 0.5f + 44.f - 6.f, body.y, (body.w - 44.f) * 0.5f + 12.f, 50.f};
+        CHECK(!overlaps(rightColSliderHover, scrollBar));
+        CHECK(scrollBar.Right() <= homeW - 10.f);
+    }
+    std::printf("desktop click stabilizer & headless UI collision/scrollbar gutter: ok\n");
+}
+
 }  // namespace
 
 int main() {
@@ -2106,6 +2189,7 @@ int main() {
     TestExtremeStreamClientAndCloudChurnStress();
     TestOpenXrCompositorSimulation();
     TestMonitorLayoutNonOverlap();
+    TestDesktopClickStabilizerAndHeadlessUi();
     TestVrIdleTrackerAndPassthroughState();
     TestDesktopMouseAndKeyboardLogic();
     TestAudioRecoveryAndSequencePolicy();

@@ -2106,15 +2106,16 @@ void App::Frame() {
                                       (w->curveRadius == 0 || m_xr.CylinderLayers()) && w->rt.fbo && !w->removed;
         if (shown && !uiLayerCandidate) anyNonLayerWindow = true;
     }
-    const bool vrClear = m_mode == Mode::Vr && m_vrHasFrame && !m_vrOverlay && m_warp <= 0.001f && !anyWindow;
     const bool vrClearStats = m_mode == Mode::Vr && m_vrHasFrame && m_warp <= 0.001f && !anyNonLayerWindow;
     const bool statsShown = stats && (stats->visible || stats->appear > 0.01f);
     const bool statsLayer = vrClearStats && statsShown && stats->visible;
     UpdateStatsLayer(stats, statsLayer, dt);
 #ifdef RINCAST_PICO_LEGACY
     // Legacy PVR SDK has no OpenXR compositor layers: every frame composites VR + UI into the eye FBOs.
+    (void)anyWindow;
     const bool uiLayer = true;
 #else
+    const bool vrClear = m_mode == Mode::Vr && m_vrHasFrame && !m_vrOverlay && m_warp <= 0.001f && !anyWindow;
     const bool uiLayer = !(vrClear && (!statsShown || statsLayer));
 #endif
     m_xr.SetPerformanceLevels(m_mode == Mode::Vr && (uiLayer || m_vrHasFrame));
@@ -2689,25 +2690,8 @@ void App::UpdateInput(const FrameState& frame, float dt) {
     float sendU = hit.uv.x;
     float sendV = hit.uv.y;
     if (!in.isHand) {
-        if (m_rays[mouseHand].triggerPressed) {
-            st.clickLocked = true;
-            st.clickLockTime = 0.f;
-            st.downU = sendU;
-            st.downV = sendV;
-        }
-        if (st.clickLocked && m_rays[mouseHand].triggerDown) {
-            st.clickLockTime += dt;
-            const float du = sendU - st.downU;
-            const float dv = sendV - st.downV;
-            if (st.clickLockTime < 0.12f && (du * du + dv * dv) < (0.008f * 0.008f)) {
-                sendU = st.downU;
-                sendV = st.downV;
-            } else {
-                st.clickLocked = false;
-            }
-        } else if (!m_rays[mouseHand].triggerDown) {
-            st.clickLocked = false;
-        }
+        rv::ApplyDesktopClickStabilizer(st, m_rays[mouseHand].triggerPressed, m_rays[mouseHand].triggerDown, dt,
+                                        hit.window->aspect, sendU, sendV);
     }
     rc::PointerPayload p{};
     p.monitorStreamId = uint8_t(streamId);
@@ -4075,15 +4059,26 @@ void App::RenderEyes(const FrameState& frame, float dt) {
             const float len = hit.window ? hit.distance : 2.5f;
             const Vec3 end = r.origin + r.dir * len;
             const float press = r.triggerDown ? 1.f : 0.f;
+            const bool onMonitor = hit.window && hit.window->kind == WindowKind::Video && hit.zone == HitZone::Content;
+            const bool secondaryOnMonitor = onMonitor && m_mode == Mode::Desktop && h != m_lastMouseHand;
             const Color start = Color(1.f, 1.f, 1.f, 0.0f);
-            const Color tip = Mix(Color(1.f, 1.f, 1.f, hit.window ? 0.6f : 0.3f), Color(0.42f, 0.7f, 1.f, 0.9f), press);
-            m_scene.Beam(r.origin + r.dir * 0.03f, end, 0.0035f, start, tip);
+            const Color baseTip = secondaryOnMonitor
+                                      ? Color(0.35f, 0.85f, 1.0f, 0.85f)
+                                      : Color(1.f, 1.f, 1.f, hit.window ? 0.6f : 0.3f);
+            const Color tip = Mix(baseTip, Color(0.42f, 0.7f, 1.f, 0.95f), press);
+            m_scene.Beam(r.origin + r.dir * 0.03f, end, secondaryOnMonitor ? 0.0045f : 0.0035f, start, tip);
             m_scene.ControllerOrb(m_input.Hand(h).aim, Color(1, 1, 1, 0.65f));
             if (hit.window) {
-                const bool onMonitor = hit.window->kind == WindowKind::Video && hit.zone == HitZone::Content;
-                // The PC cursor is part of the video; keep our dot subtle there.
-                m_scene.Dot(hit.point, hit.normal, onMonitor ? 0.004f : 0.007f,
-                            Color(1, 1, 1, onMonitor ? 0.35f : 0.95f));
+                if (secondaryOnMonitor) {
+                    // When the other hand owns the PC cursor, draw a bright, larger cyan aim dot
+                    // with a white core so the user can clearly see where this hand is pointing.
+                    m_scene.Dot(hit.point, hit.normal, 0.010f, Color(0.25f, 0.82f, 1.0f, 0.95f));
+                    m_scene.Dot(hit.point, hit.normal, 0.0045f, Color(1.0f, 1.0f, 1.0f, 0.98f));
+                } else {
+                    // The active mouse hand's PC cursor is part of the video; keep its dot subtle there.
+                    m_scene.Dot(hit.point, hit.normal, onMonitor ? 0.0045f : 0.007f,
+                                Color(1, 1, 1, onMonitor ? 0.45f : 0.95f));
+                }
             }
         }
     }
