@@ -532,7 +532,6 @@ void Keyboard::DrawKeys(UiRenderer& R) {
         }
         if (!k.np.empty() && !m_st.numlock) label = k.nplabel.empty() ? k.label : k.nplabel;
         if (k.act == "shift" && capsOnShift && !lang.kana) label = "Caps";
-        else if (k.act == "shift" && DirectVkActive() && !lang.kana) label = "中/EN";
         const float cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
         const Color text = Pal("text");
         if (fnOn) {  // Fn is on: what this key does now
@@ -1224,20 +1223,7 @@ void Keyboard::Press(const Key& k, bool quiet) {
             if (m_st.shift && a != "space" && !m_st.locks.count("shift")) m_st.shift = false;  // (Shift is for one key)
         } else if (a == "shift") {  // tap twice quickly for Caps Lock
             m_shiftTyped = false;
-            if (DirectVkActive()) {
-                if (!m_directShiftDown) {
-                    if (m_out.key) m_out.key(VK_SHIFT, true);
-                    m_directShiftDown = true;
-                }
-                if (m_st.caps) {
-                    m_st.caps = m_st.shift = false;
-                } else if (m_now - m_lastShift < 0.35f && m_prevAct == "shift") {
-                    m_st.caps = true;
-                    m_st.shift = false;
-                } else {
-                    m_st.shift = true;
-                }
-            } else if (m_st.caps) {
+            if (m_st.caps) {
                 m_st.caps = m_st.shift = false;
             } else if (m_now - m_lastShift < 0.35f && m_st.shift && m_prevAct == "shift") {
                 m_st.caps = true;

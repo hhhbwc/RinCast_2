@@ -12,6 +12,7 @@ struct DecoderChainState {
     bool hadKeyframe = false;
     bool seenKeyframe = false;
     bool needFullIdr = false;
+    bool requireFullIdrOnGap = false;  // legacy OMX decoders corrupt DPB on non-IDR ref-pic invalidation
     uint32_t lastFrameIndex = 0;  // last frame accepted into the contiguous chain (or reset to lastQueued on eviction)
     uint32_t lastQueued = 0;      // last frame actually queued into MediaCodec / V4L2
 
@@ -25,10 +26,11 @@ struct DecoderChainState {
             hadKeyframe = true;
             seenKeyframe = true;
             needFullIdr = false;
-        } else if (recovery && hadKeyframe && !needFullIdr) {
+        } else if (recovery && hadKeyframe && !needFullIdr && !requireFullIdrOnGap) {
             seenKeyframe = true;
         } else if (seenKeyframe && frameIndex != lastFrameIndex + 1) {
             seenKeyframe = false;
+            if (requireFullIdrOnGap) needFullIdr = true;
         }
         if (!seenKeyframe) return SubmitDecision::NeedKeyframe;
         lastFrameIndex = frameIndex;
@@ -49,7 +51,7 @@ struct DecoderChainState {
     }
 
     uint32_t LastGoodFrame() const {
-        return (hadKeyframe && !needFullIdr) ? lastFrameIndex : 0u;
+        return (hadKeyframe && !needFullIdr && !requireFullIdrOnGap) ? lastFrameIndex : 0u;
     }
 
     void Reset() { *this = {}; }
