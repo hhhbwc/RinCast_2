@@ -2094,6 +2094,12 @@ void TestMonitorLayoutNonOverlap() {
         CHECK(deltaRad > arcNeed + 0.05f / 1.35f);
         // Second call is a no-op once separated.
         CHECK(!rv::ResolveMonitorArcOverlap(yaws, widths, dists, 0.10f, 0));
+        // Vertically stacked monitors (non-overlapping Y) must NOT be pushed sideways.
+        std::vector<float> stackedYaws = {0.f, 2.f};
+        const std::vector<float> stackedH = {0.8f, 0.8f};
+        const std::vector<float> stackedY = {0.0f, 1.0f};
+        CHECK(!rv::ResolveMonitorArcOverlap(stackedYaws, widths, dists, 0.10f, 0, stackedH, stackedY));
+        CHECK(std::fabs(stackedYaws[0] - 0.f) < 1e-4f && std::fabs(stackedYaws[1] - 2.f) < 1e-4f);
     }
     std::printf("monitor multi-window non-overlap layout, relayout & resize-separation policy: ok\n");
 }
