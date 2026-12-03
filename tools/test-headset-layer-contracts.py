@@ -172,10 +172,12 @@ def check_stats_mode_persistence(app_src: str) -> bool:
 def check_desktop_monitor_relayout(app_src: str) -> bool:
     cfg = compact(extract_function(app_src, "void App::ConfigureDesktopStreams("))
     layout = compact(extract_function(app_src, "void App::LayoutMonitors("))
+    app_code = compact(app_src)
     return (
         "ShouldRelayoutMonitors(m_monitorsLaidOut," in cfg
         and "LayoutMonitors(relayout);" in cfg
         and "ComputeMonitorArcYawDeg(widths,distance,gapM);" in layout
+        and "ResolveMonitorArcOverlap(yaws,widths,dists,0.10f,anchorIdx)" in app_code
     )
 
 
