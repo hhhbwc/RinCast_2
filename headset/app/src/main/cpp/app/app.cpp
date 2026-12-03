@@ -2671,15 +2671,17 @@ void App::UpdateInput(const FrameState& frame, float dt) {
         }
         if (mons.size() >= 2) {
             std::sort(mons.begin(), mons.end(), [](const MonEntry& a, const MonEntry& b) { return a.yawDeg < b.yawDeg; });
-            std::vector<float> yaws, widths, dists;
+            std::vector<float> yaws, widths, dists, heights, yCenters;
             int anchorIdx = -1;
             for (size_t i = 0; i < mons.size(); ++i) {
                 yaws.push_back(mons[i].yawDeg);
                 widths.push_back(mons[i].w->widthM);
                 dists.push_back(mons[i].dist);
+                heights.push_back(mons[i].w->HeightM());
+                yCenters.push_back(mons[i].heightOff);
                 if (mons[i].isAnchor) anchorIdx = int(i);
             }
-            if (ResolveMonitorArcOverlap(yaws, widths, dists, 0.10f, anchorIdx)) {
+            if (ResolveMonitorArcOverlap(yaws, widths, dists, 0.10f, anchorIdx, heights, yCenters)) {
                 for (size_t i = 0; i < mons.size(); ++i) {
                     if (std::fabs(yaws[i] - mons[i].yawDeg) > 0.05f) {
                         mons[i].w->pose = WindowManager::PlaceInFront(m_head, mons[i].dist, yaws[i], mons[i].heightOff);

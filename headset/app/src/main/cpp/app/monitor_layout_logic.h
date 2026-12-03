@@ -58,12 +58,15 @@ inline std::vector<float> ComputeMonitorArcYawDeg(const std::vector<float>& widt
 // Separates adjacent monitors sorted left-to-right in `yawsDeg` whenever a manual drag or
 // resize caused two monitors to overlap. Keeps `anchorIndex` (when in range) fixed and nudges
 // neighbors outward so the user's moved/resized monitor stays where they placed it.
-// Returns true if any monitor yaw was adjusted.
+// When `heights` and `yCenters` are provided, vertically stacked monitors (non-overlapping in Y)
+// are left untouched. Returns true if any monitor yaw was adjusted.
 inline bool ResolveMonitorArcOverlap(std::vector<float>& yawsDeg, const std::vector<float>& widths,
-                                     const std::vector<float>& distances, float gapM, int anchorIndex = -1) {
+                                     const std::vector<float>& distances, float gapM, int anchorIndex = -1,
+                                     const std::vector<float>& heights = {}, const std::vector<float>& yCenters = {}) {
     constexpr float kRadToDeg = 57.29577951308232f;
     const size_t n = yawsDeg.size();
     if (n < 2 || widths.size() != n || distances.size() != n) return false;
+    const bool checkY = heights.size() == n && yCenters.size() == n;
 
     auto halfSpanDeg = [&](size_t i) {
         const float d = std::max(0.25f, distances[i]);
@@ -75,11 +78,16 @@ inline bool ResolveMonitorArcOverlap(std::vector<float>& yawsDeg, const std::vec
         const float dAvg = 0.5f * (std::max(0.25f, distances[left]) + std::max(0.25f, distances[right]));
         return halfSpanDeg(left) + halfSpanDeg(right) + (std::max(0.f, gapM) / dAvg) * kRadToDeg;
     };
+    auto overlapsVertically = [&](size_t a, size_t b) {
+        if (!checkY) return true;
+        return std::fabs(yCenters[a] - yCenters[b]) < 0.5f * (heights[a] + heights[b]) + 0.04f;
+    };
 
     bool moved = false;
     const int anchor = (anchorIndex >= 0 && size_t(anchorIndex) < n) ? anchorIndex : int(n / 2);
     // Push monitors to the right of anchor outward.
     for (size_t i = size_t(anchor); i + 1 < n; ++i) {
+        if (!overlapsVertically(i, i + 1)) continue;
         const float need = minDeltaDeg(i, i + 1);
         if (yawsDeg[i + 1] - yawsDeg[i] < need - 1e-3f) {
             yawsDeg[i + 1] = yawsDeg[i] + need;
@@ -88,6 +96,7 @@ inline bool ResolveMonitorArcOverlap(std::vector<float>& yawsDeg, const std::vec
     }
     // Push monitors to the left of anchor outward.
     for (size_t i = size_t(anchor); i > 0; --i) {
+        if (!overlapsVertically(i - 1, i)) continue;
         const float need = minDeltaDeg(i - 1, i);
         if (yawsDeg[i] - yawsDeg[i - 1] < need - 1e-3f) {
             yawsDeg[i - 1] = yawsDeg[i] - need;
