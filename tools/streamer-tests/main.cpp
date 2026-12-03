@@ -3357,6 +3357,187 @@ void TestNamedPipeRestartRotationStress() {
     std::printf("streamer Named Pipe 10-cycle rotation/auth/PID & 1000-batch IPC stress: ok\n");
 }
 
+void TestExtremeGpuNvencAndLeakSoak() {
+    const char* stressEnv = std::getenv("RINCAST_STRESS");
+    if (!stressEnv || std::strcmp(stressEnv, "1") != 0) return;
+
+    uint64_t rng = 0xA0761D6478BD642FULL;
+    auto nextRand = [&]() -> uint64_t {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        return rng;
+    };
+
+    // 1. 30,000-iteration Parser Fuzzing (Settings::FromJson, UPnP URL pinning, Steam URL guard).
+    {
+        for (int i = 0; i < 15000; ++i) {
+            rcs::Settings s;
+            nlohmann::json j = nlohmann::json::object();
+            j["vrBitrateMbps"] = int64_t(nextRand() % 200000) - 50000;
+            j["desktopFps"] = int64_t(nextRand() % 1000) - 200;
+            j["desktopMaxHeight"] = int64_t(nextRand() % 8000) - 1000;
+            j["foveaSize"] = double(int64_t(nextRand() % 2000) - 1000) / 100.0;
+            j["externalEyeOffsetX"] = (i % 10 == 0) ? nlohmann::json("bad") : nlohmann::json(double(int64_t(nextRand() % 4000) - 2000));
+            j["cloudUrl"] = (i % 3 == 0) ? "http://169.254.169.254/x\r\n" : "https://rincast.com/";
+            s.FromJson(j);
+            CHECK(s.vrBitrateMbps >= rc::bounds::kVrBitrateMin && s.vrBitrateMbps <= rc::bounds::kVrBitrateMax);
+            CHECK(std::isfinite(s.foveaSize) && std::isfinite(s.externalEyeOffsetX));
+        }
+        static const char kChars[] = "abcdefghijklmnopqrstuvwxyz0123456789:/.-_@?=&%\\\r\n\"' ";
+        for (int i = 0; i < 15000; ++i) {
+            const size_t len = size_t(nextRand() % 96);
+            std::string u;
+            u.reserve(len + 12);
+            if ((i % 4) == 0) u += "http://192.168.1.1:";
+            else if ((i % 4) == 1) u += "steam://launch/";
+            for (size_t k = 0; k < len; ++k) u.push_back(kChars[nextRand() % (sizeof(kChars) - 1)]);
+            (void)rcs::IsUpnpGatewayHttpUrl(u, 0xC0A80101u);
+            (void)rcs::IsSafeSteamLaunchUrl(u);
+        }
+    }
+
+    // 2. 50-cycle Named Pipe torture (5,000 IPC batches) with strict handle-leak guard.
+    {
+        DWORD handlesBefore = 0;
+        GetProcessHandleCount(GetCurrentProcess(), &handlesBefore);
+        const DWORD myPid = GetCurrentProcessId();
+        uint64_t acked = 0;
+        for (int cycle = 0; cycle < 50; ++cycle) {
+            const std::wstring pipeName =
+                L"\\\\.\\pipe\\rincast-soak-" + std::to_wstring(myPid) + L"-" + std::to_wstring(cycle);
+            HANDLE sp = CreateNamedPipeW(
+                pipeName.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                1, 65536, 65536, 0, nullptr);
+            CHECK(sp != INVALID_HANDLE_VALUE);
+            if (sp == INVALID_HANDLE_VALUE) break;
+            std::thread st([&] {
+                if (ConnectNamedPipe(sp, nullptr) || GetLastError() == ERROR_PIPE_CONNECTED) {
+                    for (int b = 0; b < 100; ++b) {
+                        uint64_t msg = 0;
+                        DWORD got = 0, wr = 0;
+                        if (!ReadFile(sp, &msg, sizeof(msg), &got, nullptr) || got != sizeof(msg)) break;
+                        msg ^= 0x55AA55AAULL;
+                        if (!WriteFile(sp, &msg, sizeof(msg), &wr, nullptr) || wr != sizeof(msg)) break;
+                    }
+                }
+                DisconnectNamedPipe(sp);
+                CloseHandle(sp);
+            });
+            HANDLE cp = CreateFileW(pipeName.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                                    SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
+            CHECK(cp != INVALID_HANDLE_VALUE);
+            if (cp != INVALID_HANDLE_VALUE) {
+                for (int b = 0; b < 100; ++b) {
+                    const uint64_t req = uint64_t(cycle) * 1000u + uint64_t(b);
+                    uint64_t resp = 0;
+                    DWORD wr = 0, rd = 0;
+                    if (WriteFile(cp, &req, sizeof(req), &wr, nullptr) && wr == sizeof(req) &&
+                        ReadFile(cp, &resp, sizeof(resp), &rd, nullptr) && rd == sizeof(resp) &&
+                        resp == (req ^ 0x55AA55AAULL)) {
+                        acked++;
+                    }
+                }
+                CloseHandle(cp);
+            }
+            st.join();
+        }
+        CHECK(acked == 5000);
+        DWORD handlesAfter = 0;
+        GetProcessHandleCount(GetCurrentProcess(), &handlesAfter);
+        CHECK(int64_t(handlesAfter) - int64_t(handlesBefore) <= 4);
+    }
+
+    // 3. Real RTX GPU + Foveator + ColorConverter (NV12/P010) + NVENC 1,200-frame continuous soak
+    //    across 4 full 8-bit/10-bit & resolution reconfig cycles with handle-leak guard.
+    {
+        ComPtr<IDXGIFactory1> factory;
+        ComPtr<IDXGIAdapter1> nvAdapter;
+        if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
+            for (UINT i = 0;; ++i) {
+                ComPtr<IDXGIAdapter1> a;
+                if (factory->EnumAdapters1(i, &a) == DXGI_ERROR_NOT_FOUND) break;
+                DXGI_ADAPTER_DESC1 desc{};
+                a->GetDesc1(&desc);
+                if (desc.VendorId == 0x10DE && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
+                    nvAdapter = a;
+                    break;
+                }
+            }
+        }
+        if (nvAdapter) {
+            ComPtr<ID3D11Device> dev;
+            ComPtr<ID3D11DeviceContext> ctx;
+            if (SUCCEEDED(D3D11CreateDevice(nvAdapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0,
+                                            D3D11_SDK_VERSION, &dev, nullptr, &ctx))) {
+                DWORD handlesWarm = 0;
+                size_t totalEncoded = 0;
+                const uint32_t widths[4] = {1280, 1920, 1280, 1920};
+                const uint32_t heights[4] = {720, 1080, 720, 1080};
+                const bool tenBits[4] = {false, true, true, false};
+                for (int round = 0; round < 4; ++round) {
+                    if (round == 1) GetProcessHandleCount(GetCurrentProcess(), &handlesWarm);
+                    const uint32_t w = widths[round], h = heights[round];
+                    const bool tenBit = tenBits[round];
+                    D3D11_TEXTURE2D_DESC td{};
+                    td.Width = w; td.Height = h; td.MipLevels = td.ArraySize = 1;
+                    td.Format = tenBit ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
+                    td.SampleDesc.Count = 1;
+                    td.Usage = D3D11_USAGE_DEFAULT;
+                    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                    std::vector<uint32_t> px(size_t(w) * h, tenBit ? 0xE0080200u : 0xFF808080u);
+                    D3D11_SUBRESOURCE_DATA init{px.data(), w * 4, 0};
+                    ComPtr<ID3D11Texture2D> src;
+                    CHECK(SUCCEEDED(dev->CreateTexture2D(&td, &init, &src)));
+
+                    rcs::Foveator fov;
+                    const uint32_t encEyeW = rcs::Foveator::EncodedSize(w / 2, 0.45f);
+                    const uint32_t encEyeH = rcs::Foveator::EncodedSize(h, 0.45f);
+                    CHECK(fov.Init(dev.Get(), w / 2, h, encEyeW, encEyeH, 0.45f, tenBit));
+
+                    rcs::ColorConverter conv;
+                    CHECK(conv.Init(dev.Get(), encEyeW * 2, encEyeH, tenBit, true));
+
+                    rcs::EncoderConfig ec;
+                    ec.codec = rc::VideoCodec::HEVC;
+                    ec.width = encEyeW * 2;
+                    ec.height = encEyeH;
+                    ec.fps = 90.f;
+                    ec.bitrateKbps = 80000;
+                    ec.inputFormat = tenBit ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12;
+                    ec.tenBit = tenBit;
+                    ec.sliceCount = 1;
+                    auto enc = rcs::CreateEncoder(dev.Get(), 0x10DE, ec);
+                    CHECK(enc != nullptr);
+                    if (enc) {
+                        const uint32_t bitrates[4] = {30000, 80000, 150000, 50000};
+                        for (int f = 0; f < 300; ++f) {
+                            const float sx = 0.15f + 0.35f * float(f % 10) / 10.f;
+                            const float starts[2][2] = {{sx, 0.25f}, {sx, 0.25f}};
+                            if (f > 0 && (f % 75) == 0) enc->SetBitrate(bitrates[(f / 75) & 3]);
+                            CHECK(fov.Squeeze(ctx.Get(), src.Get(), starts));
+                            CHECK(conv.Convert(ctx.Get(), fov.Output()));
+                            rcs::EncodedFrame out;
+                            CHECK(enc->Encode(conv.Output(), (f % 60) == 0, out));
+                            CHECK(!out.data.empty());
+                            totalEncoded++;
+                        }
+                    }
+                }
+                ctx->Flush();
+                DWORD handlesEnd = 0;
+                GetProcessHandleCount(GetCurrentProcess(), &handlesEnd);
+                const int64_t gpuHandleDelta = int64_t(handlesEnd) - int64_t(handlesWarm);
+                CHECK(totalEncoded == 1200);
+                CHECK(gpuHandleDelta <= 24);
+                std::printf("streamer EXTREME GPU/NVENC soak (1200 frames, 4 8/10-bit reconfigs, 30k fuzz, 50 pipes, gpuHandleDelta=%lld): ok\n",
+                            static_cast<long long>(gpuHandleDelta));
+            }
+        }
+    }
+}
+
 int main() {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     InitIsolatedDataDir();
@@ -3392,6 +3573,7 @@ int main() {
     TestStreamerSettingsAndAtomicWriteHardening();
     TestVrBridgeConcurrentStressAndRecovery();
     TestNamedPipeRestartRotationStress();
+    TestExtremeGpuNvencAndLeakSoak();
     CoUninitialize();
 
     std::error_code ec;

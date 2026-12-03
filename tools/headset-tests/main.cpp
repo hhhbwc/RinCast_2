@@ -3,6 +3,15 @@
 //   headset/app/src/main/cpp/media/video_decoder_common.cpp
 //   headset/app/src/main/cpp/app/settings.cpp
 //   headset/app/src/main/cpp/app/strings.cpp
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -1730,6 +1739,111 @@ void TestStreamClientReconnectChurnStress() {
                 sessionsAccepted.load());
 }
 
+void TestExtremeStreamClientAndCloudChurnStress() {
+    const char* stressEnv = std::getenv("RINCAST_STRESS");
+    if (!stressEnv || std::strcmp(stressEnv, "1") != 0) return;
+
+#ifdef _WIN32
+    DWORD handlesBefore = 0;
+    GetProcessHandleCount(GetCurrentProcess(), &handlesBefore);
+#endif
+
+    rc::UdpSocket serverSock;
+    CHECK(serverSock.Open(0));
+    const uint16_t serverPort = serverSock.LocalPort();
+    const std::string secret = "00112233445566778899aabbccddeeff";
+    const auto serverKp = rc::crypto::KeyPair::Generate();
+
+    std::atomic<bool> stop{false};
+    std::atomic<uint32_t> sessionsAccepted{0};
+    std::thread serverThread{[&]() {
+        std::unique_ptr<rc::Connection> conn;
+        uint32_t nextSid = 0x80010000u;
+        uint8_t buf[2048];
+        rc::NetAddress from;
+        while (!stop.load(std::memory_order_relaxed)) {
+            const int n = serverSock.RecvFrom(buf, sizeof(buf), from, 4);
+            if (n > 0 && rc::IsHandshakeDatagram(buf, size_t(n))) {
+                rc::HandshakePacket hs;
+                if (rc::ParseHandshake(buf, size_t(n), hs) && hs.type == rc::PacketType::Hello) {
+                    const uint32_t sid = ++nextSid;
+                    uint8_t sn[16]{};
+                    std::memset(sn, uint8_t(sid & 0xFFu), sizeof(sn));
+                    const std::string sNonce = rc::HexEncode(sn, sizeof(sn));
+                    const nlohmann::json hj = nlohmann::json::parse(hs.json);
+                    const auto sk = rc::crypto::DeriveSessionKeys(
+                        serverKp.secretKey, hs.publicKey, hs.publicKey, serverKp.publicKey,
+                        rc::SessionContext(hj.at("nonce").get<std::string>(), sNonce, secret));
+                    conn = std::make_unique<rc::Connection>(&serverSock, from, sid, sk, true, 1200);
+                    rc::HandshakePacket welcome;
+                    welcome.type = rc::PacketType::Welcome;
+                    welcome.sessionId = sid;
+                    welcome.publicKey = serverKp.publicKey;
+                    welcome.json = nlohmann::json{{"name", "ExtremeHost"},
+                                                  {"nonce", sNonce},
+                                                  {"proof", rc::WelcomeProof(secret, serverKp.publicKey, hs.publicKey)}}
+                                       .dump();
+                    const auto wb = rc::BuildHandshake(welcome);
+                    serverSock.SendTo(from, wb.data(), wb.size());
+                    sessionsAccepted.fetch_add(1, std::memory_order_relaxed);
+                    for (int k = 0; k < 5; ++k) {
+                        conn->SendControl("{bad json");
+                        conn->SendControl(nlohmann::json{{"type", k}, {"x", nullptr}}.dump());
+                    }
+                }
+            } else if (n > 0 && conn) {
+                conn->HandleDatagram(buf, size_t(n), from);
+            }
+            if (conn) conn->Tick(rc::NowNs());
+        }
+    }};
+
+    rv::StreamClient client;
+    rv::ConnectTarget target;
+    target.name = "ExtremeHost";
+    target.cloudSession = "sess-extreme";
+    target.connectSecret = secret;
+    target.pcLocalAddrs.push_back(rc::NetAddress{0x7F000001u, serverPort});
+
+    // 15 rapid random-timing mid-handshake cancels.
+    for (int c = 0; c < 15; ++c) {
+        client.Connect(target, {{"deviceId", "hs-ext"}, {"deviceName", "ExtremeTest"}});
+        rc::SleepMs(c % 5);
+        client.Disconnect();
+        CHECK(client.GetState() != rv::StreamClient::State::Connected);
+    }
+
+    // 25 full Connect -> control burst -> Disconnect cycles.
+    for (int cycle = 0; cycle < 25; ++cycle) {
+        client.Connect(target, {{"deviceId", "hs-ext"}, {"deviceName", "ExtremeTest"}});
+        const int64_t deadline = rc::NowNs() + 2'500'000'000LL;
+        while (client.GetState() != rv::StreamClient::State::Connected && rc::NowNs() < deadline) rc::SleepMs(4);
+        CHECK(client.GetState() == rv::StreamClient::State::Connected);
+        for (int m = 0; m < 16; ++m) {
+            client.SendControl({{"type", "client.ping"}, {"cycle", cycle}, {"seq", m}});
+        }
+        rc::SleepMs(8);
+        client.Disconnect();
+        CHECK(client.GetState() != rv::StreamClient::State::Connected);
+    }
+
+    stop.store(true, std::memory_order_relaxed);
+    serverThread.join();
+    CHECK(sessionsAccepted.load() >= 25);
+
+#ifdef _WIN32
+    DWORD handlesAfter = 0;
+    GetProcessHandleCount(GetCurrentProcess(), &handlesAfter);
+    const int64_t handleDelta = int64_t(handlesAfter) - int64_t(handlesBefore);
+    CHECK(handleDelta <= 8);
+    std::printf("headset EXTREME StreamClient 40-cycle churn stress (%u sessions, handleDelta=%lld): ok\n",
+                sessionsAccepted.load(), static_cast<long long>(handleDelta));
+#else
+    std::printf("headset EXTREME StreamClient 40-cycle churn stress (%u sessions): ok\n",
+                sessionsAccepted.load());
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -1749,6 +1863,7 @@ int main() {
     TestStreamClientConcurrencyAndLoopback();
     TestStreamClientSecurityHardening();
     TestStreamClientReconnectChurnStress();
+    TestExtremeStreamClientAndCloudChurnStress();
     TestVrIdleTrackerAndPassthroughState();
     TestDesktopMouseAndKeyboardLogic();
     TestAudioRecoveryAndSequencePolicy();
