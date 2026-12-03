@@ -288,20 +288,51 @@ float Ui::BeginScroll(const char* id, const Rect& r, float contentHeight, bool d
     }
     const float maxOffset = std::max(0.f, contentHeight - r.h);
     offset = std::clamp(offset, 0.f, maxOffset);
-    m_r.PushClip(r);
-    m_clipStack.push_back(r);
-    m_scrollOffset.push_back(offset);
     // Defer vertical scrollbar drawing to EndScroll() outside the content rect's right edge
     // so right-aligned buttons/sliders never paint over or collide with the scrollbar.
+    // Also support direct laser grabbing/dragging on the scrollbar track and thumb.
     ScrollBar sb;
     if (maxOffset > 0) {
         sb.visible = true;
         const float barX = r.Right() + 12.f;
         const float barH = std::max(40.f, r.h * r.h / contentHeight);
-        const float barY = r.y + (r.h - barH) * (offset / maxOffset);
-        sb.track = {barX, r.y, 6.f, r.h};
-        sb.thumb = {barX, barY, 6.f, barH};
+        const float travel = std::max(1.f, r.h - barH);
+        const float curBarY = r.y + travel * (offset / maxOffset);
+        const Rect hitTrack{barX - 10.f, r.y, 26.f, r.h};
+        const bool overBar = m_p.hovering && hitTrack.Contains(m_p.pos);
+        if (overBar && m_p.pressed && m_active == 0) {
+            m_scrollBarDrag = key;
+            m_active = key ^ 0x534252ULL;
+            if (m_p.pos.y >= curBarY && m_p.pos.y <= curBarY + barH) {
+                m_scrollBarGrabOffset = m_p.pos.y - curBarY;
+            } else {
+                m_scrollBarGrabOffset = barH * 0.5f;
+                const float t = Clamp01((m_p.pos.y - r.y - m_scrollBarGrabOffset) / travel);
+                offset = t * maxOffset;
+            }
+        }
+        if (m_scrollBarDrag == key) {
+            if (m_p.down) {
+                const float t = Clamp01((m_p.pos.y - r.y - m_scrollBarGrabOffset) / travel);
+                offset = t * maxOffset;
+            } else {
+                m_scrollBarDrag = 0;
+            }
+        }
+        offset = std::clamp(offset, 0.f, maxOffset);
+        const float barY = r.y + travel * (offset / maxOffset);
+        sb.hovered = overBar;
+        sb.dragging = (m_scrollBarDrag == key);
+        const float w = (sb.hovered || sb.dragging) ? 8.f : 6.f;
+        const float x = barX - (w - 6.f) * 0.5f;
+        sb.track = {x, r.y, w, r.h};
+        sb.thumb = {x, barY, w, barH};
+    } else if (m_scrollBarDrag == key) {
+        m_scrollBarDrag = 0;
     }
+    m_r.PushClip(r);
+    m_clipStack.push_back(r);
+    m_scrollOffset.push_back(offset);
     m_scrollBars.push_back(sb);
     return offset;
 }
@@ -314,8 +345,9 @@ void Ui::EndScroll() {
         const ScrollBar sb = m_scrollBars.back();
         m_scrollBars.pop_back();
         if (sb.visible) {
-            m_r.RectFill(sb.track, theme::kLine.WithAlpha(0.35f), 3.f);
-            m_r.RectFill(sb.thumb, theme::kEdge, 3.f);
+            m_r.RectFill(sb.track, theme::kLine.WithAlpha(sb.hovered || sb.dragging ? 0.55f : 0.35f), 3.f);
+            const Color thumbColor = sb.dragging ? theme::kAccent : sb.hovered ? theme::kText : theme::kEdge;
+            m_r.RectFill(sb.thumb, thumbColor, 3.f);
         }
     }
 }

@@ -155,10 +155,14 @@ class Ui {
     std::vector<float> m_scrollOffset;
     struct ScrollBar {
         bool visible = false;
+        bool hovered = false;
+        bool dragging = false;
         Rect track;
         Rect thumb;
     };
     std::vector<ScrollBar> m_scrollBars;
+    uint64_t m_scrollBarDrag = 0;
+    float m_scrollBarGrabOffset = 0.f;
     bool m_animating = false;
     bool m_clicked = false;
     bool m_hoverChanged = false;
