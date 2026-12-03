@@ -1404,7 +1404,20 @@ void TestDecoderChainAndImageRetireHardening() {
         // Reset() wipes all chain & queued state cleanly.
         chain.Reset();
         CHECK(!chain.hadKeyframe && !chain.seenKeyframe && !chain.needFullIdr &&
-              chain.lastFrameIndex == 0 && chain.lastQueued == 0 && chain.LastGoodFrame() == 0);
+              !chain.requireFullIdrOnGap && chain.lastFrameIndex == 0 && chain.lastQueued == 0 &&
+              chain.LastGoodFrame() == 0);
+
+        // Legacy OMX decoders (e.g. OMX.qcom.video.decoder.hevc): requireFullIdrOnGap must
+        // advertise LastGoodFrame()==0 and reject non-IDR kVideoRecovery frames after any gap.
+        chain.requireFullIdrOnGap = true;
+        CHECK(chain.OnSubmit(100, true, false) == Decision::Accept);
+        CHECK(chain.LastGoodFrame() == 0);
+        CHECK(chain.OnSubmit(101, false, false) == Decision::Accept);
+        CHECK(chain.OnSubmit(103, false, false) == Decision::NeedKeyframe);  // gap at 102
+        CHECK(chain.needFullIdr);
+        CHECK(chain.OnSubmit(104, false, true) == Decision::NeedKeyframe);   // non-IDR recovery blocked
+        CHECK(chain.OnSubmit(105, true, false) == Decision::Accept);         // clean IDR resumes
+        CHECK(chain.seenKeyframe && !chain.needFullIdr && chain.lastFrameIndex == 105);
     }
 
     // 2. Real VideoDecoder::Submit must also block kVideoRecovery after queue overflow until true IDR.

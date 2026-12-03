@@ -277,6 +277,10 @@ bool VideoDecoder::Configure(const std::vector<uint8_t>& keyframe) {
         RC_LOGI("Decoder component: %s (attempt: %s, board: %s, qcom:%d mtk:%d rk:%d omx:%d sw:%d)",
                 compName.c_str(), attemptLabel, boardLower.c_str(),
                 isQualcomm, isMediatek, isRockchip, isLegacyOmx, isSoftware);
+        {
+            std::lock_guard lock(m_mutex);
+            m_chain.requireFullIdrOnGap = isLegacyOmx;
+        }
 
         AMediaFormat* fmt = AMediaFormat_new();
         if (!fmt) {

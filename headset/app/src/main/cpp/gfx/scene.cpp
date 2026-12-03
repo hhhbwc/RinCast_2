@@ -325,8 +325,11 @@ void main() {
     float eyeMin = cropMin.x + eye * 1.5 * halfTexel.x;
     float eyeMax = cropMax.x - (1.0 - eye) * 1.5 * halfTexel.x;
     float eyeMid = 0.5 * (cropMin.x + cropMax.x);
-    vec2 eyeLo = vec2(min(eyeMin, eyeMid), uCrop.y);
-    vec2 eyeHi = vec2(max(eyeMax, eyeMid), uCrop.y + uCrop.w);
+    float yMin = uCrop.y + halfTexel.y;
+    float yMax = uCrop.y + uCrop.w - halfTexel.y;
+    float yMid = uCrop.y + 0.5 * uCrop.w;
+    vec2 eyeLo = vec2(min(eyeMin, eyeMid), min(yMin, yMid));
+    vec2 eyeHi = vec2(max(eyeMax, eyeMid), max(yMax, yMid));
     highp vec2 sampleUv = clamp(uCrop.xy + uv * uCrop.zw, eyeLo, eyeHi);
     vec3 col = texture(uTex, sampleUv).rgb;
     float foveaWeight = 1.0;
@@ -611,10 +614,13 @@ void main() {
     float eyeMin = cropMin.x + eye * 1.5 * uHalfTexel.x;
     float eyeMax = cropMax.x - (1.0 - eye) * 1.5 * uHalfTexel.x;
     float eyeMid = 0.5 * (cropMin.x + cropMax.x);
+    float yMin = uCrop.y + uHalfTexel.y;
+    float yMax = uCrop.y + uCrop.w - uHalfTexel.y;
+    float yMid = uCrop.y + 0.5 * uCrop.w;
     sampleUv.x = clamp(sampleUv.x, min(eyeMin, eyeMid), max(eyeMax, eyeMid));
     sampleUv.y = clamp(sampleUv.y, uCrop.y, uCrop.y + uCrop.w);
-    vec2 casLo = vec2(min(eyeMin, eyeMid), uCrop.y);
-    vec2 casHi = vec2(max(eyeMax, eyeMid), uCrop.y + uCrop.w);
+    vec2 casLo = vec2(min(eyeMin, eyeMid), min(yMin, yMid));
+    vec2 casHi = vec2(max(eyeMax, eyeMid), max(yMax, yMid));
     vec3 g = uSharpen > 0.001
         ? ApplyCasExtAt(sampleUv, casLo, casHi, uInvTexSize * uCrop.zw, uSharpen)
         : texture(uTex, sampleUv).rgb;
