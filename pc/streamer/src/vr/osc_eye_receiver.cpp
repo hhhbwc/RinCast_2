@@ -8,19 +8,31 @@
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <iphlpapi.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
+#include <limits>
+#include <string_view>
+#include <thread>
+#include <unordered_set>
+#include <vector>
 
 #include "rc/platform.h"
 #include "rc/socket.h"
+
+#pragma comment(lib, "iphlpapi.lib")
 
 namespace rcs {
 
 namespace {
 
 constexpr int kMaxBundleDepth = 4;
+constexpr int kMaxBundleElements = 128;
+constexpr size_t kMaxAddressLogLen = 256;
+constexpr ULONG kMaxAdapterBufBytes = 16u * 1024u * 1024u;
 constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
 constexpr float kRadToDeg = 180.0f / 3.14159265358979323846f;
 constexpr float kBlinkHoldThreshold = 0.85f;
@@ -63,19 +75,32 @@ double ReadBeDouble(const uint8_t* p) {
     return d;
 }
 
-bool ReadOscString(const uint8_t* data, size_t len, size_t& offset, std::string& out) {
-    if (offset >= len) return false;
+bool ReadOscStringView(const uint8_t* data, size_t len, size_t& offset, std::string_view& out) {
+    if (!data || offset >= len) return false;
     const size_t start = offset;
     size_t nul = start;
     while (nul < len && data[nul] != '\0') ++nul;
     if (nul >= len) return false;
-    out.assign(reinterpret_cast<const char*>(data + start), nul - start);
+    out = std::string_view(reinterpret_cast<const char*>(data + start), nul - start);
     const size_t withNul = (nul - start) + 1;
     const size_t padded = (withNul + 3u) & ~size_t(3u);
-    if (start + padded > len) return false;
+    if (padded < withNul || padded > len - start) return false;
     offset = start + padded;
     return true;
 }
+
+std::string SanitizeForLog(std::string_view s) {
+    std::string out;
+    const size_t n = std::min(s.size(), kMaxAddressLogLen);
+    out.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        out.push_back((c >= 0x20u && c < 0x7Fu) ? static_cast<char>(c) : '?');
+    }
+    return out;
+}
+
+bool IsLoopbackIpv4(uint32_t hostOrderIp) { return (hostOrderIp & 0xFF000000u) == 0x7F000000u; }
 
 float SanitizeOffset(float v) { return std::isfinite(v) ? std::clamp(v, -20.0f, 20.0f) : 0.0f; }
 float SanitizeGain(float v) { return std::isfinite(v) ? std::clamp(v, 0.2f, 3.0f) : 1.0f; }
@@ -89,6 +114,7 @@ bool PitchYawToVec(float pitchDeg, float yawDeg, bool invertX, bool invertY,
     gainY = SanitizeGain(gainY);
     const float adjYaw = (yawDeg + offsetX) * gainX;
     const float adjPitch = (pitchDeg + offsetY) * gainY;
+    if (!std::isfinite(adjYaw) || !std::isfinite(adjPitch)) return false;
     float yDeg = std::clamp(adjYaw, -55.0f, 55.0f);
     float pDeg = std::clamp(adjPitch, -45.0f, 45.0f);
     if (invertX) yDeg = -yDeg;
@@ -170,6 +196,7 @@ bool TangentAnglesToVec(float yawDeg, float pitchDeg, bool invertX, bool invertY
     gainY = SanitizeGain(gainY);
     const float adjYaw = (yawDeg + offsetX) * gainX;
     const float adjPitch = (pitchDeg + offsetY) * gainY;
+    if (!std::isfinite(adjYaw) || !std::isfinite(adjPitch)) return false;
     const float yd = std::clamp(invertX ? -adjYaw : adjYaw, -55.0f, 55.0f) * kDegToRad;
     const float pd = std::clamp(invertY ? -adjPitch : adjPitch, -45.0f, 45.0f) * kDegToRad;
     return NormalizeGazeVec(std::tan(yd), std::tan(pd), -1.0f, false, false, out);
@@ -191,8 +218,10 @@ void UpdateNormFromGaze(const rc::GazePayload& g, float& outNormX, float& outNor
     if (n > 0) {
         const float avgX = sx / float(n);
         const float avgY = sy / float(n);
-        outNormX = std::clamp(avgX / 0.70710678f, -1.0f, 1.0f);
-        outNormY = std::clamp(avgY / 0.57357644f, -1.0f, 1.0f);
+        if (std::isfinite(avgX) && std::isfinite(avgY)) {
+            outNormX = std::clamp(avgX / 0.70710678f, -1.0f, 1.0f);
+            outNormY = std::clamp(avgY / 0.57357644f, -1.0f, 1.0f);
+        }
     }
 }
 
@@ -201,30 +230,37 @@ bool HandleOscMessage(const uint8_t* data, size_t len, bool invertX, bool invert
                       std::string& outLastAddress, float& outNormX, float& outNormY,
                       bool& outUpdatedGaze,
                       float offsetX, float offsetY, float gainX, float gainY) {
-    state.isRepeatedGaze = false;
     size_t offset = 0;
-    std::string address;
-    if (!ReadOscString(data, len, offset, address)) return false;
+    std::string_view address;
+    if (!ReadOscStringView(data, len, offset, address)) return false;
     if (address.empty() || address[0] != '/') return false;
 
-    std::string typeTag;
-    if (!ReadOscString(data, len, offset, typeTag)) return false;
+    std::string_view typeTag;
+    if (!ReadOscStringView(data, len, offset, typeTag)) return false;
     if (typeTag.empty() || typeTag[0] != ',') return false;
+    const size_t argsStart = offset;
 
     float args[10] = {};
     int argCount = 0;
     for (size_t i = 1; i < typeTag.size(); ++i) {
         const char tag = typeTag[i];
         if (tag == 'f') {
-            if (offset + 4 > len) return false;
+            if (len - offset < 4) return false;
             if (argCount < 10) args[argCount++] = ReadBeFloat(data + offset);
             offset += 4;
         } else if (tag == 'd') {
-            if (offset + 8 > len) return false;
-            if (argCount < 10) args[argCount++] = static_cast<float>(ReadBeDouble(data + offset));
+            if (len - offset < 8) return false;
+            const double dv = ReadBeDouble(data + offset);
+            if (argCount < 10) {
+                if (std::isfinite(dv) && std::fabs(dv) <= double(std::numeric_limits<float>::max())) {
+                    args[argCount++] = static_cast<float>(dv);
+                } else {
+                    args[argCount++] = std::numeric_limits<float>::quiet_NaN();
+                }
+            }
             offset += 8;
         } else if (tag == 'i') {
-            if (offset + 4 > len) return false;
+            if (len - offset < 4) return false;
             const int32_t iv = static_cast<int32_t>(ReadBe32(data + offset));
             if (argCount < 10) args[argCount++] = static_cast<float>(iv);
             offset += 4;
@@ -238,12 +274,14 @@ bool HandleOscMessage(const uint8_t* data, size_t len, bool invertX, bool invert
         }
     }
 
-    outLastAddress = address;
+    const size_t addrLen = std::min(address.size(), kMaxAddressLogLen);
+    outLastAddress.assign(address.data(), addrLen);
 
     const bool eyesBlinking = state.eyesClosed > kBlinkHoldThreshold ||
                               (state.closedLeft > kBlinkHoldThreshold && state.closedRight > kBlinkHoldThreshold);
 
     auto emitGaze = [&](const rc::GazePayload& g) -> bool {
+        state.isRepeatedGaze = false;
         if (eyesBlinking && state.hasValidGaze) {
             outGaze = state.lastValidGaze;
             UpdateNormFromGaze(outGaze, outNormX, outNormY);
@@ -258,9 +296,10 @@ bool HandleOscMessage(const uint8_t* data, size_t len, bool invertX, bool invert
         return true;
     };
 
-    // PaperTracker native gaze export v1: /papertracker/gaze/v1 ,iiiffffff
-    if (address == "/papertracker/gaze/v1" && typeTag == ",iiiffffff" && len == 72) {
-        const uint32_t sequence = ReadBe32(data + 36);
+    // PaperTracker native gaze export v1: /papertracker/gaze/v1 ,iiiffffff (allow extra trailing args)
+    if (address == "/papertracker/gaze/v1" && typeTag.rfind(",iiiffffff", 0) == 0 &&
+        len - argsStart >= 8 && argCount >= 9) {
+        const uint32_t sequence = ReadBe32(data + argsStart);
         // Zero is also used by exporters that do not provide frame numbering.
         if (sequence != 0) {
             if (state.hasPaperTrackerSequence && sequence == state.lastPaperTrackerSequence) {
@@ -274,7 +313,7 @@ bool HandleOscMessage(const uint8_t* data, size_t len, bool invertX, bool invert
             state.hasPaperTrackerSequence = false;
             state.isRepeatedGaze = false;
         }
-        const uint32_t ptFlags = ReadBe32(data + 36 + 4);
+        const uint32_t ptFlags = ReadBe32(data + argsStart + 4);
         const bool leftValid = (ptFlags & 1u) != 0;
         const bool rightValid = (ptFlags & 2u) != 0;
         const bool fusedValid = (ptFlags & 4u) != 0;
@@ -289,7 +328,7 @@ bool HandleOscMessage(const uint8_t* data, size_t len, bool invertX, bool invert
         } else if (fusedValid && TangentAnglesToVec(args[7], args[8], invertX, invertY, offsetX, offsetY, gainX, gainY, g.gaze[1])) {
             g.flags |= rc::kGazeRightValid;
         }
-        if (g.flags == 0) return false;
+        if (g.flags == 0) return true;  // tracker alive, no valid eye sample yet
         return emitGaze(g);
     }
 
@@ -343,30 +382,36 @@ bool HandleOscMessage(const uint8_t* data, size_t len, bool invertX, bool invert
     }
 
     bool updatedParam = false;
-    if (address == "/avatar/parameters/FT/v2/EyeLeftX" && argCount >= 1 && std::isfinite(args[0])) {
-        state.leftX = std::clamp(args[0], -1.0f, 1.0f);
-        state.hasLeft = true;
-        updatedParam = true;
-    } else if (address == "/avatar/parameters/FT/v2/EyeLeftY" && argCount >= 1 && std::isfinite(args[0])) {
-        state.leftY = std::clamp(args[0], -1.0f, 1.0f);
-        state.hasLeft = true;
-        updatedParam = true;
-    } else if (address == "/avatar/parameters/FT/v2/EyeRightX" && argCount >= 1 && std::isfinite(args[0])) {
-        state.rightX = std::clamp(args[0], -1.0f, 1.0f);
-        state.hasRight = true;
-        updatedParam = true;
-    } else if (address == "/avatar/parameters/FT/v2/EyeRightY" && argCount >= 1 && std::isfinite(args[0])) {
-        state.rightY = std::clamp(args[0], -1.0f, 1.0f);
-        state.hasRight = true;
-        updatedParam = true;
-    } else if (address == "/avatar/parameters/EyeX" && argCount >= 1 && std::isfinite(args[0])) {
-        state.leftX = state.rightX = std::clamp(args[0], -1.0f, 1.0f);
-        state.hasLeft = state.hasRight = true;
-        updatedParam = true;
-    } else if (address == "/avatar/parameters/EyeY" && argCount >= 1 && std::isfinite(args[0])) {
-        state.leftY = state.rightY = std::clamp(args[0], -1.0f, 1.0f);
-        state.hasLeft = state.hasRight = true;
-        updatedParam = true;
+    if (argCount >= 1 && std::isfinite(args[0])) {
+        const float v = std::clamp(args[0], -1.0f, 1.0f);
+        struct EyeParamBinding {
+            std::string_view addr;
+            float OscEyeParserState::* field;
+            bool OscEyeParserState::* flag;
+        };
+        static constexpr EyeParamBinding kSingleEyeParams[] = {
+            {"/avatar/parameters/FT/v2/EyeLeftX", &OscEyeParserState::leftX, &OscEyeParserState::hasLeft},
+            {"/avatar/parameters/FT/v2/EyeLeftY", &OscEyeParserState::leftY, &OscEyeParserState::hasLeft},
+            {"/avatar/parameters/FT/v2/EyeRightX", &OscEyeParserState::rightX, &OscEyeParserState::hasRight},
+            {"/avatar/parameters/FT/v2/EyeRightY", &OscEyeParserState::rightY, &OscEyeParserState::hasRight},
+        };
+        for (const auto& b : kSingleEyeParams) {
+            if (address == b.addr) {
+                state.*(b.field) = v;
+                state.*(b.flag) = true;
+                updatedParam = true;
+                break;
+            }
+        }
+        if (!updatedParam && address == "/avatar/parameters/EyeX") {
+            state.leftX = state.rightX = v;
+            state.hasLeft = state.hasRight = true;
+            updatedParam = true;
+        } else if (!updatedParam && address == "/avatar/parameters/EyeY") {
+            state.leftY = state.rightY = v;
+            state.hasLeft = state.hasRight = true;
+            updatedParam = true;
+        }
     }
 
     if (updatedParam) {
@@ -385,22 +430,25 @@ bool HandleOscMessage(const uint8_t* data, size_t len, bool invertX, bool invert
     return false;
 }
 
-bool ParsePacketDepth(const uint8_t* data, size_t len, int depth, bool invertX, bool invertY,
+bool ParsePacketDepth(const uint8_t* data, size_t len, int depth, int& remainingElements,
+                      bool invertX, bool invertY,
                       OscEyeParserState& state, rc::GazePayload& outGaze,
                       std::string& outLastAddress, float& outNormX, float& outNormY,
                       bool& outUpdatedGaze,
                       float offsetX, float offsetY, float gainX, float gainY) {
-    if (!data || len == 0 || depth > kMaxBundleDepth) return false;
+    if (!data || len == 0 || depth > kMaxBundleDepth || remainingElements <= 0) return false;
+    --remainingElements;
     static constexpr char kBundleTag[8] = {'#', 'b', 'u', 'n', 'd', 'l', 'e', '\0'};
     if (len >= 16 && std::memcmp(data, kBundleTag, 8) == 0) {
         size_t offset = 16;  // skip "#bundle\0" + 8-byte timetag
         bool anyOk = false;
-        while (offset + 4 <= len) {
+        while (len - offset >= 4 && remainingElements > 0) {
             const uint32_t elemSize = ReadBe32(data + offset);
             offset += 4;
             if (elemSize == 0 || elemSize > len - offset) break;
-            if (ParsePacketDepth(data + offset, elemSize, depth + 1, invertX, invertY, state,
-                                 outGaze, outLastAddress, outNormX, outNormY, outUpdatedGaze,
+            if (ParsePacketDepth(data + offset, elemSize, depth + 1, remainingElements,
+                                 invertX, invertY, state, outGaze, outLastAddress,
+                                 outNormX, outNormY, outUpdatedGaze,
                                  offsetX, offsetY, gainX, gainY)) {
                 anyOk = true;
             }
@@ -410,6 +458,34 @@ bool ParsePacketDepth(const uint8_t* data, size_t len, int depth, bool invertX, 
     }
     return HandleOscMessage(data, len, invertX, invertY, state, outGaze, outLastAddress,
                             outNormX, outNormY, outUpdatedGaze, offsetX, offsetY, gainX, gainY);
+}
+
+std::unordered_set<uint32_t> CollectLocalIpv4Addresses() {
+    std::unordered_set<uint32_t> addrs;
+    addrs.insert(INADDR_LOOPBACK);
+    ULONG bufLen = 16384;
+    std::vector<uint8_t> buf(bufLen);
+    const ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    ULONG ret = ERROR_BUFFER_OVERFLOW;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        ret = GetAdaptersAddresses(AF_INET, flags, nullptr,
+                                   reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buf.data()), &bufLen);
+        if (ret != ERROR_BUFFER_OVERFLOW) break;
+        if (bufLen == 0 || bufLen > kMaxAdapterBufBytes) return addrs;
+        buf.resize(bufLen);
+    }
+    if (ret != NO_ERROR) return addrs;
+    for (auto* adapter = reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buf.data()); adapter; adapter = adapter->Next) {
+        for (auto* uni = adapter->FirstUnicastAddress; uni; uni = uni->Next) {
+            if (!uni->Address.lpSockaddr || uni->Address.iSockaddrLength < int(sizeof(sockaddr_in)) ||
+                uni->Address.lpSockaddr->sa_family != AF_INET) {
+                continue;
+            }
+            const auto* sin = reinterpret_cast<const sockaddr_in*>(uni->Address.lpSockaddr);
+            addrs.insert(ntohl(sin->sin_addr.s_addr));
+        }
+    }
+    return addrs;
 }
 
 }  // namespace
@@ -441,11 +517,21 @@ void OscEyeReceiver::Configure(bool enabled, uint16_t port, bool invertX, bool i
         m_status.enabled = enabled;
         m_status.port = port;
         m_lastValidNs = 0;
+        m_lastPacketNs = 0;
     }
     if (!enabled) return;
 
     m_running.store(true, std::memory_order_release);
-    m_thread = std::thread([this, port] { WorkerLoop(port); });
+    try {
+        m_thread = std::thread([this, port] { WorkerLoop(port); });
+    } catch (...) {
+        m_running.store(false, std::memory_order_release);
+        m_enabled = false;
+        std::lock_guard lock(m_statusMutex);
+        m_status.enabled = false;
+        m_status.listening = false;
+        RC_LOGW("OSC eye receiver: failed to start worker thread");
+    }
 }
 
 void OscEyeReceiver::Stop() {
@@ -467,7 +553,8 @@ void OscEyeReceiver::StopLocked() {
 OscEyeStatus OscEyeReceiver::Status() const {
     std::lock_guard lock(m_statusMutex);
     OscEyeStatus s = m_status;
-    if (s.active && (rc::NowNs() - m_lastValidNs) > kActiveTimeoutNs) {
+    const int64_t lastSeenNs = std::max(m_lastValidNs, m_lastPacketNs);
+    if (s.active && (rc::NowNs() - lastSeenNs) > kActiveTimeoutNs) {
         s.active = false;
         s.rateHz = 0.0f;
     }
@@ -480,8 +567,11 @@ bool OscEyeReceiver::ParsePacket(const uint8_t* data, size_t len, bool invertX, 
                                  bool& outUpdatedGaze,
                                  float offsetX, float offsetY, float gainX, float gainY) {
     outUpdatedGaze = false;
-    return ParsePacketDepth(data, len, 0, invertX, invertY, state, outGaze, outLastAddress,
-                            outNormX, outNormY, outUpdatedGaze, offsetX, offsetY, gainX, gainY);
+    state.isRepeatedGaze = false;
+    int remainingElements = kMaxBundleElements;
+    return ParsePacketDepth(data, len, 0, remainingElements, invertX, invertY, state, outGaze,
+                            outLastAddress, outNormX, outNormY, outUpdatedGaze,
+                            offsetX, offsetY, gainX, gainY);
 }
 
 void OscEyeReceiver::WorkerLoop(uint16_t port) {
@@ -496,13 +586,14 @@ void OscEyeReceiver::WorkerLoop(uint16_t port) {
         return;
     }
 
-    DWORD timeoutMs = 200;
+    DWORD timeoutMs = 50;
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeoutMs), sizeof(timeoutMs));
 
-    // Bind an ephemeral loopback port so we can subscribe to PaperTracker (which owns 127.0.0.1:port).
+    // Bind an ephemeral UDP port on all interfaces so replies arrive whether the tracker
+    // sends from 127.0.0.1 or a local adapter address while subscribing to 127.0.0.1:port.
     sockaddr_in local{};
     local.sin_family = AF_INET;
-    local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    local.sin_addr.s_addr = htonl(INADDR_ANY);
     local.sin_port = 0;
     if (bind(s, reinterpret_cast<const sockaddr*>(&local), sizeof(local)) == SOCKET_ERROR) {
         const int err = WSAGetLastError();
@@ -530,18 +621,28 @@ void OscEyeReceiver::WorkerLoop(uint16_t port) {
     uint8_t buf[4096];
     int64_t rateWindowStartNs = rc::NowNs();
     int64_t nextSubscribeNs = 0;
+    int64_t lastUnrecognizedLogNs = 0;
+    int64_t lastForeignDropLogNs = 0;
+    int64_t lastRecvErrorLogNs = 0;
+    std::unordered_set<uint32_t> localIps = CollectLocalIpv4Addresses();
+    int64_t lastLocalIpRefreshNs = rateWindowStartNs;
     uint32_t ratePackets = 0;
     float currentRateHz = 0.0f;
+    std::string lastAddr;
+    lastAddr.reserve(64);
 
     while (m_running.load(std::memory_order_acquire)) {
         const int64_t nowBefore = rc::NowNs();
-        if (nowBefore >= nextSubscribeNs) {
+        if (port != 0 && nowBefore >= nextSubscribeNs) {
             sendto(s, reinterpret_cast<const char*>(kSubscribeMsg), sizeof(kSubscribeMsg), 0,
                    reinterpret_cast<const sockaddr*>(&target), sizeof(target));
             nextSubscribeNs = nowBefore + kSubscribeRenewNs;
         }
 
-        const int n = recvfrom(s, reinterpret_cast<char*>(buf), sizeof(buf), 0, nullptr, nullptr);
+        sockaddr_in fromAddr{};
+        int fromLen = sizeof(fromAddr);
+        const int n = recvfrom(s, reinterpret_cast<char*>(buf), sizeof(buf), 0,
+                               reinterpret_cast<sockaddr*>(&fromAddr), &fromLen);
         const int64_t nowNs = rc::NowNs();
         if (nowNs - rateWindowStartNs >= 1'000'000'000LL) {
             const double sec = double(nowNs - rateWindowStartNs) / 1e9;
@@ -553,17 +654,42 @@ void OscEyeReceiver::WorkerLoop(uint16_t port) {
         }
         if (n == SOCKET_ERROR) {
             const int err = WSAGetLastError();
+            if (err == WSAETIMEDOUT) continue;
             if (err == WSAECONNRESET) {
                 std::lock_guard lock(m_statusMutex);
                 m_status.active = false;
                 m_status.rateHz = 0.0f;
+                continue;
             }
+            if (nowNs - lastRecvErrorLogNs >= 5'000'000'000LL) {
+                lastRecvErrorLogNs = nowNs;
+                RC_LOGW("OSC eye receiver: recvfrom() failed (%d)", err);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
             continue;
         }
         if (n <= 0) continue;
+        if (fromLen < int(sizeof(sockaddr_in)) || fromAddr.sin_family != AF_INET) continue;
+        const uint32_t fromIp = ntohl(fromAddr.sin_addr.s_addr);
+        if (!IsLoopbackIpv4(fromIp) && localIps.find(fromIp) == localIps.end()) {
+            if (nowNs - lastLocalIpRefreshNs >= 30'000'000'000LL) {
+                localIps = CollectLocalIpv4Addresses();
+                lastLocalIpRefreshNs = nowNs;
+            }
+            if (localIps.find(fromIp) == localIps.end()) {
+                if (nowNs - lastForeignDropLogNs >= 5'000'000'000LL) {
+                    lastForeignDropLogNs = nowNs;
+                    char ipBuf[INET_ADDRSTRLEN]{};
+                    inet_ntop(AF_INET, &fromAddr.sin_addr, ipBuf, sizeof(ipBuf));
+                    RC_LOGW("OSC eye receiver: ignoring non-local packet from %s:%u",
+                            ipBuf[0] ? ipBuf : "?", unsigned(ntohs(fromAddr.sin_port)));
+                }
+                continue;
+            }
+        }
 
         rc::GazePayload gaze{};
-        std::string lastAddr;
+        lastAddr.clear();
         float normX = 0.0f, normY = 0.0f;
         bool updatedGaze = false;
         const bool ok = ParsePacket(buf, size_t(n),
@@ -586,8 +712,9 @@ void OscEyeReceiver::WorkerLoop(uint16_t port) {
             m_status.active = true;
             m_status.lastNormX = normX;
             m_status.lastNormY = normY;
-            if (!lastAddr.empty()) m_status.lastAddress = lastAddr;
+            if (!lastAddr.empty() && m_status.lastAddress != lastAddr) m_status.lastAddress = lastAddr;
             m_lastValidNs = nowNs;
+            m_lastPacketNs = nowNs;
         } else if (ok && parserState.isRepeatedGaze && parserState.hasValidGaze) {
             // Valid repeated PaperTracker gaze sequence (stationary fixation):
             // safely invoke callback OUTSIDE status lock and keep heartbeat alive
@@ -599,18 +726,30 @@ void OscEyeReceiver::WorkerLoop(uint16_t port) {
             if (cb) cb(parserState.lastValidGaze);
             std::lock_guard lock(m_statusMutex);
             m_status.active = true;
-            if (!lastAddr.empty()) m_status.lastAddress = lastAddr;
+            if (!lastAddr.empty() && m_status.lastAddress != lastAddr) m_status.lastAddress = lastAddr;
             m_lastValidNs = nowNs;
+            m_lastPacketNs = nowNs;
         } else if (ok) {
-            // Other valid OSC packets (e.g. eye openness or avatar parameters):
-            // record active and address, but DO NOT refresh gaze timestamp or re-emit stale gaze.
+            // Other valid OSC packets (e.g. eye openness, avatar parameters, or ptFlags == 0):
+            // record active and address, refreshing packet heartbeat without overriding gaze timestamp.
             std::lock_guard lock(m_statusMutex);
             m_status.active = true;
-            if (!lastAddr.empty()) m_status.lastAddress = lastAddr;
+            if (!lastAddr.empty() && m_status.lastAddress != lastAddr) m_status.lastAddress = lastAddr;
+            m_lastPacketNs = nowNs;
         } else if (!ok) {
-            std::lock_guard lock(m_statusMutex);
-            ++m_status.unrecognizedPackets;
-            if (!lastAddr.empty()) m_status.lastAddress = lastAddr;
+            uint64_t totalUnrec = 0;
+            {
+                std::lock_guard lock(m_statusMutex);
+                ++m_status.unrecognizedPackets;
+                totalUnrec = m_status.unrecognizedPackets;
+                if (!lastAddr.empty()) m_status.lastAddress = lastAddr;
+            }
+            if (nowNs - lastUnrecognizedLogNs >= 5'000'000'000LL) {
+                lastUnrecognizedLogNs = nowNs;
+                const std::string safeAddr = SanitizeForLog(lastAddr);
+                RC_LOGW("OSC eye receiver: unrecognized packet (len=%d, addr='%s', total=%llu)", n,
+                        safeAddr.c_str(), static_cast<unsigned long long>(totalUnrec));
+            }
         }
     }
 
@@ -625,3 +764,4 @@ void OscEyeReceiver::WorkerLoop(uint16_t port) {
 }
 
 }  // namespace rcs
+

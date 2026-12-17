@@ -56,6 +56,7 @@ json HeadsetSettings::ToJson() const {
             {"screenDistance", screenDistance},
             {"streamAudio", streamAudio},
             {"micPassthrough", micPassthrough},
+            {"micNoiseSuppression", micNoiseSuppression},
             {"volume", volume},
             {"micVolume", micVolume},
             {"haptics", haptics},
@@ -84,6 +85,7 @@ json HeadsetSettings::ToJson() const {
 }
 
 void HeadsetSettings::FromJson(const json& j) {
+    if (!j.is_object()) return;
     auto get = [&](const char* k, auto& field) {
         if (j.contains(k)) {
             try {
@@ -105,7 +107,8 @@ void HeadsetSettings::FromJson(const json& j) {
     }
     get("vrScale", vrScale);
     // Saved before 1.2.0: of the runtime's recommended size; App::Init converts it.
-    vrScaleOfPanel = j.value("vrScaleOfPanel", false);
+    vrScaleOfPanel = false;
+    get("vrScaleOfPanel", vrScaleOfPanel);
     SetVrScale(vrScale);
     get("matchSteamVr", matchSteamVr);
     get("gazeFoveation", gazeFoveation);
@@ -149,6 +152,8 @@ void HeadsetSettings::FromJson(const json& j) {
     get("screenDistance", screenDistance);
     get("streamAudio", streamAudio);
     get("micPassthrough", micPassthrough);
+    get("micNoiseSuppression", micNoiseSuppression);
+    micNoiseSuppression = std::clamp(micNoiseSuppression, 0, 2);
     get("volume", volume);
     get("micVolume", micVolume);
     micVolume = std::clamp(micVolume, 0.f, 2.f);
@@ -213,15 +218,22 @@ json HeadsetSettings::StreamSettingsJson() const {
 }
 
 HeadsetSettings HeadsetSettings::Load(const std::string& path) {
+    const auto toPath = [](const std::string& p) {
+        const auto* u8 = reinterpret_cast<const char8_t*>(p.data());
+        return std::filesystem::path(u8, u8 + p.size());
+    };
     HeadsetSettings s;
-    std::ifstream f(path);
+    std::ifstream f(toPath(path));
     if (!f) return s;
     std::stringstream ss;
     ss << f.rdbuf();
     f.close();
     try {
         const json raw = json::parse(ss.str());
-        const bool needsMigrate = raw.is_object() && !raw.value("usePcKeyboardV22Migrated", false);
+        const bool migrated = raw.is_object() && raw.contains("usePcKeyboardV22Migrated") &&
+                              raw["usePcKeyboardV22Migrated"].is_boolean() &&
+                              raw["usePcKeyboardV22Migrated"].get<bool>();
+        const bool needsMigrate = raw.is_object() && !migrated;
         HeadsetSettings parsed;
         parsed.FromJson(raw);
         if (needsMigrate) {

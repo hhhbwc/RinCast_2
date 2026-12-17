@@ -73,11 +73,11 @@ class VideoPacketizer {
     // keeps - each frame bills its wire bytes at this rate, and the next frame may not
     // start before the billing elapses. Blocks the caller. 0 = no pacing.
     void SetPacingKbps(uint32_t kbps) { m_pacingKbps.store(kbps, std::memory_order_relaxed); }
-    // Frame-granularity token bucket (A10), nanoseconds. When armed (> 0), a frame's
-    // datagrams leave BACK-TO-BACK - nothing inside the frame waits - and the budget is
-    // kept BETWEEN frames: the next frame's first datagram may not leave before this
-    // frame's start + its wire bytes at the pacing rate. The value is the burst window
-    // the frame's own send is judged against (see BudgetOverruns). 0 = off (the legacy
+    // Frame-granularity token bucket (A10), nanoseconds. When armed (> 0), small frames
+    // (<= 64 datagrams) leave back-to-back while larger frames are micro-spread across a
+    // bounded fraction of their wire time; the pacing budget is kept BETWEEN frames: the
+    // next frame's first datagram may not leave before this frame's start + its wire bytes
+    // at the pacing rate. The value is the burst window the frame's own send is judged against (see BudgetOverruns). 0 = off (the legacy
     // continuous clock: fragments spread at the pacing rate). The remote path and the
     // desktop stream never arm it.
     void SetPacingFrameBudgetNs(int64_t budgetNs) { m_frameBudgetNs.store(budgetNs, std::memory_order_relaxed); }
@@ -94,6 +94,18 @@ class VideoPacketizer {
     // stream runs the legacy clock (which the card leaves unsnapshotted). No new
     // synchronisation: a relaxed load of a single-writer snapshot.
     int64_t SendBacklogNs() const;
+
+    // The wait the LAST burst-mode frame actually incurred at the frame boundary: the
+    // previous frame's billing still outstanding when this frame arrived, measured once
+    // per frame in SendFrame just before the token-bucket wait. Sticky, so every reader
+    // sees the same number whatever phase it samples at. SendBacklogNs() cannot do that:
+    // it decays against the caller's clock, so the same session read 8.5 ms (p50) from
+    // inside Send(), where the value is just the frame's own wire time minus its burst
+    // duration, and 0.0 ms (p50) from the 1 s diag tick - a restatement of frame size and
+    // a mostly-zero reading, neither of which says whether the sender was saturated.
+    // 0 = the bucket had drained before the frame arrived (the sender had headroom), the
+    // debt was forgiven by ResetPacingDebtNs, or the stream does not run burst mode.
+    int64_t LastBoundaryDebtNs() const { return m_lastBoundaryDebtNs.load(std::memory_order_relaxed); }
 
     // A26 (stale-frame flush, rc/stale_flush.h): re-baselines the pacing clock to
     // `nowNs`, wiping whatever the backlog billed (card §1.3: the debt is forgiven
@@ -133,6 +145,10 @@ class VideoPacketizer {
     int64_t NextSendNsForTest() const { return m_nextSendNs; }
     uint64_t LastBilledWireBytesForTest() const { return m_lastBilledWireBytes; }
     uint32_t ModeSwitchResetsForTest() const { return m_modeSwitchResets; }
+    // Intra-frame micro-spread the last burst-mode frame used (0 = unspaced or not burst).
+    // Wall-clock sampling of a 1.5-4.5 ms window is too noisy for a gate to rely on, so the
+    // tests assert the value the scheduler actually computed.
+    int64_t LastBurstSpreadNsForTest() const { return m_lastBurstSpreadNs; }
 
    private:
     // Waits until dueNs; false means a stop was requested: wrap up at once. precise=true
@@ -156,10 +172,14 @@ class VideoPacketizer {
     // point in SendFrame (the only write point) so SendBacklogNs() can be read from
     // the stats/diag threads without a race and without any lock.
     std::atomic<int64_t> m_nextSendNsPublished{0};
+    // Sticky per-frame boundary debt (see LastBoundaryDebtNs). Single writer: SendFrame,
+    // on the send thread, at the same anchor point that publishes the clock above.
+    std::atomic<int64_t> m_lastBoundaryDebtNs{0};
     // A45 §1.7: wire bytes billed into m_nextSendNs by the last burst-mode frame
     // (test observability) and the mode-switch bookkeeping that re-baselines the
     // clock when leaving burst mode, so a future-dated start cannot stall the next frame.
     uint64_t m_lastBilledWireBytes = 0;
+    int64_t m_lastBurstSpreadNs = 0;
     uint32_t m_modeSwitchResets = 0;
     bool m_wasBurstMode = false;
     std::atomic<bool> m_stopRequested{false};

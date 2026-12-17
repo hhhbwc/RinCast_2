@@ -89,6 +89,18 @@ inline void AudioSetInputPreset(AAudioStreamBuilder* builder, aaudio_input_prese
 #endif
 }
 
+inline aaudio_input_preset_t AudioGetInputPreset(AAudioStream* stream) {
+    if (!stream) return static_cast<aaudio_input_preset_t>(AAUDIO_UNSPECIFIED);
+#if RC_NDK_API_BELOW_28
+    using Fn = aaudio_input_preset_t (*)(AAudioStream*);
+    static const Fn fn = Resolve<Fn>("AAudioStream_getInputPreset");
+    if (!fn) return static_cast<aaudio_input_preset_t>(AAUDIO_UNSPECIFIED);
+    return fn(stream);
+#else
+    return AAudioStream_getInputPreset(stream);
+#endif
+}
+
 // AMediaFormat keys that are only declared from API 28. Their values are
 // fixed AOSP strings, so a literal is the exact same key on API 27.
 inline const char* MediaFormatKeyPriority() {

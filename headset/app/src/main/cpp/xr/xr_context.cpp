@@ -101,7 +101,11 @@ const char* XrResultString(XrResult r) {
         case XR_ERROR_GRAPHICS_DEVICE_INVALID: return "XR_ERROR_GRAPHICS_DEVICE_INVALID";
         case XR_ERROR_CALL_ORDER_INVALID: return "XR_ERROR_CALL_ORDER_INVALID";
         case XR_ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED: return "XR_ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED";
+        case XR_SESSION_NOT_FOCUSED: return "XR_SESSION_NOT_FOCUSED";
         case XR_SESSION_LOSS_PENDING: return "XR_SESSION_LOSS_PENDING";
+        case XR_ERROR_LAYER_LIMIT_EXCEEDED: return "XR_ERROR_LAYER_LIMIT_EXCEEDED";
+        case XR_ERROR_LAYER_INVALID: return "XR_ERROR_LAYER_INVALID";
+        case XR_ERROR_POSE_INVALID: return "XR_ERROR_POSE_INVALID";
         default: {
             static thread_local char buf[32];
             snprintf(buf, sizeof(buf), "XrResult(%d)", int(r));
@@ -112,8 +116,9 @@ const char* XrResultString(XrResult r) {
 
 template <typename T>
 static T GetProc(XrInstance instance, const char* name) {
+    if (!xrGetInstanceProcAddr) return nullptr;
     PFN_xrVoidFunction f = nullptr;
-    xrGetInstanceProcAddr(instance, name, &f);
+    if (XR_FAILED(xrGetInstanceProcAddr(instance, name, &f))) return nullptr;
     return reinterpret_cast<T>(f);
 }
 
@@ -166,7 +171,9 @@ bool XrContext::InitEgl() {
         RC_LOGE("eglMakeCurrent failed: 0x%x", eglGetError());
         return false;
     }
-    RC_LOGI("GL: %s / %s", glGetString(GL_RENDERER), glGetString(GL_VERSION));
+    const auto* glRenderer = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
+    const auto* glVersion = reinterpret_cast<const char*>(glGetString(GL_VERSION));
+    RC_LOGI("GL: %s / %s", glRenderer ? glRenderer : "(null)", glVersion ? glVersion : "(null)");
     return true;
 }
 
@@ -272,7 +279,10 @@ bool XrContext::CreateInstance(android_app* app, const std::vector<const char*>&
                 return strncmp(name, "XR_FB_", 6) == 0 ||
                        strncmp(name, "XR_META_", 8) == 0 ||
                        strncmp(name, "XR_BD_", 6) == 0 ||
-                       strncmp(name, "XR_HTC_", 7) == 0;
+                       strncmp(name, "XR_HTC_", 7) == 0 ||
+                       strncmp(name, "XR_PICO_", 8) == 0 ||
+                       strncmp(name, "XR_YVR_", 7) == 0 ||
+                       strncmp(name, "XR_ANDROID_", 11) == 0;
             };
             std::erase_if(enabled, [&](const char* e) { return isVendorExt(e); });
             std::erase_if(m_extensions, [&](const std::string& e) { return isVendorExt(e.c_str()); });
@@ -335,7 +345,14 @@ bool XrContext::CreateInstance(android_app* app, const std::vector<const char*>&
             m_fromTimespec = GetProc<PFN_xrConvertTimespecTimeToTimeKHR>(m_instance, "xrConvertTimespecTimeToTimeKHR");
             m_toTimespec = GetProc<PFN_xrConvertTimeToTimespecTimeKHR>(m_instance, "xrConvertTimeToTimespecTimeKHR");
         }
-        RC_LOGI("OpenXR instance created with %zu extensions", enabled.size());
+        RC_LOGI("OpenXR instance created with %zu extensions (compatPlain=%d): "
+                "Cylinder=%d RefreshRate=%d Passthrough=%d HandTracking=%d HandAim=%d EyeGaze=%d GenericCtrl=%d",
+                enabled.size(), int(m_compatPlainOpenXr), int(m_cylinder),
+                int(HasExtension(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME)),
+                int(HasExtension(XR_FB_PASSTHROUGH_EXTENSION_NAME)), int(m_handTracking),
+                int(HasExtension(XR_FB_HAND_TRACKING_AIM_EXTENSION_NAME)),
+                int(HasExtension(XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME)),
+                int(HasExtension("XR_KHR_generic_controller")));
         return true;
     }
 
@@ -361,10 +378,18 @@ bool XrContext::CreateSession(bool preferStage) {
     // The runtime insists on being asked for its graphics requirements first.
     if (m_glNotEs) {
         auto getReqs = GetProc<PFN_xrGetOpenGLGraphicsRequirementsKHR>(m_instance, "xrGetOpenGLGraphicsRequirementsKHR");
+        if (!getReqs) {
+            RC_LOGE("xrGetOpenGLGraphicsRequirementsKHR unavailable");
+            return false;
+        }
         XrGraphicsRequirementsOpenGLKHR reqs{XR_TYPE_GRAPHICS_REQUIREMENTS_OPENGL_KHR};
         XR_CHECK(getReqs(m_instance, m_system, &reqs));
     } else {
         auto getReqs = GetProc<PFN_xrGetOpenGLESGraphicsRequirementsKHR>(m_instance, "xrGetOpenGLESGraphicsRequirementsKHR");
+        if (!getReqs) {
+            RC_LOGE("xrGetOpenGLESGraphicsRequirementsKHR unavailable");
+            return false;
+        }
         XrGraphicsRequirementsOpenGLESKHR reqs{XR_TYPE_GRAPHICS_REQUIREMENTS_OPENGL_ES_KHR};
         XR_CHECK(getReqs(m_instance, m_system, &reqs));
     }
@@ -393,29 +418,15 @@ bool XrContext::CreateSession(bool preferStage) {
     std::vector<int64_t> formats(formatCount);
     XR_CHECK(xrEnumerateSwapchainFormats(m_session, formatCount, &formatCount, formats.data()));
 
-    bool hasSrgb = false;
-    bool hasRgba8 = false;
-    for (int64_t f : formats) {
-        if (f == GL_SRGB8_ALPHA8) hasSrgb = true;
-        if (f == GL_RGBA8) hasRgba8 = true;
-    }
-
-    if (hasSrgb) {
-        m_colorSwapchainFormat = GL_SRGB8_ALPHA8;
-        m_srgbSwapchain = true;
+    m_colorSwapchainFormat = SelectColorSwapchainFormat(formats, GL_SRGB8_ALPHA8, GL_RGBA8, GL_RGBA16F,
+                                                        GL_RGB10_A2, GL_RGB8, GL_SRGB8, m_srgbSwapchain);
+    if (m_colorSwapchainFormat == GL_SRGB8_ALPHA8) {
         RC_LOGI("OpenXR Swapchain color format: GL_SRGB8_ALPHA8 (sRGB enabled)");
-    } else if (hasRgba8) {
-        m_colorSwapchainFormat = GL_RGBA8;
-        m_srgbSwapchain = false;
+    } else if (m_colorSwapchainFormat == GL_RGBA8) {
         RC_LOGW("OpenXR Swapchain: GL_SRGB8_ALPHA8 unsupported by runtime, falling back to GL_RGBA8 (non-sRGB)");
-    } else if (!formats.empty()) {
-        m_colorSwapchainFormat = formats[0];
-        m_srgbSwapchain = (m_colorSwapchainFormat == GL_SRGB8_ALPHA8);
-        RC_LOGW("OpenXR Swapchain: using runtime preferred format 0x%llx (sRGB=%d)",
-                static_cast<unsigned long long>(m_colorSwapchainFormat), m_srgbSwapchain ? 1 : 0);
     } else {
-        m_colorSwapchainFormat = GL_SRGB8_ALPHA8;
-        m_srgbSwapchain = true;
+        RC_LOGW("OpenXR Swapchain: using runtime color format 0x%llx (sRGB=%d)",
+                static_cast<unsigned long long>(m_colorSwapchainFormat), m_srgbSwapchain ? 1 : 0);
     }
 
     // Eye swapchains.
@@ -475,6 +486,9 @@ bool XrContext::CreateSession(bool preferStage) {
             return false;
         }
     }
+    RC_LOGI("OpenXR system: '%s' (id=%llu, swapchainFmt=0x%llx, sRGB=%d)", sysProps.systemName,
+            static_cast<unsigned long long>(m_system), static_cast<unsigned long long>(m_colorSwapchainFormat),
+            int(m_srgbSwapchain));
     RC_LOGI("Eye buffers %dx%d (recommended %ux%u, maxSwapchain %ux%u, viewMax %ux%u, maxLayers %u)", w, h,
             m_recommendedWidth, m_recommendedHeight, sysMaxW, sysMaxH, viewMaxW, viewMaxH, m_maxLayerCount);
 
@@ -505,13 +519,50 @@ bool XrContext::CreateSession(bool preferStage) {
             m_passthrough = XR_NULL_HANDLE;
         }
     }
-    if (!m_passthroughLayer) {
+    {
         uint32_t n = 0;
-        xrEnumerateEnvironmentBlendModes(m_instance, m_system, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 0, &n, nullptr);
-        std::vector<XrEnvironmentBlendMode> modes(n);
-        if (n) xrEnumerateEnvironmentBlendModes(m_instance, m_system, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, n, &n, modes.data());
-        m_alphaBlend = std::find(modes.begin(), modes.end(), XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND) != modes.end();
+        std::vector<XrEnvironmentBlendMode> modes;
+        if (XR_SUCCEEDED(xrEnumerateEnvironmentBlendModes(m_instance, m_system,
+                                                          XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 0, &n, nullptr)) &&
+            n > 0) {
+            modes.resize(n);
+            if (XR_SUCCEEDED(xrEnumerateEnvironmentBlendModes(m_instance, m_system,
+                                                              XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, n, &n,
+                                                              modes.data()))) {
+                modes.resize(n);
+            } else {
+                modes.clear();
+            }
+        }
+        std::vector<int> modeInts;
+        modeInts.reserve(modes.size());
+        for (XrEnvironmentBlendMode m : modes) modeInts.push_back(int(m));
+        bool hasAlphaBlend = false;
+        m_defaultBlendMode = static_cast<XrEnvironmentBlendMode>(
+            SelectEnvironmentBlendMode(modeInts, int(XR_ENVIRONMENT_BLEND_MODE_OPAQUE),
+                                       int(XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND), hasAlphaBlend));
+        m_alphaBlendSupported = hasAlphaBlend;
+        m_passthroughFallbackAlpha = false;
+        m_alphaBlend = !m_passthroughLayer && hasAlphaBlend;
+        auto blendModeName = [](XrEnvironmentBlendMode mode) -> const char* {
+            switch (mode) {
+                case XR_ENVIRONMENT_BLEND_MODE_OPAQUE: return "OPAQUE";
+                case XR_ENVIRONMENT_BLEND_MODE_ADDITIVE: return "ADDITIVE";
+                case XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND: return "ALPHA_BLEND";
+                default: return "UNKNOWN";
+            }
+        };
+        std::string supportedModes;
+        for (XrEnvironmentBlendMode m : modes) {
+            if (!supportedModes.empty()) supportedModes += ",";
+            supportedModes += blendModeName(m);
+        }
+        RC_LOGI("OpenXR blend modes: supported=[%s] default=%s passthrough=%s",
+                supportedModes.empty() ? "none" : supportedModes.c_str(), blendModeName(m_defaultBlendMode),
+                m_passthroughLayer ? "FB_passthrough" : (m_alphaBlend ? "alpha-blend" : "none"));
         if (m_alphaBlend) RC_LOGI("Passthrough through the alpha-blend environment mode");
+        if (m_defaultBlendMode != XR_ENVIRONMENT_BLEND_MODE_OPAQUE)
+            RC_LOGI("Default environment blend mode: %d", int(m_defaultBlendMode));
     }
     return true;
 }
@@ -528,7 +579,7 @@ bool XrContext::CreateAppSpace() {
     uint32_t n = 0;
     xrEnumerateReferenceSpaces(m_session, 0, &n, nullptr);
     std::vector<XrReferenceSpaceType> spaces(n);
-    xrEnumerateReferenceSpaces(m_session, n, &n, spaces.data());
+    if (n > 0) xrEnumerateReferenceSpaces(m_session, n, &n, spaces.data());
     auto has = [&](XrReferenceSpaceType t) { return std::find(spaces.begin(), spaces.end(), t) != spaces.end(); };
     XrReferenceSpaceCreateInfo rs{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
     rs.poseInReferenceSpace.orientation.w = 1;
@@ -580,10 +631,30 @@ void XrContext::Shutdown() {
             destroyPt(m_passthrough);
         m_passthrough = XR_NULL_HANDLE;
     }
-    if (m_appSpace) xrDestroySpace(m_appSpace);
-    if (m_viewSpace) xrDestroySpace(m_viewSpace);
-    if (m_session) xrDestroySession(m_session);
-    if (m_instance) xrDestroyInstance(m_instance);
+    {
+        std::lock_guard lock(m_spaceMutex);
+        if (m_appSpace) {
+            xrDestroySpace(m_appSpace);
+            m_appSpace = XR_NULL_HANDLE;
+        }
+    }
+    if (m_viewSpace) {
+        xrDestroySpace(m_viewSpace);
+        m_viewSpace = XR_NULL_HANDLE;
+    }
+    if (m_session) {
+        xrDestroySession(m_session);
+        m_session = XR_NULL_HANDLE;
+    }
+    if (m_instance) {
+        xrDestroyInstance(m_instance);
+        m_instance = XR_NULL_HANDLE;
+    }
+    m_running = false;
+    m_passthroughActive = false;
+    m_alphaBlend = false;
+    m_alphaBlendSupported = false;
+    m_passthroughFallbackAlpha = false;
     if (m_display != EGL_NO_DISPLAY) {
         const auto deleteGl = [](XrSwapchainGl& sc) {
             if (!sc.fbos.empty()) glDeleteFramebuffers(GLsizei(sc.fbos.size()), sc.fbos.data());
@@ -594,15 +665,30 @@ void XrContext::Shutdown() {
         for (auto& sc : m_retiredSwapchains) deleteGl(sc);
         m_retiredSwapchains.clear();
         eglMakeCurrent(m_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-        if (m_surface != EGL_NO_SURFACE) eglDestroySurface(m_display, m_surface);
-        if (m_context != EGL_NO_CONTEXT) eglDestroyContext(m_display, m_context);
+        if (m_surface != EGL_NO_SURFACE) {
+            eglDestroySurface(m_display, m_surface);
+            m_surface = EGL_NO_SURFACE;
+        }
+        if (m_context != EGL_NO_CONTEXT) {
+            eglDestroyContext(m_display, m_context);
+            m_context = EGL_NO_CONTEXT;
+        }
         eglTerminate(m_display);
+        m_display = EGL_NO_DISPLAY;
     }
+}
+
+static const char* SessionStateString(XrSessionState state) {
+    static constexpr const char* kNames[] = {
+        "UNKNOWN", "IDLE", "READY", "SYNCHRONIZED", "VISIBLE", "FOCUSED", "STOPPING", "LOSS_PENDING", "EXITING",
+    };
+    const int idx = int(state);
+    return (idx >= 0 && idx < int(std::size(kNames))) ? kNames[idx] : "OTHER";
 }
 
 void XrContext::HandleStateChange(XrSessionState state) {
     m_state = state;
-    RC_LOGI("Session state %d", int(state));
+    RC_LOGI("Session state %d (%s)", int(state), SessionStateString(state));
     if (state == XR_SESSION_STATE_READY) {
         XrSessionBeginInfo bi{XR_TYPE_SESSION_BEGIN_INFO};
         bi.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
@@ -622,6 +708,7 @@ void XrContext::HandleStateChange(XrSessionState state) {
     } else if (state == XR_SESSION_STATE_STOPPING) {
         xrEndSession(m_session);
         m_running = false;
+        m_perfSet = false;
     }
 }
 
@@ -649,13 +736,16 @@ bool XrContext::PollEvents() {
                 m_rateLoweredBySystem = m_targetHz > 0 && std::fabs(e->fromDisplayRefreshRate - m_targetHz) < 0.5f &&
                                         e->toDisplayRefreshRate < m_targetHz - 0.5f;
                 if (m_rateLoweredBySystem)
-                    RC_LOGW("Refresh rate: the headset lowered it from %.0f to %.0f Hz itself (heat: %s; Meta's first step "
-                            "against heat is 72 Hz)", e->fromDisplayRefreshRate, e->toDisplayRefreshRate, ThermalStatus());
+                    RC_LOGW("Refresh rate: the headset lowered it from %.0f to %.0f Hz itself (heat: %s; thermal throttling)",
+                            e->fromDisplayRefreshRate, e->toDisplayRefreshRate, ThermalStatus());
                 else
                     RC_LOGI("Refresh rate changed from %.0f to %.0f Hz (heat: %s)", e->fromDisplayRefreshRate,
                             e->toDisplayRefreshRate, ThermalStatus());
                 break;
             }
+            case XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED:
+                RC_LOGI("OpenXR event: interaction profile changed");
+                break;
             case XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING:
                 return false;
             default:
@@ -710,6 +800,12 @@ bool XrContext::CreateSwapchain(int width, int height, int64_t format, int array
     ci.arraySize = uint32_t(arraySize);
     ci.mipCount = uint32_t(mipCount);
     XrResult result = xrCreateSwapchain(m_session, &ci, &created.handle);
+    if (result == XR_ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED && ci.format != m_colorSwapchainFormat) {
+        RC_LOGW("Swapchain format 0x%llx unsupported, retrying with runtime color format 0x%llx",
+                static_cast<unsigned long long>(ci.format), static_cast<unsigned long long>(m_colorSwapchainFormat));
+        ci.format = m_colorSwapchainFormat;
+        result = xrCreateSwapchain(m_session, &ci, &created.handle);
+    }
     if (result == XR_ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED && ci.format != GL_RGBA8) {
         RC_LOGW("Swapchain format 0x%llx unsupported, retrying with GL_RGBA8",
                 static_cast<unsigned long long>(ci.format));
@@ -905,7 +1001,16 @@ bool XrContext::BeginFrame(FrameState& frame) {
     // filled the views. It used to be ignored: on a failure the two XrView stay zeroed, e.fov
     // becomes 0/0/0/0, and the app's new fov comparison line would then read as a contract
     // mismatch rather than as what it is - no runtime answer at all. Log only, at most 1 Hz.
-    frame.viewsValid = !XR_FAILED(located) && count >= 2;
+    auto fovValid = [](const XrFovf& f) {
+        constexpr float kMaxAngle = 1.56f;
+        return std::isfinite(f.angleLeft) && std::isfinite(f.angleRight) && std::isfinite(f.angleUp) &&
+               std::isfinite(f.angleDown) && f.angleLeft < f.angleRight && f.angleDown < f.angleUp &&
+               std::fabs(f.angleLeft) < kMaxAngle && std::fabs(f.angleRight) < kMaxAngle &&
+               std::fabs(f.angleUp) < kMaxAngle && std::fabs(f.angleDown) < kMaxAngle;
+    };
+    const bool viewsOrientValid = (vs.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT) != 0;
+    frame.viewsValid = !XR_FAILED(located) && count >= 2 && viewsOrientValid && fovValid(views[0].fov) &&
+                       fovValid(views[1].fov);
     if (!frame.viewsValid) {
         static int64_t s_locateWarnNs = 0;
         const int64_t now = rc::NowNs();
@@ -979,7 +1084,7 @@ void XrContext::EndFrame(const FrameState& frame, const std::vector<const XrComp
 
     std::vector<const XrCompositionLayerBaseHeader*> layers;
     XrCompositionLayerPassthroughFB pt{XR_TYPE_COMPOSITION_LAYER_PASSTHROUGH_FB};
-    if (m_passthroughActive && m_passthroughLayer) {
+    if (frame.shouldRender && m_passthroughActive && m_passthroughLayer && !m_passthroughFallbackAlpha) {
         pt.layerHandle = m_passthroughLayer;
         pt.flags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
         layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&pt));
@@ -1006,12 +1111,17 @@ void XrContext::EndFrame(const FrameState& frame, const std::vector<const XrComp
     // assignment.
     const int delta = std::clamp(displayDeltaFrames, -3, 0);
     fei.displayTime = frame.predictedDisplayTime + (int64_t)delta * frame.period;
-    fei.environmentBlendMode = m_passthroughActive && m_alphaBlend && !m_passthroughLayer ? XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND
-                                                                                         : XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+    const bool useAlphaBlend =
+        m_passthroughActive && ((m_alphaBlend && !m_passthroughLayer) || m_passthroughFallbackAlpha);
+    fei.environmentBlendMode = useAlphaBlend ? XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND : m_defaultBlendMode;
     fei.layerCount = uint32_t(layers.size());
     fei.layers = layers.data();
     const XrResult r = xrEndFrame(m_session, &fei);
-    if (XR_FAILED(r)) RC_LOGW("xrEndFrame: %s", XrResultString(r));
+    if (XR_FAILED(r)) {
+        RC_LOGW("xrEndFrame: %s (layers=%zu underlays=%zu overlays=%zu projReady=%d alpha=%d blend=%d)",
+                XrResultString(r), layers.size(), underlays.size(), overlays.size(), int(projectionReady),
+                int(projectionHasAlpha), int(fei.environmentBlendMode));
+    }
     RetryRetiredSwapchains();
 }
 
@@ -1036,11 +1146,11 @@ float XrContext::RefreshRate() const {
     return hz;
 }
 
-// Sustained low, always. It is a range the headset scales within, not a fixed clock: on a Quest
-// CPU levels 2 to 4 and GPU 1 to 4, raised as soon as the work needs it. Sustained high pins the
-// CPU at 4 and keeps the GPU at 3 or more, the same ceilings with a far higher floor, and the
-// headsets ran hot with it while streaming. It is also what a Quest app gets that asks for
-// nothing, so this is asked for as soon as the session runs.
+// Low is what a Quest app gets that asks for nothing, so the session starts there; the app raises
+// it to high while VR frames or a UI layer are on screen. It is a range the headset scales within,
+// not a fixed clock: on a Quest CPU levels 2 to 4 and GPU 1 to 4, raised as soon as the work needs
+// it. Sustained high pins the CPU at 4 and keeps the GPU at 3 or more, the same ceilings with a
+// far higher floor, and the headsets ran hot with it while streaming.
 void XrContext::SetPerformanceLevels(bool high) {
     if (!HasExtension(XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME) || !m_running) return;
     if (m_perfSet && m_perfHigh == high) return;
@@ -1083,12 +1193,21 @@ void XrContext::EnumerateRefreshRates() {
     if (XR_FAILED(r)) RC_LOGW("Refresh rates: enumeration failed (%s)", XrResultString(r));
     std::string list;
     for (float rate : m_refreshRates) list += (list.empty() ? "" : ", ") + std::to_string(int(std::lround(rate)));
-    if (m_refreshRates.empty()) RC_LOGW("Refresh rates: the headset listed none, so only 72 Hz is offered");
-    else RC_LOGI("Refresh rates: %s Hz", list.c_str());
+    if (m_refreshRates.empty()) {
+        if (m_measuredPeriodNs > 0) {
+            const float measured = std::clamp(std::round(1e9f / float(m_measuredPeriodNs)), 45.f, 144.f);
+            m_refreshRates = {measured};
+            RC_LOGW("Refresh rates: the headset listed none, using measured %.0f Hz", measured);
+        } else {
+            m_refreshRates = {72.f};
+            RC_LOGW("Refresh rates: the headset listed none, so only 72 Hz is offered");
+        }
+    } else {
+        RC_LOGI("Refresh rates: %s Hz", list.c_str());
+    }
     if (const std::string forced = RefreshRateOverride(); !forced.empty())
         RC_LOGW("Refresh rate: the developer setting debug.oculus.refreshRate = %s sets the display's rate, "
                 "whatever this app asks for", forced.c_str());
-    if (m_refreshRates.empty()) m_refreshRates = {72.f};
     // ROUND18 L8-TELEM: one line naming every rate the runtime honors, the 72 Hz fallback included.
     std::string supported;
     for (float rate : m_refreshRates) supported += (supported.empty() ? "" : ", ") + std::to_string(int(std::lround(rate)));
@@ -1147,6 +1266,11 @@ void XrContext::SetPassthrough(bool enable) {
         m_passthroughActive = enable;
         return;
     }
+    if (!enable && m_passthroughFallbackAlpha) {
+        m_passthroughFallbackAlpha = false;
+        m_passthroughActive = false;
+        return;
+    }
     if (!m_passthrough || !m_passthroughLayer) return;
     bool startOk = false, resumeOk = false, pauseLayerOk = false, pauseOk = false;
     if (enable) {
@@ -1165,6 +1289,14 @@ void XrContext::SetPassthrough(bool enable) {
     if (t.rollbackPause) {
         if (auto pause = GetProc<PFN_xrPassthroughPauseFB>(m_instance, "xrPassthroughPauseFB")) pause(m_passthrough);
     }
+    if (enable && !t.nextActive && m_alphaBlendSupported) {
+        RC_LOGW("FB passthrough start/resume failed (startOk=%d resumeOk=%d); falling back to ALPHA_BLEND",
+                int(startOk), int(resumeOk));
+        m_passthroughFallbackAlpha = true;
+        m_passthroughActive = true;
+        return;
+    }
+    if (!enable || t.nextActive) m_passthroughFallbackAlpha = false;
     m_passthroughActive = t.nextActive;
 }
 

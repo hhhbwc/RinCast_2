@@ -61,6 +61,7 @@ class VrBridgeHost {
     UINT VendorId() const { return m_gpu.vendorId; }
     // Shared texture for a slot (same device as Device()).
     ComPtr<ID3D11Texture2D> SlotTexture(int slot) const {
+        if (slot < 0 || slot >= rcvr::kFrameSlots) return nullptr;
         std::lock_guard lock(m_mutex);
         return m_textures[slot];
     }

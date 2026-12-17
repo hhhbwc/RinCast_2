@@ -505,6 +505,10 @@ void VideoDecoder::InputLoop() {
         }
         if (Ioctl(m_device, VIDIOC_QBUF, &buf) < 0) {
             Warn("the driver refused a frame");
+            std::lock_guard lock(m_mutex);
+            m_queue.clear();
+            m_chain.OnQueueEviction();
+            m_needKeyframe = true;
             continue;
         }
         m_bitstreamFree[size_t(index)] = false;

@@ -2,6 +2,8 @@
 // texture blits used to feed compositor layers.
 #pragma once
 
+#include <vector>
+
 #include "rc/frame_generation.h"
 #include "gl.h"
 #include "math.h"
@@ -53,6 +55,9 @@ class SceneRenderer {
                       float v0 = 0, float u1 = 1, float v1 = 1, const VideoFoveation* foveation = nullptr,
                       float sharpen = 0.0f, float vibrance = 0.0f, float darkGamma = 0.0f,
                       int srcWidth = 0, int srcHeight = 0);
+    // Copies a non-stereo (2D desktop monitor) external texture into dstFbo without VR stereo seam clamping.
+    void BlitExternalMono(GLuint dstFbo, GLuint texture, int width, int height, const float* crop = nullptr,
+                          int srcWidth = 0, int srcHeight = 0, float u0 = 0, float v0 = 0, float u1 = 1, float v1 = 1);
     void SetVrImageAdjust(float sharpen, float vibrance, float darkGamma) {
         m_vrSharpen = sharpen;
         m_vrVibrance = vibrance;
@@ -67,7 +72,8 @@ class SceneRenderer {
                               int srcW, int srcH, const VideoFoveation* foveation,
                               float u0 = 0, float v0 = 0, float u1 = 1, float v1 = 1);
     // Keeps a width x height video frame as a normal texture, gamma-encoded, then draws it to dstFbo:
-    bool KeepVideo(GLuint texture, const float* crop, int width, int height, const VideoFoveation* foveation = nullptr);
+    bool KeepVideo(GLuint texture, const float* crop, int width, int height, const VideoFoveation* foveation = nullptr,
+                   int srcWidth = 0, int srcHeight = 0);
     void DrawKept(GLuint dstFbo, int dstW, int dstH);
     void DrawKeptUpscaled(GLuint dstFbo, int dstW, int dstH,
                           float u0 = 0, float v0 = 0, float u1 = 1, float v1 = 1);  // through Snapdragon Game Super Resolution
@@ -90,9 +96,10 @@ class SceneRenderer {
     void Blit2DAlpha(GLuint texture, int width, int height, float alpha);
 
    private:
-    Program m_panel2D, m_panelExt, m_beam, m_dot, m_blitExt, m_blit2D, m_blitExtGamma, m_blitExtGsr, m_gsr, m_kept, m_keptMoved, m_externalMoved;
+    Program m_panel2D, m_panelExt, m_beam, m_dot, m_blitExt, m_blitExtMono, m_blit2D, m_blitExtGamma, m_blitExtGsr, m_gsr, m_kept, m_keptMoved, m_externalMoved;
     GLuint m_motionTexture = 0;
     int m_motionWidth = 0, m_motionHeight = 0;
+    std::vector<uint8_t> m_motionUpload;
     bool m_upscalerReady = false;
     bool m_blitExtGsrReady = false;
     bool m_externalMovedReady = false;
@@ -111,6 +118,7 @@ class SceneRenderer {
     GLuint m_gsrTexture = 0, m_gsrFbo = 0;
     int m_gsrWidth = 0, m_gsrHeight = 0;
     int m_gsrFailedWidth = 0, m_gsrFailedHeight = 0;
+    GLint m_maxTexSize = 4096;
     bool m_keptValid = false;
     GLuint m_gridVao = 0, m_gridVbo = 0;
     GLuint m_beamVao = 0, m_beamVbo = 0;

@@ -5,6 +5,8 @@
 #include <tlhelp32.h>
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <fstream>
 #include <mutex>
 #include <regex>
@@ -65,8 +67,10 @@ bool IsRunning() { return IsProcessRunning(L"vrserver.exe") || IsProcessRunning(
 
 static fs::path OpenVrPathsFile();
 static bool ReadJsonFile(const fs::path& path, json& out);
+static bool RegisterDriverLocked();
 static void ForceRinCastDriver();
 static void StartForcedDriverWatch();
+static std::mutex g_forceMutex;  // openvrpaths.vrpath, steamvr.vrsettings, and the forced-driver note
 static std::atomic<int64_t> g_launchNs{0};
 
 void Launch() {
@@ -95,6 +99,7 @@ void Shutdown() {
 }
 
 void Restart() {
+    g_launchNs = rc::NowNs();
     Shutdown();
     for (int i = 0; i < 50 && IsRunning(); i++) Sleep(100);
     Sleep(500);
@@ -139,7 +144,7 @@ bool IsDriverRegistered() {
     return false;
 }
 
-bool RegisterDriver() {
+static bool RegisterDriverLocked() {
     if (IsDriverRegistered()) return true;
     const fs::path dir = DriverDirectory();
     std::error_code ec;
@@ -166,11 +171,17 @@ bool RegisterDriver() {
                 Narrow(pathsFile.wstring()).c_str());
         return false;
     }
+    if (ec) return false;
     auto drivers = j.contains("external_drivers") && j["external_drivers"].is_array() ? j["external_drivers"] : json::array();
     drivers.push_back(Narrow(dir.wstring()));
     j["external_drivers"] = drivers;
     fs::create_directories(pathsFile.parent_path(), ec);
     return WriteFileAtomic(pathsFile, j.dump(1, '\t'));
+}
+
+bool RegisterDriver() {
+    std::lock_guard lock(g_forceMutex);
+    return RegisterDriverLocked();
 }
 
 // ---- Making sure SteamVR started by RinCast runs RinCast's driver ----
@@ -183,8 +194,6 @@ bool RegisterDriver() {
 // setting names it. The setting is put back once SteamVR has closed, so SteamVR started
 // without RinCast picks its headset as before.
 
-static std::mutex g_forceMutex;  // the two files below, and the note of what was there before
-
 static fs::path ForcedNoteFile() { return DataDir() / L"steamvr-forced-driver.json"; }
 
 static fs::path SteamVrSettingsFile() {
@@ -195,8 +204,10 @@ static fs::path SteamVrSettingsFile() {
             const json j = json::parse(bytes.begin(), bytes.end());
             if (j.is_object()) {
                 const auto it = j.find("config");
-                if (it != j.end() && it->is_array() && !it->empty() && (*it)[0].is_string())
-                    return fs::path(Widen((*it)[0].get<std::string>())) / "steamvr.vrsettings";
+                if (it != j.end() && it->is_array() && !it->empty() && (*it)[0].is_string()) {
+                    const std::string cfg = (*it)[0].get<std::string>();
+                    if (!cfg.empty()) return fs::path(Widen(cfg)) / "steamvr.vrsettings";
+                }
             }
         } catch (...) {
         }
@@ -232,7 +243,7 @@ static void PutOurDriverFirst() {
     const fs::path ours = DriverDirectory();
     std::error_code ec;
     if (!fs::exists(ours / "driver.vrdrivermanifest", ec)) return;
-    if (!IsDriverRegistered() && !RegisterDriver()) return;
+    if (!IsDriverRegistered() && !RegisterDriverLocked()) return;
     const fs::path pathsFile = OpenVrPathsFile();
     if (pathsFile.empty()) return;
     json j;
@@ -281,13 +292,17 @@ static void ForceRinCastDriver() {
                 Narrow(file.wstring()).c_str());
         return;
     }
+    if (ec) return;
     json& steamvr = settings["steamvr"];
     if (!steamvr.is_object()) steamvr = json::object();
     // What to put back: noted only once, so a launch after one that wasn't cleaned up (the
     // streamer closed while SteamVR ran) doesn't take our own value for the user's.
+    bool createdNote = false;
     if (!fs::exists(ForcedNoteFile(), ec)) {
+        if (ec) return;
         const json previous = steamvr.contains("forcedDriver") ? steamvr["forcedDriver"] : json();
         if (!WriteFileAtomic(ForcedNoteFile(), json{{"previous", previous}}.dump())) return;
+        createdNote = true;
     }
     steamvr["forcedDriver"] = "rincast";
     // A driver SteamVR blocked after a crash (safe mode) or that was turned off stays off.
@@ -295,63 +310,93 @@ static void ForceRinCastDriver() {
     if (!ours.is_object()) ours = json::object();
     ours["enable"] = true;
     ours["blocked_by_safe_mode"] = false;
-    if (WriteFileAtomic(file, settings.dump(3))) RC_LOGI("SteamVR: starting with RinCast's driver forced");
+    fs::create_directories(file.parent_path(), ec);
+    if (WriteFileAtomic(file, settings.dump(3))) {
+        RC_LOGI("SteamVR: starting with RinCast's driver forced");
+    } else if (createdNote) {
+        fs::remove(ForcedNoteFile(), ec);
+    }
 }
 
-static void RestoreForcedDriver(int64_t quietNs) {
+static bool RestoreForcedDriver(int64_t quietNs) {
     std::lock_guard lock(g_forceMutex);
     // Launched again meanwhile: that launch needs it.
-    if (IsRunning() || rc::NowNs() - g_launchNs.load() < quietNs) return;
+    if (IsRunning() || rc::NowNs() - g_launchNs.load() < quietNs) return false;
     json note;
-    if (!ReadJsonFile(ForcedNoteFile(), note)) return;
+    if (!ReadJsonFile(ForcedNoteFile(), note)) return false;
     const fs::path file = SteamVrSettingsFile();
-    json settings;
-    if (!file.empty() && ReadJsonFile(file, settings) && settings.contains("steamvr") && settings["steamvr"].is_object()) {
-        json& steamvr = settings["steamvr"];
-        // Changed since (in SteamVR's settings, by the user): theirs stays.
-        const auto forced = steamvr.find("forcedDriver");
-        if (forced != steamvr.end() && forced->is_string() && forced->get<std::string>() == "rincast") {
-            const json previous = note.value("previous", json());
-            if (previous.is_null()) steamvr.erase("forcedDriver");
-            else steamvr["forcedDriver"] = previous;
-            if (!WriteFileAtomic(file, settings.dump(3))) return;  // the note stays: tried again
-            RC_LOGI("SteamVR closed: its driver choice is back to what it was");
+    if (file.empty()) return false;  // settings path unavailable: keep the note to retry
+    std::error_code ec;
+    const bool exists = fs::exists(file, ec);
+    if (ec) return false;  // couldn't stat settings file: keep the note to retry
+    if (exists) {
+        json settings;
+        if (!ReadJsonFile(file, settings)) return false;  // temporarily unreadable/rewritten: keep the note to retry
+        if (settings.contains("steamvr") && settings["steamvr"].is_object()) {
+            json& steamvr = settings["steamvr"];
+            // Changed since (in SteamVR's settings, by the user): theirs stays.
+            const auto forced = steamvr.find("forcedDriver");
+            if (forced != steamvr.end() && forced->is_string() && forced->get<std::string>() == "rincast") {
+                const json previous = note.value("previous", json());
+                if (previous.is_null()) steamvr.erase("forcedDriver");
+                else steamvr["forcedDriver"] = previous;
+                if (!WriteFileAtomic(file, settings.dump(3))) return false;  // the note stays: tried again
+                RC_LOGI("SteamVR closed: its driver choice is back to what it was");
+            }
         }
     }
-    std::error_code ec;
     fs::remove(ForcedNoteFile(), ec);
+    return true;
 }
 
 // One thread for the streamer's lifetime: once SteamVR started by RinCast has closed (or never
 // came up), the forced driver is put back. Also cleans up after a streamer that closed while
 // SteamVR ran.
+static std::mutex g_watchMutex;
+static std::condition_variable g_watchCv;
+static bool g_watchStop = false;
+static std::thread g_watchThread;
+
 static void StartForcedDriverWatch() {
-    static std::once_flag once;
-    std::call_once(once, [] {
-        std::thread([] {
-            bool seenRunning = false;
-            for (;;) {
-                Sleep(2000);
-                std::error_code ec;
-                if (!fs::exists(ForcedNoteFile(), ec)) {
-                    seenRunning = false;
-                    continue;
-                }
-                if (IsRunning()) {
-                    seenRunning = true;
-                    continue;
-                }
-                // Steam takes a while to start it; and a restart (Restart) closes it first.
-                const int64_t quiet = seenRunning ? 20'000'000'000LL : 120'000'000'000LL;
-                if (rc::NowNs() - g_launchNs.load() < quiet) continue;
-                RestoreForcedDriver(quiet);
-                seenRunning = false;
+    std::lock_guard lock(g_watchMutex);
+    if (g_watchThread.joinable()) return;
+    g_watchStop = false;
+    g_watchThread = std::thread([] {
+        bool seenRunning = false;
+        for (;;) {
+            {
+                std::unique_lock lock(g_watchMutex);
+                if (g_watchCv.wait_for(lock, std::chrono::seconds(2), [] { return g_watchStop; })) break;
             }
-        }).detach();
+            std::error_code ec;
+            if (!fs::exists(ForcedNoteFile(), ec)) {
+                seenRunning = false;
+                continue;
+            }
+            if (IsRunning()) {
+                seenRunning = true;
+                continue;
+            }
+            // Steam takes a while to start it; and a restart (Restart) closes it first.
+            const int64_t quiet = seenRunning ? 20'000'000'000LL : 120'000'000'000LL;
+            if (rc::NowNs() - g_launchNs.load() < quiet) continue;
+            if (RestoreForcedDriver(quiet)) seenRunning = false;
+        }
     });
 }
 
 void WatchForcedDriver() { StartForcedDriverWatch(); }
+
+void StopForcedDriverWatch() {
+    std::thread t;
+    {
+        std::lock_guard lock(g_watchMutex);
+        g_watchStop = true;
+        t.swap(g_watchThread);
+    }
+    g_watchCv.notify_all();
+    if (t.joinable()) t.join();
+}
 
 }  // namespace rcs::steamvr
 
@@ -385,7 +430,10 @@ static bool SamePath(const std::wstring& a, const fs::path& b) {
     return !a.empty() && fs::equivalent(fs::path(a), b, ec);
 }
 
-bool IsRinCastAvailable() { return fs::exists(RinCastManifest()); }
+bool IsRinCastAvailable() {
+    std::error_code ec;
+    return fs::exists(RinCastManifest(), ec);
+}
 
 bool IsRinCastActive() { return SamePath(ActiveRuntime(), RinCastManifest()); }
 
@@ -400,7 +448,8 @@ bool SetActiveRuntime(const std::string& target) {
         manifest = RinCastManifest();
         // Public builds don't include it. Pointing Windows at a missing manifest would
         // break OpenXR for every app.
-        if (!fs::exists(manifest)) return false;
+        std::error_code ec;
+        if (!fs::exists(manifest, ec)) return false;
     } else if (target == "steamvr") {
         auto m = SteamVrManifest();
         if (!m) return false;

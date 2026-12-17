@@ -5,8 +5,9 @@
 
   Creates (once) a self-signed code-signing certificate "RinCast Test Signing"
   in CurrentUser\My, signs rincastaudio.sys and rincastaudio.cat, and exports
-  the public certificate as RinCastTest.cer next to them. install.ps1 trusts
-  that certificate on the target machine.
+  the public certificate as RinCastTest.cer plus its thumbprint as
+  RinCastTest.thumbprint next to them. install.ps1 trusts that certificate on
+  the target machine.
 
   Windows only loads test-signed kernel drivers with test signing enabled:
       bcdedit /set testsigning on     (elevated, then reboot; Secure Boot must be off)
@@ -27,6 +28,9 @@ if (-not $cert) {
         -CertStoreLocation Cert:\CurrentUser\My -KeyExportPolicy Exportable -NotAfter (Get-Date).AddYears(5)
 }
 Export-Certificate -Cert $cert -FilePath (Join-Path $Package 'RinCastTest.cer') | Out-Null
+# install.ps1 pins the certificate against this file when -ExpectedTestCertThumbprint is
+# not passed; without a writer here that check could never run.
+Set-Content -LiteralPath (Join-Path $Package 'RinCastTest.thumbprint') -Value $cert.Thumbprint -Encoding Ascii
 
 $signtool = $null
 foreach ($r in @((Join-Path $PSScriptRoot '..\..\deps\packages'), "${env:ProgramFiles(x86)}\Windows Kits\10\bin")) {

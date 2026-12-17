@@ -1,5 +1,6 @@
 #include "stream_server.h"
 
+#include <cstdlib>
 #include <cstring>
 #include <iterator>
 #include <set>
@@ -38,21 +39,52 @@ void EvictEarliest(Map& m) {
 // thing the user is currently looking at (and therefore what the approval is bound to).
 constexpr int64_t kPromptNs = 15'000'000'000LL;
 
+// Optional A/B override for UDP IP TOS / DSCP (default 0xB8 = DSCP EF / WMM AC_VO;
+// e.g. 0x80 = CS4 / AC_VI, 0x88 = AF41 / AC_VI, 0x00 = AC_BE).
+int StreamDscpTos() {
+    constexpr int kDefaultTos = 0xB8;
+    std::string raw;
+#ifdef _WIN32
+    char* buf = nullptr;
+    size_t len = 0;
+    if (_dupenv_s(&buf, &len, "RINCAST_DSCP_TOS") == 0 && buf) {
+        raw = buf;
+        std::free(buf);
+    }
+#else
+    if (const char* v = std::getenv("RINCAST_DSCP_TOS")) raw = v;
+#endif
+    const size_t a = raw.find_first_not_of(" \t\r\n");
+    if (a == std::string::npos) return kDefaultTos;
+    const size_t b = raw.find_last_not_of(" \t\r\n");
+    const std::string trimmed = raw.substr(a, b - a + 1);
+    char* end = nullptr;
+    const unsigned long val = std::strtoul(trimmed.c_str(), &end, 0);
+    if (!end || *end != '\0' || val > 0xFFul) return kDefaultTos;
+    return int(val);
+}
+
 }  // namespace
 
+StreamServer::~StreamServer() { Stop(); }
+
 bool StreamServer::Start() {
+    if (m_running || m_receiveThread.joinable() || m_discoveryThread.joinable() || m_discoveryV6Thread.joinable())
+        return false;
     rc::NetInit();
     if (!m_socket.Open(rc::kStreamPort)) {
         RC_LOGW("Stream port %u busy, using an ephemeral port", rc::kStreamPort);
         if (!m_socket.Open(0)) return false;
     }
     m_socket.SetBuffers(8 << 20, 8 << 20);  // absorb high-res IDR bursts without kernel send drops
-    m_socket.SetTos(0xB8);  // DSCP EF: hint Wi-Fi WMM to use the video/voice queue
+    const int dscpTos = StreamDscpTos();
+    m_socket.SetTos(dscpTos);  // default 0xB8 (DSCP EF); override via RINCAST_DSCP_TOS for WMM A/B
+    if (dscpTos != 0xB8) RC_LOGI("Stream server: experimental DSCP/TOS override = 0x%02X", dscpTos);
     if (!m_discovery.Open(rc::kDiscoveryPort, true, true)) RC_LOGW("Discovery port %u busy", rc::kDiscoveryPort);
     if (!m_discoveryV6.OpenV6(rc::kDiscoveryPort, true)) RC_LOGW("IPv6 discovery port %u busy", rc::kDiscoveryPort);
     m_running = true;
     m_receiveThread = std::thread([this] { ReceiveLoop(); });
-    m_discoveryThread = std::thread([this] { DiscoveryLoop(); });
+    if (m_discovery.IsOpen()) m_discoveryThread = std::thread([this] { DiscoveryLoop(); });
     if (m_discoveryV6.IsOpen()) m_discoveryV6Thread = std::thread([this] { DiscoveryV6Loop(); });
     RC_LOGI("Stream server listening on UDP %u", m_socket.LocalPort());
     return true;
@@ -210,6 +242,19 @@ void StreamServer::HandleHello(const uint8_t* data, size_t size, const rc::NetAd
     const Settings settings = SettingsStore::Get().Snapshot();
     const int64_t now = rc::NowNs();
 
+    // Verify Ed25519 identity signature before acquiring m_mutex so crypto never stalls
+    // ActiveSession() or UI approval calls.
+    {
+        rc::crypto::Key deviceKey;
+        rc::crypto::Signature sig;
+        if (rc::HexDecode(StrField(j, "deviceKey"), deviceKey.data(), deviceKey.size()) &&
+            rc::HexDecode(StrField(j, "deviceSig"), sig.data(), sig.size()) &&
+            rc::crypto::VerifyConnection(deviceKey, hello.publicKey, clientNonce, sig))
+            // Canonical form, not the caller's spelling: the value is compared against the key
+            // pinned in the settings file, and hex casing must not decide who gets in.
+            info.deviceKey = rc::HexEncode(deviceKey.data(), deviceKey.size());
+    }
+
     std::unique_lock lock(m_mutex);
 
     // The device state below is keyed by a string that comes straight off the network, so
@@ -227,19 +272,6 @@ void StreamServer::HandleHello(const uint8_t* data, size_t size, const rc::NetAd
         lock.unlock();
         m_socket.SendTo(from, welcome.data(), welcome.size());
         return;
-    }
-
-    // Which headset is this, really? The ID is only a claim; the signature over this
-    // connection's key is proof.
-    {
-        rc::crypto::Key deviceKey;
-        rc::crypto::Signature sig;
-        if (rc::HexDecode(StrField(j, "deviceKey"), deviceKey.data(), deviceKey.size()) &&
-            rc::HexDecode(StrField(j, "deviceSig"), sig.data(), sig.size()) &&
-            rc::crypto::VerifyConnection(deviceKey, hello.publicKey, clientNonce, sig))
-            // Canonical form, not the caller's spelling: the value is compared against the key
-            // pinned in the settings file, and hex casing must not decide who gets in.
-            info.deviceKey = rc::HexEncode(deviceKey.data(), deviceKey.size());
     }
 
     // Authorization.
@@ -339,7 +371,7 @@ void StreamServer::HandleHello(const uint8_t* data, size_t size, const rc::NetAd
     // so without a cap a single peer can grow this for the full minute the sweep below allows. A
     // PC never has more than a couple of handshakes in flight at once.
     constexpr size_t kMaxPendingHandshakes = 8;
-    while (m_handshakes.size() >= kMaxPendingHandshakes) {
+    if (m_handshakes.find(pkHex) == m_handshakes.end()) while (m_handshakes.size() >= kMaxPendingHandshakes) {
         auto oldest = m_handshakes.end();
         for (auto it = m_handshakes.begin(); it != m_handshakes.end(); ++it) {
             if (it->first == pkHex) continue;  // the entry this Hello is about to use
@@ -399,19 +431,27 @@ void StreamServer::HandleHello(const uint8_t* data, size_t size, const rc::NetAd
     if (!info.cloudSession.empty()) m_cloudSessions.erase(info.cloudSession);
     m_approved.erase(info.deviceId);
     auto previous = std::move(m_session);
-    m_session = session;
     lock.unlock();
 
     if (previous) {
         previous->Close("replaced");
         App::Get().OnSessionEnded(previous.get(), "replaced");
     }
+    lock.lock();
+    if (!m_running) {
+        lock.unlock();
+        return;
+    }
+    m_session = session;
+    lock.unlock();
+
     m_socket.SendTo(from, welcomeBytes.data(), welcomeBytes.size());
     RC_LOGI("Headset %s (%s) connected from %s%s", info.deviceName.c_str(), info.model.c_str(),
             from.ToString().c_str(), remote ? " [remote]" : "");
     (void)authorized;
+    if (ActiveSession() != session) return;
     session->Start();
-    App::Get().OnSessionStarted(session.get());
+    if (ActiveSession() == session) App::Get().OnSessionStarted(session.get());
 }
 
 void StreamServer::ReceiveLoop() {
@@ -489,6 +529,7 @@ void StreamServer::DiscoveryV6Loop() {
     rc::NetAddress from;
     std::set<uint32_t> joined;
     int64_t lastScan = 0;
+    int64_t lastReply = 0;
     while (m_running) {
         const int64_t now = rc::NowNs();
         if (now - lastScan > 2'000'000'000LL) {
@@ -504,14 +545,17 @@ void StreamServer::DiscoveryV6Loop() {
             // Gone: joined anew if it comes back.
             for (auto it = joined.begin(); it != joined.end();) it = present.count(*it) ? std::next(it) : joined.erase(it);
         }
-        const int n = m_discoveryV6.RecvFrom(buffer.data(), buffer.size(), from, 250);
+        const int n = m_discoveryV6.RecvFrom(buffer.data(), buffer.size(), from, 100);
         if (n < 0) {
             if (!m_running) break;
-            rc::SleepMs(250);
+            rc::SleepMs(100);
             continue;
         }
         rc::DiscoveryProbe probe;
-        if (n > 0 && from.IsLinkLocalV6() && rc::ParseProbe(buffer.data(), size_t(n), probe)) {
+        const int64_t replyNow = rc::NowNs();
+        if (n > 0 && from.IsLinkLocalV6() && replyNow - lastReply >= 20'000'000LL &&
+            rc::ParseProbe(buffer.data(), size_t(n), probe)) {
+            lastReply = replyNow;
             auto reply = MakeAnnounce(probe.nonce);
             m_discoveryV6.SendTo(from, reply.data(), reply.size());
         }
@@ -525,10 +569,10 @@ void StreamServer::DiscoveryLoop() {
     int64_t lastReply = 0;
     auto makeAnnounce = [this](uint32_t nonce) { return MakeAnnounce(nonce); };
     while (m_running) {
-        const int n = m_discovery.RecvFrom(buffer.data(), buffer.size(), from, 250);
+        const int n = m_discovery.RecvFrom(buffer.data(), buffer.size(), from, 100);
         if (n < 0) {
             if (!m_running) break;
-            rc::SleepMs(250);
+            rc::SleepMs(100);
             continue;
         }
         const int64_t now = rc::NowNs();

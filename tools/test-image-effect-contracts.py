@@ -42,7 +42,7 @@ CHUNK_KEY = {"grade": "kColorGradeFs", "cas": "kCasExtFs", "blit": "kBlitExtFs",
              "gsr": "kGsrFs", "blit_gsr": "kBlitExtGsrFs"}
 
 GL_MUTATIONS = {
-    "grade-noop": ("grade", "vec3 ColorGrade(vec3 g) {", "vec3 ColorGrade(vec3 g) { return g;"),
+    "grade-noop": ("grade", "mediump vec3 ColorGrade(mediump vec3 g) {", "mediump vec3 ColorGrade(mediump vec3 g) { return g;"),
     "dark-sign-flip": ("grade", "float gamma = 1.0 + uDarkGamma * shadowWeight;",
                        "float gamma = 1.0 - uDarkGamma * shadowWeight;"),
     "dark-unweighted": ("grade", "float shadowWeight = (1.0 - luma) * (1.0 - luma);",
@@ -53,7 +53,7 @@ GL_MUTATIONS = {
     "cas-strength-flat": ("cas", "float peak = -1.0 / mix(8.0, 5.0, strength);", "float peak = -1.0 / 8.0;"),
     "cas-early-return": ("cas", "if (strength <= 0.001 || stepUv.x <= 0.0 || stepUv.y <= 0.0) return e;",
                          "return e;"),
-    "cas-magnitude-zero": ("blit", "vec3 g = ApplyCasExt(uv, uCrop, uInvTexSize, uSharpen);",
+    "cas-magnitude-zero": ("blit", "vec3 g = ApplyCasExt(uv, uCrop, uInvTexSize, uSharpen * foveaWeight);",
                            "vec3 g = ApplyCasExt(uv, uCrop, uInvTexSize, 0.0);"),
     "grade-dropped": ("blit", "g = ColorGrade(g);", ""),
     "gsr-sharpen-hardcoded": ("gsr", "float sharpenScale = clamp(uSharpen, 0.0, 1.0) * 2.0;",
@@ -74,6 +74,53 @@ STATIC_MUTATIONS = {
                                         "const float effectiveSharpen = (!m_vrUpscaled && (m_stats.mbps == 0 || m_stats.mbps >= 35))"),
     "copy-renamed": ("strings", '{"vr.darkGamma", "Shadow depth"}', '{"vr.darkGamma", "Dark boost"}'),
     "copy-renamed-zh": ("strings", '{"vr.darkGamma", "暗部加深"}', '{"vr.darkGamma", "暗部增强"}'),
+    "desktop-blit-uses-stereo": (
+        "app",
+        "m_scene.BlitExternalMono(fbo, texture.texture, sc.width, sc.height, texture.crop, texture.width, texture.height);",
+        "m_scene.BlitExternal(fbo, texture.texture, sc.width, sc.height, texture.crop);",
+    ),
+    "desktop-blit-drops-flush": (
+        "app",
+        "m_scene.BlitExternalMono(fbo, texture.texture, sc.width, sc.height, texture.crop, texture.width, texture.height);\n"
+        "                        glBindFramebuffer(GL_FRAMEBUFFER, 0);\n"
+        "                        glFlush();",
+        "m_scene.BlitExternalMono(fbo, texture.texture, sc.width, sc.height, texture.crop, texture.width, texture.height);",
+    ),
+    "keepvideo-drops-src-dims": (
+        "app",
+        "m_scene.KeepVideo(texture.texture, texture.crop, m_vrEyeWidth * 2, m_vrEyeHeight, foveation,\n"
+        "                                               texture.width, texture.height);",
+        "m_scene.KeepVideo(texture.texture, texture.crop, m_vrEyeWidth * 2, m_vrEyeHeight, foveation);",
+    ),
+    "cas-ext-scales-invsize-by-crop": (
+        "scene",
+        "ApplyCasExtAt(clamp(crop.xy + uv * crop.zw, lo, hi), lo, hi, invSize, strength);",
+        "ApplyCasExtAt(clamp(crop.xy + uv * crop.zw, lo, hi), lo, hi, invSize * crop.zw, strength);",
+    ),
+    "ext-moved-scales-invtexsize-by-crop": (
+        "scene",
+        "ApplyCasExtAt(sampleUv, casLo, casHi, uInvTexSize, uSharpen * foveaWeight)",
+        "ApplyCasExtAt(sampleUv, casLo, casHi, uInvTexSize * uCrop.zw, uSharpen * foveaWeight)",
+    ),
+    "render-eyes-drops-scissor-reset": ("app", "glDisable(GL_SCISSOR_TEST);", "/* glDisable(GL_SCISSOR_TEST); */"),
+    "render-eyes-drops-depth-mask": ("app", "glDepthMask(GL_TRUE);", "/* glDepthMask(GL_TRUE); */"),
+    "render-eyes-drops-depth-invalidate": ("app", "glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &depthAttachment);", ""),
+    "gsr-reverts-mediump": ("scene", "precision highp float;\nprecision highp int;", "precision mediump float;"),
+    "blitextgsr-drops-awy-guard": (
+        "scene",
+        "float finalY = abs(aWY.x) > 1e-5 ? clamp(edgeSharpness * (aWY.y / aWY.x), minY, maxY) : c;",
+        "float finalY = clamp(edgeSharpness * (aWY.y / aWY.x), minY, maxY);",
+    ),
+    "keepvideo-drops-vertical-inset": (
+        "scene",
+        "vec2(min(eyeMin, eyeMid), min(yMin, yMid))",
+        "vec2(min(eyeMin, eyeMid), uCrop.y)",
+    ),
+    "latch-video-drops-idle-keyframe-poll": (
+        "app",
+        "if (dec && !dec->Failed() && dec->NeedsKeyframe()) {",
+        "if (false) {",
+    ),
 }
 
 VR_PROGRAMS = {
@@ -108,6 +155,30 @@ def load_coordinate_gate():
 
 def chunk_map(text: str) -> dict[str, str]:
     return {name: body for name, body in re.findall(r'static const char\* (\w+) = R"\((.*?)\)";', text, re.S)}
+
+
+def _compact(source: str) -> str:
+    stripped = re.sub(r"//[^\n]*|/\*[\s\S]*?\*/", "", source)
+    return re.sub(r"\s+", "", stripped)
+
+
+def _extract_function(source: str, signature: str) -> str:
+    idx = source.find(signature)
+    if idx < 0:
+        return ""
+    open_brace = source.find("{", idx)
+    if open_brace < 0:
+        return ""
+    depth = 0
+    for i in range(open_brace, len(source)):
+        ch = source[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return source[idx:i + 1]
+    return ""
 
 
 # ---------------------------------------------------------------------------
@@ -384,6 +455,86 @@ def run_wiring_checks(texts: dict[str, str], limits: dict[str, float]) -> tuple[
     check(out, "WIRING-05-darkgamma-copy-matches-direction", len(dark_labels) == 7 and not bad_dark,
           f"vr.darkGamma labels ({len(dark_labels)}/7): unexpected={bad_dark or 'none'}")
 
+    latch_video = _compact(_extract_function(app_text, "void App::LatchVideo("))
+    mon_idx = latch_video.find("m_monitorFresh[id]=false;")
+    mon_block = latch_video[mon_idx:] if mon_idx >= 0 else ""
+    mono_pos = mon_block.find(
+        "m_scene.BlitExternalMono(fbo,texture.texture,sc.width,sc.height,texture.crop,texture.width,texture.height);"
+    )
+    flush_pos = mon_block.find("glBindFramebuffer(GL_FRAMEBUFFER,0);glFlush();", mono_pos if mono_pos >= 0 else 0)
+    rel_pos = mon_block.find("m_xr.ReleaseImage(sc)", flush_pos if flush_pos >= 0 else 0)
+    stereo_in_mon = "m_scene.BlitExternal(fbo,texture.texture,sc.width,sc.height" in mon_block
+    check(out, "WIRING-06-desktop-monitor-mono-blit-and-flush",
+          mono_pos >= 0 and not stereo_in_mon and flush_pos > mono_pos and rel_pos > flush_pos,
+          f"monitor BlitExternalMono={mono_pos >= 0} stereo_leak={stereo_in_mon} "
+          f"flush_before_release={flush_pos > mono_pos and rel_pos > flush_pos}")
+
+    keep_with_src = latch_video.count(
+        "m_scene.KeepVideo(texture.texture,texture.crop,m_vrEyeWidth*2,m_vrEyeHeight,foveation,texture.width,texture.height);"
+    )
+    keep_without_src = "m_scene.KeepVideo(texture.texture,texture.crop,m_vrEyeWidth*2,m_vrEyeHeight,foveation);" in latch_video
+    cas_ext_chunk = _compact(source.get("kCasExtFs", ""))
+    ext_moved_chunk = _compact(source.get("kExternalMovedFs", ""))
+    cas_inv_ok = (
+        "ApplyCasExtAt(clamp(crop.xy+uv*crop.zw,lo,hi),lo,hi,invSize,strength);" in cas_ext_chunk
+        and "invSize*crop.zw" not in cas_ext_chunk
+        and "invSize*uCrop.zw" not in cas_ext_chunk
+    )
+    moved_inv_ok = (
+        "ApplyCasExtAt(sampleUv,casLo,casHi,uInvTexSize,uSharpen*foveaWeight)" in ext_moved_chunk
+        and "uInvTexSize*uCrop.zw" not in ext_moved_chunk
+    )
+    check(out, "WIRING-07-keepvideo-src-dims-and-cas-invsize",
+          keep_with_src >= 2 and not keep_without_src and cas_inv_ok and moved_inv_ok,
+          f"KeepVideo(srcW,srcH)={keep_with_src} missing_src={keep_without_src} "
+          f"ApplyCasExt_invSize_direct={cas_inv_ok} kExternalMovedFs_uInvTexSize_direct={moved_inv_ok}")
+
+    render_eyes = _compact(_extract_function(app_text, "void App::RenderEyes("))
+    scissor_pos = render_eyes.find("glDisable(GL_SCISSOR_TEST);")
+    depth_mask_pos = render_eyes.find("glDepthMask(GL_TRUE);")
+    clear_pos = render_eyes.find("glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);")
+    invalidate_ok = "glInvalidateFramebuffer(GL_FRAMEBUFFER,1,&depthAttachment);" in render_eyes
+    check(out, "WIRING-08-render-eyes-state-reset-and-depth-invalidate",
+          scissor_pos >= 0 and depth_mask_pos >= 0 and clear_pos > scissor_pos and clear_pos > depth_mask_pos and invalidate_ok,
+          f"scissor_before_clear={scissor_pos >= 0 and clear_pos > scissor_pos} "
+          f"depthMask_before_clear={depth_mask_pos >= 0 and clear_pos > depth_mask_pos} "
+          f"invalidate_depth={invalidate_ok}")
+
+    gsr_src = _compact(source.get("kGsrFs", ""))
+    blit_gsr_src = _compact(source.get("kBlitExtGsrFs", ""))
+    gamma_src = _compact(source.get("kBlitExtGammaFs", ""))
+    gsr_highp_ok = (
+        "precisionhighpfloat;" in gsr_src
+        and "precisionhighpint;" in gsr_src
+        and "precisionmediumpfloat;" not in gsr_src
+        and "floatfinalY=abs(aWY.x)>1e-5?clamp(edgeSharpness*(aWY.y/aWY.x),minY,maxY):color.w;" in gsr_src
+    )
+    blit_gsr_ok = (
+        "precisionhighpint;" in blit_gsr_src
+        and "floatfinalY=abs(aWY.x)>1e-5?clamp(edgeSharpness*(aWY.y/aWY.x),minY,maxY):c;" in blit_gsr_src
+    )
+    gamma_seam_ok = (
+        "floatyMin=uCrop.y+halfTexel.y;" in gamma_src
+        and "floatyMax=uCrop.y+uCrop.w-halfTexel.y;" in gamma_src
+        and "floatyMid=uCrop.y+0.5*uCrop.w;" in gamma_src
+        and "vec2(min(eyeMin,eyeMid),min(yMin,yMid))" in gamma_src
+        and "vec2(max(eyeMax,eyeMid),max(yMax,yMid))" in gamma_src
+    )
+    check(out, "WIRING-09-gsr-precision-nan-and-keepvideo-vertical-seam",
+          gsr_highp_ok and blit_gsr_ok and gamma_seam_ok,
+          f"kGsrFs_highp_and_guard={gsr_highp_ok} kBlitExtGsrFs_int_and_guard={blit_gsr_ok} "
+          f"kBlitExtGammaFs_vertical_inset={gamma_seam_ok}")
+
+    latch_video = _compact(_extract_function(app_text, "void App::LatchVideo("))
+    idle_poll_ok = (
+        "if(dec&&!dec->Failed()&&dec->NeedsKeyframe()){" in latch_video
+        and "m_refChainBroken[id]=true;" in latch_video
+        and "m_client.RequestKeyframe(id);" in latch_video
+    )
+    check(out, "WIRING-10-latch-video-idle-keyframe-poll",
+          idle_poll_ok,
+          f"LatchVideo_polls_NeedsKeyframe_and_requests={idle_poll_ok}")
+
     for entry in REGISTER:
         absent = [token for path, token in entry["text"] if token not in texts[str(path)]]
         check(out, f"REGISTER-live-{entry['id']}", not absent,
@@ -448,8 +599,9 @@ def mutated_source(mutations: list[str]) -> dict[str, str]:
     return source
 
 
-def run_once(args, mutations: list[str], label: str) -> tuple[int, Path]:
-    coord = load_coordinate_gate()
+def run_once(args, mutations: list[str], label: str, coord=None) -> tuple[int, Path]:
+    if coord is None:
+        coord = load_coordinate_gate()
     texts = build_texts(mutations)
     limits = parse_limits(texts[str(BOUNDS)])
     source = mutated_source(mutations)
@@ -506,20 +658,38 @@ def run_once(args, mutations: list[str], label: str) -> tuple[int, Path]:
 
 
 def selftest(args) -> int:
-    code, path = run_once(args, [], "current")
+    import contextlib
+    import io
+    import traceback
+
+    coord = load_coordinate_gate()
+    code, path = run_once(args, [], "current", coord=coord)
     print(f"\nbaseline: {'GREEN' if code == 0 else 'RED'} ({path})\n")
     if code != 0:
         return code
     failures = []
     for name in sorted(list(GL_MUTATIONS) + list(STATIC_MUTATIONS)):
-        proc = subprocess.run([sys.executable, str(Path(__file__)), "--mutate", name,
-                               "--label", f"mut-{name}", "--out", str(args.out)],
-                              capture_output=True, text=True, timeout=900)
-        caught = [line.split()[1] for line in proc.stdout.splitlines()
-                  if line.startswith("FAIL ") and not line.startswith("FAIL current")]
-        verdict = "CAUGHT" if proc.returncode == 1 else ("SURVIVED" if proc.returncode == 0 else "ERROR")
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        caught = []
+        try:
+            with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                mut_code, _ = run_once(args, [name], f"mut-{name}", coord=coord)
+            out_text = out_buf.getvalue()
+            err_text = err_buf.getvalue()
+            caught = [line.split()[1] for line in out_text.splitlines()
+                      if line.startswith("FAIL ") and not line.startswith("FAIL current")]
+            verdict = "CAUGHT" if mut_code == 1 else ("SURVIVED" if mut_code == 0 else "ERROR")
+        except KeyboardInterrupt:
+            raise
+        except BaseException as exc:
+            out_text = out_buf.getvalue()
+            err_text = err_buf.getvalue() + "\n" + traceback.format_exc()
+            verdict = "ERROR"
+            if isinstance(exc, SystemExit):
+                err_text += f"\nunexpected SystemExit({exc.code!r}) during in-process mutation"
         if verdict != "CAUGHT":
-            failures.append((name, verdict, proc.stdout[-400:], proc.stderr[-400:]))
+            failures.append((name, verdict, out_text[-400:], err_text[-400:]))
         print(f"{verdict:8} {name:28} killed_by={caught[:4] or 'none'}")
     if failures:
         for name, verdict, stdout, stderr in failures:

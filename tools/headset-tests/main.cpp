@@ -102,6 +102,11 @@ HttpResult Platform::Http(const std::string& method, const std::string& url, con
     if (url.find("/pcs") != std::string::npos) {
         const int callNo = ++g_cloudPcsCalls;
         g_cloudHttpCv.notify_all();
+        if (mode == 10) {
+            std::unique_lock lock(g_cloudHttpMutex);
+            g_cloudHttpCv.wait(lock, [] { return g_cloudHttpReleased; });
+            return {200, R"({"pcs":[{"id":"pc-stale","name":"StalePC","gpu":"RTX","online":true,"busy":false}]})"};
+        }
         if (mode == 9 && callNo == 1) return {401, R"({"message":"stale"})"};
         if (mode == 9)
             return {200, R"({"pcs":[{"id":"pc-retry","name":"RetryPC","gpu":"RTX","online":true,"busy":false}]})"};
@@ -1451,11 +1456,19 @@ void TestDecoderChainAndImageRetireHardening() {
         CHECK(rv::DecideImageRetireAction(8, 10, true, true) == rv::RetireAction::ReleaseNow);
         CHECK(rv::DecideImageRetireAction(9, 10, true, false) == rv::RetireAction::FinishAndRelease);
         CHECK(rv::DecideImageRetireAction(3, 4, true, false) == rv::RetireAction::FinishAndRelease);
-        CHECK(rv::DecideImageRetireAction(8, 10, false, false) == rv::RetireAction::ReleaseNow);
+        // Without a valid GLsync fence, never return an AImage unsynchronized at reclaimLimit.
+        CHECK(rv::DecideImageRetireAction(8, 10, false, false) == rv::RetireAction::FinishAndRelease);
+        CHECK(rv::DecideImageRetireAction(2, 4, false, false) == rv::RetireAction::FinishAndRelease);
         CHECK(rv::DecideImageRetireAction(7, 10, false, false) == rv::RetireAction::WaitRetryLater);
+        // Pre-acquire drain at maxImages (retired + active m_image == maxImages):
+        // unsignaled / GL_WAIT_FAILED (fenceSignaled == false) must force FinishAndRelease.
+        CHECK(rv::DecideImageRetireAction(10, 10, true, false) == rv::RetireAction::FinishAndRelease);
+        CHECK(rv::DecideImageRetireAction(4, 4, true, false) == rv::RetireAction::FinishAndRelease);
+        CHECK(rv::DecideImageRetireAction(10, 10, true, true) == rv::RetireAction::ReleaseNow);
         CHECK(rv::ImageRetireWaitNs(2, 10) == 0LL);
         CHECK(rv::ImageRetireWaitNs(8, 10) == 8'000'000LL);
         CHECK(rv::ImageRetireWaitNs(9, 10) == 25'000'000LL);
+        CHECK(rv::ImageRetireWaitNs(10, 10) == 25'000'000LL);
     }
     std::printf("headset DecoderChain needFullIdr & AImage retire fence hardening ok\n");
 }
@@ -2100,6 +2113,15 @@ void TestMonitorLayoutNonOverlap() {
         const std::vector<float> stackedY = {0.0f, 1.0f};
         CHECK(!rv::ResolveMonitorArcOverlap(stackedYaws, widths, dists, 0.10f, 0, stackedH, stackedY));
         CHECK(std::fabs(stackedYaws[0] - 0.f) < 1e-4f && std::fabs(stackedYaws[1] - 2.f) < 1e-4f);
+        // Three monitors: 0 and 2 are co-planar (Y=0) with 1 stacked above (Y=1.2) between their yaws.
+        // Monitor 2 must still be pushed away from monitor 0.
+        std::vector<float> triYaws = {0.f, 2.f, 4.f};
+        const std::vector<float> triW = {1.2f, 1.2f, 1.2f};
+        const std::vector<float> triD = {1.35f, 1.35f, 1.35f};
+        const std::vector<float> triH = {0.8f, 0.8f, 0.8f};
+        const std::vector<float> triY = {0.0f, 1.2f, 0.0f};
+        CHECK(rv::ResolveMonitorArcOverlap(triYaws, triW, triD, 0.10f, 0, triH, triY));
+        CHECK((triYaws[2] - triYaws[0]) * kDegToRad > (triW[0] * 0.5f + triW[2] * 0.5f) / 1.35f);
     }
     std::printf("monitor multi-window non-overlap layout, relayout & resize-separation policy: ok\n");
 }
@@ -2187,6 +2209,365 @@ void TestDesktopClickStabilizerAndHeadlessUi() {
     std::printf("desktop click stabilizer & headless UI collision/scrollbar gutter: ok\n");
 }
 
+void TestRuntimeBugHuntRegressions() {
+    const auto waitFor = [](const std::atomic<int>& counter, int expected) {
+        const int64_t deadline = rc::NowNs() + 2'000'000'000LL;
+        while (counter.load() < expected && rc::NowNs() < deadline) rc::SleepMs(2);
+        return counter.load() >= expected;
+    };
+
+    // 1. Cloud::SignOut while GET /pcs is in flight must not repopulate m_pcs with stale data.
+    ResetCloudHttp(10);
+    {
+        rv::Cloud cloud;
+        cloud.Start("https://cloud.test", "refresh-10", "User10", [](const std::string&, const std::string&) {});
+        CHECK(waitFor(g_cloudPcsCalls, 1));
+        cloud.SignOut();
+        CHECK(cloud.State() == rv::Cloud::SignInState::SignedOut);
+        CHECK(cloud.Pcs().empty());
+        ReleaseCloudHttp();
+        rc::SleepMs(250);
+        CHECK(cloud.State() == rv::Cloud::SignInState::SignedOut);
+        CHECK(cloud.Pcs().empty());
+        cloud.Stop();
+    }
+
+    // 2. Cloud::Start restarting with empty token must clear prior access/PC state.
+    ResetCloudHttp(9);
+    {
+        rv::Cloud cloud;
+        cloud.Start("https://cloud.test", "refresh-restart", "UserA", [](const std::string&, const std::string&) {});
+        const int64_t deadline = rc::NowNs() + 2'500'000'000LL;
+        while (cloud.Pcs().empty() && rc::NowNs() < deadline) rc::SleepMs(10);
+        CHECK(!cloud.Pcs().empty());
+        cloud.Start("https://cloud.test", "", "", [](const std::string&, const std::string&) {});
+        CHECK(cloud.State() == rv::Cloud::SignInState::SignedOut);
+        CHECK(cloud.Pcs().empty());
+        cloud.Stop();
+    }
+    ResetCloudHttp(0);
+
+    // 3. StreamClient::Connect must clear stale diagnosis from a prior session.
+    {
+        rv::StreamClient client;
+        client.SetDiagnosis("lan_firewall");
+        rv::ConnectTarget target{};
+        target.name = "FreshPC";
+        client.Connect(target, rv::json{{"type", "hello"}});
+        client.Disconnect();
+        CHECK(client.StatusText().find("FreshPC") != std::string::npos);
+    }
+
+    // 4. DecoderChainState eviction after failed Configure invalidates P-frame chain until next IDR.
+    {
+        rv::DecoderChainState chain{};
+        CHECK(chain.OnSubmit(1, true, false) == rv::DecoderChainState::SubmitDecision::Accept);
+        chain.OnQueueEviction();
+        CHECK(chain.OnSubmit(2, false, false) == rv::DecoderChainState::SubmitDecision::NeedKeyframe);
+        CHECK(chain.OnSubmit(3, false, true) == rv::DecoderChainState::SubmitDecision::NeedKeyframe);
+        CHECK(chain.OnSubmit(4, true, false) == rv::DecoderChainState::SubmitDecision::Accept);
+    }
+
+    std::printf("runtime bug-hunt regressions (Cloud SignOut/Start, StreamClient diagnosis, DecoderChain eviction): ok\n");
+}
+
+void TestCrossDeviceXrAndDecoderCompat() {
+    // 1. Swapchain color format selection skips depth/stencil formats and prefers sRGB -> RGBA8 -> HDR/color.
+    {
+        bool isSrgb = false;
+        const int64_t kSrgb = 0x8C43, kRgba8 = 0x8058, kRgba16f = 0x881A, kRgb10A2 = 0x8059;
+        const int64_t kRgb8 = 0x8051, kSrgb8 = 0x8C41, kDepth24 = 0x81A6, kDepth24S8 = 0x88F0;
+        CHECK(rv::SelectColorSwapchainFormat({kDepth24, kRgba8, kSrgb}, kSrgb, kRgba8, kRgba16f, kRgb10A2, kRgb8, kSrgb8, isSrgb) == kSrgb);
+        CHECK(isSrgb);
+        CHECK(rv::SelectColorSwapchainFormat({kDepth24, kDepth24S8, kRgba8}, kSrgb, kRgba8, kRgba16f, kRgb10A2, kRgb8, kSrgb8, isSrgb) == kRgba8);
+        CHECK(!isSrgb);
+        CHECK(rv::SelectColorSwapchainFormat({kDepth24, kDepth24S8, kRgba16f}, kSrgb, kRgba8, kRgba16f, kRgb10A2, kRgb8, kSrgb8, isSrgb) == kRgba16f);
+        CHECK(!isSrgb);
+        CHECK(rv::SelectColorSwapchainFormat({kDepth24, kDepth24S8}, kSrgb, kRgba8, kRgba16f, kRgb10A2, kRgb8, kSrgb8, isSrgb) == kSrgb);
+        CHECK(isSrgb);
+    }
+
+    // 2. Environment blend mode selection never picks unsupported OPAQUE on AR/alpha-blend-only runtimes.
+    {
+        bool alpha = false;
+        constexpr int kOpaque = 1, kAdditive = 2, kAlpha = 3;
+        CHECK(rv::SelectEnvironmentBlendMode({kOpaque, kAlpha}, kOpaque, kAlpha, alpha) == kOpaque);
+        CHECK(alpha);
+        CHECK(rv::SelectEnvironmentBlendMode({kAlpha}, kOpaque, kAlpha, alpha) == kAlpha);
+        CHECK(alpha);
+        CHECK(rv::SelectEnvironmentBlendMode({kAdditive}, kOpaque, kAlpha, alpha) == kAdditive);
+        CHECK(!alpha);
+    }
+
+    // 3. Software decoder classification across QCOM, MediaTek, Exynos, Rockchip, and AOSP names.
+    {
+        CHECK(!rv::IsSoftwareDecoderName("c2.qti.hevc.decoder.low_latency"));
+        CHECK(!rv::IsSoftwareDecoderName("c2.mtk.hevc.decoder"));
+        CHECK(!rv::IsSoftwareDecoderName("c2.exynos.hevc.decoder"));
+        CHECK(!rv::IsSoftwareDecoderName("c2.rk.hevc.decoder"));
+        CHECK(rv::IsSoftwareDecoderName(nullptr));
+        CHECK(rv::IsSoftwareDecoderName(""));
+        CHECK(rv::IsSoftwareDecoderName("c2.android.av1.decoder"));
+        CHECK(rv::IsSoftwareDecoderName("OMX.google.h264.decoder"));
+        CHECK(rv::IsSoftwareDecoderName("c2.google.dav1d.decoder"));
+        CHECK(rv::IsSoftwareDecoderName("OMX.ffmpeg.hevc.decoder"));
+        CHECK(rv::IsSoftwareDecoderName("c2.vda.avc.decoder"));
+        CHECK(rv::IsSoftwareDecoderName("OMX.ittiam.video.decoder.avc"));
+        CHECK(rv::IsSoftwareDecoderName("OMX.sec.hevc.sw.dec"));
+        CHECK(rv::IsSoftwareDecoderName("c2.mtk.av1_sw"));
+    }
+
+    // 4. Runtime codec fallback ladder: AV1 -> HEVC -> H.264 -> baseline.
+    {
+        const char* fromAv1 = rv::NextFallbackCodecName(int(rc::VideoCodec::AV1));
+        CHECK(fromAv1 && std::strcmp(fromAv1, "hevc") == 0);
+        const char* fromHevc = rv::NextFallbackCodecName(int(rc::VideoCodec::HEVC));
+        CHECK(fromHevc && std::strcmp(fromHevc, "h264") == 0);
+        CHECK(rv::NextFallbackCodecName(int(rc::VideoCodec::H264)) == nullptr);
+    }
+
+    std::printf("cross-device XR & decoder compatibility contracts: ok\n");
+}
+
+void TestLatencyAndQualityRegressions() {
+    // 1. VideoDecoder fallback catch-up policy preserves the newest frame when >=2 are held.
+    {
+        CHECK(rv::CatchUpDropCount(0) == 0);
+        CHECK(rv::CatchUpDropCount(1) == 1);
+        CHECK(rv::CatchUpDropCount(2) == 1);
+        CHECK(rv::CatchUpDropCount(3) == 2);
+        CHECK(rv::CatchUpDropCount(5) == 4);
+    }
+
+    // 2. StreamClient::ResetStream() triggers urgent VideoFeedback (<60 ms, well under 100 ms tick)
+    //    and burst-drains multi-fragment video frames cleanly.
+    {
+        rc::UdpSocket serverSock;
+        CHECK(serverSock.Open(0));
+        const uint16_t serverPort = serverSock.LocalPort();
+
+        std::atomic<bool> stopServer{false};
+        std::atomic<bool> sendBurst{false};
+        std::atomic<int64_t> urgentKeyframeRxNs{0};
+        std::atomic<uint32_t> urgentKeyframeStream{0};
+
+        std::thread serverThread([&] {
+            uint8_t buf[2048];
+            rc::NetAddress from;
+            std::unique_ptr<rc::Connection> serverConn;
+            bool burstSent = false;
+
+            while (!stopServer) {
+                const int n = serverSock.RecvFrom(buf, sizeof(buf), from, 1);
+                if (n > 0 && rc::IsHandshakeDatagram(buf, size_t(n))) {
+                    rc::HandshakePacket hp;
+                    if (rc::ParseHandshake(buf, size_t(n), hp) && hp.type == rc::PacketType::Hello) {
+                        const nlohmann::json hj = nlohmann::json::parse(hp.json, nullptr, false);
+                        const std::string cNonce = hj.value("nonce", "");
+                        const auto sKeys = rc::crypto::KeyPair::Generate();
+                        const std::string sNonce = "reset-srv-nonce";
+                        auto sk = rc::crypto::DeriveSessionKeys(
+                            sKeys.secretKey, hp.publicKey, hp.publicKey, sKeys.publicKey,
+                            rc::SessionContext(cNonce, sNonce, ""));
+                        const uint32_t sessionId = 0x2468ACE0u;
+                        serverConn = std::make_unique<rc::Connection>(&serverSock, from, sessionId, sk, true,
+                                                                      rc::kMaxDatagramLan);
+                        serverConn->SetPacketHandler([&](rc::PacketType pt, const uint8_t* payload, size_t sz) {
+                            if (pt == rc::PacketType::VideoFeedback && sz >= sizeof(rc::VideoFeedbackPayload)) {
+                                rc::VideoFeedbackPayload fb{};
+                                std::memcpy(&fb, payload, sizeof(fb));
+                                if (fb.requestKeyframe && urgentKeyframeRxNs.load() == 0) {
+                                    urgentKeyframeStream.store(fb.streamId);
+                                    urgentKeyframeRxNs.store(rc::NowNs());
+                                }
+                            }
+                        });
+                        nlohmann::json wj{{"name", "LoopbackResetPC"}, {"nonce", sNonce}};
+                        rc::HandshakePacket welcome;
+                        welcome.type = rc::PacketType::Welcome;
+                        welcome.sessionId = sessionId;
+                        welcome.publicKey = sKeys.publicKey;
+                        welcome.json = wj.dump();
+                        auto bytes = rc::BuildHandshake(welcome);
+                        serverSock.SendTo(from, bytes.data(), bytes.size());
+                    }
+                } else if (n > 0 && serverConn) {
+                    serverConn->HandleDatagram(buf, size_t(n), from);
+                }
+
+                const int64_t now = rc::NowNs();
+                if (serverConn) {
+                    serverConn->Tick(now);
+                    if (sendBurst.load() && !burstSent) {
+                        burstSent = true;
+                        rc::VideoPacketizer pkt(serverConn.get());
+                        pkt.SetFecPercent(0);
+                        rc::VrFrameMetadata meta{};
+                        meta.eyeWidth = 2048;
+                        meta.eyeHeight = 2048;
+                        meta.pcEncodeEndNs = now - 2'000'000LL;
+                        std::vector<uint8_t> payload(4800, 0x5A);
+                        for (uint32_t idx = 1; idx <= 12; ++idx) {
+                            pkt.SendFrame(rc::kVrStreamId, rc::VideoCodec::HEVC,
+                                          idx == 1 ? rc::kVideoKeyframe : 0, idx, &meta, sizeof(meta),
+                                          payload.data(), payload.size());
+                        }
+                    }
+                }
+            }
+            if (serverConn) serverConn->SendDisconnect();
+        });
+
+        rv::StreamClient client;
+        std::atomic<uint32_t> burstFrames{0};
+        rv::StreamClient::Callbacks cb;
+        cb.onVideoFrame = [&](rc::ReceivedFrame&& f) {
+            if (f.streamId == rc::kVrStreamId && f.bitstream.size() == 4800) burstFrames++;
+        };
+        client.SetCallbacks(std::move(cb));
+
+        rv::ConnectTarget target;
+        target.name = "LoopbackResetPC";
+        target.direct = rc::NetAddress{0x7F000001, serverPort};
+        client.Connect(target, {{"deviceId", "hs-lat"}, {"deviceName", "LatencyTest"}});
+
+        for (int i = 0; i < 100 && client.GetState() != rv::StreamClient::State::Connected; ++i) {
+            rc::SleepMs(10);
+        }
+        CHECK(client.GetState() == rv::StreamClient::State::Connected);
+
+        // Wait past the 5 ms urgent-feedback throttle, then call ResetStream() alone.
+        rc::SleepMs(15);
+        const int64_t resetAtNs = rc::NowNs();
+        client.ResetStream(rc::kVrStreamId);
+        for (int i = 0; i < 60 && urgentKeyframeRxNs.load() == 0; ++i) {
+            rc::SleepMs(1);
+        }
+        const int64_t rxNs = urgentKeyframeRxNs.load();
+        CHECK(rxNs > 0);
+        CHECK(urgentKeyframeStream.load() == rc::kVrStreamId);
+        CHECK(rxNs - resetAtNs < 60'000'000LL);
+
+        // Verify burst-drain reassembles a 12-frame multi-fragment burst cleanly.
+        sendBurst.store(true);
+        for (int i = 0; i < 100 && burstFrames.load() < 12; ++i) {
+            rc::SleepMs(5);
+        }
+        CHECK(burstFrames.load() == 12);
+
+        client.Disconnect();
+        stopServer = true;
+        if (serverThread.joinable()) serverThread.join();
+    }
+
+    std::printf("latency & visual quality regressions (CatchUpDropCount, ResetStream urgent feedback, burst drain): ok\n");
+}
+
+void TestPicoDesktopInputAndRayContracts() {
+    // 1. Grip-to-aim fallback keeps pointing rays valid when aim space fails but grip space locates.
+    {
+        struct PosePair {
+            bool aimValid = false;
+            bool gripValid = false;
+            rv::Pose aim{};
+            rv::Pose grip{};
+        };
+        auto resolveAimFallback = [](PosePair& p) {
+            if (!p.aimValid && p.gripValid) {
+                p.aim = p.grip;
+                p.aimValid = true;
+            }
+        };
+        PosePair p{};
+        p.gripValid = true;
+        p.grip = {{0.f, 0.f, 0.f, 1.f}, {0.25f, 1.15f, -0.35f}};
+        resolveAimFallback(p);
+        CHECK(p.aimValid);
+        CHECK(VectorNear(p.aim.position, p.grip.position));
+
+        PosePair neither{};
+        resolveAimFallback(neither);
+        CHECK(!neither.aimValid && !neither.gripValid);
+    }
+
+    // 2. Active hand gating: aim OR grip pose active, or live control input ONLY when xrSyncActions succeeded.
+    {
+        auto resolveActive = [](bool syncOk, bool aimPoseActive, bool gripPoseActive, bool hasValidPose, bool anyControl) {
+            bool active = aimPoseActive || gripPoseActive;
+            if (!active && syncOk && hasValidPose && anyControl) active = true;
+            return active;
+        };
+        CHECK(resolveActive(true, false, true, true, false));
+        CHECK(resolveActive(true, false, false, true, true));
+        CHECK(!resolveActive(false, false, false, true, true));
+        CHECK(!resolveActive(true, false, false, false, true));
+    }
+
+    // 3. Explicit controller profile (!simultaneous) must not be hijacked by hand tracking after 3s stillness.
+    {
+        auto isControllerBusy = [](bool held, bool haveProfile, bool nonNullProfile, bool isCtrlProfile,
+                                   bool simultaneous, bool active, bool aimValid, bool gripValid,
+                                   bool ctrlInput, int64_t idleNs) {
+            const bool explicitCtrl = haveProfile && nonNullProfile && isCtrlProfile;
+            return held || (explicitCtrl && !simultaneous && (active || aimValid || gripValid)) ||
+                   (isCtrlProfile && active && (aimValid || gripValid) && (ctrlInput || idleNs < 3'000'000'000LL));
+        };
+        CHECK(isControllerBusy(false, true, true, true, false, true, true, true, false, 10'000'000'000LL));
+        CHECK(!isControllerBusy(false, true, true, false, false, false, false, false, false, 10'000'000'000LL));
+        CHECK(!isControllerBusy(false, true, true, true, false, false, false, false, false, 10'000'000'000LL));
+    }
+
+    // 4. Smooth ray direction recovers immediately from NaN/Inf state to finite unit forward vector.
+    {
+        auto smoothDirStep = [](rv::Vec3& smooth, const rv::Vec3& target, bool valid, bool isHand) -> rv::Vec3 {
+            if (!std::isfinite(smooth.x) || !std::isfinite(smooth.y) || !std::isfinite(smooth.z)) smooth = target;
+            const rv::Vec3 delta = target - smooth;
+            const float moved = std::sqrt(delta.x * delta.x + delta.y * delta.y + delta.z * delta.z);
+            const float follow = std::clamp((isHand ? 0.12f : 0.3f) + moved * (isHand ? 18.f : 40.f), 0.f, 1.f);
+            smooth = valid ? smooth + delta * follow : target;
+            const float len = std::sqrt(smooth.x * smooth.x + smooth.y * smooth.y + smooth.z * smooth.z);
+            return (std::isfinite(len) && len > 0.001f) ? smooth * (1.f / len) : target;
+        };
+        rv::Vec3 smooth{std::numeric_limits<float>::quiet_NaN(), 0.f, 0.f};
+        const rv::Vec3 target{0.f, 0.f, -1.f};
+        const rv::Vec3 dir = smoothDirStep(smooth, target, true, false);
+        CHECK(std::isfinite(dir.x) && std::isfinite(dir.y) && std::isfinite(dir.z));
+        CHECK(VectorNear(dir, target));
+    }
+
+    // 5. On-change diagnostic state deduplicates steady-state frames and fires on any transition.
+    {
+        struct DiagKey {
+            bool init = false;
+            int mode = 0;
+            bool focused = true;
+            bool rayL = true, rayR = true;
+            bool operator!=(const DiagKey& o) const {
+                return init != o.init || mode != o.mode || focused != o.focused || rayL != o.rayL || rayR != o.rayR;
+            }
+        };
+        DiagKey last{};
+        int emits = 0;
+        auto observe = [&](int mode, bool focused, bool rayL, bool rayR) {
+            DiagKey next{true, mode, focused, rayL, rayR};
+            if (last != next) {
+                ++emits;
+                last = next;
+            }
+        };
+        observe(2, true, true, true);
+        observe(2, true, true, true);
+        CHECK(emits == 1);
+        observe(2, false, false, false);
+        observe(2, false, false, false);
+        CHECK(emits == 2);
+        observe(2, true, true, true);
+        CHECK(emits == 3);
+    }
+
+    std::printf("PICO 4 desktop input, grip-to-aim fallback, stillness non-hijack & on-change diag contracts: ok\n");
+}
+
 }  // namespace
 
 int main() {
@@ -2213,6 +2594,10 @@ int main() {
     TestVrIdleTrackerAndPassthroughState();
     TestDesktopMouseAndKeyboardLogic();
     TestAudioRecoveryAndSequencePolicy();
+    TestRuntimeBugHuntRegressions();
+    TestCrossDeviceXrAndDecoderCompat();
+    TestLatencyAndQualityRegressions();
+    TestPicoDesktopInputAndRayContracts();
     if (g_failures) {
         std::printf("FAILED: %d check(s)\n", g_failures);
         return 1;

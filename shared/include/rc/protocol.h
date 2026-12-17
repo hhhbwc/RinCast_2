@@ -7,6 +7,21 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <limits>
+#include <type_traits>
+
+#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__)
+static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__,
+              "RinCast wire protocol requires little-endian byte order");
+#elif !defined(_WIN32) && !defined(__LITTLE_ENDIAN__) && !defined(__x86_64__) && \
+    !defined(__aarch64__) && !defined(__arm__) && !defined(_M_IX86) &&           \
+    !defined(_M_X64) && !defined(_M_ARM64)
+#error "RinCast wire protocol requires little-endian byte order"
+#endif
+
+static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559,
+              "RinCast wire protocol requires 32-bit IEEE-754 float");
 
 namespace rc {
 
@@ -31,6 +46,7 @@ constexpr size_t kMacSize = 16;  // Poly1305 tag
 // ---------------------------------------------------------------------------
 
 constexpr uint32_t kDiscoveryMagic = 0x52434453;  // 'RCDS'
+constexpr size_t kMaxDiscoveryJsonSize = 1024;
 
 enum class DiscoveryType : uint8_t {
     Probe = 1,     // headset -> broadcast
@@ -46,6 +62,9 @@ struct DiscoveryHeader {
     // Followed by a UTF-8 JSON document (<= 1024 bytes).
 };
 #pragma pack(pop)
+static_assert(sizeof(DiscoveryHeader) == 8);
+static_assert(std::is_trivially_copyable_v<DiscoveryHeader>);
+static_assert(sizeof(DiscoveryHeader) + kMaxDiscoveryJsonSize <= kMaxDatagramWan);
 
 // ---------------------------------------------------------------------------
 // Stream transport
@@ -92,6 +111,7 @@ struct PacketHeader {
     uint64_t sequence;   // per-direction monotonic counter
 };
 static_assert(sizeof(PacketHeader) == 16);
+static_assert(std::is_trivially_copyable_v<PacketHeader>);
 
 // --- Control channel -------------------------------------------------------
 struct ControlChunkHeader {
@@ -100,11 +120,15 @@ struct ControlChunkHeader {
     uint16_t chunkIndex;   // index inside the message
     uint16_t chunkCount;   // total chunks for the message
 };
+static_assert(sizeof(ControlChunkHeader) == 12);
+static_assert(std::is_trivially_copyable_v<ControlChunkHeader>);
 
 struct AckPayload {
-    uint32_t cumulative;   // all chunks < cumulative were received
+    uint32_t cumulative;    // all chunks < cumulative were received
     uint32_t selectiveMask; // bit i => chunk (cumulative + 1 + i) received
 };
+static_assert(sizeof(AckPayload) == 8);
+static_assert(std::is_trivially_copyable_v<AckPayload>);
 
 // --- Video -----------------------------------------------------------------
 enum class VideoCodec : uint8_t { H264 = 0, HEVC = 1, AV1 = 2 };
@@ -135,22 +159,28 @@ struct VideoFragmentHeader {
     uint16_t fragmentCount;   // data fragments
     uint32_t frameSize;       // total encoded bytes
 };
+static_assert(sizeof(VideoFragmentHeader) == 16);
+static_assert(std::is_trivially_copyable_v<VideoFragmentHeader>);
 
 struct VideoParityHeader {
     uint8_t streamId;
     uint8_t fecGroupSize;
-    uint16_t groupIndex;      // parity covers fragments [groupIndex*G, groupIndex*G+G)
+    uint16_t groupIndex;       // parity covers fragments [groupIndex*G, groupIndex*G+G)
     uint32_t frameIndex;
     uint16_t fragmentCount;
     uint16_t lastFragmentSize; // size of the final (possibly short) fragment
     uint32_t frameSize;
 };
+static_assert(sizeof(VideoParityHeader) == 16);
+static_assert(std::is_trivially_copyable_v<VideoParityHeader>);
 
 // Pose & timing metadata that precedes the bitstream of a VR frame.
 struct Pose {
     float orientation[4];  // x, y, z, w
     float position[3];
 };
+static_assert(sizeof(Pose) == 28);
+static_assert(std::is_trivially_copyable_v<Pose>);
 
 struct VrFrameMetadata {
     uint64_t trackingTimestampNs;   // headset clock: the target display time the pose was predicted for
@@ -164,6 +194,7 @@ struct VrFrameMetadata {
     int64_t pcEncodeEndNs;
 };
 static_assert(sizeof(VrFrameMetadata) == 104);
+static_assert(std::is_trivially_copyable_v<VrFrameMetadata>);
 static_assert(offsetof(VrFrameMetadata, trackingTimestampNs) == 0);
 static_assert(offsetof(VrFrameMetadata, renderPose) == 8);
 static_assert(offsetof(VrFrameMetadata, fovTan) == 36);
@@ -194,7 +225,9 @@ struct DesktopFrameMetadata {
     int32_t cursorY;
 };
 static_assert(sizeof(VrFoveationMetadata) == 16);
+static_assert(std::is_trivially_copyable_v<VrFoveationMetadata>);
 static_assert(sizeof(DesktopFrameMetadata) == 32);
+static_assert(std::is_trivially_copyable_v<DesktopFrameMetadata>);
 
 // --- Tracking ----------------------------------------------------------------
 enum ControllerButtons : uint32_t {
@@ -233,6 +266,8 @@ struct ControllerState {
     float linearVelocity[3];
     float angularVelocity[3];
 };
+static_assert(sizeof(ControllerState) == 76);
+static_assert(std::is_trivially_copyable_v<ControllerState>);
 
 enum TrackingFlags : uint8_t {
     kTrackHmdValid = 1 << 0,
@@ -249,6 +284,8 @@ struct TrackingPayload {
     float hmdAngularVelocity[3];
     ControllerState controllers[2];  // 0 = left, 1 = right
 };
+static_assert(sizeof(TrackingPayload) == 224);
+static_assert(std::is_trivially_copyable_v<TrackingPayload>);
 
 // --- Body tracking ----------------------------------------------------------
 inline constexpr int kBodyTrackerCount = 10;
@@ -261,6 +298,8 @@ struct BodyTrackingPayload {
     uint16_t reserved;
     Pose poses[kBodyTrackerCount];
 };
+static_assert(sizeof(BodyTrackingPayload) == 284);
+static_assert(std::is_trivially_copyable_v<BodyTrackingPayload>);
 
 // --- Face and eye tracking --------------------------------------------------
 inline constexpr int kFaceExpressionCount = 70;  // XR_FB_face_tracking2's, in its order
@@ -272,15 +311,16 @@ enum FaceTrackingFlags : uint8_t {
 };
 
 struct FaceTrackingPayload {
-    uint8_t flags;                           // FaceTrackingFlags
-    uint8_t upperFaceConfidence;             // 0..255 = 0..1
+    uint8_t flags;                              // FaceTrackingFlags
+    uint8_t upperFaceConfidence;                // 0..255 = 0..1
     uint8_t lowerFaceConfidence;
     uint8_t expressions[kFaceExpressionCount];  // 0..255 = 0..1
-    uint8_t gazeConfidence[2];               // left, right
-    uint8_t reserved[5];   
-    float gaze[2][3];                        // eye directions in the head's space: +x right, +y up, -z ahead
+    uint8_t gazeConfidence[2];                  // left, right
+    uint8_t reserved[5];
+    float gaze[2][3];                           // eye directions in the head's space: +x right, +y up, -z ahead
 };
 static_assert(sizeof(FaceTrackingPayload) == 104);
+static_assert(std::is_trivially_copyable_v<FaceTrackingPayload>);
 
 // Where the eyes look, for foveated encoding: appended to a TrackingPayload (older PCs ignore
 // it) by headsets that track the eyes, while foveated encoding is on.
@@ -295,6 +335,7 @@ struct GazePayload {
     float gaze[2][3];  // eye directions in the head's space: +x right, +y up, -z ahead
 };
 static_assert(sizeof(GazePayload) == 28);
+static_assert(std::is_trivially_copyable_v<GazePayload>);
 
 // --- Tracked hands in games -------------------------------------------------
 inline constexpr int kHandJointCount = 26;  // XR_EXT_hand_tracking
@@ -305,6 +346,8 @@ struct HandSkeletonPayload {
     uint8_t reserved[3];
     Pose bones[kHandBoneCount];
 };
+static_assert(sizeof(HandSkeletonPayload) == 872);
+static_assert(std::is_trivially_copyable_v<HandSkeletonPayload>);
 
 // --- Pointer (desktop mouse) ------------------------------------------------
 struct PointerPayload {
@@ -315,18 +358,24 @@ struct PointerPayload {
     float v;
     uint32_t inputSeq;
 };
+static_assert(sizeof(PointerPayload) == 16);
+static_assert(std::is_trivially_copyable_v<PointerPayload>);
 
 // --- Timing -----------------------------------------------------------------
 struct PingPayload {
     uint64_t senderTimeNs;
     uint32_t pingId;
 };
+static_assert(sizeof(PingPayload) == 12);
+static_assert(std::is_trivially_copyable_v<PingPayload>);
 
 struct PongPayload {
     uint64_t originalSenderTimeNs;
     uint64_t responderTimeNs;
     uint32_t pingId;
 };
+static_assert(sizeof(PongPayload) == 20);
+static_assert(std::is_trivially_copyable_v<PongPayload>);
 
 struct VideoFeedbackPayload {
     uint8_t streamId;
@@ -351,6 +400,9 @@ struct VideoFeedbackPayload {
     float queueDelayMs;
 };
 constexpr size_t kVideoFeedbackMinSize = offsetof(VideoFeedbackPayload, lastGoodFrame);
+static_assert(kVideoFeedbackMinSize == 40);
+static_assert(sizeof(VideoFeedbackPayload) == 48);
+static_assert(std::is_trivially_copyable_v<VideoFeedbackPayload>);
 
 struct HapticsPayload {
     uint8_t hand;        // 0 left, 1 right
@@ -359,21 +411,106 @@ struct HapticsPayload {
     float frequency;
     float amplitude;
 };
+static_assert(sizeof(HapticsPayload) == 16);
+static_assert(std::is_trivially_copyable_v<HapticsPayload>);
 
 // --- Audio --------------------------------------------------------------------
-enum class AudioStream : uint8_t { PcToHeadset = 0, MicToPc = 1 };
+// MicToPcRedundancy is an identical copy of one MicToPc frame (same sequence,
+// timestamp and Opus payload) sent right behind it, so the receiver can decode the
+// real packet when the original is lost instead of concealing it. Builds that only
+// know MicToPc ignore it: they filter on payload[0] != MicToPc.
+enum class AudioStream : uint8_t { PcToHeadset = 0, MicToPc = 1, MicToPcRedundancy = 2 };
 
 struct AudioPacketHeader {
-    uint8_t stream;       // AudioStream
+    uint8_t stream;        // AudioStream
     uint8_t channels;
     uint16_t frameSamples; // samples per channel in this packet (Opus frame)
     uint32_t sequence;
     uint64_t timestampNs;
 };
+static_assert(sizeof(AudioPacketHeader) == 16);
+static_assert(std::is_trivially_copyable_v<AudioPacketHeader>);
 
 constexpr uint32_t kAudioSampleRate = 48000;
 
 #pragma pack(pop)
+
+// ---------------------------------------------------------------------------
+// Wire payload bounds & safe deserialization/validation helpers
+// ---------------------------------------------------------------------------
+
+constexpr size_t kMaxPayloadLan = kMaxDatagramLan - sizeof(PacketHeader) - kMacSize;
+constexpr size_t kMaxPayloadWan = kMaxDatagramWan - sizeof(PacketHeader) - kMacSize;
+constexpr size_t kMaxControlChunkPayloadLan = kMaxPayloadLan - sizeof(ControlChunkHeader);
+constexpr size_t kMaxControlChunkPayloadWan = kMaxPayloadWan - sizeof(ControlChunkHeader);
+constexpr size_t kMaxVideoFragmentPayloadLan = kMaxPayloadLan - sizeof(VideoFragmentHeader);
+constexpr size_t kMaxVideoFragmentPayloadWan = kMaxPayloadWan - sizeof(VideoFragmentHeader);
+
+static_assert(sizeof(TrackingPayload) + sizeof(GazePayload) <= kMaxPayloadWan);
+static_assert(sizeof(BodyTrackingPayload) <= kMaxPayloadWan);
+static_assert(sizeof(FaceTrackingPayload) <= kMaxPayloadWan);
+static_assert(sizeof(HandSkeletonPayload) <= kMaxPayloadWan);
+static_assert(sizeof(VideoFeedbackPayload) <= kMaxPayloadWan);
+static_assert(sizeof(AckPayload) <= kMaxPayloadWan);
+static_assert(sizeof(PointerPayload) <= kMaxPayloadWan);
+static_assert(sizeof(PingPayload) <= kMaxPayloadWan);
+static_assert(sizeof(PongPayload) <= kMaxPayloadWan);
+static_assert(sizeof(HapticsPayload) <= kMaxPayloadWan);
+
+template <typename T>
+inline bool ReadWireStruct(const uint8_t* data, size_t size, T& out) {
+    static_assert(std::is_trivially_copyable_v<T>, "Wire struct must be trivially copyable");
+    if (data == nullptr || size < sizeof(T)) return false;
+    std::memcpy(&out, data, sizeof(T));
+    return true;
+}
+
+template <typename T>
+inline bool WriteWireStruct(uint8_t* dst, size_t capacity, const T& value) {
+    static_assert(std::is_trivially_copyable_v<T>, "Wire struct must be trivially copyable");
+    if (dst == nullptr || capacity < sizeof(T)) return false;
+    std::memcpy(dst, &value, sizeof(T));
+    return true;
+}
+
+inline constexpr bool IsValidDiscoveryHeader(const DiscoveryHeader& h) {
+    return h.magic == kDiscoveryMagic &&
+           (h.type == static_cast<uint8_t>(DiscoveryType::Probe) ||
+            h.type == static_cast<uint8_t>(DiscoveryType::Announce));
+}
+
+inline constexpr bool IsValidControlChunkHeader(const ControlChunkHeader& h) {
+    return h.chunkCount > 0 && h.chunkIndex < h.chunkCount;
+}
+
+inline constexpr bool IsValidVideoFragmentHeader(const VideoFragmentHeader& h,
+                                                 size_t maxFragmentPayload = kMaxVideoFragmentPayloadLan) {
+    return h.streamId < kMaxStreams &&
+           h.codec <= static_cast<uint8_t>(VideoCodec::AV1) &&
+           h.fragmentCount > 0 &&
+           h.fragmentIndex < h.fragmentCount &&
+           h.frameSize > 0 &&
+           maxFragmentPayload > 0 &&
+           uint64_t(h.frameSize) <= uint64_t(h.fragmentCount) * uint64_t(maxFragmentPayload);
+}
+
+inline constexpr bool IsValidVideoParityHeader(const VideoParityHeader& h,
+                                               size_t maxFragmentPayload = kMaxVideoFragmentPayloadLan) {
+    return h.streamId < kMaxStreams &&
+           h.fecGroupSize > 0 &&
+           h.fragmentCount > 0 &&
+           uint32_t(h.groupIndex) * uint32_t(h.fecGroupSize) < uint32_t(h.fragmentCount) &&
+           h.lastFragmentSize > 0 &&
+           h.lastFragmentSize <= maxFragmentPayload &&
+           h.frameSize >= h.lastFragmentSize &&
+           uint64_t(h.frameSize) <= uint64_t(h.fragmentCount) * uint64_t(maxFragmentPayload);
+}
+
+inline constexpr bool IsValidAudioPacketHeader(const AudioPacketHeader& h) {
+    return h.stream <= static_cast<uint8_t>(AudioStream::MicToPcRedundancy) &&
+           h.channels >= 1 && h.channels <= 2 &&
+           h.frameSamples > 0;
+}
 
 // ---------------------------------------------------------------------------
 // Control message types (JSON "type" field). Kept as strings for
@@ -389,6 +526,9 @@ inline constexpr const char* kStopDesktop = "desktop.stop";
 inline constexpr const char* kStartVr = "vr.start";                 // start or resume VR streaming
 inline constexpr const char* kStopVr = "vr.stop";                   // pause it; the game keeps running
 inline constexpr const char* kLaunchSteamVr = "vr.launchSteamVR";
+// Closes SteamVR itself (not just the VR stream). The dock offers it once SteamVR is running
+// and the desktop is up; before this the only way back was the PC.
+inline constexpr const char* kStopSteamVr = "vr.stopSteamVR";
 inline constexpr const char* kLaunchGame = "games.launch";
 inline constexpr const char* kListGames = "games.list";
 inline constexpr const char* kMouseButton = "input.mouseButton";
@@ -441,3 +581,4 @@ inline constexpr const char* kAll[] = {kCodec, kTenBit, kAdaptiveBitrate, kDeskt
 inline constexpr double kVrPhaseSlipRate = 0.03;
 
 }  // namespace rc
+

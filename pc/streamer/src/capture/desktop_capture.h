@@ -36,6 +36,20 @@ inline bool IsValidCursorShapeBounds(uint32_t shapeType, uint32_t width, uint32_
     return false;
 }
 
+// Desktop Duplication surface formats supported by DesktopCapture::Capture and Compose.
+inline bool IsSupportedDesktopCaptureFormat(DXGI_FORMAT fmt) {
+    return fmt == DXGI_FORMAT_B8G8R8A8_UNORM || fmt == DXGI_FORMAT_R8G8B8A8_UNORM ||
+           fmt == DXGI_FORMAT_R10G10B10A2_UNORM || fmt == DXGI_FORMAT_R16G16B16A16_FLOAT;
+}
+
+// Detects drivers (e.g., IDD/virtual displays) that deliver a 90/270-rotated desktop
+// frame already rotated to ModeDesc.Width x ModeDesc.Height rather than unrotated.
+inline bool IsPreRotatedDesktopFrame(int rotation, UINT modeW, UINT modeH, UINT frameW, UINT frameH) {
+    if (rotation != 90 && rotation != 270) return false;
+    if (modeW == 0 || modeH == 0 || modeW == modeH) return false;
+    return frameW == modeW && frameH == modeH;
+}
+
 class DesktopCapture {
    public:
     enum class Result { NewFrame, NoChange, Lost, Error };
@@ -72,6 +86,8 @@ class DesktopCapture {
 
     ComPtr<ID3D11Texture2D> m_desktop;  // last full desktop image (source orientation)
     ComPtr<ID3D11ShaderResourceView> m_desktopSrv;
+    DXGI_FORMAT m_desktopFormat = DXGI_FORMAT_B8G8R8A8_UNORM;
+    bool m_framePreRotated = false;
     ComPtr<ID3D11Texture2D> m_output;
     ComPtr<ID3D11RenderTargetView> m_outputRtv;
     UINT m_outWidth = 0, m_outHeight = 0;

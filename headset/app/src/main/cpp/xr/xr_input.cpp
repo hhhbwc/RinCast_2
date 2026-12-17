@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <map>
+#include <string>
 
 #include "rc/platform.h"
 
@@ -30,6 +32,124 @@ XrPath Path(XrInstance instance, const char* s) {
     return p;
 }
 
+struct HandDiagState {
+    bool initialized = false;
+    bool active = false;
+    bool isHand = false;
+    bool aimValid = false;
+    bool gripValid = false;
+    bool ctrlProfile = false;
+    bool handProfile = false;
+    XrPath profile = XR_NULL_PATH;
+
+    bool operator==(const HandDiagState& o) const {
+        return initialized == o.initialized && active == o.active && isHand == o.isHand &&
+               aimValid == o.aimValid && gripValid == o.gripValid && ctrlProfile == o.ctrlProfile &&
+               handProfile == o.handProfile && profile == o.profile;
+    }
+    bool operator!=(const HandDiagState& o) const { return !(*this == o); }
+};
+
+struct InteractionProfileLogState {
+    XrInstance instance = XR_NULL_HANDLE;
+    XrSession session = XR_NULL_HANDLE;
+    PFN_xrPathToString pathToString = nullptr;
+    std::map<XrPath, std::string> names;
+    XrPath lastProfile[2] = {XR_NULL_PATH, XR_NULL_PATH};
+    bool initialized[2] = {false, false};
+    XrResult lastSyncResult = XR_SUCCESS;
+    bool syncInitialized = false;
+    HandDiagState handDiag[2] = {};
+
+    void ResetForSession(XrInstance inst, XrSession sess) {
+        if (inst != instance) {
+            instance = inst;
+            names.clear();
+            pathToString = nullptr;
+            if (inst != XR_NULL_HANDLE) {
+                PFN_xrVoidFunction fn = nullptr;
+                if (XR_SUCCEEDED(xrGetInstanceProcAddr(inst, "xrPathToString", &fn)) && fn)
+                    pathToString = reinterpret_cast<PFN_xrPathToString>(fn);
+            }
+        }
+        if (sess != session) {
+            session = sess;
+            lastProfile[0] = lastProfile[1] = XR_NULL_PATH;
+            initialized[0] = initialized[1] = false;
+            lastSyncResult = XR_SUCCESS;
+            syncInitialized = false;
+            handDiag[0] = {};
+            handDiag[1] = {};
+        }
+    }
+
+    std::string Describe(XrPath p) {
+        if (p == XR_NULL_PATH) return "none";
+        if (auto it = names.find(p); it != names.end()) return it->second;
+        if (instance != XR_NULL_HANDLE && pathToString) {
+            uint32_t len = 0;
+            if (XR_SUCCEEDED(pathToString(instance, p, 0, &len, nullptr)) && len > 0) {
+                std::string buf(len, '\0');
+                if (XR_SUCCEEDED(pathToString(instance, p, len, &len, buf.data()))) {
+                    while (!buf.empty() && buf.back() == '\0') buf.pop_back();
+                    if (!buf.empty()) {
+                        names[p] = buf;
+                        return buf;
+                    }
+                }
+            }
+        }
+        return rc::StrFormat("XrPath(%llu)", static_cast<unsigned long long>(p));
+    }
+};
+
+InteractionProfileLogState g_profileLog;
+
+struct FrameProfileCache {
+    XrSession session = XR_NULL_HANDLE;
+    bool have[2] = {false, false};
+    XrPath profile[2] = {XR_NULL_PATH, XR_NULL_PATH};
+};
+
+struct CachedHandJoints {
+    XrSession session = XR_NULL_HANDLE;
+    XrTime time = 0;
+    bool active = false;
+    XrHandJointLocationEXT joints[XR_HAND_JOINT_COUNT_EXT]{};
+};
+
+struct FallbackPinchFilter {
+    XrSession session = XR_NULL_HANDLE;
+    float smoothed[2][3] = {};
+    bool engaged[2][3] = {};
+};
+
+FrameProfileCache g_frameProfileCache;
+CachedHandJoints g_jointCache[2];
+FallbackPinchFilter g_pinchFilter;
+
+bool IsFiniteValidPose(const XrPosef& p) {
+    const float qNormSq = p.orientation.x * p.orientation.x + p.orientation.y * p.orientation.y +
+                          p.orientation.z * p.orientation.z + p.orientation.w * p.orientation.w;
+    return std::isfinite(p.position.x) && std::isfinite(p.position.y) && std::isfinite(p.position.z) &&
+           std::isfinite(p.orientation.x) && std::isfinite(p.orientation.y) && std::isfinite(p.orientation.z) &&
+           std::isfinite(p.orientation.w) && qNormSq > 1e-6f;
+}
+
+float FilterFallbackPinch(int hand, int finger, float raw) {
+    constexpr float kAlpha = 0.5f;
+    constexpr float kEngage = 0.65f;
+    constexpr float kRelease = 0.45f;
+    float& s = g_pinchFilter.smoothed[hand][finger];
+    bool& on = g_pinchFilter.engaged[hand][finger];
+    s = s + (raw - s) * kAlpha;
+    if (!on && s >= kEngage) on = true;
+    else if (on && s <= kRelease) on = false;
+    // Preserve analog response while preventing chatter around the click threshold.
+    if (on) return std::max(s, kEngage);
+    return std::min(s, kRelease);
+}
+
 }  // namespace
 
 bool XrInput::Init(XrContext& xr, const std::vector<ControllerProfile>& profiles) {
@@ -38,7 +158,11 @@ bool XrInput::Init(XrContext& xr, const std::vector<ControllerProfile>& profiles
     XrActionSetCreateInfo si{XR_TYPE_ACTION_SET_CREATE_INFO};
     strcpy(si.actionSetName, "rincast");
     strcpy(si.localizedActionSetName, "RinCast");
-    if (XR_FAILED(xrCreateActionSet(inst, &si, &m_set))) return false;
+    if (XR_FAILED(xrCreateActionSet(inst, &si, &m_set))) {
+        m_xr = nullptr;
+        return false;
+    }
+    g_profileLog.ResetForSession(inst, xr.Session());
     m_handPath[0] = Path(inst, "/user/hand/left");
     m_handPath[1] = Path(inst, "/user/hand/right");
 
@@ -65,14 +189,16 @@ bool XrInput::Init(XrContext& xr, const std::vector<ControllerProfile>& profiles
         props.next = &gaze;
         if (XR_SUCCEEDED(xrGetSystemProperties(inst, xr.System(), &props)) && gaze.supportsEyeGazeInteraction) {
             m_gazePose = CreateAction(m_set, XR_ACTION_TYPE_POSE_INPUT, "eye_gaze", "Eye gaze", nullptr, 0);
-            const XrActionSuggestedBinding b{m_gazePose, Path(inst, "/user/eyes_ext/input/gaze_ext/pose")};
-            XrInteractionProfileSuggestedBinding eb{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
-            eb.interactionProfile = Path(inst, "/interaction_profiles/ext/eye_gaze_interaction");
-            eb.suggestedBindings = &b;
-            eb.countSuggestedBindings = 1;
-            if (XR_FAILED(xrSuggestInteractionProfileBindings(inst, &eb))) {
-                RC_LOGW("Eye gaze bindings rejected");
-                m_gazePose = XR_NULL_HANDLE;
+            if (m_gazePose != XR_NULL_HANDLE) {
+                const XrActionSuggestedBinding b{m_gazePose, Path(inst, "/user/eyes_ext/input/gaze_ext/pose")};
+                XrInteractionProfileSuggestedBinding eb{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
+                eb.interactionProfile = Path(inst, "/interaction_profiles/ext/eye_gaze_interaction");
+                eb.suggestedBindings = &b;
+                eb.countSuggestedBindings = 1;
+                if (XR_FAILED(xrSuggestInteractionProfileBindings(inst, &eb))) {
+                    RC_LOGW("Eye gaze bindings rejected");
+                    m_gazePose = XR_NULL_HANDLE;
+                }
             }
         }
     }
@@ -84,6 +210,7 @@ bool XrInput::Init(XrContext& xr, const std::vector<ControllerProfile>& profiles
         const bool isWmr = strstr(profile.path, "motion_controller") != nullptr;
         const bool isIndex = strstr(profile.path, "index_controller") != nullptr;
         const bool isViveWand = strcmp(profile.path, "/interaction_profiles/htc/vive_controller") == 0;
+        const bool isGeneric = strcmp(profile.path, "/interaction_profiles/khr/generic_controller") == 0;
         auto buildBindings = [&](bool withTouch, bool withThumbrest) {
             std::vector<XrActionSuggestedBinding> b;
             auto bind = [&](XrAction a, const char* path) { b.push_back({a, Path(inst, path)}); };
@@ -109,7 +236,12 @@ bool XrInput::Init(XrContext& xr, const std::vector<ControllerProfile>& profiles
                 if (withThumbrest) bind(m_touchThumbrest, (h + "/input/thumbrest/touch").c_str());
                 bind(m_haptic, (h + "/output/haptic").c_str());
             }
-            if (isWmr || isViveWand) {
+            if (isGeneric) {
+                bind(m_primary, "/user/hand/left/input/primary/click");
+                bind(m_secondary, "/user/hand/left/input/secondary/click");
+                bind(m_primary, "/user/hand/right/input/primary/click");
+                bind(m_secondary, "/user/hand/right/input/secondary/click");
+            } else if (isWmr || isViveWand) {
                 bind(m_menu, "/user/hand/left/input/menu/click");
                 bind(m_menu, "/user/hand/right/input/menu/click");
             } else if (isIndex) {
@@ -159,6 +291,7 @@ bool XrInput::Init(XrContext& xr, const std::vector<ControllerProfile>& profiles
         }
         if (XR_SUCCEEDED(res)) {
             m_controllerProfiles.push_back(path);
+            g_profileLog.names[path] = profile.path;
         } else {
             RC_LOGW("Bindings for %s rejected (%s)", profile.path, XrResultString(res));
         }
@@ -179,30 +312,105 @@ bool XrInput::Init(XrContext& xr, const std::vector<ControllerProfile>& profiles
         }
         return hb;
     };
-    sb.interactionProfile = Path(inst, "/interaction_profiles/khr/simple_controller");
+    const XrPath simplePath = Path(inst, "/interaction_profiles/khr/simple_controller");
+    g_profileLog.names[simplePath] = "/interaction_profiles/khr/simple_controller";
+    sb.interactionProfile = simplePath;
     auto hb = buildSimpleBindings(true);
     sb.suggestedBindings = hb.data();
     sb.countSuggestedBindings = uint32_t(hb.size());
-    if (XR_FAILED(xrSuggestInteractionProfileBindings(inst, &sb))) {
+    XrResult simpleRes = xrSuggestInteractionProfileBindings(inst, &sb);
+    if (XR_FAILED(simpleRes)) {
         hb = buildSimpleBindings(false);
         sb.suggestedBindings = hb.data();
         sb.countSuggestedBindings = uint32_t(hb.size());
-        xrSuggestInteractionProfileBindings(inst, &sb);
+        simpleRes = xrSuggestInteractionProfileBindings(inst, &sb);
+    }
+    if (XR_SUCCEEDED(simpleRes)) {
+        m_controllerProfiles.push_back(simplePath);
+    }
+
+    // Standard hand-interaction profiles (Android XR, PICO OS 5.9+, Vive, Monado).
+    // Legacy PICO loader (libopenxr_loader_pico.so) without XR_FB_hand_tracking_aim can misroute
+    // controller bindings when ext/hand_interaction_ext is bound on the same action set.
+    const bool legacyPicoLoader =
+        xrloader::Name() && strstr(xrloader::Name(), "pico") != nullptr &&
+        !xr.HasExtension(XR_FB_HAND_TRACKING_AIM_EXTENSION_NAME);
+    if (xr.HasExtension("XR_EXT_hand_interaction")) {
+        const XrPath extHandPath = Path(inst, "/interaction_profiles/ext/hand_interaction_ext");
+        if (legacyPicoLoader) {
+            m_legacyPicoSkippedExtHand = true;
+            RC_LOGI("Skipping ext/hand_interaction_ext on legacy PICO loader (HandAim=0)");
+            if (extHandPath != XR_NULL_PATH) {
+                m_handProfiles.push_back(extHandPath);
+                g_profileLog.names[extHandPath] = "/interaction_profiles/ext/hand_interaction_ext";
+            }
+        } else {
+            std::vector<XrActionSuggestedBinding> eb;
+            for (const char* side : {"left", "right"}) {
+                const std::string h = std::string("/user/hand/") + side;
+                eb.push_back({m_aimPose, Path(inst, (h + "/input/aim/pose").c_str())});
+                eb.push_back({m_gripPose, Path(inst, (h + "/input/grip/pose").c_str())});
+                eb.push_back({m_trigger, Path(inst, (h + "/input/pinch_ext/value").c_str())});
+                eb.push_back({m_squeeze, Path(inst, (h + "/input/grasp_ext/value").c_str())});
+            }
+            sb.interactionProfile = extHandPath;
+            sb.suggestedBindings = eb.data();
+            sb.countSuggestedBindings = uint32_t(eb.size());
+            if (XR_SUCCEEDED(xrSuggestInteractionProfileBindings(inst, &sb))) {
+                m_handProfiles.push_back(extHandPath);
+                g_profileLog.names[extHandPath] = "/interaction_profiles/ext/hand_interaction_ext";
+            }
+        }
+    }
+    if (xr.HasExtension(XR_HTC_HAND_INTERACTION_EXTENSION_NAME)) {
+        std::vector<XrActionSuggestedBinding> htcHand;
+        for (const char* side : {"left", "right"}) {
+            const std::string h = std::string("/user/hand/") + side;
+            htcHand.push_back({m_aimPose, Path(inst, (h + "/input/aim/pose").c_str())});
+            htcHand.push_back({m_gripPose, Path(inst, (h + "/input/grip/pose").c_str())});
+            htcHand.push_back({m_trigger, Path(inst, (h + "/input/select/value").c_str())});
+            htcHand.push_back({m_squeeze, Path(inst, (h + "/input/squeeze/value").c_str())});
+            htcHand.push_back({m_menu, Path(inst, (h + "/input/menu/click").c_str())});
+        }
+        const XrPath htcHandPath = Path(inst, "/interaction_profiles/htc/hand_interaction");
+        sb.interactionProfile = htcHandPath;
+        sb.suggestedBindings = htcHand.data();
+        sb.countSuggestedBindings = uint32_t(htcHand.size());
+        if (XR_SUCCEEDED(xrSuggestInteractionProfileBindings(inst, &sb))) {
+            m_handProfiles.push_back(htcHandPath);
+            g_profileLog.names[htcHandPath] = "/interaction_profiles/htc/hand_interaction";
+        }
     }
 
     XrSessionActionSetsAttachInfo ai{XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO};
     ai.countActionSets = 1;
     ai.actionSets = &m_set;
-    if (XR_FAILED(xrAttachSessionActionSets(xr.Session(), &ai))) return false;
+    if (XR_FAILED(xrAttachSessionActionSets(xr.Session(), &ai))) {
+        PFN_xrVoidFunction destroyFn = nullptr;
+        if (XR_SUCCEEDED(xrGetInstanceProcAddr(inst, "xrDestroyActionSet", &destroyFn)) && destroyFn) {
+            reinterpret_cast<PFN_xrDestroyActionSet>(destroyFn)(m_set);
+        }
+        m_set = XR_NULL_HANDLE;
+        m_xr = nullptr;
+        return false;
+    }
 
     for (int i = 0; i < 2; i++) {
         XrActionSpaceCreateInfo sci{XR_TYPE_ACTION_SPACE_CREATE_INFO};
         sci.poseInActionSpace.orientation.w = 1;
         sci.subactionPath = m_handPath[i];
         sci.action = m_aimPose;
-        xrCreateActionSpace(xr.Session(), &sci, &m_aimSpace[i]);
+        const XrResult aimSpaceRes = xrCreateActionSpace(xr.Session(), &sci, &m_aimSpace[i]);
+        if (XR_FAILED(aimSpaceRes)) {
+            RC_LOGE("xrCreateActionSpace(aim, %s) failed: %s", i == 0 ? "left" : "right", XrResultString(aimSpaceRes));
+            m_aimSpace[i] = XR_NULL_HANDLE;
+        }
         sci.action = m_gripPose;
-        xrCreateActionSpace(xr.Session(), &sci, &m_gripSpace[i]);
+        const XrResult gripSpaceRes = xrCreateActionSpace(xr.Session(), &sci, &m_gripSpace[i]);
+        if (XR_FAILED(gripSpaceRes)) {
+            RC_LOGE("xrCreateActionSpace(grip, %s) failed: %s", i == 0 ? "left" : "right", XrResultString(gripSpaceRes));
+            m_gripSpace[i] = XR_NULL_HANDLE;
+        }
     }
     if (m_gazePose) {
         XrActionSpaceCreateInfo sci{XR_TYPE_ACTION_SPACE_CREATE_INFO};
@@ -218,10 +426,12 @@ bool XrInput::Init(XrContext& xr, const std::vector<ControllerProfile>& profiles
         XrSystemProperties props{XR_TYPE_SYSTEM_PROPERTIES};
         props.next = &simultaneous;
         if (XR_SUCCEEDED(xrGetSystemProperties(inst, xr.System(), &props)) && simultaneous.supportsSimultaneousHandsAndControllers) {
-            xrGetInstanceProcAddr(inst, "xrResumeSimultaneousHandsAndControllersTrackingMETA",
-                                  reinterpret_cast<PFN_xrVoidFunction*>(&m_resumeSimultaneous));
-            xrGetInstanceProcAddr(inst, "xrPauseSimultaneousHandsAndControllersTrackingMETA",
-                                  reinterpret_cast<PFN_xrVoidFunction*>(&m_pauseSimultaneous));
+            PFN_xrVoidFunction resumeFn = nullptr;
+            if (XR_SUCCEEDED(xrGetInstanceProcAddr(inst, "xrResumeSimultaneousHandsAndControllersTrackingMETA", &resumeFn)))
+                m_resumeSimultaneous = reinterpret_cast<PFN_xrResumeSimultaneousHandsAndControllersTrackingMETA>(resumeFn);
+            PFN_xrVoidFunction pauseFn = nullptr;
+            if (XR_SUCCEEDED(xrGetInstanceProcAddr(inst, "xrPauseSimultaneousHandsAndControllersTrackingMETA", &pauseFn)))
+                m_pauseSimultaneous = reinterpret_cast<PFN_xrPauseSimultaneousHandsAndControllersTrackingMETA>(pauseFn);
         }
     }
 
@@ -238,6 +448,9 @@ bool XrInput::Init(XrContext& xr, const std::vector<ControllerProfile>& profiles
         m_session = xr.Session();
         if (!CreateHandTrackers()) RC_LOGI("Hand tracking isn't available yet (permission?); trying again");
     }
+    RC_LOGI("OpenXR input initialized: controllerProfiles=%zu handProfiles=%zu eyeGaze=%d simultaneous=%d",
+            m_controllerProfiles.size(), m_handProfiles.size(), int(m_gazeSpace != XR_NULL_HANDLE),
+            int(m_resumeSimultaneous != nullptr));
     return true;
 }
 
@@ -301,22 +514,44 @@ void XrInput::Update(XrTime time) {
     }
 #endif
     if (!m_xr || !m_xr->Session() || m_set == XR_NULL_HANDLE) return;
+    const XrSession s = m_xr->Session();
+    g_profileLog.ResetForSession(m_xr->Instance(), s);
     XrActiveActionSet active{m_set, XR_NULL_PATH};
     XrActionsSyncInfo si{XR_TYPE_ACTIONS_SYNC_INFO};
     si.countActiveActionSets = 1;
     si.activeActionSets = &active;
-    xrSyncActions(m_xr->Session(), &si);
+    const XrResult syncRes = xrSyncActions(s, &si);
+    if (!g_profileLog.syncInitialized || g_profileLog.lastSyncResult != syncRes) {
+        const char* prevSync = g_profileLog.syncInitialized ? XrResultString(g_profileLog.lastSyncResult) : "unset";
+        RC_LOGI("OpenXR xrSyncActions: %s -> %s (focused=%d running=%d)", prevSync, XrResultString(syncRes),
+                int(m_xr->Focused()), int(m_xr->Running()));
+        g_profileLog.lastSyncResult = syncRes;
+        g_profileLog.syncInitialized = true;
+    }
 
-    const XrSession s = m_xr->Session();
+    if (g_pinchFilter.session != s) {
+        g_pinchFilter = {};
+        g_pinchFilter.session = s;
+    }
+    XrPath currentProfiles[2] = {XR_NULL_PATH, XR_NULL_PATH};
+    bool haveProfiles[2] = {false, false};
     for (int i = 0; i < 2; i++) {
         HandInput& h = m_hands[i];
         const XrPath sub = m_handPath[i];
+        h.isHand = false;
+        h.pinch = 0.f;
+        h.pinchMiddle = 0.f;
+        h.pinchRing = 0.f;
         XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO};
         gi.action = m_aimPose;
         gi.subactionPath = sub;
-        XrActionStatePose ps{XR_TYPE_ACTION_STATE_POSE};
-        xrGetActionStatePose(s, &gi, &ps);
-        h.active = ps.isActive;
+        XrActionStatePose aimPs{XR_TYPE_ACTION_STATE_POSE};
+        const bool aimPoseActive = XR_SUCCEEDED(xrGetActionStatePose(s, &gi, &aimPs)) && aimPs.isActive;
+        m_aimPoseActive[i] = aimPoseActive;
+        gi.action = m_gripPose;
+        XrActionStatePose gripPs{XR_TYPE_ACTION_STATE_POSE};
+        const bool gripPoseActive = XR_SUCCEEDED(xrGetActionStatePose(s, &gi, &gripPs)) && gripPs.isActive;
+        h.active = aimPoseActive || gripPoseActive;
         h.trigger = GetFloat(s, m_trigger, sub);
         h.squeeze = GetFloat(s, m_squeeze, sub);
         XrActionStateVector2f v{XR_TYPE_ACTION_STATE_VECTOR2F};
@@ -334,15 +569,72 @@ void XrInput::Update(XrTime time) {
         h.touchTrigger = GetBool(s, m_touchTrigger, sub);
         h.touchThumbrest = GetBool(s, m_touchThumbrest, sub);
         h.held = false;
+        XrInteractionProfileState profile{XR_TYPE_INTERACTION_PROFILE_STATE};
+        const bool haveProfile = XR_SUCCEEDED(xrGetCurrentInteractionProfile(s, sub, &profile));
+        const XrPath currentProfile = haveProfile ? profile.interactionProfile : XR_NULL_PATH;
+        haveProfiles[i] = haveProfile;
+        currentProfiles[i] = currentProfile;
+        if (!g_profileLog.initialized[i] || g_profileLog.lastProfile[i] != currentProfile) {
+            const std::string prevName = g_profileLog.initialized[i] ? g_profileLog.Describe(g_profileLog.lastProfile[i]) : "unset";
+            const std::string nextName = g_profileLog.Describe(currentProfile);
+            RC_LOGI("OpenXR interaction profile (%s): %s -> %s", i == 0 ? "left" : "right", prevName.c_str(),
+                    nextName.c_str());
+            g_profileLog.lastProfile[i] = currentProfile;
+            g_profileLog.initialized[i] = true;
+        }
         if (m_simultaneous) {
             // A free hand gets another profile, even with a controller lying on the desk.
-            XrInteractionProfileState profile{XR_TYPE_INTERACTION_PROFILE_STATE};
-            h.held = XR_SUCCEEDED(xrGetCurrentInteractionProfile(s, sub, &profile)) &&
-                     std::find(m_controllerProfiles.begin(), m_controllerProfiles.end(), profile.interactionProfile) != m_controllerProfiles.end();
+            h.held = haveProfile &&
+                     std::find(m_controllerProfiles.begin(), m_controllerProfiles.end(), currentProfile) != m_controllerProfiles.end();
         }
     }
     Locate(time, m_hands);
+    if (syncRes == XR_SUCCESS) {
+        for (int i = 0; i < 2; i++) {
+            HandInput& h = m_hands[i];
+            if (!h.active && (h.aimValid || h.gripValid)) {
+                const bool anyControl =
+                    std::abs(h.trigger) > 0.05f || std::abs(h.squeeze) > 0.05f || h.primary || h.secondary ||
+                    h.menu || h.thumbstickClick ||
+                    (h.thumbstickActive && (std::abs(h.thumbstick.x) > 0.1f || std::abs(h.thumbstick.y) > 0.1f));
+                if (anyControl) h.active = true;
+            }
+        }
+    }
+    g_frameProfileCache.session = s;
+    for (int i = 0; i < 2; i++) {
+        g_frameProfileCache.have[i] = haveProfiles[i];
+        g_frameProfileCache.profile[i] = currentProfiles[i];
+    }
     UpdateHandTracking(time);
+    for (int i = 0; i < 2; i++) {
+        const HandInput& h = m_hands[i];
+        const bool isHandProf =
+            haveProfiles[i] &&
+            std::find(m_handProfiles.begin(), m_handProfiles.end(), currentProfiles[i]) != m_handProfiles.end();
+        const bool isCtrlProf =
+            !isHandProf &&
+            (!haveProfiles[i] ||
+             std::find(m_controllerProfiles.begin(), m_controllerProfiles.end(), currentProfiles[i]) !=
+                 m_controllerProfiles.end() ||
+             (m_controllerProfiles.empty() && currentProfiles[i] != XR_NULL_PATH));
+        HandDiagState next{};
+        next.initialized = true;
+        next.active = h.active;
+        next.isHand = h.isHand;
+        next.aimValid = h.aimValid;
+        next.gripValid = h.gripValid;
+        next.ctrlProfile = isCtrlProf;
+        next.handProfile = isHandProf;
+        next.profile = currentProfiles[i];
+        if (g_profileLog.handDiag[i] != next) {
+            const std::string profName = g_profileLog.Describe(currentProfiles[i]);
+            RC_LOGI("OpenXR hand[%s] state: active=%d isHand=%d aimValid=%d gripValid=%d ctrlProfile=%d handProfile=%d profile=%s",
+                    i == 0 ? "left" : "right", int(h.active), int(h.isHand), int(h.aimValid), int(h.gripValid),
+                    int(isCtrlProf), int(isHandProf), profName.c_str());
+            g_profileLog.handDiag[i] = next;
+        }
+    }
 }
 
 bool XrInput::LocateGaze(XrTime time, float direction[3]) const {
@@ -378,8 +670,12 @@ void XrInput::Locate(XrTime time, HandInput hands[2]) {
 #endif
     for (int i = 0; i < 2; i++) {
         HandInput& h = hands[i];
-        h.aimValid = m_xr->LocateSpace(m_aimSpace[i], time, h.aim);
-        h.gripValid = m_xr->LocateSpace(m_gripSpace[i], time, h.grip, &h.gripLinearVelocity, &h.gripAngularVelocity);
+        h.aimValid = m_aimSpace[i] && m_xr->LocateSpace(m_aimSpace[i], time, h.aim);
+        h.gripValid = m_gripSpace[i] && m_xr->LocateSpace(m_gripSpace[i], time, h.grip, &h.gripLinearVelocity, &h.gripAngularVelocity);
+        if (!h.aimValid && h.gripValid) {
+            h.aim = h.grip;
+            h.aimValid = true;
+        }
     }
 }
 
@@ -397,26 +693,59 @@ void XrInput::UpdateHandTracking(XrTime time) {
         if (!m_trackers[i]) continue;
         const bool controllerInput =
             std::abs(m_hands[i].trigger) > 0.05f || std::abs(m_hands[i].squeeze) > 0.05f ||
-            m_hands[i].primary || m_hands[i].secondary || m_hands[i].menu ||
+            m_hands[i].primary || m_hands[i].secondary || m_hands[i].menu || m_hands[i].thumbstickClick ||
+            m_hands[i].touchPrimary || m_hands[i].touchSecondary || m_hands[i].touchThumbstick ||
+            m_hands[i].touchTrigger || m_hands[i].touchThumbrest ||
             std::abs(m_hands[i].thumbstick.x) > 0.1f || std::abs(m_hands[i].thumbstick.y) > 0.1f;
-        const Vec3 dp = m_hands[i].grip.position - m_lastControllerPose[i].position;
-        const bool controllerMoved = (dp.x * dp.x + dp.y * dp.y + dp.z * dp.z) > (0.0015f * 0.0015f);
+        const Pose& motionPose = m_hands[i].gripValid ? m_hands[i].grip : m_hands[i].aim;
+        const Vec3 dp = motionPose.position - m_lastControllerPose[i].position;
+        const Quat& q0 = m_lastControllerPose[i].orientation;
+        const Quat& q1 = motionPose.orientation;
+        const float orientDot = std::fabs(q0.x * q1.x + q0.y * q1.y + q0.z * q1.z + q0.w * q1.w);
+        const bool controllerMoved =
+            (dp.x * dp.x + dp.y * dp.y + dp.z * dp.z) > (0.0015f * 0.0015f) || orientDot < 0.9999f;
         if (m_hands[i].active && (m_hands[i].aimValid || m_hands[i].gripValid)) {
             if (controllerInput || controllerMoved || m_lastControllerActivityNs[i] == 0) {
                 m_lastControllerActivityNs[i] = now;
-                m_lastControllerPose[i] = m_hands[i].grip;
+                m_lastControllerPose[i] = motionPose;
             }
         } else {
             m_lastControllerActivityNs[i] = 0;
         }
-        const bool controllerBusy = m_hands[i].held ||
-            (m_hands[i].active && (m_hands[i].aimValid || m_hands[i].gripValid) &&
+        XrInteractionProfileState activeProfile{XR_TYPE_INTERACTION_PROFILE_STATE};
+        bool haveProfile = false;
+        if (g_frameProfileCache.session == m_xr->Session()) {
+            haveProfile = g_frameProfileCache.have[i];
+            activeProfile.interactionProfile = g_frameProfileCache.profile[i];
+        } else {
+            haveProfile = XR_SUCCEEDED(xrGetCurrentInteractionProfile(m_xr->Session(), m_handPath[i], &activeProfile));
+        }
+        const bool isHandProfile =
+            haveProfile &&
+            std::find(m_handProfiles.begin(), m_handProfiles.end(), activeProfile.interactionProfile) != m_handProfiles.end();
+        const bool isControllerProfile =
+            !isHandProfile &&
+            (!haveProfile ||
+             std::find(m_controllerProfiles.begin(), m_controllerProfiles.end(), activeProfile.interactionProfile) !=
+                 m_controllerProfiles.end() ||
+             (m_controllerProfiles.empty() && activeProfile.interactionProfile != XR_NULL_PATH));
+        const bool explicitControllerProfile =
+            haveProfile && activeProfile.interactionProfile != XR_NULL_PATH && isControllerProfile;
+        const bool controllerBusy =
+            m_hands[i].held ||
+            (explicitControllerProfile && !m_simultaneous &&
+             (m_hands[i].active || m_hands[i].aimValid || m_hands[i].gripValid)) ||
+            (isControllerProfile && m_hands[i].active && (m_hands[i].aimValid || m_hands[i].gripValid) &&
              (controllerInput || (now - m_lastControllerActivityNs[i] < 3'000'000'000LL)));
         if (controllerBusy) {  // the controller is what plays; only its fingers are wanted
             m_hands[i].isHand = false;
             m_hands[i].pinch = 0.f;
             m_hands[i].pinchMiddle = 0.f;
             m_hands[i].pinchRing = 0.f;
+            for (int f = 0; f < 3; f++) {
+                g_pinchFilter.smoothed[i][f] = 0.f;
+                g_pinchFilter.engaged[i][f] = false;
+            }
             continue;
         }
         XrHandJointLocationEXT joints[XR_HAND_JOINT_COUNT_EXT];
@@ -429,17 +758,33 @@ void XrInput::UpdateHandTracking(XrTime time) {
         li.baseSpace = m_xr->AppSpace();
         li.time = time;
         if (XR_FAILED(m_locateJoints(m_trackers[i], &li, &locs)) || !locs.isActive) {
+            g_jointCache[i].session = m_xr->Session();
+            g_jointCache[i].time = time;
+            g_jointCache[i].active = false;
             m_hands[i].isHand = false;
             m_hands[i].pinch = 0.f;
             m_hands[i].pinchMiddle = 0.f;
             m_hands[i].pinchRing = 0.f;
+            for (int f = 0; f < 3; f++) {
+                g_pinchFilter.smoothed[i][f] = 0.f;
+                g_pinchFilter.engaged[i][f] = false;
+            }
+            if (isHandProfile) {
+                m_hands[i].active = false;
+                m_hands[i].aimValid = false;
+                m_hands[i].gripValid = false;
+            }
             continue;
         }
+        g_jointCache[i].session = m_xr->Session();
+        g_jointCache[i].time = time;
+        g_jointCache[i].active = true;
+        std::memcpy(g_jointCache[i].joints, joints, sizeof(joints));
         HandInput& h = m_hands[i];
         h.isHand = true;
         h.active = true;
-        if (aim.status & XR_HAND_TRACKING_AIM_VALID_BIT_FB) {
-            h.aim = ToPose(aim.aimPose);
+        if ((aim.status & XR_HAND_TRACKING_AIM_VALID_BIT_FB) && IsFiniteValidPose(aim.aimPose)) {
+            h.aim = SanitizePose(ToPose(aim.aimPose));
             h.aimValid = true;
             h.pinch = aim.pinchStrengthIndex;
             h.pinchMiddle = aim.pinchStrengthMiddle;
@@ -457,16 +802,36 @@ void XrInput::UpdateHandTracking(XrTime time) {
                              a.pose.position.z - b.pose.position.z};
                 return Clamp01(1.f - (Length(d) - 0.015f) / 0.03f);  // touching at 1.5 cm, open from 4.5 cm
             };
-            h.pinch = pinch(XR_HAND_JOINT_INDEX_TIP_EXT);
-            h.pinchMiddle = pinch(XR_HAND_JOINT_MIDDLE_TIP_EXT);
-            h.pinchRing = pinch(XR_HAND_JOINT_RING_TIP_EXT);
+            h.pinch = FilterFallbackPinch(i, 0, pinch(XR_HAND_JOINT_INDEX_TIP_EXT));
+            h.pinchMiddle = FilterFallbackPinch(i, 1, pinch(XR_HAND_JOINT_MIDDLE_TIP_EXT));
+            h.pinchRing = FilterFallbackPinch(i, 2, pinch(XR_HAND_JOINT_RING_TIP_EXT));
             h.trigger = h.pinch;
+            if (isHandProfile && (m_legacyPicoSkippedExtHand || !m_aimPoseActive[i])) h.aimValid = false;
+            if (!h.aimValid) {
+                // Without XR_FB_hand_tracking_aim or an active hand-interaction aim pose,
+                // derive a pointing ray from the palm (-Z points distally along the fingers).
+                constexpr XrSpaceLocationFlags kPoseValid =
+                    XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
+                const auto& palmJoint = joints[XR_HAND_JOINT_PALM_EXT];
+                const auto& indexProx = joints[XR_HAND_JOINT_INDEX_PROXIMAL_EXT];
+                if ((palmJoint.locationFlags & kPoseValid) == kPoseValid) {
+                    Pose aimPose = SanitizePose(ToPose(palmJoint.pose));
+                    if (indexProx.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) {
+                        aimPose.position = {indexProx.pose.position.x, indexProx.pose.position.y,
+                                            indexProx.pose.position.z};
+                    }
+                    h.aim = aimPose;
+                    h.aimValid = true;
+                }
+            }
         } else {
             ClearStaleHandPinch(h);
         }
+        constexpr XrSpaceLocationFlags kGripValid =
+            XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
         const auto& palm = joints[XR_HAND_JOINT_PALM_EXT];
-        if (palm.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) {
-            h.grip = ToPose(palm.pose);
+        if ((palm.locationFlags & kGripValid) == kGripValid) {
+            h.grip = SanitizePose(ToPose(palm.pose));
             h.gripValid = true;
         }
     }
@@ -476,18 +841,34 @@ bool XrInput::LocateHandJoints(int hand, XrTime time, rc::Pose out[rc::kHandJoin
     static_assert(rc::kHandJointCount == XR_HAND_JOINT_COUNT_EXT);
     if (hand < 0 || hand >= 2 || !m_xr || !m_locateJoints || !m_trackers[hand]) return false;
     XrHandJointLocationEXT joints[XR_HAND_JOINT_COUNT_EXT];
-    XrHandJointLocationsEXT locs{XR_TYPE_HAND_JOINT_LOCATIONS_EXT};
-    locs.jointCount = XR_HAND_JOINT_COUNT_EXT;
-    locs.jointLocations = joints;
-    XrHandJointsLocateInfoEXT li{XR_TYPE_HAND_JOINTS_LOCATE_INFO_EXT};
-    li.baseSpace = m_xr->AppSpace();
-    li.time = time;
-    if (XR_FAILED(m_locateJoints(m_trackers[hand], &li, &locs)) || !locs.isActive) return false;
+    const CachedHandJoints& cached = g_jointCache[hand];
+    if (cached.session == m_xr->Session() && cached.time == time) {
+        if (!cached.active) return false;
+        std::memcpy(joints, cached.joints, sizeof(joints));
+    } else {
+        XrHandJointLocationsEXT locs{XR_TYPE_HAND_JOINT_LOCATIONS_EXT};
+        locs.jointCount = XR_HAND_JOINT_COUNT_EXT;
+        locs.jointLocations = joints;
+        XrHandJointsLocateInfoEXT li{XR_TYPE_HAND_JOINTS_LOCATE_INFO_EXT};
+        li.baseSpace = m_xr->AppSpace();
+        if (li.baseSpace == XR_NULL_HANDLE) return false;
+        li.time = time;
+        if (XR_FAILED(m_locateJoints(m_trackers[hand], &li, &locs)) || !locs.isActive) return false;
+    }
     constexpr XrSpaceLocationFlags kValid = XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
+    if ((joints[XR_HAND_JOINT_PALM_EXT].locationFlags & kValid) != kValid) return false;
+    auto toRcPose = [](const XrPosef& raw) -> rc::Pose {
+        const Pose s = SanitizePose(ToPose(raw));
+        return {{s.orientation.x, s.orientation.y, s.orientation.z, s.orientation.w},
+                {s.position.x, s.position.y, s.position.z}};
+    };
+    const rc::Pose fallbackPalm = toRcPose(joints[XR_HAND_JOINT_PALM_EXT].pose);
     for (int i = 0; i < XR_HAND_JOINT_COUNT_EXT; i++) {
-        if ((joints[i].locationFlags & kValid) != kValid) return false;
-        const XrPosef& p = joints[i].pose;
-        out[i] = {{p.orientation.x, p.orientation.y, p.orientation.z, p.orientation.w}, {p.position.x, p.position.y, p.position.z}};
+        if ((joints[i].locationFlags & kValid) != kValid) {
+            out[i] = fallbackPalm;
+            continue;
+        }
+        out[i] = toRcPose(joints[i].pose);
     }
     return true;
 }
@@ -535,7 +916,7 @@ void XrInput::Vibrate(int hand, float amplitude, float durationS, float frequenc
     if (!m_xr || !m_xr->Session() || m_haptic == XR_NULL_HANDLE) return;
     XrHapticVibration v{XR_TYPE_HAPTIC_VIBRATION};
     v.amplitude = amp;
-    v.duration = XrDuration(double(dur) * 1e9);
+    v.duration = std::max<XrDuration>(1, XrDuration(double(dur) * 1e9));
     v.frequency = freq;
     XrHapticActionInfo hi{XR_TYPE_HAPTIC_ACTION_INFO};
     hi.action = m_haptic;

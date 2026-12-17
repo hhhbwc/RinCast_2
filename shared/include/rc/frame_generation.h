@@ -209,13 +209,12 @@ inline GenerationDecision DecideFrameGeneration(FrameGenerationQuota& quota, con
     }
     out.attempt = true;
     out.inconsistent = in.motionMoves && !in.motionConsistent;
-    if (in.force) {
-        // A rejected field is now only locally cleaned, not trusted: extrapolate at most one
-        // source interval. A field the gate accepted gets 1.5. The old 2.5 stays for the
-        // strict path, where a frame only draws when the gate already agreed with it.
-        out.cap = std::min(out.cap, out.inconsistent ? 1.0f : 1.5f);
-    }
-    if (!in.force && out.inconsistent) out.reason = GenerationRejectReason::InconsistentMotion;
+    if (in.force) out.cap = std::min(out.cap, 1.5f);
+    // A field the gate rejected is never drawn, forced cadence included. The gate is what says
+    // the field may move the picture, and a rejected one is mostly block-matching noise over a
+    // still frame: the compositor repeats the latched picture anyway, so forcing the cadence
+    // buys no motion and only warps blocks along that noise.
+    if (out.inconsistent) out.reason = GenerationRejectReason::InconsistentMotion;
     else if (!in.motionMoves) out.reason = GenerationRejectReason::NoMotion;
     else if (!in.hasFrame) out.reason = GenerationRejectReason::MissingFrame;
     else if (!in.swapchain) out.reason = GenerationRejectReason::MissingSwapchain;

@@ -1,5 +1,6 @@
 """Compile production settings methods with CPU-only stream/store stubs; never contacts a device."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,68 @@ import sys
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
+_LOCAL_INCLUDE_RE = re.compile(r'^\s*#\s*include\s*"([^"]+)"', re.MULTILINE)
+
+
+def _hash_harness_inputs(cpp_files, include_dirs, cl_cmd):
+    h = hashlib.sha256()
+    for part in cl_cmd:
+        h.update(str(part).encode("utf-8"))
+        h.update(b"\0")
+    visited = set()
+    queue = []
+    for cpp_path in cpp_files:
+        p = Path(cpp_path).resolve()
+        data = p.read_bytes()
+        h.update(b"SRC:")
+        h.update(p.name.encode("utf-8"))
+        h.update(b"\0")
+        h.update(data)
+        h.update(b"\0")
+        queue.append((p.parent, data.decode("utf-8", errors="ignore")))
+    while queue:
+        cur_dir, text = queue.pop()
+        for inc in _LOCAL_INCLUDE_RE.findall(text):
+            for cand in [cur_dir / inc] + [Path(d) / inc for d in include_dirs]:
+                if cand.is_file():
+                    resolved = cand.resolve()
+                    if resolved not in visited:
+                        visited.add(resolved)
+                        data = resolved.read_bytes()
+                        h.update(b"INC:")
+                        h.update(str(resolved).encode("utf-8"))
+                        h.update(b"\0")
+                        h.update(data)
+                        h.update(b"\0")
+                        queue.append((resolved.parent, data.decode("utf-8", errors="ignore")))
+                    break
+    return h.hexdigest()
+
+
+def _compile_cached_harness(cl_cmd, cpp_files, include_dirs, exe, build_log, cwd, env):
+    hash_file = exe.with_suffix(".sha256")
+    expected = _hash_harness_inputs(cpp_files, include_dirs, cl_cmd)
+    cached_hash = None
+    if exe.is_file() and exe.stat().st_size > 0 and hash_file.is_file():
+        try:
+            cached_hash = hash_file.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeDecodeError):
+            cached_hash = None
+    if cached_hash == expected and len(expected) == 64:
+        return 0
+    try:
+        hash_file.unlink(missing_ok=True)
+    except OSError:
+        pass
+    built = subprocess.run(cl_cmd, cwd=cwd, env=env, capture_output=True)
+    build_log.write_bytes(built.stdout + built.stderr)
+    if built.returncode:
+        print((built.stdout + built.stderr).decode("utf-8", errors="replace"))
+        return built.returncode
+    if exe.is_file() and exe.stat().st_size > 0:
+        hash_file.write_text(expected + "\n", encoding="utf-8")
+    return 0
+
 REPO = Path(__file__).resolve().parents[1]
 CPP = (REPO / "pc/streamer/src/session/client_session.cpp").read_text(encoding="utf-8")
 HEADER = (REPO / "pc/streamer/src/session/client_session.h").read_text(encoding="utf-8")
@@ -17,20 +80,276 @@ SETTINGS_HEADER = (REPO / "pc/streamer/src/settings.h").read_text(encoding="utf-
 SETTINGS_CPP = (REPO / "pc/streamer/src/settings.cpp").read_text(encoding="utf-8")
 HEADSET_CPP = (REPO / "headset/app/src/main/cpp/app/app.cpp").read_text(encoding="utf-8")
 
+SOURCE_NAMES = {
+    id(CPP): "pc/streamer/src/session/client_session.cpp",
+    id(HEADER): "pc/streamer/src/session/client_session.h",
+    id(VIDEO_SENDER_HEADER): "pc/streamer/src/stream/video_sender.h",
+    id(SETTINGS_HEADER): "pc/streamer/src/settings.h",
+    id(SETTINGS_CPP): "pc/streamer/src/settings.cpp",
+    id(HEADSET_CPP): "headset/app/src/main/cpp/app/app.cpp",
+}
+_CPP_TOKENS = re.compile(r'"(?:\\.|[^"\\])*"|(?<![\w])\'(?:\\.|[^\'\\])*\'|//[^\n]*|/\*[\s\S]*?\*/|[{}]')
+_CPP_KEYWORDS = {
+    "alignas", "alignof", "auto", "bool", "break", "case", "catch", "char", "class",
+    "const", "constexpr", "consteval", "constinit", "continue", "decltype", "default",
+    "delete", "do", "double", "else", "enum", "explicit", "extern", "false", "final",
+    "float", "for", "friend", "goto", "if", "inline", "int", "long", "mutable",
+    "namespace", "new", "noexcept", "nullptr", "operator", "override", "private",
+    "protected", "public", "return", "short", "signed", "sizeof", "static",
+    "static_assert", "struct", "switch", "template", "this", "throw", "true", "try",
+    "typedef", "typename", "union", "unsigned", "using", "virtual", "void", "volatile",
+    "while",
+}
 
-def block(source, signature):
+
+def block(source, signature, filename=None):
+    file_label = filename or SOURCE_NAMES.get(id(source), "<unknown>")
+    matches = source.count(signature)
+    if matches == 0:
+        raise AssertionError(
+            f"[block extract FAILED] file={file_label} signature={signature!r} matches=0. "
+            f"Function or block may have moved/renamed; locate it with: git grep -n {signature!r}"
+        )
+    if matches > 1:
+        print(
+            f"[block extract WARNING] file={file_label} signature={signature!r} matches={matches} "
+            f"(using first match); verify with: git grep -n {signature!r}",
+            file=sys.stderr,
+        )
     start = source.index(signature)
-    opening = source.index("{", start)
-    tokens = re.compile(r'"(?:\\.|[^"\\])*"|(?<![\w])\'(?:\\.|[^\'\\])*\'|//[^\n]*|/\*[\s\S]*?\*/|[{}]')
+    try:
+        opening = source.index("{", start)
+    except ValueError as exc:
+        raise AssertionError(
+            f"[block extract FAILED] file={file_label} signature={signature!r} has no opening '{{'"
+        ) from exc
     depth = 0
-    for match in tokens.finditer(source, opening):
+    for match in _CPP_TOKENS.finditer(source, opening):
         if match[0] == "{":
             depth += 1
         elif match[0] == "}":
             depth -= 1
             if depth == 0:
                 return source[start:match.end()]
-    raise AssertionError(signature)
+    raise AssertionError(f"[block extract FAILED] file={file_label} unclosed block for signature={signature!r}")
+
+
+def _mask_cpp(text):
+    chars = list(text)
+    for match in _CPP_TOKENS.finditer(text):
+        if match[0] in ("{", "}"):
+            continue
+        for idx in range(match.start(), match.end()):
+            if text[idx] not in "\r\n":
+                chars[idx] = " "
+    return "".join(chars)
+
+
+def _extract_type_body(masked, type_name):
+    pattern = re.compile(rf"\b(struct|class)\s+{re.escape(type_name)}\b([^;{{}}]*)\{{")
+    match = pattern.search(masked)
+    if not match:
+        return None, None
+    kind = match.group(1)
+    open_pos = match.end() - 1
+    depth = 0
+    for pos in range(open_pos, len(masked)):
+        ch = masked[pos]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return kind, masked[open_pos + 1:pos]
+    return None, None
+
+
+def _extract_public_members(text, type_name):
+    masked = _mask_cpp(text)
+    kind, body = _extract_type_body(masked, type_name)
+    if body is None:
+        return None
+    members = set()
+    access = "public" if kind == "struct" else "private"
+    depth = 0
+    stmt = []
+    for ch in body:
+        if ch == "{":
+            if depth == 0:
+                stmt.append(" { ")
+            depth += 1
+            continue
+        if ch == "}":
+            depth -= 1
+            if depth == 0:
+                stmt.append(" } ")
+            continue
+        if depth > 0:
+            continue
+        if ch in ";\n":
+            chunk = "".join(stmt).strip()
+            stmt.clear()
+            if not chunk:
+                continue
+            label = re.match(r"^(public|private|protected)\s*:\s*(.*)$", chunk)
+            if label:
+                access = label.group(1)
+                chunk = label.group(2).strip()
+                if not chunk:
+                    continue
+            if access != "public":
+                continue
+            if re.match(r"^(using|typedef|friend|enum|struct|class|static_assert|#)\b", chunk):
+                continue
+            method = re.search(r"(~?\b[A-Za-z_]\w*)\s*\(", chunk)
+            if method and "=" not in chunk[:method.start()]:
+                name = method.group(1)
+                if not name.startswith("~") and name != type_name and name not in _CPP_KEYWORDS:
+                    members.add(name)
+                continue
+            for name in _declarator_names(chunk):
+                if name != type_name and name not in _CPP_KEYWORDS:
+                    members.add(name)
+        else:
+            stmt.append(ch)
+    return members
+
+
+def _split_top_level(text):
+    parts = []
+    depth_angle = depth_paren = depth_bracket = depth_brace = 0
+    start = 0
+    for pos, ch in enumerate(text):
+        if ch == "<":
+            depth_angle += 1
+        elif ch == ">":
+            depth_angle = max(0, depth_angle - 1)
+        elif ch == "(":
+            depth_paren += 1
+        elif ch == ")":
+            depth_paren = max(0, depth_paren - 1)
+        elif ch == "[":
+            depth_bracket += 1
+        elif ch == "]":
+            depth_bracket = max(0, depth_bracket - 1)
+        elif ch == "{":
+            depth_brace += 1
+        elif ch == "}":
+            depth_brace = max(0, depth_brace - 1)
+        elif (ch == "," and depth_angle == depth_paren == depth_bracket == depth_brace == 0):
+            parts.append(text[start:pos])
+            start = pos + 1
+    parts.append(text[start:])
+    return parts
+
+
+def _strip_initializers(part):
+    depth_angle = depth_paren = depth_bracket = depth_brace = 0
+    for pos, ch in enumerate(part):
+        if ch == "<":
+            depth_angle += 1
+        elif ch == ">":
+            depth_angle = max(0, depth_angle - 1)
+        elif ch == "(":
+            depth_paren += 1
+        elif ch == ")":
+            depth_paren = max(0, depth_paren - 1)
+        elif ch == "[":
+            depth_bracket += 1
+        elif ch == "]":
+            depth_bracket = max(0, depth_bracket - 1)
+        elif ch == "{":
+            depth_brace += 1
+        elif ch == "}":
+            depth_brace = max(0, depth_brace - 1)
+        elif depth_angle == depth_paren == depth_bracket == depth_brace == 0 and ch in "={":
+            return part[:pos]
+    return part
+
+
+def _declarator_names(chunk):
+    # "bool a=false, b=true;" -> ["a", "b"]. Stub structs pack several
+    # declarators per line, so cutting at the first "=" drops all but the first.
+    kept = []
+    for part in _split_top_level(chunk):
+        decl = _strip_initializers(part)
+        if not decl or "(" in decl:
+            continue
+        field = re.search(r"([A-Za-z_]\w*)\s*(?:\[[^\]]*\])?\s*$", decl)
+        if field:
+            kept.append(field.group(1))
+    return kept
+
+
+def _stub_receivers(masked, stub_name):
+    receivers = set()
+    for match in re.finditer(
+        rf"\b{re.escape(stub_name)}\b\s*(?:[*&]|const\b|volatile\b|\s)*([A-Za-z_]\w*)", masked
+    ):
+        name = match.group(1)
+        if name != stub_name and name not in _CPP_KEYWORDS and name != "operator":
+            receivers.add(name)
+    for match in re.finditer(
+        rf"\b(?:unique_ptr|shared_ptr|optional)\s*<\s*{re.escape(stub_name)}\s*>\s*([A-Za-z_]\w*)",
+        masked,
+    ):
+        receivers.add(match.group(1))
+    return receivers
+
+
+def _check_r3_stub_sync(r3_prelude, r3_body):
+    specs = [
+        (REPO / "headset/app/src/main/cpp/app/settings.h", "HeadsetSettings", ("HeadsetSettings",)),
+        (REPO / "headset/app/src/main/cpp/media/audio.h", "MicCapture", ("FakeMic", "FakeMicCapture", "MicCapture")),
+        (REPO / "headset/app/src/main/cpp/media/audio.h", "AudioPlayer", ("FakeAudioPlayer", "FakeAudio", "AudioPlayer")),
+    ]
+    masked = _mask_cpp(r3_prelude + "\n" + r3_body)
+    missing_report = []
+    total_missing = 0
+    checked = 0
+    for header_path, prod_type, stub_candidates in specs:
+        stub_name = None
+        stub_members = None
+        for cand in stub_candidates:
+            found = _extract_public_members(r3_prelude, cand)
+            if found is not None:
+                stub_name = cand
+                stub_members = found
+                break
+        if stub_members is None:
+            print(f"[r3-stub-sync] WARNING: stub type for {prod_type} not found in R3_PRELUDE; "
+                  f"this member cannot be verified")
+            continue
+        checked += 1
+        receivers = _stub_receivers(masked, stub_name)
+        accessed = set()
+        for receiver in receivers:
+            accessed.update(re.findall(
+                rf"\b{re.escape(receiver)}\s*(?:\.|->)\s*([A-Za-z_]\w*)", masked))
+        if not header_path.is_file():
+            print(f"[r3-stub-sync] WARNING: {header_path} missing; {prod_type} cannot be verified")
+            continue
+        prod = _extract_public_members(header_path.read_text(encoding="utf-8"), prod_type)
+        if prod is None:
+            print(f"[r3-stub-sync] WARNING: production {prod_type} not parsed; check degraded")
+            continue
+        unknown = sorted(n for n in (accessed - stub_members) & prod if n not in _CPP_KEYWORDS)
+        if not unknown:
+            continue
+        total_missing += len(unknown)
+        missing_report.append(
+            f"{prod_type}->{stub_name}: {', '.join(unknown)} [stub-typed receivers: "
+            f"{', '.join(sorted(receivers))}]")
+    if checked == 0:
+        print("FAIL [r3-stub-sync]: no R3_PRELUDE stub type could be parsed; check is not running")
+        return False
+    if total_missing:
+        print(
+            f"FAIL [r3-stub-sync]: R3_PRELUDE stub missing {total_missing} referenced member(s) "
+            f"(checked before cl.exe): {'; '.join(missing_report)}"
+        )
+        return False
+    return True
 
 
 PRELUDE = r'''
@@ -86,7 +405,7 @@ std::string HexEncode(const uint8_t* bytes, size_t n) {
     for(size_t i=0;i<n;++i) { out[i*2]=hex[bytes[i]>>4]; out[i*2+1]=hex[bytes[i]&15]; }
     return out;
 }
-namespace msg { constexpr auto kUpdateSettings = "settings.update"; constexpr auto kNotice = "notice"; constexpr auto kStats = "stats"; }
+namespace msg { constexpr auto kUpdateSettings = "settings.update"; constexpr auto kNotice = "notice"; constexpr auto kStats = "stats"; constexpr auto kClientInfo = "client.info"; constexpr auto kStartVr = "vr.start"; constexpr auto kStopVr = "vr.stop"; constexpr auto kPcKeyboard = "pc.keyboard"; }
 namespace synced {
 constexpr auto kCodec="codec", kTenBit="tenBit", kAdaptiveBitrate="adaptiveBitrate", kDesktopFps="desktopFps", kStreamProfile="streamProfile";
 constexpr const char* kAll[]={kCodec,kTenBit,kAdaptiveBitrate,kDesktopFps,kStreamProfile};
@@ -230,9 +549,12 @@ struct ClientSession {
     rc::AutoTune m_autoTune;
     int m_autoProfileEff=-1;
     int64_t m_autoSignalLogNs=0;
+    int64_t m_decodeBoundSinceNs=0;
+    int64_t m_decodeProfileHoldUntilNs=0;
     std::string m_lastAutoLogKey;
     int64_t m_lastAutoLogNs=0;
     ClientCaps m_caps;
+    ClientCaps Caps() const { return m_caps; }
     ClientStreamSettings m_settings;
     std::unique_ptr<FakeVr> m_vr=std::make_unique<FakeVr>();
     std::unique_ptr<FakeConnection> m_connection=std::make_unique<FakeConnection>();
@@ -311,6 +633,7 @@ struct HeadsetSettings {
     bool tenBit=false, adaptiveBitrate=true, gazeFoveation=false;
     bool streamAudio=false, micPassthrough=false;
     int desktopFps=60;
+    int micNoiseSuppression=1;
     float foveaSize=0, foveaPeriphery=0, volume=1, micVolume=1;
     bool compatPlainOpenXr=false;
     float refreshRate=72;
@@ -325,6 +648,7 @@ struct HeadsetSettings {
     }
     json ToJson() const {
         auto j=StreamSettingsJson();
+        j["micNoiseSuppression"]=micNoiseSuppression;
         j["settingsSyncPcId"]=settingsSyncPcId;
         j["lastPc"]=lastPc;
         j["appliedPcRevisions"]=appliedPcRevisions;
@@ -400,10 +724,13 @@ struct FakeMic {
     bool running=false;
     int starts=0, stops=0;
     float gain=0;
+    int noiseSuppression=1;
     template<class Sink> bool Start(Sink) { if (!running) ++starts; running=true; return true; }
     void Stop() { if (running) ++stops; running=false; }
     bool Running() const { return running; }
     void SetGain(float v) { gain=v; }
+    void SetNoiseSuppression(int level) { noiseSuppression=std::clamp(level,0,2); }
+    int NoiseSuppression() const { return noiseSuppression; }
 };
 struct FakeXr {
     int refreshCalls=0;
@@ -443,6 +770,9 @@ struct App {
     Mode m_mode=Mode::Home;
     float m_displayHzForPc=0;
     float m_displayOffSince=-1;
+    std::string m_runtimeCodecFallback;
+    std::mutex m_decoderMutex;
+    std::map<uint8_t,int> m_decoderFailStreak;
     std::map<std::string,uint64_t> m_appliedPcRevisions;
     std::map<std::string,uint64_t> m_localEditPcRevisions;
     std::string m_settingsSyncPcId;
@@ -958,6 +1288,318 @@ int main() {
                        {"kind","production headset methods; audio/mic/client/network stubbed"}}.dump(2).c_str());
         return 0;
     } catch(const std::exception& e) { std::fprintf(stderr,"FAIL: %s\n",e.what()); return 1; }
+}
+'''
+
+VR_STREAM_PRELUDE = r'''
+#include <nlohmann/json.hpp>
+#include "rc/protocol.h"
+#include "rc/fovea_placement.h"
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <deque>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <string>
+#include <vector>
+using json = nlohmann::json;
+int g_logInfos = 0;
+int g_logWarnings = 0;
+#define RC_LOGI(...) (++g_logInfos)
+#define RC_LOGW(...) (++g_logWarnings)
+
+struct VideoFoveation {
+    float start[2][2] = {};
+    float size = 0.f;
+    float density[2] = {};
+};
+
+struct VideoDecoder {
+    rc::VideoCodec initCodec = rc::VideoCodec::H264;
+    int initWidth = 0;
+    int initHeight = 0;
+    float initFps = 0.f;
+    int initCalls = 0;
+    std::function<void(double)> sink;
+    void SetDecodeSampleSink(std::function<void(double)> cb) { sink = std::move(cb); }
+    void Init(rc::VideoCodec codec, int w, int h, float fps) {
+        ++initCalls;
+        initCodec = codec;
+        initWidth = w;
+        initHeight = h;
+        initFps = fps;
+    }
+};
+
+struct FakeXr {
+    float refreshRate = 90.f;
+    float RefreshRate() const { return refreshRate; }
+};
+
+struct FakeDecSamples {
+    std::vector<float> samples;
+    void Push(float v) { samples.push_back(v); }
+};
+
+struct FakeStreamClient {
+    int resetCalls = 0;
+    uint8_t lastResetStream = 255;
+    std::vector<double> fedDecodeSamples;
+    void ResetStream(uint8_t id) { ++resetCalls; lastResetStream = id; }
+    void FeedDecodeSample(double ms) { fedDecodeSamples.push_back(ms); }
+};
+
+struct FakeScene {
+    int clearExternalCalls = 0;
+    int clearKeptCalls = 0;
+    void ClearExternal() { ++clearExternalCalls; }
+    void ClearKept() { ++clearKeptCalls; }
+};
+
+struct FakeIdleTracker {
+    int resetCalls = 0;
+    void Reset() { ++resetCalls; }
+};
+
+struct App {
+    int m_vrEyeWidth = 0;
+    int m_vrEyeHeight = 0;
+    rc::VideoCodec m_vrCodec = rc::VideoCodec::H264;
+    struct LinkPolicy { int dirty = 0; } m_linkPolicy;
+    int m_linkPolicyTicks = 0;
+    struct GenQuota { int dirty = 0; } m_genQuota;
+    bool m_genQuotaAnnounced = false;
+    bool m_vrFoveated = false;
+    VideoFoveation m_vrFoveation = {};
+    FakeXr m_xr;
+    FakeDecSamples m_decSamples;
+    FakeStreamClient m_client;
+    std::mutex m_decoderMutex;
+    std::map<uint8_t, std::shared_ptr<VideoDecoder>> m_decoders;
+    std::map<uint8_t, int64_t> m_decoderRetryNs;
+    std::map<uint8_t, int> m_decoderFailStreak;
+    std::set<uint8_t> m_refChainBroken;
+    FakeScene m_scene;
+    int m_createSwapchainCalls = 0;
+    void CreateVrSwapchain() { ++m_createSwapchainCalls; }
+    bool m_vrHasFrame = false;
+    bool m_vrLatched = false;
+    uint32_t m_vrFrameIndex = 0;
+    int64_t m_vrLatchNs = 0;
+    int64_t m_vrLatchedDisplayNs = 0;
+    int m_vrNoPicture = 0;
+    FakeIdleTracker m_vrIdleTracker;
+    rc::VrFrameMetadata m_vrMeta = {};
+    bool m_motionMoves = false;
+    bool m_motionConsistent = false;
+    int64_t m_motionFrameNs = 0;
+    int64_t m_motionIntervalSmoothNs = 0;
+    int64_t m_behindSinceNs = 0;
+    int64_t m_slipUntilNs = 0;
+    int64_t m_slipRetryNs = 0;
+    int64_t m_queueKeptUntilNs = 0;
+    int64_t m_queuePolicyLogNs = 0;
+    std::deque<int64_t> m_slips;
+    std::deque<int64_t> m_arrivalSpread;
+    int m_queueWanted = 1;
+    void ConfigureVrStream(const json& s);
+};
+'''
+
+VR_STREAM_TESTS = r'''
+int main() {
+    json results = json::array();
+    int failed = 0;
+    auto check = [&](const char* name, bool ok) {
+        results.push_back({{"name", name}, {"ok", ok}});
+        if (!ok) ++failed;
+    };
+
+    // 1. Plain VR stream with explicit codedWidth/codedHeight resets stale state and wires sink.
+    {
+        App app;
+        app.m_xr.refreshRate = 90.f;
+        app.m_linkPolicy.dirty = 7;
+        app.m_linkPolicyTicks = 42;
+        app.m_genQuota.dirty = 3;
+        app.m_genQuotaAnnounced = true;
+        app.m_vrFoveated = true;
+        app.m_decoderRetryNs[rc::kVrStreamId] = 999;
+        app.m_decoderFailStreak[rc::kVrStreamId] = 4;
+        app.m_refChainBroken.insert(rc::kVrStreamId);
+        app.m_vrHasFrame = true;
+        app.m_vrLatched = true;
+        app.m_vrFrameIndex = 123;
+        app.m_vrLatchNs = 456;
+        app.m_vrLatchedDisplayNs = 789;
+        app.m_vrNoPicture = 9;
+        app.m_motionMoves = true;
+        app.m_motionConsistent = true;
+        app.m_motionFrameNs = 111;
+        app.m_motionIntervalSmoothNs = 222;
+        app.m_behindSinceNs = 1;
+        app.m_slipUntilNs = 2;
+        app.m_slipRetryNs = 3;
+        app.m_queueKeptUntilNs = 4;
+        app.m_queuePolicyLogNs = 5;
+        app.m_slips.push_back(10);
+        app.m_arrivalSpread.push_back(20);
+        app.m_queueWanted = 3;
+
+        app.ConfigureVrStream({
+            {"eyeWidth", 2176}, {"eyeHeight", 2176},
+            {"codedWidth", 1536}, {"codedHeight", 1536},
+            {"codec", int(rc::VideoCodec::HEVC)}, {"fps", 90}
+        });
+        auto dec = app.m_decoders[rc::kVrStreamId];
+        bool ok = dec != nullptr &&
+            app.m_vrEyeWidth == 2176 && app.m_vrEyeHeight == 2176 &&
+            app.m_vrCodec == rc::VideoCodec::HEVC && !app.m_vrFoveated &&
+            dec->initCalls == 1 && dec->initCodec == rc::VideoCodec::HEVC &&
+            dec->initWidth == 3072 && dec->initHeight == 1536 && dec->initFps == 90.f &&
+            app.m_linkPolicy.dirty == 0 && app.m_linkPolicyTicks == 0 &&
+            app.m_genQuota.dirty == 0 && !app.m_genQuotaAnnounced &&
+            !app.m_decoderRetryNs.count(rc::kVrStreamId) &&
+            !app.m_decoderFailStreak.count(rc::kVrStreamId) &&
+            !app.m_refChainBroken.count(rc::kVrStreamId) &&
+            app.m_scene.clearExternalCalls == 1 && app.m_scene.clearKeptCalls == 1 &&
+            app.m_client.resetCalls == 1 && app.m_client.lastResetStream == rc::kVrStreamId &&
+            app.m_createSwapchainCalls == 1 && app.m_vrIdleTracker.resetCalls == 1 &&
+            !app.m_vrHasFrame && !app.m_vrLatched && app.m_vrFrameIndex == 0 &&
+            app.m_vrLatchNs == 0 && app.m_vrLatchedDisplayNs == 0 && app.m_vrNoPicture == 0 &&
+            !app.m_motionMoves && !app.m_motionConsistent &&
+            app.m_motionFrameNs == 0 && app.m_motionIntervalSmoothNs == 0 &&
+            app.m_behindSinceNs == 0 && app.m_slipUntilNs == 0 && app.m_slipRetryNs == 0 &&
+            app.m_queueKeptUntilNs == 0 && app.m_queuePolicyLogNs == 0 &&
+            app.m_slips.empty() && app.m_arrivalSpread.empty() && app.m_queueWanted == 1;
+        if (dec && dec->sink) dec->sink(4.25);
+        ok = ok && app.m_decSamples.samples.size() == 1 &&
+            std::fabs(app.m_decSamples.samples[0] - 4.25f) < 1e-4f &&
+            app.m_client.fedDecodeSamples.size() == 1 &&
+            std::fabs(app.m_client.fedDecodeSamples[0] - 4.25) < 1e-6;
+        check("vr_plain_coded_size_and_reset", ok);
+    }
+
+    // 2. Legacy plain VR stream omitting codedWidth/codedHeight and fps falls back to eye size & XR refresh (or 72).
+    {
+        App app;
+        app.m_xr.refreshRate = 120.f;
+        app.ConfigureVrStream({{"eyeWidth", 2048}, {"eyeHeight", 2048}, {"codec", int(rc::VideoCodec::H264)}});
+        auto dec1 = app.m_decoders[rc::kVrStreamId];
+        bool ok1 = dec1 && dec1->initCodec == rc::VideoCodec::H264 &&
+            dec1->initWidth == 4096 && dec1->initHeight == 2048 && dec1->initFps == 120.f;
+        app.m_xr.refreshRate = 0.f;
+        app.ConfigureVrStream({{"eyeWidth", 1920}, {"eyeHeight", 1920}});
+        auto dec2 = app.m_decoders[rc::kVrStreamId];
+        bool ok2 = dec2 && dec2->initCodec == rc::VideoCodec::HEVC &&
+            dec2->initWidth == 3840 && dec2->initHeight == 1920 && dec2->initFps == 72.f;
+        check("vr_legacy_omitted_coded_and_fps_fallback", ok1 && ok2);
+    }
+
+    // 3. Valid foveation block takes ownership of coded size and computes snapped start + density.
+    {
+        App app;
+        app.ConfigureVrStream({
+            {"eyeWidth", 2688}, {"eyeHeight", 2688},
+            {"codec", int(rc::VideoCodec::HEVC)}, {"fps", 72},
+            {"codedWidth", "ignored-when-foveated"},
+            {"foveation", {{"eyeWidth", 1792}, {"eyeHeight", 1792}, {"size", 0.5}}}
+        });
+        auto dec = app.m_decoders[rc::kVrStreamId];
+        const float expDensity = std::clamp((1792.f / 2688.f - 0.5f) / 0.5f, 1e-3f, 1.f);
+        const float expStart = rc::SnapFoveaOriginToEvenPixels(0.25f, 0.5f, expDensity, 2688u);
+        bool ok = dec && app.m_vrFoveated &&
+            dec->initWidth == 3584 && dec->initHeight == 1792 && dec->initFps == 72.f &&
+            std::fabs(app.m_vrFoveation.size - 0.5f) < 1e-5f &&
+            std::fabs(app.m_vrFoveation.density[0] - expDensity) < 1e-5f &&
+            std::fabs(app.m_vrFoveation.density[1] - expDensity) < 1e-5f &&
+            std::fabs(app.m_vrFoveation.start[0][0] - expStart) < 1e-5f &&
+            std::fabs(app.m_vrFoveation.start[1][1] - expStart) < 1e-5f;
+        check("vr_valid_foveation_layout", ok);
+    }
+
+    // 4. Out-of-bounds foveation geometry falls back cleanly to plain coded size.
+    {
+        App app;
+        app.ConfigureVrStream({
+            {"eyeWidth", 2048}, {"eyeHeight", 2048},
+            {"codedWidth", 1536}, {"codedHeight", 1536},
+            {"codec", int(rc::VideoCodec::HEVC)}, {"fps", 80},
+            {"foveation", {{"eyeWidth", 3000}, {"eyeHeight", 1792}, {"size", 0.5}}}
+        });
+        auto dec = app.m_decoders[rc::kVrStreamId];
+        bool ok = dec && !app.m_vrFoveated &&
+            dec->initWidth == 3072 && dec->initHeight == 1536 && dec->initFps == 80.f;
+        check("vr_invalid_foveation_geometry_fallback", ok);
+    }
+
+    // 5. Malformed payloads are rejected atomically with ZERO mutation to live VR stream state.
+    {
+        App app;
+        app.ConfigureVrStream({
+            {"eyeWidth", 2048}, {"eyeHeight", 2048},
+            {"codedWidth", 1536}, {"codedHeight", 1536},
+            {"codec", int(rc::VideoCodec::HEVC)}, {"fps", 72}
+        });
+        app.m_vrHasFrame = true;
+        app.m_queueWanted = 3;
+        app.m_vrNoPicture = 5;
+        auto origDec = app.m_decoders[rc::kVrStreamId];
+        const int origSwap = app.m_createSwapchainCalls;
+        const int origReset = app.m_client.resetCalls;
+        const int origClearExt = app.m_scene.clearExternalCalls;
+        const int origClearKept = app.m_scene.clearKeptCalls;
+        const int origWarns = g_logWarnings;
+
+        const std::vector<json> badPayloads = {
+            json::array(),
+            json(42),
+            json(nullptr),
+            json{{"eyeWidth", 0}, {"eyeHeight", 2048}},
+            json{{"eyeWidth", -100}, {"eyeHeight", 2048}},
+            json{{"eyeWidth", "2048"}, {"eyeHeight", 2048}},
+            json{{"eyeWidth", 2048}, {"eyeHeight", 2048}, {"codec", "hevc"}},
+            json{{"eyeWidth", 2048}, {"eyeHeight", 2048}, {"codec", true}},
+            json{{"eyeWidth", 2048}, {"eyeHeight", 2048}, {"codec", 1.5}},
+            json{{"eyeWidth", 2048}, {"eyeHeight", 2048}, {"fps", "72"}},
+            json{{"eyeWidth", 2048}, {"eyeHeight", 2048}, {"fps", false}},
+            json{{"eyeWidth", 2048}, {"eyeHeight", 2048}, {"foveation", true}},
+            json{{"eyeWidth", 2048}, {"eyeHeight", 2048}, {"foveation", json::array()}},
+            json{{"eyeWidth", 2048}, {"eyeHeight", 2048}, {"foveation", {{"eyeWidth", "1792"}, {"eyeHeight", 1792}, {"size", 0.5}}}},
+            json{{"eyeWidth", 2048}, {"eyeHeight", 2048}, {"foveation", {{"eyeWidth", 1792}, {"eyeHeight", 1792.5}, {"size", 0.5}}}},
+            json{{"eyeWidth", 2048}, {"eyeHeight", 2048}, {"foveation", {{"eyeWidth", 1792}, {"eyeHeight", 1792}, {"size", "0.5"}}}},
+            json{{"eyeWidth", 2048}, {"eyeHeight", 2048}, {"codedWidth", "1536"}, {"codedHeight", 1536}},
+            json{{"eyeWidth", 2048}, {"eyeHeight", 2048}, {"codedWidth", 1536}, {"codedHeight", true}},
+            json{{"eyeWidth", 2048}, {"eyeHeight", 2048}, {"codedWidth", 1536.5}, {"codedHeight", 1536}},
+        };
+        bool noThrow = true;
+        for (const auto& bad : badPayloads) {
+            try {
+                app.ConfigureVrStream(bad);
+            } catch (...) {
+                noThrow = false;
+            }
+        }
+        bool unchanged = noThrow &&
+            app.m_vrEyeWidth == 2048 && app.m_vrEyeHeight == 2048 &&
+            app.m_vrCodec == rc::VideoCodec::HEVC && !app.m_vrFoveated &&
+            app.m_vrHasFrame && app.m_queueWanted == 3 && app.m_vrNoPicture == 5 &&
+            app.m_decoders[rc::kVrStreamId] == origDec &&
+            app.m_createSwapchainCalls == origSwap &&
+            app.m_client.resetCalls == origReset &&
+            app.m_scene.clearExternalCalls == origClearExt &&
+            app.m_scene.clearKeptCalls == origClearKept &&
+            g_logWarnings >= origWarns + 13;
+        check("vr_malformed_configs_atomic_reject", unchanged);
+    }
+
+    std::printf("%s\n", json{{"passed", int(results.size()) - failed}, {"failed", failed}, {"cases", results}}.dump(2).c_str());
+    return failed ? 1 : 0;
 }
 '''
 
@@ -2481,7 +3123,7 @@ def main():
     assert "App::Get().PushUi(App::Get().StateJson());" in push_ui
     assert update.index('if (type == "_pushUi")') < update.index("if (type == rc::msg::kClientInfo)")
     sender = (REPO / "pc/streamer/src/stream/video_sender.cpp").read_text(encoding="utf-8")
-    send = block(sender, "void VideoSender::Send(")
+    send = block(sender, "bool VideoSender::Send(")
     assert send.index("m_packetizer.SendFrame(") < send.index("m_lastFrameNs.store(")
     assert "m_lastFrameNs.store(now, std::memory_order_release)" in send
     feedback = block(sender, "void VideoSender::OnFeedback(")
@@ -2516,8 +3158,8 @@ def main():
     assert "nvEncReconfigureEncoder" in set_profile
     assert set_profile.index("if (!ok)") < set_profile.index("m_config.profile = profile;")
     assert set_profile.index("m_config.profile = profile;") < set_profile.index("m_encodeConfig = candidateConfig;")
-    assert 'GetEnvironmentVariableA("RINCAST_CADENCE_FILL", text, sizeof(text)) == 1' in nvenc
-    assert "text[0] == '1'" in nvenc
+    assert 'GetEnvironmentVariableA("RINCAST_CADENCE_FILL", text, sizeof(text))' in nvenc
+    assert "if (text[i] != '1') return false;" in nvenc
     rate_plan = block(nvenc, "rc::EncoderRatePlan RatePlan(rc::StreamProfile profile, int64_t now) const")
     assert "CadenceFillExperiment() && m_cappedVbr" in rate_plan
     assert "profile == rc::StreamProfile::Quality" in rate_plan
@@ -2549,8 +3191,9 @@ def main():
     assert "m_readPending[slot] = true;" in queue_read
     try_read = block(motion_cpp, "bool MotionEstimator::TryRead(")
     assert "D3D11_ASYNC_GETDATA_DONOTFLUSH" in try_read
-    assert "if (!done) return false;" in try_read
-    assert try_read.index("if (!done) return false;") < try_read.index("D3D11_MAP_READ, 0, &map")
+    assert "if (!done) return false;" in try_read or "if (query != S_OK || !done) return false;" in try_read
+    done_guard = "if (!done) return false;" if "if (!done) return false;" in try_read else "if (query != S_OK || !done) return false;"
+    assert try_read.index(done_guard) < try_read.index("D3D11_MAP_READ, 0, &map")
     assert try_read.index("D3D11_MAP_READ, 0, &map") < try_read.rindex("m_readPending[slot] = false;")
     sync_read = block(motion_cpp, "bool MotionEstimator::Read(")
     assert "D3D11_MAP_READ, 0, &map" in sync_read
@@ -2599,6 +3242,7 @@ def main():
     source += "constexpr int kStartRungForLog=1;\n" + block(CPP, "int ForcedRung(") + "\n"
     source += block(CPP, "static double ProfileDipAtMs(") + "\n"
     source += block(config_header, "inline rc::AutoTuneInput BuildAutoTuneInput(") + "\n"
+    source += block(config_header, "inline float ResolveVrRefreshRate(") + "\n"
     source += "uint64_t SyncedSettingsRevisionFromJson(const json&);\n"
     source += "void MigrateSyncedSettingOwners(Settings&);\n"
     source += "bool MigrateSyncedSettingRevisions(Settings&);\n"
@@ -2686,11 +3330,11 @@ struct UiFixture {
     env["INCLUDE"] = ";".join(map(str, [msvc / "include", sdk / "Include" / version / "ucrt", sdk / "Include" / version / "shared", sdk / "Include" / version / "um", REPO / "third_party", REPO / "shared/include", REPO / "pc/streamer/src"]))
     env["LIB"] = ";".join(map(str, [msvc / "lib/x64", sdk / "Lib" / version / "ucrt/x64", sdk / "Lib" / version / "um/x64"]))
     exe = args.out / "settings-harness.exe"
-    built = subprocess.run([str(compiler_bin / "cl.exe"), "/nologo", "/utf-8", "/std:c++20", "/EHsc", "/O2", "/DNDEBUG", str(cpp), "/Fe:" + str(exe)], cwd=args.out, env=env, capture_output=True)
-    (args.out / "settings-harness-build.log").write_bytes(built.stdout + built.stderr)
-    if built.returncode:
-        print((built.stdout + built.stderr).decode("utf-8", errors="replace"))
-        return built.returncode
+    repo_includes = [REPO / "shared/include", REPO / "pc/streamer/src"]
+    settings_cmd = [str(compiler_bin / "cl.exe"), "/nologo", "/utf-8", "/std:c++20", "/EHsc", "/O2", "/DNDEBUG", str(cpp), "/Fe:" + str(exe)]
+    rc = _compile_cached_harness(settings_cmd, [cpp], repo_includes, exe, args.out / "settings-harness-build.log", args.out, env)
+    if rc:
+        return rc
     result = subprocess.run([str(exe)], capture_output=True, timeout=20)
     (args.out / "settings-harness-result.json").write_bytes(result.stdout)
     print((result.stdout + result.stderr).decode("utf-8", errors="replace"))
@@ -2700,7 +3344,7 @@ struct UiFixture {
     assert malformed_guard in set_settings, "setSettings lacks a pre-normalization object guard"
     assert set_settings.index(malformed_guard) < set_settings.index("NormalizePcSettingsChanges(")
     assert set_settings.index("throw std::invalid_argument") < set_settings.index("NormalizePcSettingsChanges(")
-    session_started = block(app, "void App::OnSessionStarted(")
+    session_started = block(app, "void App::OnSessionStarted(", "pc/streamer/src/app.cpp")
     session_writer = session_started.index("SettingsStore::Get().Update(")
     assert "if (remember && !SettingsStore::Get().Update(" in session_started
     assert 'RC_LOGW("Failed to remember trusted device; skipping connected UI and sleep state");' in session_started
@@ -2712,14 +3356,14 @@ struct UiFixture {
     assert effects.index("return", rollback_writer) < effects.index("session->OnSettingsChanged(")
     assert 'reply({{"ok", false}, {"error", "Failed to save settings"}})' in remove_trusted
     assert remove_trusted.index('reply({{"ok", false}') < remove_trusted.index('reply({{"ok", true}}')
-    openxr_runtime = block(app, 'else if (type == "setOpenXrRuntime")')
+    openxr_runtime = block(app, 'else if (type == "setOpenXrRuntime")', "pc/streamer/src/app.cpp")
     openxr_save = openxr_runtime.index("SettingsStore::Get().Update(")
     assert "if (!SettingsStore::Get().Update(" in openxr_runtime
     assert openxr_save < openxr_runtime.index("openxr::SetActiveRuntime("), "OpenXR runtime changed before persistence"
     assert "const bool restored = SettingsStore::Get().Update(" in openxr_runtime
     assert openxr_runtime.index("const bool restored = SettingsStore::Get().Update(") < openxr_runtime.rindex('reply({{"ok", false}')
     assert app.count("SettingsStore::Get().Update(") == 6, "new app.cpp settings writer bypassed persistence guards"
-    auto_tune_persistence = block(CPP, "void ClientSession::RunAutoTune()")
+    auto_tune_persistence = block(CPP, "void ClientSession::RunAutoTune()", "pc/streamer/src/session/client_session.cpp")
     cbr_guard = "if (!SettingsStore::Get().Update([](Settings& s) { s.qualityProfileCbr = false; })) return;"
     assert cbr_guard in auto_tune_persistence, "auto-CBR persistence failure still reaches stream rebuild"
     assert auto_tune_persistence.index(cbr_guard) < auto_tune_persistence.index("if (needRebuild) EnqueueLocked(")
@@ -2732,27 +3376,30 @@ struct UiFixture {
     assert fovea_case.index("EnableAutoFoveationLocked();") < fovea_case.index('EnqueueLocked(json{{"type", "_serverInfo"}});')
     assert 'EnqueueLocked(json{{"type", "_pushUi"}});' in fovea_case
     harness_failed = result.returncode
-    r3_source = R3_PRELUDE + block(HEADSET_CPP, "static json HeadsetSettingsForLog(const HeadsetSettings& s) {") + "\n"
-    r3_source += block(HEADSET_CPP, "bool App::SaveSettings() {") + "\n"
-    r3_source += block(HEADSET_CPP, "static json SyncedSettingsSnapshot(const HeadsetSettings& s) {") + "\n"
-    r3_source += block(HEADSET_CPP, "bool App::PrepareSettingsSyncForPc(") + "\n"
-    r3_source += block(HEADSET_CPP, "bool App::ApplyServerInfo(") + "\n"
-    r3_source += block(HEADSET_CPP, "void App::ConnectLan(") + "\n"
-    r3_source += block(HEADSET_CPP, "void App::ConnectCloud(") + "\n"
-    r3_source += block(HEADSET_CPP, "void App::RestoreSettingsSyncState(") + "\n"
-    r3_source += block(HEADSET_CPP, "void App::MarkLocalSyncedSettings(") + "\n"
-    r3_source += block(HEADSET_CPP, "bool App::ApplyPcSettings(") + "\n"
-    r3_source += block(HEADSET_CPP, "void App::ApplyStreamSettings(") + "\n"
-    r3_source += block(HEADSET_CPP, "void App::ApplyAudioRuntimeFromSettings(") + "\n"
-    r3_source += settings_update + "\n" + R3_TESTS
+    headset_file = "headset/app/src/main/cpp/app/app.cpp"
+    r3_body = block(HEADSET_CPP, "static json HeadsetSettingsForLog(const HeadsetSettings& s) {", headset_file) + "\n"
+    r3_body += block(HEADSET_CPP, "bool App::SaveSettings() {", headset_file) + "\n"
+    r3_body += block(HEADSET_CPP, "static json SyncedSettingsSnapshot(const HeadsetSettings& s) {", headset_file) + "\n"
+    r3_body += block(HEADSET_CPP, "bool App::PrepareSettingsSyncForPc(", headset_file) + "\n"
+    r3_body += block(HEADSET_CPP, "bool App::ApplyServerInfo(", headset_file) + "\n"
+    r3_body += block(HEADSET_CPP, "void App::ConnectLan(", headset_file) + "\n"
+    r3_body += block(HEADSET_CPP, "void App::ConnectCloud(", headset_file) + "\n"
+    r3_body += block(HEADSET_CPP, "void App::RestoreSettingsSyncState(", headset_file) + "\n"
+    r3_body += block(HEADSET_CPP, "void App::MarkLocalSyncedSettings(", headset_file) + "\n"
+    r3_body += block(HEADSET_CPP, "bool App::ApplyPcSettings(", headset_file) + "\n"
+    r3_body += block(HEADSET_CPP, "void App::ApplyStreamSettings(", headset_file) + "\n"
+    r3_body += block(HEADSET_CPP, "void App::ApplyAudioRuntimeFromSettings(", headset_file) + "\n"
+    r3_body += settings_update + "\n"
+    if not _check_r3_stub_sync(R3_PRELUDE, r3_body):
+        return 1
+    r3_source = R3_PRELUDE + r3_body + R3_TESTS
     r3_cpp = args.out / "headset-audio-harness.cpp"
     r3_cpp.write_text(r3_source, encoding="utf-8")
     r3_exe = args.out / "headset-audio-harness.exe"
-    r3_built = subprocess.run([str(compiler_bin / "cl.exe"), "/nologo", "/utf-8", "/std:c++20", "/EHsc", "/O2", "/DNDEBUG", str(r3_cpp), "/Fe:" + str(r3_exe)], cwd=args.out, env=env, capture_output=True)
-    (args.out / "headset-audio-harness-build.log").write_bytes(r3_built.stdout + r3_built.stderr)
-    if r3_built.returncode:
-        print((r3_built.stdout + r3_built.stderr).decode("utf-8", errors="replace"))
-        return r3_built.returncode
+    r3_cmd = [str(compiler_bin / "cl.exe"), "/nologo", "/utf-8", "/std:c++20", "/EHsc", "/O2", "/DNDEBUG", str(r3_cpp), "/Fe:" + str(r3_exe)]
+    r3_rc = _compile_cached_harness(r3_cmd, [r3_cpp], repo_includes, r3_exe, args.out / "headset-audio-harness-build.log", args.out, env)
+    if r3_rc:
+        return r3_rc
     r3_result = subprocess.run([str(r3_exe)], capture_output=True, timeout=20)
     (args.out / "headset-audio-harness-result.json").write_bytes(r3_result.stdout)
     print((r3_result.stdout + r3_result.stderr).decode("utf-8", errors="replace"))
@@ -2762,18 +3409,38 @@ struct UiFixture {
     persistence_exe = args.out / "headset-settings-persistence.exe"
     persistence_env = dict(env)
     persistence_env["INCLUDE"] += ";" + str(REPO / "headset/app/src/main/cpp")
-    persistence_built = subprocess.run(
-        [str(compiler_bin / "cl.exe"), "/nologo", "/utf-8", "/std:c++20", "/EHsc", "/O2", "/DNDEBUG",
-         str(persistence_cpp), str(REPO / "headset/app/src/main/cpp/app/settings.cpp"),
-         "/Fe:" + str(persistence_exe)], cwd=args.out, env=persistence_env, capture_output=True)
-    (args.out / "headset-settings-persistence-build.log").write_bytes(persistence_built.stdout + persistence_built.stderr)
-    if persistence_built.returncode:
-        print((persistence_built.stdout + persistence_built.stderr).decode("utf-8", errors="replace"))
-        return persistence_built.returncode
+    headset_settings_cpp = REPO / "headset/app/src/main/cpp/app/settings.cpp"
+    persistence_cmd = [
+        str(compiler_bin / "cl.exe"), "/nologo", "/utf-8", "/std:c++20", "/EHsc", "/O2", "/DNDEBUG",
+        str(persistence_cpp), str(headset_settings_cpp), "/Fe:" + str(persistence_exe),
+    ]
+    persistence_includes = repo_includes + [REPO / "headset/app/src/main/cpp"]
+    persistence_rc = _compile_cached_harness(
+        persistence_cmd, [persistence_cpp, headset_settings_cpp], persistence_includes,
+        persistence_exe, args.out / "headset-settings-persistence-build.log", args.out, persistence_env,
+    )
+    if persistence_rc:
+        return persistence_rc
     persistence_result = subprocess.run([str(persistence_exe), str(persistence_root)], capture_output=True, timeout=20)
     (args.out / "headset-settings-persistence-result.json").write_bytes(persistence_result.stdout)
     print((persistence_result.stdout + persistence_result.stderr).decode("utf-8", errors="replace"))
-    failed = harness_failed or r3_result.returncode or persistence_result.returncode
+    vr_body = block(HEADSET_CPP, "static int JsonInt(", headset_file) + "\n"
+    vr_body += block(HEADSET_CPP, "static float JsonFloat(", headset_file) + "\n"
+    vr_body += block(HEADSET_CPP, "static bool JsonOptionalInt(", headset_file) + "\n"
+    vr_body += block(HEADSET_CPP, "static bool JsonOptionalNumber(", headset_file) + "\n"
+    vr_body += block(HEADSET_CPP, "void App::ConfigureVrStream(", headset_file) + "\n"
+    vr_source = VR_STREAM_PRELUDE + vr_body + VR_STREAM_TESTS
+    vr_cpp = args.out / "vr-stream-config-harness.cpp"
+    vr_cpp.write_text(vr_source, encoding="utf-8")
+    vr_exe = args.out / "vr-stream-config-harness.exe"
+    vr_cmd = [str(compiler_bin / "cl.exe"), "/nologo", "/utf-8", "/std:c++20", "/EHsc", "/O2", "/DNDEBUG", str(vr_cpp), "/Fe:" + str(vr_exe)]
+    vr_rc = _compile_cached_harness(vr_cmd, [vr_cpp], repo_includes, vr_exe, args.out / "vr-stream-config-harness-build.log", args.out, env)
+    if vr_rc:
+        return vr_rc
+    vr_result = subprocess.run([str(vr_exe)], capture_output=True, timeout=20)
+    (args.out / "vr-stream-config-harness-result.json").write_bytes(vr_result.stdout)
+    print((vr_result.stdout + vr_result.stderr).decode("utf-8", errors="replace"))
+    failed = harness_failed or r3_result.returncode or persistence_result.returncode or vr_result.returncode
     return failed if failed else 0
 
 

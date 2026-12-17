@@ -225,6 +225,7 @@ class StreamClient {
     void ResetStream(uint8_t streamId);
 
    private:
+    void DisconnectLocked();
     void Run(ConnectTarget target, json hello);
     void HandleRendezvous(const uint8_t* data, size_t size, const rc::NetAddress& from, const ConnectTarget& target);
     void OnPacket(rc::PacketType type, const uint8_t* payload, size_t size);
@@ -234,6 +235,7 @@ class StreamClient {
     std::atomic<bool> m_running{false};
     rc::crypto::IdentitySeed m_identity{};
     bool m_hasIdentity = false;
+    std::mutex m_lifecycleMutex;
     std::thread m_thread;
     rc::UdpSocket m_socket;
     std::mutex m_mutex;
@@ -289,7 +291,7 @@ class StreamClient {
     int64_t m_rxDiagStartNs = 0;
     uint64_t m_rxDiagBytes = 0;  // bytes need 64 bits for a 1 s high-rate window
     uint32_t m_rxDiagFragRecv = 0, m_rxDiagFragLost = 0, m_rxDiagFragRecovered = 0;
-    uint32_t m_rxDiagFramesLost = 0, m_rxDiagSamples = 0;
+    uint32_t m_rxDiagFramesLost = 0, m_rxDiagSamples = 0, m_rxDiagQueueSamples = 0;
     double m_rxDiagQueueMs = 0, m_rxDiagDecodeMs = 0, m_rxDiagNetworkMs = 0, m_rxDiagLatencyMs = 0;
     // A81 M3: newest DelayTracker base of the VR stream, in ms - the raw cross-clock
     // difference (firstFragmentNs - pcEncodeEndNs), so its magnitude is the unknown

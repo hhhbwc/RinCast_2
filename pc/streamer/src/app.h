@@ -81,6 +81,7 @@ class App {
     std::atomic<bool> m_firewallChecking{false};
     int m_firewallTicks = 0;
     bool m_lastInputBlocked = false;
+    bool m_sleepPrevented = false;
     bool m_supervised = false;
     void CheckFirewall();
     GameLibrary m_games;

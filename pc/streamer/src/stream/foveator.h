@@ -65,6 +65,7 @@ class Foveator {
     ComPtr<ID3D11Buffer> m_params;
     ID3D11Texture2D* m_lastInput = nullptr;
     ComPtr<ID3D11ShaderResourceView> m_inputSrv;
+    bool m_inputIsHdrFloat = false;
     uint32_t m_eyeWidth = 0, m_eyeHeight = 0, m_encodedWidth = 0, m_encodedHeight = 0;
     float m_fovea = kFoveaSize;
 };

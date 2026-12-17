@@ -71,8 +71,9 @@ public:
     Result Update(double decodeMs, double droppedFps, int64_t nowNs) {
         Result r;
         r.level = m_level;
-        const bool decodeOver = decodeMs > m_cfg.decodeBudgetMs;
-        const bool dropsOver = droppedFps > m_cfg.droppedFps;
+        const bool decodeOver =
+            std::isfinite(decodeMs) && m_cfg.decodeBudgetMs > 0.0 && decodeMs > m_cfg.decodeBudgetMs;
+        const bool dropsOver = std::isfinite(droppedFps) && droppedFps > m_cfg.droppedFps;
         if (!decodeOver && !dropsOver) {
             m_over = false;  // the 5 s must be CONTINUOUS pressure
             return r;

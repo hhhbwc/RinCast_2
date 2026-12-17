@@ -1419,6 +1419,84 @@ static void TestMotionRuns() {
         CHECK(rc::MotionFieldUvScale(cellsW, blockSize, uint32_t(float(eyeW * 2) * scale)) > 1.4f);
         CHECK(rc::MotionFieldUvScale(cellsH, blockSize, uint32_t(float(eyeH) * scale)) > 1.4f);
     }
+    // Biased GL_RG8 encoding for Adreno 650: exact zero and affine linear decode.
+    {
+        CHECK(rc::EncodeMotionUnormByte(int8_t(-128)) == 1u);
+        CHECK(rc::EncodeMotionUnormByte(int8_t(-127)) == 1u);
+        CHECK(rc::EncodeMotionUnormByte(int8_t(0)) == 128u);
+        CHECK(rc::EncodeMotionUnormByte(int8_t(127)) == 255u);
+        const auto decode = [](uint8_t b) { return ((float(b) / 255.f) * 255.f - 128.f) / 127.f; };
+        CHECK(decode(rc::EncodeMotionUnormByte(0)) == 0.f);
+        CHECK(std::fabs(decode(rc::EncodeMotionUnormByte(-127)) + 1.f) < 1e-6f);
+        CHECK(std::fabs(decode(rc::EncodeMotionUnormByte(127)) - 1.f) < 1e-6f);
+        const float midRaw = 0.5f * (float(rc::EncodeMotionUnormByte(-4)) / 255.f +
+                                     float(rc::EncodeMotionUnormByte(10)) / 255.f);
+        CHECK(std::fabs((midRaw * 255.f - 128.f) / 127.f - (3.f / 127.f)) < 1e-6f);
+    }
+    // PICO 4 live telemetry case: 5376x2688 render (168x84 block 32) vs 5120x2560 swapchain.
+    {
+        CHECK(rc::MotionFieldUvScale(168, 32, 2688u * 2u) == 1.f);
+        CHECK(rc::MotionFieldUvScale(84, 32, 2688u) == 1.f);
+        const float uField = rc::MotionFieldUvScale(168, 32, 5120u);
+        const float rightEyeInnerOld = 0.5f * uField;
+        const float rightEyeInnerFixed = 0.5f + (0.5f - 0.5f) * uField;
+        CHECK(rightEyeInnerOld < 0.5f);
+        CHECK(rightEyeInnerFixed == 0.5f);
+    }
+    // PC GPU pressure gate: healthy 72 Hz encode runs motion, 60-98 ms stall skips it.
+    {
+        bool skipping = false;
+        CHECK(!rc::ShouldSkipMotionForGpuPressure(0, 72.0, skipping));
+        CHECK(!rc::ShouldSkipMotionForGpuPressure(8'000'000, 72.0, skipping));
+        CHECK(!rc::ShouldSkipMotionForGpuPressure(20'000'000, 72.0, skipping));
+        CHECK(rc::ShouldSkipMotionForGpuPressure(60'000'000, 72.0, skipping));
+        CHECK(rc::ShouldSkipMotionForGpuPressure(98'000'000, 72.0, skipping));
+        CHECK(!rc::ShouldSkipMotionForGpuPressure(60'000'000, 0.0, skipping));
+    }
+    // The gate holds a hysteresis band: at 72 Hz it enters above 20.83 ms and leaves below
+    // 16.67 ms. 18 ms sits between them, so it must keep whichever decision it already had -
+    // that is the whole point, and a single-threshold gate flipped on it frame by frame.
+    {
+        bool skipping = false;
+        CHECK(!rc::ShouldSkipMotionForGpuPressure(18'000'000, 72.0, skipping));
+        CHECK(rc::ShouldSkipMotionForGpuPressure(22'000'000, 72.0, skipping));
+        CHECK(rc::ShouldSkipMotionForGpuPressure(18'000'000, 72.0, skipping));  // holds, does not release
+        CHECK(!rc::ShouldSkipMotionForGpuPressure(16'000'000, 72.0, skipping));  // released
+        CHECK(!rc::ShouldSkipMotionForGpuPressure(18'000'000, 72.0, skipping));  // and stays released
+        // The band follows the refresh rate rather than a fixed millisecond line: at 90 Hz the
+        // period is 11.11 ms, so 16 ms is only 1.44x and must not trip the 1.5x entry.
+        bool fast = false;
+        CHECK(!rc::ShouldSkipMotionForGpuPressure(16'000'000, 90.0, fast));
+        CHECK(rc::ShouldSkipMotionForGpuPressure(17'000'000, 90.0, fast));
+    }
+    // EffectiveMotionPressureFps: a heavy 30-55 fps game on a 120 Hz headset (16-22 ms encode
+    // wait on a 18-33 ms submit period, 0 drops) must not be tripped against the 8.33 ms panel
+    // period, while real stalls (> 1.5x actual submit period) still skip.
+    {
+        CHECK(rc::EffectiveMotionPressureFps(0.0, 30.0) == 0.0);
+        CHECK(rc::EffectiveMotionPressureFps(120.0, 0.0) == 120.0);
+        CHECK(rc::EffectiveMotionPressureFps(120.0, 150.0) == 120.0);
+        CHECK(rc::EffectiveMotionPressureFps(120.0, 30.0) == 30.0);
+        CHECK(rc::EffectiveMotionPressureFps(120.0, 5.0) == 15.0);
+        CHECK(rc::EffectiveMotionPressureFps(10.0, 5.0) == 10.0);
+
+        bool skip30 = false;
+        const double eff30 = rc::EffectiveMotionPressureFps(120.0, 30.0);
+        CHECK(!rc::ShouldSkipMotionForGpuPressure(17'000'000, eff30, skip30));
+        CHECK(!rc::ShouldSkipMotionForGpuPressure(22'000'000, eff30, skip30));
+        CHECK(rc::ShouldSkipMotionForGpuPressure(55'000'000, eff30, skip30));
+        CHECK(rc::ShouldSkipMotionForGpuPressure(42'000'000, eff30, skip30));   // hysteresis holds (> 40 ms)
+        CHECK(!rc::ShouldSkipMotionForGpuPressure(39'000'000, eff30, skip30));  // releases (<= 40 ms)
+
+        bool skip55 = false;
+        const double eff55 = rc::EffectiveMotionPressureFps(120.0, 55.0);
+        CHECK(!rc::ShouldSkipMotionForGpuPressure(16'000'000, eff55, skip55));
+        CHECK(rc::ShouldSkipMotionForGpuPressure(29'000'000, eff55, skip55));
+
+        bool skip120 = false;
+        const double eff120 = rc::EffectiveMotionPressureFps(120.0, 120.0);
+        CHECK(rc::ShouldSkipMotionForGpuPressure(13'000'000, eff120, skip120));
+    }
 }
 
 static void TestMotionMetadataWireLimit() {
@@ -1649,24 +1727,48 @@ static void TestMotionFieldLocalConsensus() {
     rc::FilterMotionFieldLocalConsensus(grid, w, h);
     CHECK(std::all_of(grid.begin(), grid.end(), [](int8_t v) { return v == 0; }));
 
-    // A 2x2 patch is the smallest thing that survives (3 agreeing neighbours each).
+    // An isolated 2x2 patch (at most 3 agreeing neighbours each) must be zeroed.
     FillScatteredNoise(grid, w, h, 0, 0);
-    const size_t patch[4] = {0, 1, size_t(w), size_t(w) + 1};  // (0,0) (1,0) (0,1) (1,1)
-    for (size_t block : patch) {
+    const size_t patch2x2[4] = {0, 1, size_t(w), size_t(w) + 1};  // (0,0) (1,0) (0,1) (1,1)
+    for (size_t block : patch2x2) {
         grid[block * 2] = 3;
         grid[block * 2 + 1] = -2;
     }
     rc::FilterMotionFieldLocalConsensus(grid, w, h);
-    for (size_t block : patch) CHECK(grid[block * 2] == 3 && grid[block * 2 + 1] == -2);
-    CHECK(grid[(size_t(2) * size_t(w) + size_t(2)) * 2] == 0);  // far noise stays cleared
+    CHECK(std::all_of(grid.begin(), grid.end(), [](int8_t v) { return v == 0; }));
 
-    // The eye seam is not a support surface: (2,1) in the left eye only has right-eye company.
+    // A 3x3 patch in the left eye keeps its center (8 neighbours) and edge midpoints (5 neighbours),
+    // while clamping surviving components to [-4, 4] (~16 px) so no rogue block jumps 40+ px.
+    FillScatteredNoise(grid, w, h, 0, 0);
+    for (int y = 0; y < 3; y++) {
+        for (int x = 0; x < 3; x++) {
+            const size_t block = size_t(y) * size_t(w) + size_t(x);
+            grid[block * 2] = 10;
+            grid[block * 2 + 1] = -9;
+        }
+    }
+    rc::FilterMotionFieldLocalConsensus(grid, w, h);
+    const size_t kept3x3[5] = {
+        size_t(0) * size_t(w) + 1,
+        size_t(1) * size_t(w) + 0,
+        size_t(1) * size_t(w) + 1,
+        size_t(1) * size_t(w) + 2,
+        size_t(2) * size_t(w) + 1,
+    };
+    for (size_t block : kept3x3) CHECK(grid[block * 2] == 4 && grid[block * 2 + 1] == -4);
+    CHECK(grid[0] == 0 && grid[1] == 0);  // corner only had 3 neighbours -> cleared
+    CHECK(grid[(size_t(1) * size_t(w) + size_t(4)) * 2] == 0);  // right-eye noise stays cleared
+
+    // The eye seam is not a support surface: (2,1) in the left eye has only 2 same-eye neighbours
+    // (would reach 5 >= 4 and survive if right-eye neighbours were allowed to vote).
     std::vector<int8_t> seam(size_t(w) * size_t(h) * 2, 0);
     const auto set = [&](int x, int y, int8_t vx, int8_t vy) {
         seam[(size_t(y) * size_t(w) + size_t(x)) * 2] = vx;
         seam[(size_t(y) * size_t(w) + size_t(x)) * 2 + 1] = vy;
     };
+    set(2, 0, 1, 0);
     set(2, 1, 1, 0);  // left eye, rightmost column
+    set(2, 2, 1, 0);
     set(3, 0, 1, 0);
     set(3, 1, 1, 0);  // right eye, leftmost column
     set(3, 2, 1, 0);
@@ -1681,12 +1783,12 @@ static void TestMotionFieldLocalConsensus() {
     std::vector<int8_t> empty;
     rc::FilterMotionFieldLocalConsensus(empty, 0, 0);
     CHECK(empty.empty());
-    std::printf("noise cleared, 2x2 kept, eyes isolated, guards hold\n");
+    std::printf("noise & 2x2 cleared, 3x3 kept+clamped, eyes isolated, guards hold\n");
 }
 
 static void TestMotionFilterRunsBeforeUpload() {
     std::printf("motion filter runs before upload: ");
-    constexpr int w = 4, h = 4;
+    constexpr int w = 6, h = 4;
     std::vector<int8_t> grid;
     rc::HeadsetMotionState hs;
     const auto decode = [&](const std::vector<int8_t>& field) {
@@ -1709,20 +1811,29 @@ static void TestMotionFilterRunsBeforeUpload() {
     CHECK(res.decoded && !res.gate.worth && !hs.consistent);
     CHECK(!hs.moves && !res.uploadMotion);  // pure noise must never reach the GPU
 
-    // A real 2x2 object survives the cleaning; the noise around it does not.
+    // A real 3x3 object survives the cleaning (clamped to <= 4 units); the noise around it does not.
     FillScatteredNoise(grid, w, h, 0, 0);
-    const size_t patch[4] = {0, 1, size_t(w), size_t(w) + 1};
-    for (size_t block : patch) {
-        grid[block * 2] = 2;
-        grid[block * 2 + 1] = 0;
+    for (int y = 0; y < 3; y++) {
+        for (int x = 0; x < 3; x++) {
+            const size_t block = size_t(y) * size_t(w) + size_t(x);
+            grid[block * 2] = 2;
+            grid[block * 2 + 1] = 0;
+        }
     }
     res = decode(grid);
     CHECK(res.decoded && !res.gate.worth);
     CHECK(res.uploadMotion && hs.moves);
-    for (size_t block : patch) CHECK(hs.grid[block * 2] == 2 && hs.grid[block * 2 + 1] == 0);
-    CHECK(hs.grid[(size_t(3) * size_t(w) + size_t(3)) * 2] == 0);
+    const size_t kept[5] = {
+        size_t(0) * size_t(w) + 1,
+        size_t(1) * size_t(w) + 0,
+        size_t(1) * size_t(w) + 1,
+        size_t(1) * size_t(w) + 2,
+        size_t(2) * size_t(w) + 1,
+    };
+    for (size_t block : kept) CHECK(hs.grid[block * 2] == 2 && hs.grid[block * 2 + 1] == 0);
+    CHECK(hs.grid[(size_t(3) * size_t(w) + size_t(5)) * 2] == 0);
     CHECK(!hs.consistent);  // the gate's verdict is untouched: only the upload changed
-    std::printf("noise dropped, local object kept, gate verdict untouched\n");
+    std::printf("noise dropped, local 3x3 object kept, gate verdict untouched\n");
 }
 
 static void TestMotionDiagnosticPolicy() {
@@ -2177,6 +2288,79 @@ static void TestMotionGate() {
         auto grid = make(1, 0, 0);
         CHECK(!rc::JudgeMotionField(grid, 0, h).worth);
         CHECK(!rc::JudgeMotionField(grid, w, h).worth);
+    }
+    // Multi-region / 3D radial locomotion fallback: walking forward expands left/right and
+    // top/bottom symmetrically around each eye center (global median == 0, opposite signs),
+    // which must pass as locally smooth motion without crossing the eye seam.
+    {
+        constexpr int rw = 144, rh = 75, rBlocks = rw * rh;
+        std::vector<int8_t> grid(size_t(rBlocks) * 2, 0);
+        const auto fillPatch = [&](int x0, int y0, int pw, int ph, int vx, int vy) {
+            for (int y = y0; y < y0 + ph; y++) {
+                for (int x = x0; x < x0 + pw; x++) {
+                    const size_t at = (size_t(y) * size_t(rw) + size_t(x)) * 2;
+                    grid[at] = int8_t(vx);
+                    grid[at + 1] = int8_t(vy);
+                }
+            }
+        };
+        for (int eye = 0; eye < 2; eye++) {
+            const int ex = eye * (rw / 2);
+            fillPatch(ex + 8, 30, 12, 12, -3, 0);   // left expansion
+            fillPatch(ex + 52, 30, 12, 12, 3, 0);   // right expansion
+            fillPatch(ex + 30, 6, 12, 12, 0, -3);   // top expansion
+            fillPatch(ex + 30, 56, 12, 12, 0, 3);   // bottom expansion
+        }
+        const auto gate = rc::JudgeMotionField(grid, rw, rh);
+        CHECK(gate.worth);
+        CHECK(gate.global == 0);
+        CHECK(gate.moving == 2 * 4 * 12 * 12);
+        // Interior blocks of radial patches remain intact.
+        CHECK(grid[(size_t(36) * rw + 14) * 2] == -3);
+        CHECK(grid[(size_t(36) * rw + 58) * 2] == 3);
+        CHECK(grid[(size_t(12) * rw + 36) * 2 + 1] == -3);
+        CHECK(grid[(size_t(62) * rw + 36) * 2 + 1] == 3);
+    }
+    // Multi-object opposite-direction motion (e.g. two hands / avatars moving oppositely)
+    // passes via the local-smoothness fallback, while scattered outlier noise is zeroed out.
+    {
+        auto grid = make(0, 0, 0);
+        for (int y = 10; y < 26; y++) {
+            for (int x = 10; x < 26; x++) grid[(size_t(y) * w + size_t(x)) * 2] = 3;
+        }
+        for (int y = 50; y < 66; y++) {
+            for (int x = 50; x < 66; x++) grid[(size_t(y) * w + size_t(x)) * 2] = -3;
+        }
+        // Scatter 16 isolated outlier blocks outside both patches.
+        for (int k = 0; k < 16; k++) {
+            const size_t at = (size_t(4) * w + size_t(2 + k * 4)) * 2;
+            grid[at] = 7;
+            grid[at + 1] = -7;
+        }
+        const auto gate = rc::JudgeMotionField(grid, w, h);
+        CHECK(gate.worth);
+        CHECK(grid[(size_t(18) * w + 18) * 2] == 3);
+        CHECK(grid[(size_t(58) * w + 58) * 2] == -3);
+        for (int k = 0; k < 16; k++) {
+            const size_t at = (size_t(4) * w + size_t(2 + k * 4)) * 2;
+            CHECK(grid[at] == 0 && grid[at + 1] == 0);
+        }
+    }
+    // Eye-seam isolation in the multi-region fallback: two opposite-sign 2x3 strips straddling
+    // the w/2 eye seam (each half is 1x3 = 3 < minPatch=4 and has at most 2 same-eye neighbours)
+    // must never borrow support across eyes.
+    {
+        constexpr int sw = 20, sh = 10;
+        std::vector<int8_t> seam(size_t(sw * sh) * 2, 0);
+        for (int y = 2; y < 5; y++) {
+            seam[(size_t(y) * sw + 9) * 2] = 3;
+            seam[(size_t(y) * sw + 10) * 2] = 3;
+        }
+        for (int y = 5; y < 8; y++) {
+            seam[(size_t(y) * sw + 9) * 2] = -3;
+            seam[(size_t(y) * sw + 10) * 2] = -3;
+        }
+        CHECK(!rc::JudgeMotionField(seam, sw, sh).worth);
     }
     std::printf("motion gate: connected local motion accepted, false fields rejected, recorded live field and wire-to-generation path accepted\n");
 }
@@ -5454,6 +5638,22 @@ static void TestL7Autoscale() {
         const auto lockedBuilt = rcs::BuildVrStreamConfig(pc, st, rc::VideoCodec::HEVC, false, false, 85, 1824, 1920, 90.0f);
         CHECK(std::fabs(lockedBuilt.cfg.encodeScale - 1.0f) < 1e-4f);
     }
+    // 13. Non-finite telemetry (+inf / NaN) and non-positive decode budget must never trigger L7 step-downs.
+    {
+        rc::L7Autoscale g;
+        g.Configure(cfg);
+        const double inf = std::numeric_limits<double>::infinity();
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        for (int64_t t = 0; t <= 10 * S; t += S) g.Update(inf, inf, t);
+        for (int64_t t = 11 * S; t <= 20 * S; t += S) g.Update(nan, nan, t);
+        CHECK(g.Level() == 0);
+
+        rc::L7Autoscale::Config zeroBudget = cfg;
+        zeroBudget.decodeBudgetMs = 0.0;
+        g.Configure(zeroBudget);
+        for (int64_t t = 21 * S; t <= 35 * S; t += S) g.Update(12.0, 0.0, t);
+        CHECK(g.Level() == 0);
+    }
     std::printf("ok\n");
 }
 
@@ -6820,15 +7020,15 @@ static void TestFoveaGridAndBudget() {
     std::printf("ok\n");
 }
 
-// Steady cadence (force): keep every hard dependency, drop the "field isn't worth it"
-// veto and the amount edges, so a slow stream still gets a predictable 2x.
+// Steady cadence (force): keep every hard dependency, never resurrect a gate-rejected field,
+// and clamp accepted-field overshoot at 1.5f for predictable 2x.
 static void TestFrameGenerationForceCadence() {
     rc::FrameGenerationQuota quota;
     const double displayNs = 1e9 / 72;
     rc::GenerationInput in;
     in.enabled = in.vr = in.hasFrame = in.swapchain = true;
     in.motionMoves = true;
-    in.motionConsistent = false;  // gate says inconsistent -> old path skips
+    in.motionConsistent = false;  // the whole-frame gate rejected this field
     in.motionFrameNs = 1e9 / 30;
     in.sinceFrameNs = 10'000'000;
     in.displayNs = displayNs;
@@ -6841,10 +7041,22 @@ static void TestFrameGenerationForceCadence() {
     auto d = rc::DecideFrameGeneration(quota, in);
     CHECK(!d.draw && d.reason == rc::GenerationRejectReason::InconsistentMotion && quota.credit == 2);
 
+    // Forced cadence does not resurrect a field the whole-frame gate rejected: no draw, credit kept.
     in.force = true;
     d = rc::DecideFrameGeneration(quota, in);
-    CHECK(d.draw && d.inconsistent && d.amount > 0.05f && d.amount <= d.cap && quota.credit == 1);
-    CHECK(d.cap == 1.0f);  // rejected field: extrapolate at most one source interval
+    CHECK(!d.draw && d.inconsistent && d.reason == rc::GenerationRejectReason::InconsistentMotion && quota.credit == 2);
+
+    // An overshoot cannot buy a draw either: the rejection lands before amount is even computed.
+    in.sinceFrameNs = 400'000'000;
+    d = rc::DecideFrameGeneration(quota, in);
+    CHECK(!d.draw && d.inconsistent && d.reason == rc::GenerationRejectReason::InconsistentMotion && quota.credit == 2);
+    in.sinceFrameNs = 10'000'000;
+
+    // Once the motion field is consistent, forced cadence draws within the 1.5f cap.
+    in.motionConsistent = true;
+    quota.Arm(true, 2);
+    d = rc::DecideFrameGeneration(quota, in);
+    CHECK(d.draw && !d.inconsistent && d.amount > 0.05f && d.amount <= d.cap && d.cap == 1.5f && quota.credit == 1);
 
     // Almost no time since the last picture: drawing would copy the latched one, so the slot
     // keeps it and the credit is not spent.
@@ -6852,11 +7064,11 @@ static void TestFrameGenerationForceCadence() {
     d = rc::DecideFrameGeneration(quota, in);
     CHECK(!d.draw && d.reason == rc::GenerationRejectReason::AmountTooSmall && quota.credit == 1);
 
-    // Overshoot: hold at the cap instead of dropping the slot.
+    // Overshoot: hold at the 1.5f cap instead of dropping the slot.
     quota.Arm(true, 1);
     in.sinceFrameNs = 400'000'000;
     d = rc::DecideFrameGeneration(quota, in);
-    CHECK(d.draw && d.amount == d.cap && quota.credit == 0);
+    CHECK(d.draw && !d.inconsistent && d.cap == 1.5f && d.amount == d.cap && quota.credit == 0);
     // The drawn offset must be the clamped one. The raw ratio here is 12 source intervals;
     // a scale built from it would push the shader 12x while the log claimed cap.
     {
@@ -7016,6 +7228,185 @@ static void TestFrameGenerationKeptFallback() {
     quota.Arm(true, 1);
     d = rc::DecideFrameGeneration(quota, in);
     CHECK(d.draw && d.path == rc::GenerationPath::Kept && quota.credit == 0);
+    std::printf("ok\n");
+}
+
+static void TestFrameGenerationCorruptionRegressions() {
+    std::printf("frame generation corruption regressions (PICO 4 log replay): ");
+
+    // Case A: stream < 60 fps (in.force = true) + noisy/conflicting field where JudgeMotionField
+    // returns !worth with high spread and only a 2x2 block-matching noise patch exists.
+    // FilterMotionFieldLocalConsensus (agree >= 4) must zero the 2x2 noise patch -> state.moves == false
+    // -> DecideFrameGeneration rejects with NoMotion (zero colored-dot artifacts).
+    {
+        constexpr int w = 16, h = 8;
+        std::vector<int8_t> rawGrid(size_t(w) * size_t(h) * 2u, 0);
+        const auto setBlock = [&](int x, int y, int8_t vx, int8_t vy) {
+            const size_t idx = (size_t(y) * size_t(w) + size_t(x)) * 2u;
+            rawGrid[idx] = vx;
+            rawGrid[idx + 1] = vy;
+        };
+        // Isolated 2x2 noise patch in left eye (each block has only 3 agreeing neighbours -> must clear).
+        setBlock(2, 2, 10, 0);
+        setBlock(3, 2, 10, 0);
+        setBlock(2, 3, 10, 0);
+        setBlock(3, 3, 10, 0);
+        // Scattered conflicting noise blocks across both eyes (high directional spread).
+        setBlock(0, 0, -6, 5);
+        setBlock(5, 1, 6, -5);
+        setBlock(6, 5, -5, -4);
+        setBlock(1, 6, 1, 7);
+        setBlock(9, 1, -7, 2);
+        setBlock(12, 3, 5, 6);
+        setBlock(14, 6, -4, -6);
+        setBlock(10, 5, 3, -7);
+
+        const uint64_t intervalNs = 22'222'222ULL;  // ~45 fps (< 60 fps on 72 Hz PICO 4)
+        const uint64_t trackingNs = 1'000'000'000ULL;
+        rc::VrFrameMetadata vrMeta{};
+        vrMeta.trackingTimestampNs = trackingNs;
+        rc::MotionHeader mh{};
+        mh.gridWidth = w;
+        mh.gridHeight = h;
+        mh.blockSize = 32;
+        mh.previousTimestampNs = trackingNs - intervalNs;
+
+        std::vector<uint8_t> packet(sizeof(vrMeta) + sizeof(mh));
+        std::memcpy(packet.data(), &vrMeta, sizeof(vrMeta));
+        std::memcpy(packet.data() + sizeof(vrMeta), &mh, sizeof(mh));
+        rc::EncodeMotionRuns(rawGrid.data(), size_t(w) * size_t(h), packet);
+
+        rc::HeadsetMotionState state{};
+        const auto decoded = rc::DecodeVrMotionMetadata(true, false, trackingNs, packet, state);
+        CHECK(decoded.decoded);
+        CHECK(!decoded.gate.worth);
+        CHECK(decoded.gate.spread > 0);
+        CHECK(!state.consistent);
+        // Local consensus (agree >= 4) zeroes both the 2x2 noise patch and isolated conflicting blocks.
+        CHECK(!state.moves);
+        CHECK(!decoded.uploadMotion);
+        CHECK(std::all_of(state.grid.begin(), state.grid.end(), [](int8_t v) { return v == 0; }));
+
+        const double displayNs = 1e9 / 72.0;
+        CHECK(rc::ShouldForceFrameGeneration(state.intervalSmoothNs, state.frameNs, displayNs));
+
+        rc::FrameGenerationQuota quota;
+        rc::GenerationInput in{};
+        in.enabled = in.vr = in.hasFrame = in.swapchain = true;
+        in.motionMoves = state.moves;
+        in.motionConsistent = state.consistent;
+        in.motionFrameNs = state.frameNs;
+        in.sinceFrameNs = 13'888'889;
+        in.displayNs = displayNs;
+        in.motionIntervalSmoothNs = state.intervalSmoothNs;
+        in.externalReady = true;
+        in.keptReady = true;
+        in.fieldWidth = rc::MotionFieldExtent(uint32_t(state.width), uint32_t(state.block));
+        in.fieldHeight = rc::MotionFieldExtent(uint32_t(state.height), uint32_t(state.block));
+        in.force = true;
+
+        for (bool upscaled : {false, true}) {
+            in.upscaled = upscaled;
+            quota.Arm(true, 2);
+            const auto d = rc::DecideFrameGeneration(quota, in);
+            CHECK(!d.draw);
+            CHECK(d.attempt);
+            CHECK(!d.inconsistent);
+            CHECK(d.reason == rc::GenerationRejectReason::NoMotion);
+            CHECK(quota.credit == 2);
+        }
+
+        // Case A2: real 3x3 moving object amidst scattered noise on a rejected field survives
+        // local consensus with magnitudes clamped to 4 units (~16 px) - the decoder still
+        // uploads it, but the decision must still refuse to draw a gate-rejected field.
+        for (int y = 2; y <= 4; y++) {
+            for (int x = 2; x <= 4; x++) setBlock(x, y, 10, 0);
+        }
+        setBlock(8, 0, -6, 4);
+        setBlock(11, 2, -5, -5);
+        setBlock(13, 4, -7, 3);
+        std::vector<uint8_t> packet3x3(sizeof(vrMeta) + sizeof(mh));
+        std::memcpy(packet3x3.data(), &vrMeta, sizeof(vrMeta));
+        std::memcpy(packet3x3.data() + sizeof(vrMeta), &mh, sizeof(mh));
+        rc::EncodeMotionRuns(rawGrid.data(), size_t(w) * size_t(h), packet3x3);
+
+        rc::HeadsetMotionState state3x3{};
+        const auto decoded3x3 = rc::DecodeVrMotionMetadata(true, false, trackingNs, packet3x3, state3x3);
+        CHECK(decoded3x3.decoded && !decoded3x3.gate.worth && !state3x3.consistent);
+        CHECK(state3x3.moves && decoded3x3.uploadMotion);
+        CHECK(state3x3.grid[(3u * w + 3u) * 2u] == 4 && state3x3.grid[(3u * w + 3u) * 2u + 1u] == 0);
+        CHECK(state3x3.grid[(0u * w + 0u) * 2u] == 0 && state3x3.grid[(0u * w + 0u) * 2u + 1u] == 0);
+
+        in.motionMoves = state3x3.moves;
+        in.motionConsistent = state3x3.consistent;
+        in.motionFrameNs = state3x3.frameNs;
+        in.motionIntervalSmoothNs = state3x3.intervalSmoothNs;
+        in.upscaled = false;
+        quota.Arm(true, 2);
+        const auto d3x3 = rc::DecideFrameGeneration(quota, in);
+        CHECK(!d3x3.draw && d3x3.inconsistent &&
+              d3x3.reason == rc::GenerationRejectReason::InconsistentMotion && quota.credit == 2);
+    }
+
+    // Case B: PICO 4 render size 5376x2688 (eye 2688x2688, grid 168x84 block 32) vs 5120x2560
+    // swapchain. Verify uField == 1.0f when m_vrMeta is used and right-eye motionUv stays >= 0.5
+    // across the entire right eye even if uField < 1.0f.
+    {
+        constexpr uint32_t metaEyeW = 2688u, metaEyeH = 2688u;
+        constexpr uint32_t swapW = 5120u, swapH = 2560u;
+        constexpr uint32_t gridW = 168u, gridH = 84u, block = 32u;
+
+        const float metaFieldU = rc::MotionFieldUvScale(gridW, block, metaEyeW * 2u);
+        const float metaFieldV = rc::MotionFieldUvScale(gridH, block, metaEyeH);
+        CHECK(metaFieldU == 1.0f);
+        CHECK(metaFieldV == 1.0f);
+
+        const float swapFieldU = rc::MotionFieldUvScale(gridW, block, swapW);
+        const float swapFieldV = rc::MotionFieldUvScale(gridH, block, swapH);
+        CHECK(swapFieldU < 1.0f && swapFieldV < 1.0f);
+        CHECK(std::fabs(swapFieldU - (5120.0f / 5376.0f)) < 1e-6f);
+        CHECK(std::fabs(swapFieldV - (2560.0f / 2688.0f)) < 1e-6f);
+
+        // Old buggy global scaling shifts the right eye's inner edge into the left eye (< 0.5).
+        CHECK(0.5f * swapFieldU < 0.5f);
+        // Fixed per-eye formula keeps right-eye motionUv in [0.5, 1.0] for every uField in (0, 1].
+        for (float uField : {swapFieldU, 0.85f, 1.0f}) {
+            for (float uvX : {0.5f, 0.501f, 0.525f, 0.75f, 1.0f}) {
+                const float rightMotionU = 0.5f + (uvX - 0.5f) * uField;
+                CHECK(rightMotionU >= 0.5f && rightMotionU <= 1.0f);
+            }
+            for (float uvX : {0.0f, 0.25f, 0.499f, 0.5f}) {
+                const float leftMotionU = uvX * uField;
+                CHECK(leftMotionU >= 0.0f && leftMotionU <= 0.5f);
+            }
+        }
+    }
+
+    // Case C: DecodeMotion + EncodeMotionUnormByte bilinear mid-texel interpolation exactness
+    // across negative-to-positive zero crossings (-5 to +5).
+    {
+        const auto decodeMotion = [](float raw) { return (raw * 255.0f - 128.0f) / 127.0f; };
+        CHECK(rc::EncodeMotionUnormByte(int8_t(0)) == 128u);
+        CHECK(decodeMotion(float(rc::EncodeMotionUnormByte(int8_t(0))) / 255.0f) == 0.0f);
+        for (int a = -5; a <= 5; ++a) {
+            const uint8_t ba = rc::EncodeMotionUnormByte(int8_t(a));
+            for (int b = -5; b <= 5; ++b) {
+                const uint8_t bb = rc::EncodeMotionUnormByte(int8_t(b));
+                for (float t : {0.0f, 0.25f, 0.5f, 0.75f, 1.0f}) {
+                    const float raw = (1.0f - t) * (float(ba) / 255.0f) + t * (float(bb) / 255.0f);
+                    const float decoded = decodeMotion(raw);
+                    const float expected = ((1.0f - t) * float(a) + t * float(b)) / 127.0f;
+                    CHECK(std::fabs(decoded - expected) < 1e-6f);
+                }
+            }
+            // Symmetric zero-crossing midpoint (-a, +a) at t = 0.5 must land on exact zero.
+            const uint8_t bNeg = rc::EncodeMotionUnormByte(int8_t(-a));
+            const uint8_t bPos = rc::EncodeMotionUnormByte(int8_t(a));
+            const float midRaw = 0.5f * (float(bNeg) / 255.0f + float(bPos) / 255.0f);
+            CHECK(std::fabs(decodeMotion(midRaw)) < 1e-6f);
+        }
+    }
+
     std::printf("ok\n");
 }
 
@@ -8317,6 +8708,43 @@ static void TestH264CapsFallback() {
         CHECK(guarded.cfg.codec == rc::VideoCodec::H264);
         std::printf("A15 no-HEVC: 2688 eye on an H264-only chain keeps the H264 config (nothing to fall back to)\n");
     }
+
+    // Round 3 P2-4: st.tenBit = true with explicit pref = "h264" at >4096 stereo width
+    // on an 8-bit-only HEVC chain (enc.hevc10 = false) must fall back cleanly to 8-bit
+    // HEVC rather than leaving H264 >4096 to fail encoder init.
+    {
+        rcs::Settings pc;
+        pc.encodeScalePct = 100;
+        rcs::ClientStreamSettings stTen = st;
+        stTen.tenBit = true;
+        rcs::EncoderCaps encHevc8;
+        encHevc8.h264 = true;
+        encHevc8.hevc = true;
+        encHevc8.hevc10 = false;
+        rcs::ClientCaps decHevc8 = caps;
+        decHevc8.h264 = true;
+        decHevc8.hevc = true;
+        decHevc8.hevc10 = true;
+        const rc::VideoCodec chosen = rcs::ChooseStreamCodec(encHevc8, decHevc8, stTen.tenBit, "h264");
+        CHECK(chosen == rc::VideoCodec::H264);
+        const auto guarded =
+            rcs::BuildVrStreamConfigGuarded(pc, stTen, chosen, false, false, 100, 2200, 2200, 72.f, encHevc8, decHevc8);
+        CHECK(guarded.h264WidthFallback);
+        CHECK(guarded.h264RejectedWidth == 4400u);
+        CHECK(guarded.cfg.codec == rc::VideoCodec::HEVC);
+        CHECK(!guarded.cfg.tenBit);
+        CHECK(guarded.codedEyeWidth * 2 <= 8192u);
+        // When both sides support 10-bit HEVC, the fallback preserves 10-bit.
+        rcs::EncoderCaps encHevc10 = encHevc8;
+        encHevc10.hevc10 = true;
+        const auto guarded10 = rcs::BuildVrStreamConfigGuarded(pc, stTen, chosen, false, false, 100, 2200, 2200, 72.f,
+                                                               encHevc10, decHevc8);
+        CHECK(guarded10.h264WidthFallback);
+        CHECK(guarded10.cfg.codec == rc::VideoCodec::HEVC);
+        CHECK(guarded10.cfg.tenBit);
+        std::printf("A15 tenBit->8bit HEVC fallback: 2200 eye (4400 px) with st.tenBit=true & enc.hevc10=false "
+                    "fell back cleanly to 8-bit HEVC\n");
+    }
 }
 
 // §1.7 runtime half + the packetizer cross-check: what the packetizer puts on the
@@ -8788,9 +9216,10 @@ static void TestPaceBaseKbps() {
     CHECK(rcs::PaceBaseKbps(3, kCeiling, kCeiling) == kCeiling);
     CHECK(rcs::PaceBaseKbps(3, kCeiling, kCeiling + 35'000) == kCeiling);
     // Law 3: adaptive off - the target IS the user's setting, so it equals the ceiling
-    // (ctor + SetMaxBitrate pin m_targetKbps to maxBitrateKbps when !adaptive) - bills
-    // exactly as the old code did (same boundary value as law 2, different meaning:
-    // this is the zero-behaviour-change path).
+    // (ctor + SetMaxBitrate update both m_maxKbps and m_targetKbps to maxBitrateKbps,
+    // while TargetBitrateKbps() still enforces min(m_congestionKbps, m_targetKbps) when
+    // capped) - bills exactly as the old code did (same boundary value as law 2,
+    // different meaning: this is the zero-behaviour-change path).
     CHECK(rcs::PaceBaseKbps(3, kCeiling, kCeiling) == kCeiling);
     // The follow modes (0 auto / 1 off / 2 follow-the-guard) never used the ceiling:
     // unchanged in both directions, target above or below it.
@@ -8800,6 +9229,27 @@ static void TestPaceBaseKbps() {
     CHECK(rcs::PaceBaseKbps(2, kCeiling, kCeiling) == kCeiling);
     std::printf("A33 pace base: burst follows the adaptive target down (109k), keeps the 165k ceiling, "
                 "adaptive-off and follow modes unchanged\n");
+}
+
+static void TestLatencyQualityAuditRegressions() {
+    // 1. PaceWireRateKbps preserves exact 1.08x at 0-5% FEC and covers wire overhead at 8-12% FEC.
+    CHECK(rcs::PaceWireRateKbps(100'000, 0) == 108'000);
+    CHECK(rcs::PaceWireRateKbps(100'000, 5) == 108'000);
+    CHECK(rcs::PaceWireRateKbps(100'000, 8) >= 111'300 && rcs::PaceWireRateKbps(100'000, 8) <= 111'400);
+    CHECK(rcs::PaceWireRateKbps(100'000, 12) == 115'500);
+    // Burst mode with 12% FEC: wireCapKbps = 100k / 1.15 = 86956; pacing rate must not fall below 100k wire.
+    CHECK(rcs::PaceWireRateKbps(86'956, 12, 1.15) >= 100'000);
+    // Non-finite or extreme measured overhead stays bounded.
+    CHECK(rcs::PaceWireRateKbps(100'000, 5, std::numeric_limits<double>::quiet_NaN()) == 108'000);
+    CHECK(rcs::PaceWireRateKbps(100'000, 5, 5.0) == 135'000);
+
+    // 2. NVENC reference-picture invalidation stays enabled when slicing is suppressed (e.g. dual-NVENC split).
+    CHECK(rcs::NvencCanUseRefInvalidation(rc::VideoCodec::HEVC, /*useSlices=*/false, /*driverSupportsRpi=*/true));
+    CHECK(rcs::NvencCanUseRefInvalidation(rc::VideoCodec::AV1, /*useSlices=*/false, /*driverSupportsRpi=*/true));
+    CHECK(!rcs::NvencCanUseRefInvalidation(rc::VideoCodec::HEVC, /*useSlices=*/true, /*driverSupportsRpi=*/true));
+    CHECK(!rcs::NvencCanUseRefInvalidation(rc::VideoCodec::H264, /*useSlices=*/false, /*driverSupportsRpi=*/true));
+    CHECK(!rcs::NvencCanUseRefInvalidation(rc::VideoCodec::HEVC, /*useSlices=*/false, /*driverSupportsRpi=*/false));
+    std::printf("latency/quality audit regressions (PaceWireRateKbps, NvencCanUseRefInvalidation): ok\n");
 }
 
 #undef A12_CHECK
@@ -9095,6 +9545,114 @@ static void TestTransportRobustPacketizer() {
         pkt.SendFrame(1, VideoCodec::HEVC, 0, 3, &meta, sizeof(meta), tiny, sizeof(tiny));
         CHECK(pkt.ModeSwitchResetsForTest() == resets + 1);
         CHECK(pkt.SendBacklogNs() == 0);
+        l.Stop();
+    }
+
+    // --- burst micro-spread follows the frame's own wire time, not a flat per-datagram count. ---
+    // The old target was `min(count * 1500 ns, 1.5 ms)`: 1.5 ms was a CEILING that a real frame
+    // never approached (1000 datagrams needed), so every frame left in a fraction of a
+    // millisecond whatever its size. Derived 2026-12-09 from the source formulas at the user's
+    // operating point (90.1 Mbps / 48 fps, LAN): fragPayload 1352 -> count = 174 for a
+    // 234,741 B frame -> HEAD spread 174 * 1500 ns = 0.261 ms over 249,837 billed wire bytes
+    // = ~7.7 Gbps instantaneous into a ~100 Mbps link.
+    {
+        LoopbackPair l;
+        CHECK(l.Open());
+        l.Start();
+        VideoPacketizer pkt(l.sendConn.get());
+        const size_t fragPayload = l.sendConn->MaxPayload() - sizeof(VideoFragmentHeader);
+        pkt.SetFecPercent(0);
+        pkt.SetPacingFrameBudgetNs(20'000'000LL);  // ceiling = min(20 ms x 35%, 4.5 ms) = 4.5 ms
+        rc::VrFrameMetadata meta{};
+        meta.trackingTimestampNs = 12345;
+
+        // 100 datagrams at 100 Mbps is ~10.9 ms of wire, so 35% of it is ~3.8 ms. The old
+        // formula gave this exact frame 0.15 ms, so any value here above 1.5 ms already proves
+        // the spread is no longer a flat per-datagram count.
+        pkt.SetPacingKbps(100'000);
+        std::vector<uint8_t> mid(100 * fragPayload - 2 - sizeof(meta), 0x41);
+        pkt.ResetPacingDebtNs(NowNs());
+        pkt.SendFrame(rc::kVrStreamId, VideoCodec::HEVC, 0, 1, &meta, sizeof(meta), mid.data(), mid.size());
+        const int64_t midSpread = pkt.LastBurstSpreadNsForTest();
+        CHECK(midSpread > 1'500'000LL && midSpread >= 3'000'000LL && midSpread <= 4'500'000LL);
+
+        // Four times the datagrams must not get the same spread: it saturates at the 4.5 ms
+        // ceiling, which is what bounds the delay this can add to the tail of a frame.
+        std::vector<uint8_t> big(400 * fragPayload - 2 - sizeof(meta), 0x42);
+        pkt.ResetPacingDebtNs(NowNs());
+        pkt.SendFrame(rc::kVrStreamId, VideoCodec::HEVC, 0, 2, &meta, sizeof(meta), big.data(), big.size());
+        CHECK(pkt.LastBurstSpreadNsForTest() == 4'500'000LL);
+        CHECK(midSpread < 4'500'000LL);
+
+        // A fast link makes the same frame cheap in wire time, so the 1.5 ms floor takes over:
+        // the spread is bounded by the wire time, not by the frame size alone. The old formula
+        // could only reach 1.5 ms at 1000 datagrams, so this pins the floor as live.
+        pkt.SetPacingKbps(500'000);
+        std::vector<uint8_t> few(65 * fragPayload - 2 - sizeof(meta), 0x43);
+        pkt.ResetPacingDebtNs(NowNs());
+        pkt.SendFrame(rc::kVrStreamId, VideoCodec::HEVC, 0, 3, &meta, sizeof(meta), few.data(), few.size());
+        CHECK(pkt.LastBurstSpreadNsForTest() == 1'500'000LL);
+
+        // At or below 64 datagrams there is nothing to space out, and legacy mode never spreads.
+        pkt.SetPacingKbps(100'000);
+        std::vector<uint8_t> tiny(64 * fragPayload - 2 - sizeof(meta), 0x44);
+        pkt.ResetPacingDebtNs(NowNs());
+        pkt.SendFrame(rc::kVrStreamId, VideoCodec::HEVC, 0, 4, &meta, sizeof(meta), tiny.data(), tiny.size());
+        CHECK(pkt.LastBurstSpreadNsForTest() == 0);
+        pkt.SetPacingFrameBudgetNs(0);  // legacy clock
+        pkt.ResetPacingDebtNs(NowNs());
+        pkt.SendFrame(rc::kVrStreamId, VideoCodec::HEVC, 0, 5, &meta, sizeof(meta), big.data(), big.size());
+        CHECK(pkt.LastBurstSpreadNsForTest() == 0);
+        l.Stop();
+    }
+
+    // --- boundary debt: the wait a frame actually incurred, sticky and phase-independent. ---
+    // SendBacklogNs() decays against the caller's clock, so it reads the frame's own wire
+    // time from inside Send() and ~0 from a 1 s tick; the 2026-12-10 session shows p50
+    // 8.5 ms on one line and 0.0 ms on the other for the same stream. LastBoundaryDebtNs()
+    // is measured once per frame, before the token-bucket wait, and stays put.
+    {
+        LoopbackPair l;
+        CHECK(l.Open());
+        l.Start();
+        VideoPacketizer pkt(l.sendConn.get());
+        const size_t fragPayload = l.sendConn->MaxPayload() - sizeof(VideoFragmentHeader);
+        pkt.SetFecPercent(0);
+        pkt.SetPacingKbps(100'000);          // 100 Mbps
+        pkt.SetPacingFrameBudgetNs(13'888'888LL);
+        rc::VrFrameMetadata meta{};
+        // 600 datagrams at 100 Mbps is ~52 ms of wire time, so the billing saturates at the
+        // 40 ms debt cap and a frame arriving right behind it still finds ~35 ms of debt -
+        // wide enough that a scheduling stall on a busy machine cannot make this flaky.
+        std::vector<uint8_t> frame(600 * fragPayload - 2 - sizeof(meta), 0x51);
+
+        pkt.SendFrame(rc::kVrStreamId, VideoCodec::HEVC, 0, 1, &meta, sizeof(meta), frame.data(), frame.size());
+        CHECK(pkt.LastBoundaryDebtNs() == 0);  // nothing was billed before the first frame
+
+        // Arriving while the previous frame's billing is still running is the saturated
+        // case, and the debt can never exceed the cap that billing was clamped to.
+        pkt.SendFrame(rc::kVrStreamId, VideoCodec::HEVC, 0, 2, &meta, sizeof(meta), frame.data(), frame.size());
+        const int64_t debtNs = pkt.LastBoundaryDebtNs();
+        CHECK(debtNs > 0);
+        CHECK(debtNs <= 40'000'000LL);
+
+        // A tiny frame pays the same debt at its boundary, and once it is out the decaying
+        // snapshot has already elapsed while the sticky value still reports the wait.
+        uint8_t tiny[8] = {};
+        pkt.SendFrame(rc::kVrStreamId, VideoCodec::HEVC, 0, 3, &meta, sizeof(meta), tiny, sizeof(tiny));
+        CHECK(pkt.LastBoundaryDebtNs() > 0);
+        CHECK(pkt.SendBacklogNs() < pkt.LastBoundaryDebtNs());
+
+        // A forgiven debt (stale-frame flush) leaves nothing to wait for.
+        pkt.ResetPacingDebtNs(NowNs());
+        pkt.SendFrame(rc::kVrStreamId, VideoCodec::HEVC, 0, 4, &meta, sizeof(meta), frame.data(), frame.size());
+        CHECK(pkt.LastBoundaryDebtNs() == 0);
+
+        // Leaving burst mode retires the concept instead of freezing the last reading.
+        pkt.SetPacingKbps(0);
+        pkt.SetPacingFrameBudgetNs(0);
+        pkt.SendFrame(rc::kVrStreamId, VideoCodec::HEVC, 0, 5, &meta, sizeof(meta), tiny, sizeof(tiny));
+        CHECK(pkt.LastBoundaryDebtNs() == 0);
         l.Stop();
     }
 
@@ -9797,12 +10355,12 @@ static void TestAdaptiveFecClosedLoopSim() {
     CHECK(st.currentPercent == kAdaptiveFecStartupPercent);  // 5% startup guard
 
     double lossAvg = 0.0;
-    auto stepFb = [&](uint32_t rx, uint32_t lost, uint32_t framesLost) {
+    auto stepFb = [&](uint32_t rx, uint32_t lost, uint32_t framesLost, uint32_t recovered = 0) {
         now += kTick;
         const double total = double(rx) + double(lost);
         const double rate = total > 0.0 ? double(lost) / total : 0.0;
         lossAvg = lossAvg * 0.8 + rate * 0.2;
-        return AdaptiveFecStep(st, lossAvg, rate, lost, framesLost, now);
+        return AdaptiveFecStep(st, lossAvg, rate, lost, framesLost, recovered, now);
     };
 
     // t=0..1s: clean startup -> stays at 5% startup guard.
@@ -9821,6 +10379,103 @@ static void TestAdaptiveFecClosedLoopSim() {
     for (int i = 0; i < 32; ++i) stepFb(850, 0, 0);
     stepFb(850, 1, 0);
     CHECK(st.currentPercent >= 5);
+
+    // 1b) The below-floor path: base 5% (the default setting) on a link where the parity
+    // demonstrably does nothing. `basePercent` is the floor of the LOSS ladder, so this is
+    // the only way a user who left FEC at 5 ever stops paying ~4.9% of their wire for
+    // protection on a path that needs the headroom instead. Two rungs, 5 -> 2 -> 0, and the
+    // evidence gate is the recovery counter rather than `lossAvg`, because the PC log prints
+    // loss to one decimal - a real 0.03% loss reads as "0.0%" and would look clean.
+    {
+        AdaptiveFecState fs;
+        fs.Init(5, now);
+        CHECK(fs.currentPercent == 5);
+        double la = 0.0;
+        auto fb = [&](uint32_t recovered, uint32_t lost) {
+            now += kTick;
+            const double total = 850.0 + double(lost);
+            const double rate = lost ? double(lost) / total : 0.0;
+            la = la * 0.8 + rate * 0.2;
+            return AdaptiveFecStep(fs, la, rate, lost, 0, recovered, now);
+        };
+        // Past the 8 s startup guard but short of the 30 s idle run: the setting still holds.
+        for (int i = 0; i < 200; ++i) fb(0, 0);  // 20 s
+        CHECK(fs.currentPercent == 5);
+        // 30 s of zero loss AND zero recoveries: one rung down.
+        for (int i = 0; i < 110; ++i) fb(0, 0);  // +11 s -> idle run ~31 s
+        CHECK(fs.currentPercent == 2);
+        // The step interval (5 s) paces the next rung; nothing happens before it.
+        for (int i = 0; i < 40; ++i) fb(0, 0);
+        CHECK(fs.currentPercent == 2);
+        for (int i = 0; i < 20; ++i) fb(0, 0);
+        CHECK(fs.currentPercent == 0);
+        // It cannot go negative, however long the link stays clean.
+        for (int i = 0; i < 200; ++i) fb(0, 0);
+        CHECK(fs.currentPercent == 0);
+        // Fresh single-fragment loss from 0% escalates immediately back to 5%.
+        fb(0, 1);
+        CHECK(fs.currentPercent == 5);
+
+        // The gate that matters: a clean-looking window where parity DID save fragments must
+        // never walk down. This is the case the loss thresholds cannot see.
+        AdaptiveFecState bs;
+        bs.Init(5, now);
+        double bl = 0.0;
+        for (int i = 0; i < 700; ++i) {  // 70 s, always recovering
+            now += kTick;
+            bl = bl * 0.8 + 0.0;
+            AdaptiveFecStep(bs, bl, 0.0, 0, 0, 3, now);
+        }
+        CHECK(bs.currentPercent == 5);
+
+        // And a fresh loss returns protection with zero lag, from wherever the decay got to.
+        now += kTick;
+        bl = 0.06;
+        AdaptiveFecStep(bs, bl, 0.06, 52, 1, 0, now);
+        CHECK(bs.currentPercent == 8);
+
+        // 1c) Explicit high user base (> 5%, e.g. 15%) steps down on an idle path to save
+        // bandwidth (15 -> 8 -> 5 -> 2) but stops at 2% so parity stays alive as a canary:
+        // a single parity recovery snaps straight back to 15% with zero lag.
+        AdaptiveFecState hs;
+        hs.Init(15, now);
+        CHECK(hs.currentPercent == 15);
+        for (int i = 0; i < 310; ++i) {  // 31 s idle -> 15 -> 8
+            now += kTick;
+            AdaptiveFecStep(hs, 0.0, 0.0, 0, 0, 0, now);
+        }
+        CHECK(hs.currentPercent == 8);
+        for (int i = 0; i < 60; ++i) {  // +6 s -> 8 -> 5
+            now += kTick;
+            AdaptiveFecStep(hs, 0.0, 0.0, 0, 0, 0, now);
+        }
+        CHECK(hs.currentPercent == 5);
+        for (int i = 0; i < 60; ++i) {  // +6 s -> 5 -> 2
+            now += kTick;
+            AdaptiveFecStep(hs, 0.0, 0.0, 0, 0, 0, now);
+        }
+        CHECK(hs.currentPercent == 2);
+        // Must stay at 2% (canary) rather than dropping to 0%.
+        for (int i = 0; i < 200; ++i) {
+            now += kTick;
+            AdaptiveFecStep(hs, 0.0, 0.0, 0, 0, 0, now);
+        }
+        CHECK(hs.currentPercent == 2);
+        // One rescued fragment immediately restores the user's 15% base with zero lag.
+        now += kTick;
+        AdaptiveFecStep(hs, 0.0, 0.0, 0, 0, 1, now);
+        CHECK(hs.currentPercent == 15);
+
+        // 1d) Sparse feedback edge case: if lossAvg is still elevated after >30 s without a
+        // fresh lost-fragment event, parityIdle must not suppress loss-ladder escalation.
+        AdaptiveFecState ss;
+        ss.Init(0, now);
+        now += 35'000'000'000LL;  // >30 s past startup
+        AdaptiveFecStep(ss, 0.0, 0.0, 0, 0, 0, now);  // arms idleParitySinceNs
+        now += 35'000'000'000LL;  // >30 s idle elapsed
+        AdaptiveFecStep(ss, 0.06, 0.0, 0, 0, 0, now);
+        CHECK(ss.currentPercent == 8);
+    }
 
     // 2) End-to-end packetizer + lossy wire + reassembler verification at 95 frags/frame under 0.05% micro-loss:
     //    - With FEC=0% (old stateless fallback), micro-loss drops whole frames.
@@ -9979,7 +10634,7 @@ static void TestVrClosedLoop60sSim() {
         const auto gr = guard.Update(kTargetKbps, queueMs, 15.0, false, now);
         if (gr.action == QueueGuard::Action::Dip) sawGuardDip = true;
         LossBrakeStep(brake, lossAvg, kTargetKbps, now);
-        AdaptiveFecStep(fec, lossAvg, rawLoss, lostFrags, framesLost, now);
+        AdaptiveFecStep(fec, lossAvg, rawLoss, lostFrags, framesLost, 0, now);
         if (fec.currentPercent != lastFec) {
             ++fecOscillations;
             lastFec = fec.currentPercent;
@@ -10339,6 +10994,137 @@ static void TestParityValidationAndOutOfOrderEviction() {
     CHECK(endStats.framesComplete == 1);
     CHECK(endStats.framesLost > 0);
     std::printf("core VideoReassembler parity validation & out-of-order eviction: ok\n");
+}
+
+static void TestBatchCRegressions() {
+    // 1. VideoReassembler whole-frame loss accounting:
+    //    complete frame 99, lose 100..101 completely, receive only frag 0 of 102,
+    //    lose 103..104 completely, then complete frame 105 -> framesLost == 5.
+    {
+        std::vector<ReceivedFrame> got;
+        VideoReassembler r([&](ReceivedFrame&& f) { got.push_back(std::move(f)); });
+        const size_t fragPayload = 16;
+        const size_t tailSize = 10;
+        const uint32_t frameSize = uint32_t(fragPayload + tailSize);
+        std::vector<uint8_t> frag0(fragPayload, 0x33);
+        frag0[0] = 0;
+        frag0[1] = 0;
+        std::vector<uint8_t> frag1(tailSize, 0x44);
+
+        auto makeFrag = [&](uint32_t frameIdx, uint16_t fragIdx, uint16_t fragCount,
+                            const std::vector<uint8_t>& body) {
+            VideoFragmentHeader h{};
+            h.streamId = 1;
+            h.codec = uint8_t(VideoCodec::HEVC);
+            h.frameFlags = 1;
+            h.fecGroupSize = 0;
+            h.frameIndex = frameIdx;
+            h.fragmentIndex = fragIdx;
+            h.fragmentCount = fragCount;
+            h.frameSize = frameSize;
+            std::vector<uint8_t> pkt(sizeof(h) + body.size());
+            std::memcpy(pkt.data(), &h, sizeof(h));
+            std::memcpy(pkt.data() + sizeof(h), body.data(), body.size());
+            return pkt;
+        };
+
+        // Baseline: deliver frame 99 cleanly and reset stats window.
+        auto f99a = makeFrag(99, 0, 2, frag0);
+        auto f99b = makeFrag(99, 1, 2, frag1);
+        r.HandleFragment(f99a.data(), f99a.size());
+        r.HandleFragment(f99b.data(), f99b.size());
+        CHECK(got.size() == 1 && got[0].frameIndex == 99);
+        (void)r.TakeStats();
+        got.clear();
+
+        // Lost frames 100..101 precede partial pending frame 102 (only frag 0 arrives).
+        auto f102a = makeFrag(102, 0, 2, frag0);
+        r.HandleFragment(f102a.data(), f102a.size());
+        CHECK(got.empty());
+
+        // Lost frames 103..104, then frame 105 completes and evicts partial frame 102.
+        auto f105a = makeFrag(105, 0, 2, frag0);
+        auto f105b = makeFrag(105, 1, 2, frag1);
+        r.HandleFragment(f105a.data(), f105a.size());
+        r.HandleFragment(f105b.data(), f105b.size());
+        CHECK(got.size() == 1 && got[0].frameIndex == 105);
+
+        const auto stats = r.TakeStats();
+        CHECK(stats.framesComplete == 1);
+        CHECK(stats.framesLost == 5);
+
+        // Reset() allows a new encoder sequence starting at frame 0/1 to complete cleanly.
+        r.Reset();
+        got.clear();
+        auto f1a = makeFrag(1, 0, 2, frag0);
+        auto f1b = makeFrag(1, 1, 2, frag1);
+        r.HandleFragment(f1a.data(), f1a.size());
+        r.HandleFragment(f1b.data(), f1b.size());
+        CHECK(got.size() == 1 && got[0].frameIndex == 1);
+    }
+
+    // 2. MotionField even-grid invariant via production rc::StereoMotionGridWidth:
+    //    each eye owns floor((width / 2) / blockSize) columns so no block straddles the
+    //    stereo seam (e.g. 3240 px @ block 32 -> 50 * 2 = 100, extent 3200, uvScale 1.0125 > 1).
+    {
+        constexpr uint32_t kBlock = 32;
+        CHECK(rc::StereoMotionGridWidth(3240u, 0u) == 0u);
+        CHECK(rc::StereoMotionGridWidth(63u, kBlock) == 0u);
+        CHECK(rc::StereoMotionGridWidth(64u, kBlock) == 2u);
+
+        struct StereoWidthCase {
+            uint32_t stereoWidth;
+            uint32_t expectedGridW;
+            float expectedUvScale;  // stereoWidth / (expectedGridW * kBlock), worked out by hand
+        };
+        const StereoWidthCase kCases[] = {
+            {1080u, 32u, 1.0546875f},  // eye=540  -> 16*2 = 32,  extent=1024, uvScale=1080/1024
+            {1920u, 60u, 1.0f},        // eye=960  -> 30*2 = 60,  extent=1920, uvScale=1920/1920
+            {2496u, 78u, 1.0f},        // eye=1248 -> 39*2 = 78,  extent=2496, uvScale=2496/2496
+            {2560u, 80u, 1.0f},        // eye=1280 -> 40*2 = 80,  extent=2560, uvScale=2560/2560
+            {3232u, 100u, 1.01f},      // eye=1616 -> 50*2 = 100, extent=3200, uvScale=3232/3200
+            {3240u, 100u, 1.0125f},    // eye=1620 -> 50*2 = 100, extent=3200, uvScale=3240/3200
+            {5376u, 168u, 1.0f},       // eye=2688 -> 84*2 = 168, extent=5376, uvScale=5376/5376
+        };
+        for (const auto& c : kCases) {
+            const uint32_t gridW = rc::StereoMotionGridWidth(c.stereoWidth, kBlock);
+            CHECK(gridW == c.expectedGridW);
+            CHECK((gridW % 2u) == 0u);
+            const uint32_t extentPx = gridW * kBlock;
+            CHECK(extentPx > 0u && extentPx <= c.stereoWidth);
+            CHECK(c.stereoWidth - extentPx < 2u * kBlock);
+            // Expected value comes from the hand-computed table, never from
+            // MotionFieldExtent / MotionFieldUvScale: recomputing the ratio here would
+            // only compare the production formula against itself.
+            const float uvScale = rc::MotionFieldUvScale(gridW, kBlock, c.stereoWidth);
+            CHECK(std::isfinite(uvScale) && std::fabs(uvScale - c.expectedUvScale) < 1e-6f);
+            if (c.stereoWidth % (2u * kBlock) == 0u) {
+                CHECK(uvScale == 1.f);
+            } else {
+                CHECK(uvScale > 1.f);
+            }
+        }
+
+        // Verify local-consensus eye-seam isolation on the production 3240 px even grid (100 x 3, seam at 50).
+        const int kGridW = int(rc::StereoMotionGridWidth(3240u, kBlock));
+        CHECK(kGridW == 100);
+        constexpr int kGridH = 3;
+        const int kHalf = kGridW / 2;
+        std::vector<int8_t> seam(size_t(kGridW) * size_t(kGridH) * 2, 0);
+        auto set = [&](int x, int y, int8_t vx, int8_t vy) {
+            seam[(size_t(y) * size_t(kGridW) + size_t(x)) * 2] = vx;
+            seam[(size_t(y) * size_t(kGridW) + size_t(x)) * 2 + 1] = vy;
+        };
+        set(kHalf - 1, 1, 2, 0);  // left eye rightmost column
+        set(kHalf, 0, 2, 0);
+        set(kHalf, 1, 2, 0);      // right eye leftmost column
+        set(kHalf, 2, 2, 0);
+        rc::FilterMotionFieldLocalConsensus(seam, kGridW, kGridH);
+        CHECK(seam[(size_t(1) * size_t(kGridW) + size_t(kHalf - 1)) * 2] == 0);
+        CHECK(seam[(size_t(1) * size_t(kGridW) + size_t(kHalf)) * 2] == 0);
+    }
+
+    std::printf("core Batch C regressions (VideoReassembler loss, MotionField even grid): ok\n");
 }
 
 static void TestVideoTransportChaosStress() {
@@ -10782,6 +11568,7 @@ int main() {
     TestFecWireBillingMatrix();
     TestFecOutWireBytesAndBoundaries();
     TestPaceBaseKbps();  // A33 (TASK-PACE-FOLLOW-2026-11-22): the burst pacer's billing base
+    TestLatencyQualityAuditRegressions();
     TestFoveaPlacement();  // A61: the fovea square's placement rule
     TestFoveaQpDelta();  // A62: the foveated QP ramp's NaN rule
     TestFpsLadder();
@@ -10814,6 +11601,7 @@ int main() {
     TestFrameGenerationSlotJolt();
     TestFrameGenerationQuota();
     TestFrameGenerationKeptFallback();
+    TestFrameGenerationCorruptionRegressions();
     TestFrameGenerationCartesian();
     TestQualityGenerationProduct();
     TestSessionDisconnectReconnect();
@@ -10826,8 +11614,18 @@ int main() {
     TestTransportSecurityAndAudioReinit();
     TestConnectionSendPingToRoaming();
     TestParityValidationAndOutOfOrderEviction();
+    TestBatchCRegressions();
     TestVideoTransportChaosStress();
     TestExtremeFuzzAndThroughputStress();
+    {
+        // Regression: QueueGuard must not divide by zero if minDivisor is configured to 0.
+        rc::QueueGuard guard;
+        rc::QueueGuardConfig cfg = rc::GuardConfigFor(rc::StreamProfile::Balanced);
+        cfg.minDivisor = 0;
+        guard.Configure(cfg);
+        const auto r = guard.Update(100'000, 90.0, 5.0, false, 5'000'000'000LL);
+        CHECK(r.capKbps <= 100'000);
+    }
     if (g_failures) std::printf("%d FAILURES\n", g_failures);
     else if (g_skips) std::printf("ALL TESTS PASSED (%d skipped)\n", g_skips);
     else std::printf("ALL TESTS PASSED\n");

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -52,6 +53,12 @@ type Server struct {
 	connectLimiter *RateLimiter
 	pcLimiter      *RateLimiter
 	loginBackoff   *LoginBackoff
+
+	// deviceMu serializes short store+hub critical sections for PC/headset
+	// registration, heartbeat, deletion, connect, and long-poll preparation.
+	// Lock order is strictly deviceMu -> Hub.mu; never hold across I/O,
+	// password hashing, or blocking waits.
+	deviceMu sync.Mutex
 
 	forwardedWarning sync.Once
 }
@@ -105,8 +112,8 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /api/v1/pcs/{id}/heartbeat", s.limitedBy(s.pcLimiter, s.authed(s.requireKinds(s.handleHeartbeat, "pc", "web"))))
 	mux.HandleFunc("GET /api/v1/pcs/{id}/events", s.limitedBy(s.pcLimiter, s.authed(s.requireKinds(s.handleEvents, "pc", "web"))))
 
-	mux.HandleFunc("GET /api/v1/headsets", s.authed(s.handleListHeadsets))
-	mux.HandleFunc("DELETE /api/v1/headsets/{id}", s.authed(s.requireKinds(s.handleDeleteHeadset, "web")))
+	mux.HandleFunc("GET /api/v1/headsets", s.limitedBy(s.pcLimiter, s.authed(s.handleListHeadsets)))
+	mux.HandleFunc("DELETE /api/v1/headsets/{id}", s.limitedBy(s.pcLimiter, s.authed(s.requireKinds(s.handleDeleteHeadset, "web"))))
 
 	mux.HandleFunc("POST /api/v1/connect", s.limitedBy(s.connectLimiter, s.authed(s.requireKinds(s.handleConnect, "headset", "web"))))
 
@@ -160,9 +167,27 @@ func writeErr(w http.ResponseWriter, status int, code, message string) {
 }
 
 func readJSON(w http.ResponseWriter, r *http.Request, v any) bool {
+	if r.Body == nil {
+		writeErr(w, 400, "bad_request", "Malformed JSON body")
+		return false
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
 	dec := json.NewDecoder(r.Body)
 	if err := dec.Decode(v); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeErr(w, http.StatusRequestEntityTooLarge, "payload_too_large", "Request body is too large")
+			return false
+		}
+		writeErr(w, 400, "bad_request", "Malformed JSON body")
+		return false
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeErr(w, http.StatusRequestEntityTooLarge, "payload_too_large", "Request body is too large")
+			return false
+		}
 		writeErr(w, 400, "bad_request", "Malformed JSON body")
 		return false
 	}
@@ -174,15 +199,30 @@ func (s *Server) clientIP(r *http.Request) string {
 		// The proxy in front of us appends the address it saw; earlier entries come
 		// from the client and can be forged, so only the last one is trustworthy.
 		if fwd := r.Header.Values("X-Forwarded-For"); len(fwd) > 0 {
-			parts := strings.Split(fwd[len(fwd)-1], ",")
-			if last := strings.TrimSpace(parts[len(parts)-1]); last != "" {
-				return last
+			for i := len(fwd) - 1; i >= 0; i-- {
+				parts := strings.Split(fwd[i], ",")
+				for j := len(parts) - 1; j >= 0; j-- {
+					last := strings.TrimSpace(parts[j])
+					if last == "" {
+						continue
+					}
+					if ip := net.ParseIP(last); ip != nil {
+						return ip.String()
+					}
+					// Stop at the first non-empty entry even if malformed so we never
+					// fall back to an earlier client-forged entry.
+					i = -1
+					break
+				}
 			}
 		}
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		return r.RemoteAddr
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.String()
 	}
 	return host
 }
@@ -435,12 +475,17 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &c) {
 		return
 	}
-	if s.refuseLogin(w, c.Email) {
+	email := normalizeEmail(c.Email)
+	if s.refuseLogin(w, email) {
 		return
 	}
-	u, err := s.store.UserByEmail(c.Email)
+	u, err := s.store.UserByEmail(email)
+	if err != nil && !errors.Is(err, errNotFound) {
+		writeErr(w, 500, "internal", "Could not sign in")
+		return
+	}
 	if err != nil || !VerifyPassword(u.PasswordHash, c.Password) {
-		s.loginBackoff.Fail(c.Email)
+		s.loginBackoff.Fail(email)
 		if err != nil {
 			// Burn comparable CPU so timing doesn't reveal which emails exist.
 			VerifyPassword("argon2id$2$65536$2$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", c.Password)
@@ -448,7 +493,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 401, "invalid_credentials", "Email or password is incorrect")
 		return
 	}
-	s.loginBackoff.Reset(c.Email)
+	s.loginBackoff.Reset(email)
 	resp, err := s.issueTokens(u, validDeviceKind(c.DeviceKind), clip(c.DeviceID, 64), clip(c.DeviceName, 64))
 	if err != nil {
 		writeErr(w, 500, "internal", "Could not issue tokens")
@@ -462,6 +507,10 @@ func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 		RefreshToken string `json:"refreshToken"`
 	}
 	if !readJSON(w, r, &body) {
+		return
+	}
+	if body.RefreshToken == "" {
+		writeErr(w, 401, "invalid_refresh_token", "Session expired, please sign in again")
 		return
 	}
 	now := time.Now()
@@ -485,7 +534,9 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &body) {
 		return
 	}
-	_ = s.store.DeleteRefreshToken(sha256Hex(body.RefreshToken))
+	if body.RefreshToken != "" {
+		_ = s.store.DeleteRefreshToken(sha256Hex(body.RefreshToken))
+	}
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
@@ -532,6 +583,9 @@ func (s *Server) handleUpdateMe(w http.ResponseWriter, r *http.Request) {
 		// Everyone else is signed out. This session's access token goes too, but
 		// its refresh token stays, so it renews without asking again.
 		u, err = s.store.ChangePassword(u.ID, u.PasswordHash, newHash, newName, time.Now().Unix(), claimsFrom(r).SessionID)
+		if err == nil {
+			s.hub.DropSessions(u.ID)
+		}
 	} else {
 		u, err = s.store.UpdateUserName(u.ID, newName)
 	}
@@ -561,15 +615,18 @@ func (s *Server) handleDeleteMe(w http.ResponseWriter, r *http.Request) {
 	if !s.checkPassword(w, u, body.Password) {
 		return
 	}
+	s.deviceMu.Lock()
 	pcIDs, err := s.store.DeleteUser(u)
+	if err == nil {
+		s.hub.DropSessions(u.ID)
+		for _, id := range pcIDs {
+			s.hub.PushAndDrop(id, PCEvent{Type: "unlinked", Data: map[string]any{}})
+		}
+	}
+	s.deviceMu.Unlock()
 	if err != nil {
 		writeErr(w, 500, "internal", "Could not delete the account")
 		return
-	}
-	s.hub.DropSessions(u.ID)
-	for _, id := range pcIDs {
-		s.hub.SetLocalAddrs(id, nil)
-		s.hub.PushEvent(id, PCEvent{Type: "unlinked", Data: map[string]any{}})
 	}
 	log.Printf("account deleted: %s", u.ID)
 	writeJSON(w, 200, map[string]any{"ok": true})
@@ -634,11 +691,12 @@ func (s *Server) handleDeviceCode(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &body) {
 		return
 	}
-	if body.DeviceID == "" {
+	deviceID := clip(body.DeviceID, 64)
+	if deviceID == "" {
 		writeErr(w, 400, "bad_request", "deviceId is required")
 		return
 	}
-	dc := s.hub.NewDeviceCode(clip(body.DeviceID, 64), clip(body.DeviceName, 64), clip(body.Model, 64), deviceCodeTTL)
+	dc := s.hub.NewDeviceCode(deviceID, clip(body.DeviceName, 64), clip(body.Model, 64), deviceCodeTTL)
 	base := strings.TrimRight(s.cfg.PublicURL, "/")
 	writeJSON(w, 200, map[string]any{
 		"deviceCode":              dc.DeviceCode,
@@ -655,6 +713,10 @@ func (s *Server) handleDeviceToken(w http.ResponseWriter, r *http.Request) {
 		DeviceCode string `json:"deviceCode"`
 	}
 	if !readJSON(w, r, &body) {
+		return
+	}
+	if body.DeviceCode == "" {
+		writeErr(w, 400, "expired_token", "The code expired, request a new one")
 		return
 	}
 	dc, tooFast := s.hub.PollDeviceCode(body.DeviceCode, deviceCodePollIv-500*time.Millisecond)
@@ -784,19 +846,30 @@ func (s *Server) handleRegisterPC(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &body) {
 		return
 	}
-	if body.ID == "" || len(body.ID) > 64 {
+	pcID := strings.TrimSpace(body.ID)
+	if pcID == "" || len(pcID) > 64 {
 		writeErr(w, 400, "bad_request", "A PC id is required")
 		return
 	}
+	addrs := sanitizeAddrs(body.LocalAddrs)
 	now := time.Now().UTC()
-	pc := &PC{ID: body.ID, UserID: c.Subject, Name: clip(body.Name, 64), GPU: clip(body.GPU, 128),
+	pc := &PC{ID: pcID, UserID: c.Subject, Name: clip(body.Name, 64), GPU: clip(body.GPU, 128),
 		OS: clip(body.OS, 64), Version: clip(body.Version, 32), LastSeenAt: now}
-	if existing, err := s.store.PCByID(body.ID); err == nil {
+
+	s.deviceMu.Lock()
+	if existing, err := s.store.PCByID(pcID); err == nil && existing.UserID == c.Subject {
 		pc.CreatedAt = existing.CreatedAt
 	} else {
 		pc.CreatedAt = now
 	}
-	if err := s.store.RegisterPC(pc, maxPCsPerUser); err != nil {
+	err := s.store.RegisterPC(pc, maxPCsPerUser)
+	if err == nil {
+		s.hub.Touch(pc.ID, nil)
+		s.hub.SetLocalAddrs(pc.ID, addrs)
+	}
+	s.deviceMu.Unlock()
+
+	if err != nil {
 		if errors.Is(err, errExists) {
 			writeErr(w, 409, "pc_claimed", "This PC is linked to another account")
 			return
@@ -808,8 +881,6 @@ func (s *Server) handleRegisterPC(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "internal", "Could not register PC")
 		return
 	}
-	s.hub.Touch(pc.ID, nil)
-	s.hub.SetLocalAddrs(pc.ID, sanitizeAddrs(body.LocalAddrs))
 	writeJSON(w, 200, map[string]any{"ok": true, "id": pc.ID})
 }
 
@@ -827,16 +898,38 @@ func (s *Server) handleDeletePC(w http.ResponseWriter, r *http.Request) {
 	if pc == nil {
 		return
 	}
-	_ = s.store.DeletePC(pc.ID)
-	_ = s.store.DeleteRefreshTokensForDevice(pc.UserID, pc.ID)
-	s.hub.SetLocalAddrs(pc.ID, nil)
-	s.hub.PushEvent(pc.ID, PCEvent{Type: "unlinked", Data: map[string]any{}})
+	// Credentials first: if that fails nothing has changed yet, so the caller can
+	// retry. The other order could leave live refresh tokens behind a deleted PC.
+	if err := s.store.DeleteRefreshTokensForDevice(pc.UserID, pc.ID); err != nil {
+		log.Printf("delete pc %s: credentials: %v", pc.ID, err)
+		writeErr(w, 500, "internal", "Could not delete PC credentials")
+		return
+	}
+	s.deviceMu.Lock()
+	cur, err := s.store.PCByID(pc.ID)
+	if err != nil || cur.UserID != pc.UserID {
+		s.deviceMu.Unlock()
+		writeErr(w, 404, "not_found", "PC not found")
+		return
+	}
+	err = s.store.DeletePC(pc.ID)
+	if err == nil {
+		// The PC has to hear that it was unlinked. Without this event it reads the
+		// next 404 as "re-register" and puts itself back into the account.
+		s.hub.DropSessionsForPC(pc.ID)
+		s.hub.PushAndDrop(pc.ID, PCEvent{Type: "unlinked", Data: map[string]any{}})
+	}
+	s.deviceMu.Unlock()
+	if err != nil {
+		log.Printf("delete pc %s: %v", pc.ID, err)
+		writeErr(w, 500, "internal", "Could not delete PC")
+		return
+	}
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
 func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
-	pc := s.ownedPC(w, r)
-	if pc == nil {
+	if s.ownedPC(w, r) == nil {
 		return
 	}
 	var body struct {
@@ -846,26 +939,72 @@ func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &body) {
 		return
 	}
+	var addrs []string
+	if body.LocalAddrs != nil {
+		addrs = sanitizeAddrs(body.LocalAddrs)
+	}
+	// Re-verify ownership under deviceMu so a concurrent delete cannot be
+	// overwritten by PutPC or left with a recreated ghost Presence.
+	s.deviceMu.Lock()
+	pc, err := s.store.PCByID(r.PathValue("id"))
+	if err != nil || pc.UserID != claimsFrom(r).Subject {
+		s.deviceMu.Unlock()
+		writeErr(w, 404, "not_found", "PC not found")
+		return
+	}
 	s.hub.Touch(pc.ID, body.Busy)
 	if body.LocalAddrs != nil {
-		s.hub.SetLocalAddrs(pc.ID, sanitizeAddrs(body.LocalAddrs))
+		s.hub.SetLocalAddrs(pc.ID, addrs)
 		pc.LastSeenAt = time.Now().UTC()
 		_ = s.store.PutPC(pc)
 	}
+	s.deviceMu.Unlock()
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
-	pc := s.ownedPC(w, r)
-	if pc == nil {
-		return
-	}
 	wait := 25 * time.Second
 	if v, err := strconv.Atoi(r.URL.Query().Get("wait")); err == nil && v >= 0 && v <= 55 {
 		wait = time.Duration(v) * time.Second
 	}
-	events := s.hub.WaitEvents(pc.ID, wait, r.Context().Done())
+	// Extend or bound the per-request write deadline so long-polls are neither
+	// cut short by a tighter server WriteTimeout nor allowed to hang indefinitely.
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Now().Add(wait + 10*time.Second))
+
+	s.deviceMu.Lock()
+	pc, err := s.store.PCByID(r.PathValue("id"))
+	if err != nil || pc.UserID != claimsFrom(r).Subject {
+		s.deviceMu.Unlock()
+		writeErr(w, 404, "not_found", "PC not found")
+		return
+	}
+	waiter := s.hub.PrepareWait(pc.ID)
+	s.deviceMu.Unlock()
+
+	events := s.hub.AwaitEvents(waiter, wait, r.Context().Done())
+	if r.Context().Err() != nil {
+		return
+	}
+	// Defense-in-depth: if the PC was deleted while parked and another waiter
+	// already drained the "unlinked" event, synthesize one so this client does
+	// not treat the next 404 as "re-register".
+	s.deviceMu.Lock()
+	if _, err := s.store.PCByID(pc.ID); errors.Is(err, errNotFound) && !hasUnlinked(events) {
+		s.hub.DropPresence(pc.ID)
+		events = append(events, PCEvent{Type: "unlinked", Data: map[string]any{}})
+	}
+	s.deviceMu.Unlock()
 	writeJSON(w, 200, map[string]any{"events": events})
+}
+
+func hasUnlinked(events []PCEvent) bool {
+	for _, ev := range events {
+		if ev.Type == "unlinked" {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) handleListHeadsets(w http.ResponseWriter, r *http.Request) {
@@ -887,8 +1026,28 @@ func (s *Server) handleDeleteHeadset(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "not_found", "Headset not found")
 		return
 	}
-	_ = s.store.DeleteHeadset(h.ID)
-	_ = s.store.DeleteRefreshTokensForDevice(c.Subject, h.ID)
+	if err := s.store.DeleteRefreshTokensForDevice(c.Subject, h.ID); err != nil {
+		log.Printf("delete headset %s: credentials: %v", h.ID, err)
+		writeErr(w, 500, "internal", "Could not delete headset credentials")
+		return
+	}
+	s.deviceMu.Lock()
+	cur, err := s.store.HeadsetByID(h.ID)
+	if err != nil || cur.UserID != c.Subject {
+		s.deviceMu.Unlock()
+		writeErr(w, 404, "not_found", "Headset not found")
+		return
+	}
+	err = s.store.DeleteHeadset(h.ID)
+	if err == nil {
+		s.hub.DropSessionsForHeadset(h.ID)
+	}
+	s.deviceMu.Unlock()
+	if err != nil {
+		log.Printf("delete headset %s: %v", h.ID, err)
+		writeErr(w, 500, "internal", "Could not delete headset")
+		return
+	}
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
@@ -902,12 +1061,17 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &body) {
 		return
 	}
+	rv := map[string]any{"host": s.cfg.RendezvousHost, "port": s.cfg.RendezvousPort}
+
+	s.deviceMu.Lock()
 	pc, err := s.store.PCByID(body.PCID)
 	if err != nil || pc.UserID != c.Subject {
+		s.deviceMu.Unlock()
 		writeErr(w, 404, "not_found", "PC not found")
 		return
 	}
 	if online, _, _ := s.hub.Online(pc.ID); !online {
+		s.deviceMu.Unlock()
 		writeErr(w, 409, "pc_offline", "This PC is offline. Make sure the RinCast Streamer is running.")
 		return
 	}
@@ -918,7 +1082,6 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		_ = s.store.PutHeadset(h)
 	}
 	sess := s.hub.NewSession(c.Subject, pc.ID, c.DeviceID, headsetName)
-	rv := map[string]any{"host": s.cfg.RendezvousHost, "port": s.cfg.RendezvousPort}
 	s.hub.PushEvent(pc.ID, PCEvent{Type: "connect", Data: map[string]any{
 		"sessionId":     sess.ID,
 		"connectSecret": sess.Secret,
@@ -927,12 +1090,17 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		"headsetName":   headsetName,
 		"rendezvous":    rv,
 	}})
+	localAddrs := s.hub.LocalAddrs(pc.ID)
+	pcName := pc.Name
+	s.deviceMu.Unlock()
+
 	writeJSON(w, 200, map[string]any{
 		"sessionId":     sess.ID,
 		"connectSecret": sess.Secret,
 		"relayToken":    s.hub.SessionToken(sess.ID, roleHeadset),
 		"rendezvous":    rv,
-		"pcLocalAddrs":  s.hub.LocalAddrs(pc.ID),
-		"pcName":        pc.Name,
+		"pcLocalAddrs":  localAddrs,
+		"pcName":        pcName,
 	})
 }
+

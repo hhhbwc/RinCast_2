@@ -101,7 +101,7 @@ class Ui {
     bool Button(const char* id, const Rect& r, const std::string& label, const char* icon = nullptr,
                 ButtonStyle style = ButtonStyle::Secondary, bool enabled = true, float textSize = 21.f);
     bool IconButton(const char* id, const Rect& r, const char* icon, bool active = false, const char* label = nullptr,
-                    bool enabled = true);
+                    bool enabled = true, bool danger = false);
     // A checkbox and its label on one line, 48 px high. r can be taller, to take in a hint below.
     bool Check(const char* id, const Rect& r, const std::string& label, bool& value, bool enabled = true);
     // One option of a group, with an optional note at the right. True when it was newly chosen.

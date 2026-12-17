@@ -171,4 +171,22 @@ constexpr CappedVbrParams ComputeCappedVbr(uint32_t capKbps, uint32_t fps, Strea
     return ComputeCappedVbr(capKbps, fps, q.vbrAveragePercent, q.vbvFramesPercent);
 }
 
+// Opt-in motion-estimation idle gate: when the game already runs near the headset's
+// refresh rate, frame generation has almost no repeated slots to synthesize, so skipping
+// full-resolution optical flow avoids GPU queue contention with game submit.
+// Hysteresis: enter skip at >= 92% of targetFps, exit at <= 85%.
+constexpr bool StepMotionIdleGate(double gameFps, float targetFps, bool currentlySkipped) {
+    if (!PlausibleRefreshRate(targetFps) || !(gameFps > 0.0)) return false;
+    const double high = double(targetFps) * 0.92;
+    const double low = double(targetFps) * 0.85;
+    if (currentlySkipped) return gameFps > low;
+    return gameFps >= high;
+}
+
+// Opt-in motion-estimation cadence decimation (stride=1 off; stride=2 runs on even ordinals,
+// matching the 2-frame span contract of motionSkipPending / ShouldResetMotionPrevious).
+constexpr bool ShouldSkipMotionByStride(uint32_t stride, uint32_t ordinal) {
+    return stride > 1u && (ordinal % stride) != 0u;
+}
+
 }  // namespace rc

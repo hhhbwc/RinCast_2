@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstring>
 #include <limits>
+#include <vector>
 
 #include "rc/platform.h"
 
@@ -24,6 +25,19 @@ namespace rc {
 
 namespace {
 inline bool FrameNewer(uint32_t a, uint32_t b) { return int32_t(a - b) > 0; }
+
+// UB-free word-at-a-time XOR for FEC parity generation and recovery.
+inline void XorInto(uint8_t* dst, const uint8_t* src, size_t n) {
+    size_t i = 0;
+    for (; i + sizeof(uint64_t) <= n; i += sizeof(uint64_t)) {
+        uint64_t a = 0, b = 0;
+        std::memcpy(&a, dst + i, sizeof(a));
+        std::memcpy(&b, src + i, sizeof(b));
+        a ^= b;
+        std::memcpy(dst + i, &a, sizeof(a));
+    }
+    for (; i < n; ++i) dst[i] ^= src[i];
+}
 
 // A45 §1.7: the largest slice of wire-time billing one frame may push into the
 // future (~2-3 frame periods at VR rates). A single huge IDR frame at a low kbps
@@ -143,11 +157,6 @@ bool VideoPacketizer::WaitDue(int64_t dueNs, bool precise) {
 size_t VideoPacketizer::SendFrame(uint8_t streamId, VideoCodec codec, uint8_t frameFlags, uint32_t frameIndex,
                                   const void* metadata, uint16_t metadataSize, const uint8_t* bitstream,
                                   size_t bitstreamSize, size_t* outWireBytes) {
-    m_frame.resize(2 + metadataSize + bitstreamSize);
-    std::memcpy(m_frame.data(), &metadataSize, 2);
-    if (metadataSize) std::memcpy(m_frame.data() + 2, metadata, metadataSize);
-    if (bitstreamSize) std::memcpy(m_frame.data() + 2 + metadataSize, bitstream, bitstreamSize);
-
     // A45 §1.2: MaxPayload() must leave room for the LARGER of the two headers -
     // the parity datagram carries VideoParityHeader + fragPayload. Equal/smaller
     // used to divide by zero, wrap unsigned, and later underflow lastSize.
@@ -160,7 +169,15 @@ size_t VideoPacketizer::SendFrame(uint8_t streamId, VideoCodec codec, uint8_t fr
         return 0;
     }
     const size_t fragPayload = maxPayload - maxHdr;
-    const size_t total = m_frame.size();
+    const size_t headerPrefix = size_t(2) + size_t(metadataSize);
+    if (bitstreamSize > std::numeric_limits<size_t>::max() - headerPrefix) {
+        RC_LOGE("Video frame too large (%zu bytes, overflow > max %u)", bitstreamSize,
+                unsigned(kMaxFragmentsPerFrame));
+        if (outWireBytes) *outWireBytes = 0;
+        m_lastBilledWireBytes = 0;
+        return 0;
+    }
+    const size_t total = headerPrefix + bitstreamSize;
     const size_t count = (total + fragPayload - 1) / fragPayload;
     if (count > kMaxFragmentsPerFrame) {
         RC_LOGE("Video frame too large (%zu bytes, %zu fragments > max %u)", total, count,
@@ -169,6 +186,11 @@ size_t VideoPacketizer::SendFrame(uint8_t streamId, VideoCodec codec, uint8_t fr
         m_lastBilledWireBytes = 0;
         return 0;
     }
+
+    m_frame.resize(total);
+    std::memcpy(m_frame.data(), &metadataSize, 2);
+    if (metadataSize) std::memcpy(m_frame.data() + 2, metadata, metadataSize);
+    if (bitstreamSize) std::memcpy(m_frame.data() + 2 + metadataSize, bitstream, bitstreamSize);
 
     // A45 §1.3 & T-59: one relaxed snapshot - no TOCTOU divide-by-zero if another
     // thread flips FEC off, and one shared FEC/parity/wireBytes derivation for packet
@@ -188,7 +210,7 @@ size_t VideoPacketizer::SendFrame(uint8_t streamId, VideoCodec codec, uint8_t fr
     h.fragmentCount = uint16_t(count);
     h.frameSize = uint32_t(total);
 
-    if (group) m_parity.assign(fragPayload, 0);
+    if (group && m_parity.size() != fragPayload) m_parity.resize(fragPayload);
     size_t sent = 0;
     // A datagram the socket refuses (send buffer full, SO_SNDTIMEO expired) never reaches
     // the path at all: the headset counts it as loss, while the sender's stats and the
@@ -213,10 +235,11 @@ size_t VideoPacketizer::SendFrame(uint8_t streamId, VideoCodec codec, uint8_t fr
     // Every byte (headers and FEC parity included) takes wire time: this is that count.
     double nsPerByte = paced ? 8e6 / double(kbps) : 0.0;
     int64_t frameStartNs = 0;
-    // Token-bucket burst mode (frame budget armed, A10): the frame's datagrams leave
-    // BACK-TO-BACK - nothing inside the frame waits or spreads them - and the budget is
-    // kept BETWEEN frames: the frame bills its wire bytes at the average ceiling
-    // (m_pacingKbps, the user's setting x 1.08) and the NEXT frame may not start before
+    // Token-bucket burst mode (frame budget armed, A10): small frames (<= 64 datagrams)
+    // leave back-to-back, while large frames are micro-spread across a bounded fraction of
+    // their own wire time (see burstSpreadNs below) so Wi-Fi AP / Android rmem_max rings
+    // don't tail-drop. The pacing budget is kept BETWEEN frames: the frame bills its wire
+    // bytes at the average ceiling (m_pacingKbps, the user's setting x 1.08) and the NEXT frame may not start before
     // that billing elapses. A frame that arrives under budget starts at once (no credit
     // accumulates across idle, and none is needed); an over-budget one delays the next
     // frame as a WHOLE - its natural frame-size/rate interval - never as a stretched-out
@@ -233,6 +256,7 @@ size_t VideoPacketizer::SendFrame(uint8_t streamId, VideoCodec codec, uint8_t fr
     if (m_wasBurstMode && !(budgetNs > 0 && paced)) {
         ResetPacingDebtNs(NowNs());
         m_modeSwitchResets++;
+        m_lastBoundaryDebtNs.store(0, std::memory_order_relaxed);
     }
     m_wasBurstMode = (budgetNs > 0 && paced);
     if (budgetNs > 0 && paced) {
@@ -240,6 +264,12 @@ size_t VideoPacketizer::SendFrame(uint8_t streamId, VideoCodec codec, uint8_t fr
         m_lastBilledWireBytes = wireBytes;  // A45 test observability
         // The previous frame's billing may still be running: wait it out once, here at
         // the frame boundary (RequestStop cancels it for shutdown), then send whole.
+        // Measure that debt before waiting it out: it is the only phase-independent
+        // statement of whether the sender is billing more wire time per frame than the
+        // frames arrive, and after the wait it is gone by construction.
+        const int64_t boundaryNow = NowNs();
+        m_lastBoundaryDebtNs.store(m_nextSendNs > boundaryNow ? m_nextSendNs - boundaryNow : 0,
+                                   std::memory_order_relaxed);
         if (m_nextSendNs > NowNs() && !WaitDue(m_nextSendNs, false)) {
             RC_LOGD("Video pacing: stopping before frame %u (token-bucket wait)", frameIndex);
             return 0;
@@ -257,8 +287,39 @@ size_t VideoPacketizer::SendFrame(uint8_t streamId, VideoCodec codec, uint8_t fr
         if (m_nextSendNs == 0 || m_nextSendNs < now - kPaceIdleResetNs) m_nextSendNs = now;
     }
 
+    // Micro-spread inside the frame so a Wi-Fi AP / Android rmem_max ring is never handed the
+    // whole frame at once. The target is a fraction of the frame's OWN wire time (its bytes at
+    // the pacing rate), so a small frame still leaves almost at once and a big one is laid out
+    // instead of dumped.
+    //
+    // The old target was `min(count * 1500 ns, 1.5 ms)` - 1500 ns per datagram, so at a real
+    // frame size it never got near its 1.5 ms ceiling. Derived 2026-12-09 from the source
+    // formulas at the user's operating point (90.1 Mbps encoder target, 48 fps, LAN):
+    // fragPayload = 1400-16-16-16 = 1352 (connection.h:77, :171 here), bitstream 234,635 B +
+    // 2 + 104 metadata = 234,741 total -> count = 174, billed wire 249,837 B
+    // (VideoFrameWireBytesFromCounts) -> HEAD spread = 174 * 1500 ns = 0.261 ms = ~7.7 Gbps
+    // instantaneous into a link that carries ~100 Mbps. Wire-time-relative sizing is what
+    // makes the spread scale with the frame: 35% of this frame's 19.8 ms wire time is 6.9 ms,
+    // which the 4.5 ms ceiling clamps, giving ~444 Mbps.
+    //
+    // The cost, stated plainly: this raises the wait before a frame's LAST datagram from
+    // 0.26 ms to 4.5 ms, i.e. +4.2 ms of added tail latency per frame, and it is not yet
+    // measured on-device whether that buys anything. It cannot delay the NEXT frame: mode 3
+    // charges the whole frame's wire time to the token bucket up front, so frame N+1 is gated
+    // by frameStart + wireTime (19.8 ms here), far outside any spread in this range.
+    //
+    // 35% rather than 100% because mode 3 exists to send a frame as one burst - full wire-time
+    // spacing IS mode 2 (the legacy per-datagram clock below). The 4.5 ms ceiling is NEW (3x
+    // the old 1.5 ms) and is the binding term for any frame billing more than ~162 KB of wire
+    // at 101 Mbps pacing, which includes the frame above.
+    const int64_t frameWireNs = int64_t(double(wireBytes) * nsPerByte);
     const int64_t burstSpreadNs =
-        (burstTokens && count > 64) ? std::min<int64_t>(int64_t(count) * 1'500LL, 1'500'000LL) : 0;
+        (burstTokens && count > 64)
+            ? std::clamp<int64_t>(frameWireNs * 35 / 100,
+                                  1'500'000LL,
+                                  std::min<int64_t>(std::max<int64_t>(budgetNs * 35 / 100, 1'500'000LL), 4'500'000LL))
+            : 0;
+    m_lastBurstSpreadNs = burstSpreadNs;  // test observability; 0 outside burst mode
     const size_t totalDatagrams = count + nParity;
 
     for (size_t i = 0; i < count; i++) {
@@ -275,20 +336,21 @@ size_t VideoPacketizer::SendFrame(uint8_t streamId, VideoCodec codec, uint8_t fr
             const int64_t now = NowNs();
             if (m_nextSendNs < now - kPaceMaxDebtNs) m_nextSendNs = now - kPaceMaxDebtNs;
         } else if (burstSpreadNs > 0 && sent > 0 && (sent % 24) == 0 && totalDatagrams > 0) {
-            // Micro-spread huge IDR bursts across <= 1.5 ms so Wi-Fi AP / Android rmem_max rings don't tail-drop.
+            // Micro-spread huge IDR bursts across the frame's burstSpreadNs window (see above)
+            // so Wi-Fi AP / Android rmem_max rings don't tail-drop.
             const int64_t batchDueNs =
                 frameStartNs + (burstSpreadNs * int64_t(std::min(sent, totalDatagrams))) / int64_t(totalDatagrams);
-            while (!m_stopRequested.load(std::memory_order_relaxed) && NowNs() < batchDueNs) {
-#ifdef _WIN32
-                YieldProcessor();
-#endif
-            }
-            if (m_stopRequested.load(std::memory_order_relaxed)) return sent;
+            if (!WaitDue(batchDueNs, true)) return sent;
         }
         if (send(PacketType::Video, &h, sizeof(h), m_frame.data() + offset, len)) sent++;
         if (paced && !burstTokens) m_nextSendNs += int64_t(double(sizeof(h) + len) * nsPerByte);
         if (group) {
-            for (size_t b = 0; b < len; b++) m_parity[b] ^= m_frame[offset + b];
+            if ((i % group) == 0) {
+                std::memcpy(m_parity.data(), m_frame.data() + offset, len);
+                if (len < fragPayload) std::memset(m_parity.data() + len, 0, fragPayload - len);
+            } else {
+                XorInto(m_parity.data(), m_frame.data() + offset, len);
+            }
             const bool groupEnd = ((i + 1) % group == 0) || (i + 1 == count);
             if (groupEnd) {
                 VideoParityHeader ph{};
@@ -310,11 +372,15 @@ size_t VideoPacketizer::SendFrame(uint8_t streamId, VideoCodec codec, uint8_t fr
                         }
                         const int64_t now = NowNs();
                         if (m_nextSendNs < now - kPaceMaxDebtNs) m_nextSendNs = now - kPaceMaxDebtNs;
+                    } else if (burstSpreadNs > 0 && sent > 0 && (sent % 24) == 0 && totalDatagrams > 0) {
+                        const int64_t batchDueNs =
+                            frameStartNs +
+                            (burstSpreadNs * int64_t(std::min(sent, totalDatagrams))) / int64_t(totalDatagrams);
+                        if (!WaitDue(batchDueNs, true)) return sent;
                     }
                     if (send(PacketType::VideoParity, &ph, sizeof(ph), m_parity.data(), fragPayload)) sent++;
                     if (paced && !burstTokens) m_nextSendNs += int64_t(double(sizeof(ph) + fragPayload) * nsPerByte);
                 }
-                std::fill(m_parity.begin(), m_parity.end(), uint8_t(0));
             }
         }
     }
@@ -435,6 +501,7 @@ void VideoReassembler::HandleParity(const uint8_t* payload, size_t size) {
     }
     if (a.lastFragmentSize == 0) a.lastFragmentSize = h.lastFragmentSize;
     a.fragmentPayload = std::max(a.fragmentPayload, size - sizeof(h));
+    if (a.parity.find(h.groupIndex) != a.parity.end()) return;
     a.parity[h.groupIndex].assign(payload + sizeof(h), payload + size);
     TryRecover(h.frameIndex, a, h.groupIndex);
     TryComplete(h.frameIndex, lock);
@@ -455,7 +522,10 @@ void VideoReassembler::TryRecover(uint32_t frameIndex, Assembly& a, uint16_t gro
             missing = int(i);
         }
     }
-    if (missing < 0) return;
+    if (missing < 0) {
+        a.parity.erase(it);
+        return;
+    }
     size_t len = a.fragmentPayload;
     if (size_t(missing) + 1 == a.fragmentCount) {
         // A45 §1.4: guard the unsigned subtraction (a lying frameSize or an inflated
@@ -472,7 +542,7 @@ void VideoReassembler::TryRecover(uint32_t frameIndex, Assembly& a, uint16_t gro
         if (int(i) == missing) continue;
         const auto& f = a.fragments[i];
         const size_t n = std::min(f.size(), rec.size());
-        for (size_t b = 0; b < n; b++) rec[b] ^= f[b];
+        XorInto(rec.data(), f.data(), n);
     }
     rec.resize(std::min(len, rec.size()));
     a.fragments[missing] = std::move(rec);
@@ -548,19 +618,14 @@ void VideoReassembler::TryComplete(uint32_t frameIndex, std::unique_lock<std::mu
     out.completeNs = NowNs();
     m_stats.spreadMsSum += NsToMs(out.completeNs - out.firstFragmentNs);
 
-    // Everything older than this frame is now useless; count unfinished ones as lost.
-    for (auto p = m_pending.begin(); p != m_pending.end();) {
-        if (!FrameNewer(p->first, frameIndex) && p->first != frameIndex) {
-            MarkLost(p->first, p->second.fragmentCount, p->second.received);
-            p = m_pending.erase(p);
-        } else {
-            ++p;
-        }
-    }
-    m_pending.erase(frameIndex);
-    // Detect gaps in frame numbering (whole frames lost without a single fragment).
+    // Detect gaps in frame numbering (whole frames lost without a single fragment) BEFORE
+    // evicting older partial m_pending entries so a higher pending frame (e.g. 102) cannot
+    // advance m_lastCountedFrame past completely missing predecessors (e.g. 100..101).
     // A45 §1.6: only the portion beyond the loss watermark is new - a frame already
-    // counted by Expire() or by the eviction above is not counted a second time.
+    // counted by Expire() is not counted a second time.
+    bool gapCounted = false;
+    uint32_t gapLo = 0;
+    uint32_t gapHi = 0;
     if (m_hasComplete && FrameNewer(frameIndex, m_lastComplete)) {
         const uint32_t gap = frameIndex - m_lastComplete;
         if (gap > 1) {
@@ -572,9 +637,45 @@ void VideoReassembler::TryComplete(uint32_t frameIndex, std::unique_lock<std::mu
                 m_lastCountedFrame = hi;
                 m_hasCountedFrame = true;
                 m_lostSinceExpire = true;
+                gapCounted = true;
+                gapLo = lo;
+                gapHi = hi;
             }
         }
     }
+    // Everything older than this frame is now useless; count unfinished ones as lost.
+    // Partial frames already covered by [gapLo, gapHi] above only contribute fragmentsLost.
+    // Collect and sort in ascending frame order before calling MarkLost so unordered_map
+    // iteration never advances m_lastCountedFrame past an older uncounted frame.
+    struct StalePending {
+        uint32_t index;
+        uint16_t fragmentCount;
+        uint16_t received;
+    };
+    std::vector<StalePending> stale;
+    for (auto p = m_pending.begin(); p != m_pending.end();) {
+        if (!FrameNewer(p->first, frameIndex) && p->first != frameIndex) {
+            const bool inGap = gapCounted &&
+                               (FrameNewer(p->first, gapLo) || p->first == gapLo) &&
+                               (FrameNewer(gapHi, p->first) || p->first == gapHi);
+            if (inGap) {
+                const uint16_t fc = p->second.fragmentCount;
+                const uint16_t rec = p->second.received;
+                m_stats.fragmentsLost += (fc >= rec) ? uint32_t(fc - rec) : 0u;
+            } else {
+                stale.push_back({p->first, p->second.fragmentCount, p->second.received});
+            }
+            p = m_pending.erase(p);
+        } else {
+            ++p;
+        }
+    }
+    if (stale.size() > 1) {
+        std::sort(stale.begin(), stale.end(),
+                  [](const StalePending& a, const StalePending& b) { return a.index < b.index; });
+    }
+    for (const auto& s : stale) MarkLost(s.index, s.fragmentCount, s.received);
+    m_pending.erase(frameIndex);
     m_lastComplete = frameIndex;
     m_hasComplete = true;
     m_stats.framesComplete++;
@@ -621,14 +722,25 @@ void VideoReassembler::EnsurePendingCapacity(uint32_t frameIndex) {
 
 bool VideoReassembler::Expire(int64_t nowNs, int64_t timeoutNs) {
     std::lock_guard lock(m_mutex);
+    struct ExpiredPending {
+        uint32_t index;
+        uint16_t fragmentCount;
+        uint16_t received;
+    };
+    std::vector<ExpiredPending> expired;
     for (auto p = m_pending.begin(); p != m_pending.end();) {
         if (nowNs - p->second.firstNs > timeoutNs) {
-            MarkLost(p->first, p->second.fragmentCount, p->second.received);
+            expired.push_back({p->first, p->second.fragmentCount, p->second.received});
             p = m_pending.erase(p);
         } else {
             ++p;
         }
     }
+    if (expired.size() > 1) {
+        std::sort(expired.begin(), expired.end(),
+                  [](const ExpiredPending& a, const ExpiredPending& b) { return a.index < b.index; });
+    }
+    for (const auto& e : expired) MarkLost(e.index, e.fragmentCount, e.received);
     const bool lost = m_lostSinceExpire;
     m_lostSinceExpire = false;
     return lost;

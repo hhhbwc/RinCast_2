@@ -88,6 +88,7 @@ class OscEyeReceiver {
     mutable std::mutex m_statusMutex;
     OscEyeStatus m_status;
     int64_t m_lastValidNs = 0;
+    int64_t m_lastPacketNs = 0;
 };
 
 }  // namespace rcs

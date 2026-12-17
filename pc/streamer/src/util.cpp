@@ -71,8 +71,9 @@ std::filesystem::path DataDir() {
 }
 
 std::filesystem::path ExeDir() {
-    wchar_t buf[MAX_PATH];
-    GetModuleFileNameW(nullptr, buf, MAX_PATH);
+    wchar_t buf[MAX_PATH]{};
+    const DWORD len = GetModuleFileNameW(nullptr, buf, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) return {};
     return std::filesystem::path(buf).parent_path();
 }
 
@@ -234,8 +235,11 @@ int RunElevated(const std::wstring& exe, const std::wstring& args, bool wait) {
     if (!ShellExecuteExW(&sei)) return -1;
     DWORD code = 0;
     if (wait && sei.hProcess) {
-        WaitForSingleObject(sei.hProcess, 60000);
-        GetExitCodeProcess(sei.hProcess, &code);
+        if (WaitForSingleObject(sei.hProcess, 60000) == WAIT_OBJECT_0) {
+            GetExitCodeProcess(sei.hProcess, &code);
+        } else {
+            code = DWORD(-1);
+        }
     }
     if (sei.hProcess) CloseHandle(sei.hProcess);
     return int(code);
@@ -285,9 +289,9 @@ int RunHidden(const std::wstring& commandLine, DWORD timeoutMs) {
     std::wstring cmd = commandLine;
     if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
         return -1;
-    WaitForSingleObject(pi.hProcess, timeoutMs);
+    const DWORD waitRes = WaitForSingleObject(pi.hProcess, timeoutMs);
     DWORD code = DWORD(-1);
-    GetExitCodeProcess(pi.hProcess, &code);
+    if (waitRes == WAIT_OBJECT_0) GetExitCodeProcess(pi.hProcess, &code);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     return int(code);

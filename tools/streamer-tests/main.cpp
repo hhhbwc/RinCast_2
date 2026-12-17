@@ -22,6 +22,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -50,10 +51,15 @@
 #include "vr/osc_eye_receiver.h"
 #include "gpu.h"
 #include "nlohmann/json.hpp"
+#include "rc/audio_codec.h"
 #include "rc/connection.h"
 #include "rc/crypto.h"
 #include "rc/fovea_placement.h"
 #include "rc/log_text.h"
+#include "rc/mic_denoise.h"
+#include "rc/audio_resampler.h"
+#include "rc/audio_aec_tests.h"
+#include "rc/mic_redundancy.h"
 #include "rc/platform.h"
 #include "rc/protocol.h"
 #include "rc/socket.h"
@@ -1158,6 +1164,7 @@ class MockEncoder final : public rcs::VideoEncoder {
         lastBitrateKbps = kbps;
         bitrateUpdates.push_back(kbps);
     }
+    void OnOversizeKeyframe() override { oversizeKeyframeCalls++; }
     const char* Name() const override { return "MockEncoder"; }
     bool InvalidateAfter(uint64_t timestamp) override {
         invalidatedTimestamps.push_back(timestamp);
@@ -1168,6 +1175,7 @@ class MockEncoder final : public rcs::VideoEncoder {
     uint64_t nextTimestamp = 0;
     uint32_t encodedCount = 0;
     uint32_t lastBitrateKbps = 0;
+    int oversizeKeyframeCalls = 0;
     bool allowInvalidate = false;
     std::vector<uint32_t> bitrateUpdates;
     std::vector<uint64_t> invalidatedTimestamps;
@@ -1433,14 +1441,25 @@ void TestVideoSenderLiveAndFeedback() {
                                 /*fecPercent=*/20, /*adaptive=*/false);
         sender.SetPacingMode(3, 1'000'000);
 
+        MockEncoder enc;
+        enc.allowInvalidate = true;
+        rcs::EncoderConfig ec{};
+        ec.width = 1920;
+        ec.height = 1080;
+        ec.fps = 90.0f;
+        ec.bitrateKbps = 100'000;
+        CHECK(enc.Init(nullptr, ec));
+        CHECK(sender.BeginFrame(enc));  // consume initial keyframe request
+
         const size_t normalEncBytes = 40 * fragPayload - 2 - sizeof(meta);
         rcs::EncodedFrame normalFrame{};
         normalFrame.data.assign(normalEncBytes, 0x3A);
         for (int i = 0; i < 3; i++) {
             normalFrame.keyframe = (i == 0);
             normalFrame.timestamp = uint64_t(i + 1);
-            sender.Send(normalFrame, &meta, sizeof(meta), 0, 1.0, false);
+            CHECK(sender.Send(normalFrame, &meta, sizeof(meta), 0, 1.0, false));
         }
+        CHECK(!sender.WantsFrame());
         const uint32_t wireCapBefore = sender.TargetBitrateKbps();
         CHECK(wireCapBefore >= 50'000 && wireCapBefore < 90'000);
         const uint64_t packetsBefore = smallLoop.sendConn->Stats().packetsSent;
@@ -1452,17 +1471,41 @@ void TestVideoSenderLiveAndFeedback() {
         oversizeFrame.keyframe = true;
         oversizeFrame.timestamp = 99;
         oversizeFrame.data.assign(oversizeEncBytes, 0x7F);
-        sender.Send(oversizeFrame, &meta, sizeof(meta), 0, 1.0, false);
+        CHECK(!sender.Send(oversizeFrame, &meta, sizeof(meta), 0, 1.0, false));
 
+        // Dropped oversize IDR must NOT emit packets, pollute WireCeiling, advance m_frameIndex,
+        // or poison m_lastKeyframe/m_lastRecovery, and MUST re-arm WantsFrame().
         CHECK(smallLoop.sendConn->Stats().packetsSent == packetsBefore);
         CHECK(smallLoop.sendConn->Stats().bytesSent == bytesBefore);
         CHECK(sender.TargetBitrateKbps() == wireCapBefore);
+        CHECK(sender.WantsFrame());
+        sender.NotifyOversizeKeyframe();
+        CHECK(sender.BeginFrame(enc));
+        CHECK(enc.oversizeKeyframeCalls == 1);
+        CHECK(!sender.WantsFrame());
 
-        // Send one more normal frame to confirm trailing WireCeiling window was not diluted by 0/enc.
+        // Feedback reporting loss at frame 3 must NOT be suppressed as in-flight by the dropped oversize IDR.
+        rc::VideoFeedbackPayload lossFb{};
+        lossFb.streamId = rc::kVrStreamId;
+        lossFb.requestKeyframe = 1;
+        lossFb.framesLost = 1;
+        lossFb.lastCompleteFrame = 3;
+        lossFb.lastGoodFrame = 2;
+        sender.OnFeedback(lossFb);
+        CHECK(sender.WantsFrame());
+        CHECK(!sender.BeginFrame(enc));  // m_lastKeyframe stayed 1 (not poisoned to 4), so frame 2 is valid for InvalidateAfter
+        CHECK(sender.TakeRecovery());
+
+        // Send one more normal frame to confirm m_frameIndex stayed contiguous (4, not 5) and WireCeiling held.
         normalFrame.keyframe = false;
         normalFrame.timestamp = 100;
-        sender.Send(normalFrame, &meta, sizeof(meta), 0, 1.0, false);
+        CHECK(sender.Send(normalFrame, &meta, sizeof(meta), 0, 1.0, false));
         CHECK(smallLoop.WaitForAll(smallLoop.sendConn->Stats().packetsSent, 4, 1500));
+        {
+            std::lock_guard lock(smallLoop.mutex);
+            CHECK(smallLoop.frames.size() == 4);
+            CHECK(smallLoop.frames.back().frameIndex == 4);
+        }
         CHECK(sender.TargetBitrateKbps() == wireCapBefore);
         smallLoop.Stop();
     }
@@ -1562,12 +1605,17 @@ void TestVideoSenderLiveAndFeedback() {
 
         fixedSender.SetMaxBitrate(95'000);
         adaptSender.SetMaxBitrate(95'000);
-        CHECK(fixedSender.TargetBitrateKbps() == 95'000);  // adaptive=false raises m_targetKbps directly
-        CHECK(adaptSender.TargetBitrateKbps() == 80'000);  // adaptive=true keeps initial m_targetKbps when raising max
+        CHECK(fixedSender.TargetBitrateKbps() == 95'000);  // raises ceiling directly
+        CHECK(adaptSender.TargetBitrateKbps() == 95'000);  // adaptive=true also raises ceiling (congestion cap lives in m_congestionKbps)
 
         fixedSender.SetMaxBitrate(60'000);
         adaptSender.SetMaxBitrate(60'000);
         CHECK(fixedSender.TargetBitrateKbps() == 60'000);
+        CHECK(adaptSender.TargetBitrateKbps() == 60'000);
+
+        adaptSender.SetMaxBitrate(95'000);
+        CHECK(adaptSender.TargetBitrateKbps() == 95'000);  // raising back up does not stay ratcheted at 60,000
+        adaptSender.SetMaxBitrate(60'000);
         CHECK(adaptSender.TargetBitrateKbps() == 60'000);
 
         // adaptive=false still protects against real congestion via QueueGuard & LossBrake.
@@ -2465,7 +2513,7 @@ void TestPresetLatencyBudget() {
     CHECK(rcs::NextLowerPreset(4) == 4);
     for (double hz : {60.0, 72.0, 80.0, 90.0, 120.0, 144.0}) {
         const double threshold = rcs::PresetLatencyThresholdMs(hz);
-        CHECK(std::abs(threshold - 850.0 / hz) < 1e-9);
+        CHECK(std::abs(threshold - 550.0 / hz) < 1e-9);
         rcs::PresetLatencyGate gate;
         CHECK(gate.Observe(3, threshold, hz) == 3);
         CHECK(gate.Observe(3, threshold + 0.001, hz) == 3);
@@ -2483,9 +2531,11 @@ void TestPresetLatencyBudget() {
     CHECK(rcs::ChooseInitialNvencPreset(true, true, 1, 3840, 2160, 60.0f, true) == 4);
     CHECK(rcs::ChooseInitialNvencPreset(false, false, 1, 2880, 1504, 72.0f, false) == 1);
     CHECK(rcs::ChooseInitialNvencPreset(false, true, 1, 2880, 1504, 72.0f, false) == 3);
-    CHECK(rcs::ChooseInitialNvencPreset(false, true, 1, 3648, 1920, 90.0f, true) == 2);
+    CHECK(rcs::ChooseInitialNvencPreset(false, true, 1, 3072, 1536, 72.0f, true) == 2);
+    CHECK(rcs::ChooseInitialNvencPreset(false, true, 1, 3648, 1920, 90.0f, true) == 1);
     CHECK(rcs::ChooseInitialNvencPreset(false, true, 1, 5312, 2784, 90.0f, true) == 1);
-    CHECK(rcs::ChooseInitialNvencPreset(false, true, 2, 3648, 1920, 90.0f, true) == 3);
+    CHECK(rcs::ChooseInitialNvencPreset(false, true, 2, 3648, 1920, 90.0f, true) == 2);
+    CHECK(rcs::ChooseInitialNvencPreset(false, true, 2, 3072, 1536, 72.0f, true) == 3);
     std::printf("streamer NVENC preset threshold, initial choice, and hysteresis: ok\n");
 }
 
@@ -3538,6 +3588,257 @@ void TestExtremeGpuNvencAndLeakSoak() {
     }
 }
 
+void TestCrossGpuEncoderDisplayCompatibility() {
+    // 1. Multi-GPU / hybrid laptop & unsupported-codec fallback matrix (ResolveCodecForCaps).
+    {
+        // Hybrid laptop: dGPU had AV1 10-bit, but monitor lives on Intel UHD/Iris Xe iGPU (no AV1, no 10-bit).
+        rcs::EncoderCaps igpu{};
+        igpu.backend = "mf";
+        igpu.h264 = true;
+        igpu.hevc = true;
+        igpu.av1 = false;
+        igpu.hevc10 = false;
+        igpu.av110 = false;
+        const auto r1 = rcs::ResolveCodecForCaps(rc::VideoCodec::AV1, true, igpu, true, true);
+        CHECK(r1.codec == rc::VideoCodec::HEVC && !r1.tenBit && r1.downgraded);
+
+        // Older AMD RX 6500 XT / legacy GPU with H.264 only.
+        rcs::EncoderCaps h264Only{};
+        h264Only.backend = "mf";
+        h264Only.h264 = true;
+        const auto r2 = rcs::ResolveCodecForCaps(rc::VideoCodec::AV1, true, h264Only, true, true);
+        CHECK(r2.codec == rc::VideoCodec::H264 && !r2.tenBit && r2.downgraded);
+
+        // RTX 30 / RX 6000 (HEVC 10-bit supported, no AV1): AV1 -> HEVC keeps 10-bit.
+        rcs::EncoderCaps rtx30{};
+        rtx30.backend = "nvenc";
+        rtx30.h264 = true;
+        rtx30.hevc = true;
+        rtx30.hevc10 = true;
+        const auto r3 = rcs::ResolveCodecForCaps(rc::VideoCodec::AV1, true, rtx30, true, true);
+        CHECK(r3.codec == rc::VideoCodec::HEVC && r3.tenBit && r3.downgraded);
+
+        // Client without HEVC/AV1 forces H.264 8-bit even on AV1-capable dGPU.
+        rcs::EncoderCaps rtx40 = rtx30;
+        rtx40.av1 = true;
+        rtx40.av110 = true;
+        const auto r4 = rcs::ResolveCodecForCaps(rc::VideoCodec::AV1, true, rtx40, false, false);
+        CHECK(r4.codec == rc::VideoCodec::H264 && !r4.tenBit && r4.downgraded);
+
+        // Exact match reports downgraded == false.
+        const auto r5 = rcs::ResolveCodecForCaps(rc::VideoCodec::AV1, true, rtx40, true, true);
+        CHECK(r5.codec == rc::VideoCodec::AV1 && r5.tenBit && !r5.downgraded);
+    }
+
+    // 2. Odd/non-aligned desktop dimension alignment & capture format / rotation helpers.
+    {
+        CHECK(rcs::AlignEvenDimension(1366) == 1366);
+        CHECK(rcs::AlignEvenDimension(1365) == 1364);
+        CHECK(rcs::AlignEvenDimension(1921) == 1920);
+        CHECK(rcs::AlignEvenDimension(1) == 0);
+        CHECK(rcs::AlignEvenDimension(0) == 0);
+
+        CHECK(rcs::IsSupportedDesktopCaptureFormat(DXGI_FORMAT_B8G8R8A8_UNORM));
+        CHECK(rcs::IsSupportedDesktopCaptureFormat(DXGI_FORMAT_R8G8B8A8_UNORM));
+        CHECK(rcs::IsSupportedDesktopCaptureFormat(DXGI_FORMAT_R10G10B10A2_UNORM));
+        CHECK(rcs::IsSupportedDesktopCaptureFormat(DXGI_FORMAT_R16G16B16A16_FLOAT));
+        CHECK(!rcs::IsSupportedDesktopCaptureFormat(DXGI_FORMAT_UNKNOWN));
+        CHECK(!rcs::IsSupportedDesktopCaptureFormat(DXGI_FORMAT_NV12));
+
+        // Portrait monitor (rotation 90/270, ModeDesc 1080x1920):
+        // unrotated 1920x1080 -> false; already-rotated 1080x1920 -> true.
+        CHECK(!rcs::IsPreRotatedDesktopFrame(90, 1080, 1920, 1920, 1080));
+        CHECK(rcs::IsPreRotatedDesktopFrame(90, 1080, 1920, 1080, 1920));
+        CHECK(rcs::IsPreRotatedDesktopFrame(270, 1080, 1920, 1080, 1920));
+        CHECK(!rcs::IsPreRotatedDesktopFrame(0, 1920, 1080, 1920, 1080));
+        CHECK(!rcs::IsPreRotatedDesktopFrame(180, 1920, 1080, 1920, 1080));
+        CHECK(!rcs::IsPreRotatedDesktopFrame(90, 1080, 1080, 1080, 1080));
+    }
+
+    // 3. Real D3D11 HDR scRGB float -> SDR tonemap in QuadRenderer & ColorConverter + 1366x768 odd-half-width.
+    ComPtr<ID3D11DeviceContext> ctx;
+    auto dev = CreateHardwareOrWarpDevice(ctx);
+    if (dev && ctx) {
+        auto floatToHalf = [](float f) -> uint16_t {
+            uint32_t x = 0;
+            std::memcpy(&x, &f, sizeof(x));
+            const uint32_t sign = (x >> 16) & 0x8000u;
+            const int exp = int((x >> 23) & 0xFFu) - 127 + 15;
+            const uint32_t mant = x & 0x007FFFFFu;
+            if (exp <= 0) return uint16_t(sign);
+            if (exp >= 31) return uint16_t(sign | 0x7C00u);
+            return uint16_t(sign | (uint32_t(exp) << 10) | (mant >> 13));
+        };
+
+        // 4x2 scRGB float texture: col 0 = -0.5 (negative wide-gamut), col 1 = 1.0 (80 nit),
+        // col 2 = 3.0 (240 nit SDR white), col 3 = 12.5 (1000 nit HDR highlight).
+        const float levels[4] = {-0.5f, 1.0f, 3.0f, 12.5f};
+        uint16_t pixels[4 * 2 * 4]{};
+        for (int y = 0; y < 2; ++y) {
+            for (int x = 0; x < 4; ++x) {
+                const uint16_t h = floatToHalf(levels[x]);
+                const size_t idx = size_t(y * 4 + x) * 4;
+                pixels[idx + 0] = h;
+                pixels[idx + 1] = h;
+                pixels[idx + 2] = h;
+                pixels[idx + 3] = floatToHalf(1.0f);
+            }
+        }
+        D3D11_TEXTURE2D_DESC hd{};
+        hd.Width = 4;
+        hd.Height = 2;
+        hd.MipLevels = 1;
+        hd.ArraySize = 1;
+        hd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        hd.SampleDesc.Count = 1;
+        hd.Usage = D3D11_USAGE_DEFAULT;
+        hd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SUBRESOURCE_DATA init{pixels, 4 * 8, 0};
+        ComPtr<ID3D11Texture2D> hdrTex;
+        ComPtr<ID3D11ShaderResourceView> hdrSrv;
+        CHECK(SUCCEEDED(dev->CreateTexture2D(&hd, &init, &hdrTex)) && hdrTex);
+        CHECK(SUCCEEDED(dev->CreateShaderResourceView(hdrTex.Get(), nullptr, &hdrSrv)) && hdrSrv);
+
+        // QuadRenderer hdrToSdr tonemap into BGRA8
+        rcs::QuadRenderer quad;
+        CHECK(quad.Init(dev.Get()));
+        D3D11_TEXTURE2D_DESC od = hd;
+        od.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        od.BindFlags = D3D11_BIND_RENDER_TARGET;
+        ComPtr<ID3D11Texture2D> outTex;
+        ComPtr<ID3D11RenderTargetView> outRtv;
+        CHECK(SUCCEEDED(dev->CreateTexture2D(&od, nullptr, &outTex)) && outTex);
+        CHECK(SUCCEEDED(dev->CreateRenderTargetView(outTex.Get(), nullptr, &outRtv)) && outRtv);
+        quad.Draw(ctx.Get(), hdrSrv.Get(), outRtv.Get(), 4, 2, 0, 0, 4, 2, rcs::QuadRenderer::Blend::Opaque, 0, 0, 0, 1,
+                  1, true);
+
+        D3D11_TEXTURE2D_DESC sd = od;
+        sd.Usage = D3D11_USAGE_STAGING;
+        sd.BindFlags = 0;
+        sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        ComPtr<ID3D11Texture2D> staging;
+        CHECK(SUCCEEDED(dev->CreateTexture2D(&sd, nullptr, &staging)) && staging);
+        ctx->CopyResource(staging.Get(), outTex.Get());
+        D3D11_MAPPED_SUBRESOURCE map{};
+        if (SUCCEEDED(ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &map))) {
+            const auto* row = static_cast<const uint8_t*>(map.pData);
+            const uint8_t b0 = row[0 * 4];
+            const uint8_t b1 = row[1 * 4];
+            const uint8_t b2 = row[2 * 4];
+            const uint8_t b3 = row[3 * 4];
+            ctx->Unmap(staging.Get(), 0);
+            CHECK(b0 == 0);
+            CHECK(b1 > 150 && b1 < 210);
+            CHECK(b2 > b1 && b2 < 245);
+            CHECK(b3 > b2 && b3 < 255);
+        }
+
+        // ColorConverter HDR float -> NV12 + 1366x768 odd-half-width conversion
+        rcs::ColorConverter ccHdr;
+        CHECK(ccHdr.Init(dev.Get(), 4, 2, false));
+        CHECK(ccHdr.Convert(ctx.Get(), hdrTex.Get()));
+        D3D11_TEXTURE2D_DESC d1366 = od;
+        d1366.Width = 1366;
+        d1366.Height = 768;
+        d1366.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        ComPtr<ID3D11Texture2D> tex1366;
+        CHECK(SUCCEEDED(dev->CreateTexture2D(&d1366, nullptr, &tex1366)) && tex1366);
+        rcs::ColorConverter cc1366;
+        CHECK(cc1366.Init(dev.Get(), 1366, 768, false));
+        CHECK(cc1366.Convert(ctx.Get(), tex1366.Get()));
+    }
+    std::printf("streamer cross-GPU/encoder/HDR/display compatibility regressions: ok\n");
+}
+
+void TestLatencyQualityAuditRegressions() {
+    // 1. Adaptive FEC must still escalate on fragment loss and decay when queueDelayMs < 0.
+    {
+        SenderLoopbackPair loop;
+        CHECK(loop.Open());
+        loop.Start();
+        rcs::VideoSender sender(loop.sendConn.get(), rc::kVrStreamId, rc::VideoCodec::HEVC, 100'000,
+                                /*fecPercent=*/0, /*adaptive=*/true);
+        sender.SetPacingMode(1, 0);
+        CHECK(sender.CurrentFecPercent() == 5);  // startup guard
+        int64_t simNow = rc::NowNs();
+        auto sendNoQueueFb = [&](uint32_t rxFrags, uint32_t lostFrags, int64_t dtNs = 100'000'000LL) {
+            simNow += dtNs;
+            rc::VideoFeedbackPayload fb{};
+            fb.streamId = rc::kVrStreamId;
+            fb.queueDelayMs = -1.0f;  // headset without delay telemetry / pre-clock-sync
+            fb.fragmentsReceived = rxFrags;
+            fb.fragmentsLost = lostFrags;
+            sender.OnFeedback(fb, simNow);
+        };
+        sendNoQueueFb(94, 6);
+        CHECK(sender.CurrentFecPercent() == 8);
+        sendNoQueueFb(75, 25);
+        CHECK(sender.CurrentFecPercent() == 12);
+        // Clean traffic without queueDelayMs still steps down after hold + quiet window.
+        for (int i = 0; i < 160; ++i) sendNoQueueFb(100, 0);
+        CHECK(sender.CurrentFecPercent() == 8);
+        for (int i = 0; i < 60; ++i) sendNoQueueFb(100, 0);
+        CHECK(sender.CurrentFecPercent() == 5);
+        // 5 -> 0 is not one step: the 2% rung stays as a cheap guard until the path has proven
+        // itself idle (no loss AND no fragment the parity reassembled), so reaching the user's
+        // floor costs one more step interval here than before that rung existed.
+        for (int i = 0; i < 60; ++i) sendNoQueueFb(100, 0);
+        CHECK(sender.CurrentFecPercent() == 2);
+        for (int i = 0; i < 60; ++i) sendNoQueueFb(100, 0);
+        CHECK(sender.CurrentFecPercent() == 0);
+    }
+
+    // 2. Foveator + ColorConverter on HDR R16G16B16A16_FLOAT must tonemap + sRGB-encode
+    // (matching direct ColorConverter) rather than clipping/crushing linear light into UNORM.
+    ComPtr<ID3D11Device> dev;
+    ComPtr<ID3D11DeviceContext> ctx;
+    if (SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
+                                    D3D11_SDK_VERSION, &dev, nullptr, &ctx)) && dev && ctx) {
+        constexpr uint32_t kEyeW = 64, kEyeH = 64;
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = kEyeW * 2;
+        td.Height = kEyeH;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        // Float16(0.2) = 0x3266 -> Reinhard + sRGB ~= 0.4452 -> BT.709 limited Y ~= 113 (linear would be ~60).
+        std::vector<uint16_t> hdrPixels(size_t(td.Width) * td.Height * 4, 0x3266);
+        D3D11_SUBRESOURCE_DATA init{hdrPixels.data(), td.Width * 8, 0};
+        ComPtr<ID3D11Texture2D> hdrTex;
+        CHECK(SUCCEEDED(dev->CreateTexture2D(&td, &init, &hdrTex)) && hdrTex);
+
+        rcs::Foveator fov;
+        rcs::ColorConverter ccFov;
+        const float start[2][2] = {{0.2f, 0.2f}, {0.2f, 0.2f}};
+        CHECK(fov.Init(dev.Get(), kEyeW, kEyeH, kEyeW, kEyeH, 0.5f, false));
+        CHECK(ccFov.Init(dev.Get(), kEyeW * 2, kEyeH, false, true));
+        CHECK(fov.Squeeze(ctx.Get(), hdrTex.Get(), start));
+        CHECK(ccFov.Convert(ctx.Get(), fov.Output()));
+
+        D3D11_TEXTURE2D_DESC sd{};
+        ccFov.Output()->GetDesc(&sd);
+        sd.Usage = D3D11_USAGE_STAGING;
+        sd.BindFlags = 0;
+        sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        ComPtr<ID3D11Texture2D> staging;
+        CHECK(SUCCEEDED(dev->CreateTexture2D(&sd, nullptr, &staging)) && staging);
+        ctx->CopyResource(staging.Get(), ccFov.Output());
+        D3D11_MAPPED_SUBRESOURCE map{};
+        if (SUCCEEDED(ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &map))) {
+            const auto* row = static_cast<const uint8_t*>(map.pData) + (kEyeH / 2) * map.RowPitch;
+            const uint8_t yLeft = row[kEyeW / 2];
+            const uint8_t yRight = row[kEyeW + kEyeW / 2];
+            ctx->Unmap(staging.Get(), 0);
+            CHECK(yLeft >= 105 && yLeft <= 122);
+            CHECK(yRight >= 105 && yRight <= 122);
+        }
+    }
+    std::printf("streamer latency/quality audit regressions (no-queue FEC, HDR foveator): ok\n");
+}
+
 int main() {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     InitIsolatedDataDir();
@@ -3574,6 +3875,989 @@ int main() {
     TestVrBridgeConcurrentStressAndRecovery();
     TestNamedPipeRestartRotationStress();
     TestExtremeGpuNvencAndLeakSoak();
+    TestCrossGpuEncoderDisplayCompatibility();
+    TestLatencyQualityAuditRegressions();
+    CHECK(rc::RunAudioAecTests());
+    {
+        // Multi-monitor negative-coordinate virtual desktop cursor mapping & clamping
+        LONG dx = -1, dy = -1;
+        const RECT leftAbove{-1920, -1080, 0, 0};
+        const RECT primary{0, 0, 1920, 1080};
+        CHECK(rcs::input::ComputeVirtualDesktopCursor(leftAbove, 0.f, 0.f, -1920, -1080, 3840, 2160, dx, dy));
+        CHECK(dx == 0 && dy == 0);
+        CHECK(rcs::input::ComputeVirtualDesktopCursor(leftAbove, 1.f, 1.f, -1920, -1080, 3840, 2160, dx, dy));
+        CHECK(dx > 32000 && dx < 33000 && dy > 32000 && dy < 33000);
+        CHECK(rcs::input::ComputeVirtualDesktopCursor(primary, 1.f, 1.f, -1920, -1080, 3840, 2160, dx, dy));
+        CHECK(dx == 65535 && dy == 65535);
+        // Stale negative-coordinate monitor after unplug clamps cleanly to [0, 65535]
+        CHECK(rcs::input::ComputeVirtualDesktopCursor(leftAbove, 0.f, 0.f, 0, 0, 1920, 1080, dx, dy));
+        CHECK(dx == 0 && dy == 0);
+        // Reject non-finite inputs, zero virtual desktop metrics, and degenerate monitor rects
+        CHECK(!rcs::input::ComputeVirtualDesktopCursor(primary, std::numeric_limits<float>::quiet_NaN(), 0.5f, 0, 0, 1920, 1080, dx, dy));
+        CHECK(!rcs::input::ComputeVirtualDesktopCursor(primary, 0.5f, 0.5f, 0, 0, 0, 1080, dx, dy));
+        const RECT badRect{100, 100, 100, 200};
+        CHECK(!rcs::input::ComputeVirtualDesktopCursor(badRect, 0.5f, 0.5f, 0, 0, 1920, 1080, dx, dy));
+
+        // VrBridgeHost::SlotTexture out-of-range bounds guard
+        rcs::VrBridgeHost unstartedBridge;
+        CHECK(unstartedBridge.SlotTexture(-1) == nullptr);
+        CHECK(unstartedBridge.SlotTexture(rcvr::kFrameSlots) == nullptr);
+
+        // VideoSender concurrent SetProfile / Profile / OnFeedback stress (no data race)
+        SenderLoopbackPair loop;
+        CHECK(loop.Open());
+        loop.Start();
+        rcs::VideoSender sender(loop.sendConn.get(), rc::kVrStreamId, rc::VideoCodec::HEVC, 100'000, 5, true);
+        std::atomic<bool> stop{false};
+        std::thread profileMutator([&] {
+            const rc::StreamProfile profiles[3] = {
+                rc::StreamProfile::LowLatency, rc::StreamProfile::Balanced, rc::StreamProfile::Quality};
+            for (int i = 0; i < 400; ++i) {
+                sender.SetProfile(profiles[i % 3]);
+                (void)sender.Profile();
+            }
+            stop.store(true, std::memory_order_release);
+        });
+        int64_t tNs = 10'000'000'000LL;
+        while (!stop.load(std::memory_order_acquire)) {
+            rc::VideoFeedbackPayload fb{};
+            fb.streamId = rc::kVrStreamId;
+            fb.queueDelayMs = 30.0f;
+            fb.fragmentsReceived = 100;
+            sender.OnFeedback(fb, tNs);
+            tNs += 50'000'000LL;
+        }
+        profileMutator.join();
+        CHECK(sender.TargetBitrateKbps() > 0);
+        std::printf("streamer runtime-hardening regressions: ok\n");
+    }
+    {
+        constexpr int kFrame = rc::MicDenoiseDd::kWinSize;  // 480 samples (10 ms @ 48 kHz)
+        constexpr int kFramesPerSec = 100;                  // 1.0 s = 100 x 10 ms
+
+        auto nextLcgNoise = [](uint32_t& state, float amp) -> float {
+            state = state * 1664525u + 1013904223u;
+            const float u = static_cast<float>(state >> 8) * (1.0f / 16777216.0f);
+            return (u * 2.0f - 1.0f) * amp;
+        };
+
+        // 1. Silence in -> silence out: 1 s of zeros leaves |sample| <= 1e-6 everywhere (no DC, no NaN).
+        // Tolerance 1e-6 accounts for single-precision FFT/IFFT rounding.
+        {
+            rc::MicDenoiseDd dd;
+            std::array<float, kFrame> frame{};
+            for (int f = 0; f < kFramesPerSec; ++f) {
+                frame.fill(0.0f);
+                dd.Process(frame.data());
+                for (int i = 0; i < kFrame; ++i) {
+                    const float s = frame[static_cast<std::size_t>(i)];
+                    CHECK(std::isfinite(s));
+                    CHECK(std::fabs(s) <= 1e-6f);
+                }
+            }
+            CHECK(std::isfinite(dd.LastMeanGainDb()));
+            CHECK(std::isfinite(dd.LastSpeechProb()));
+        }
+
+        // 2. No NaN/Inf on adversarial input: zeros, +/-1e9, alternating +-1, single impulse.
+        {
+            rc::MicDenoiseDd dd;
+            std::array<float, kFrame> frame{};
+
+            frame.fill(0.0f);
+            dd.Process(frame.data());
+            for (float s : frame) CHECK(std::isfinite(s));
+
+            frame.fill(1e9f);
+            dd.Process(frame.data());
+            for (float s : frame) CHECK(std::isfinite(s));
+
+            frame.fill(-1e9f);
+            dd.Process(frame.data());
+            for (float s : frame) CHECK(std::isfinite(s));
+
+            for (int i = 0; i < kFrame; ++i) {
+                frame[static_cast<std::size_t>(i)] = ((i & 1) == 0) ? 1.0f : -1.0f;
+            }
+            dd.Process(frame.data());
+            for (float s : frame) CHECK(std::isfinite(s));
+
+            frame.fill(0.0f);
+            frame[0] = 1.0f;
+            dd.Process(frame.data());
+            for (float s : frame) CHECK(std::isfinite(s));
+
+            CHECK(std::isfinite(dd.LastMeanGainDb()));
+            CHECK(dd.LastMeanGainDb() <= 0.01f);
+            CHECK(std::isfinite(dd.LastSpeechProb()));
+            CHECK(dd.LastSpeechProb() >= 0.0f && dd.LastSpeechProb() <= 1.0f);
+        }
+
+        // 3. NaN-free gain: pure noise (deterministic LCG, amplitude 0.01) is attenuated by >= 6 dB RMS
+        // after 1 s of warm-up (physical settling time for spectral noise PSD tracking and smoothing).
+        {
+            rc::MicDenoiseDd dd;
+            uint32_t rng = 0x12345678u;
+            std::array<float, kFrame> frame{};
+            for (int f = 0; f < kFramesPerSec; ++f) {
+                for (int i = 0; i < kFrame; ++i) {
+                    frame[static_cast<std::size_t>(i)] = nextLcgNoise(rng, 0.01f);
+                }
+                dd.Process(frame.data());
+                for (float s : frame) CHECK(std::isfinite(s));
+            }
+            double inSq = 0.0;
+            double outSq = 0.0;
+            constexpr int kEvalFrames = 50;  // 0.5 s measurement window after 1 s warm-up
+            for (int f = 0; f < kEvalFrames; ++f) {
+                for (int i = 0; i < kFrame; ++i) {
+                    const float x = nextLcgNoise(rng, 0.01f);
+                    frame[static_cast<std::size_t>(i)] = x;
+                    inSq += static_cast<double>(x) * static_cast<double>(x);
+                }
+                dd.Process(frame.data());
+                for (int i = 0; i < kFrame; ++i) {
+                    const float y = frame[static_cast<std::size_t>(i)];
+                    CHECK(std::isfinite(y));
+                    outSq += static_cast<double>(y) * static_cast<double>(y);
+                }
+            }
+            const double inRms = std::sqrt(inSq / static_cast<double>(kEvalFrames * kFrame));
+            const double outRms = std::sqrt(outSq / static_cast<double>(kEvalFrames * kFrame));
+            const double attenDb = 20.0 * std::log10(inRms / std::max(outRms, 1e-12));
+            CHECK(attenDb >= 6.0);
+            CHECK(std::isfinite(dd.LastMeanGainDb()));
+            CHECK(dd.LastMeanGainDb() <= -6.0f);
+        }
+
+        // 4. Speech preservation: 1 kHz tone (amplitude 0.2) + LCG noise (amplitude 0.01).
+        // After 1 s noise warm-up + 0.5 s tone settling (5 ms OLA latency + DD alpha=0.98 convergence),
+        // output retains >= 90% of clean tone RMS and improves SNR by >= 3 dB over raw input.
+        {
+            rc::MicDenoiseDd dd;
+            uint32_t rng = 0x87654321u;
+            std::array<float, kFrame> frame{};
+
+            for (int f = 0; f < kFramesPerSec; ++f) {
+                for (int i = 0; i < kFrame; ++i) {
+                    frame[static_cast<std::size_t>(i)] = nextLcgNoise(rng, 0.01f);
+                }
+                dd.Process(frame.data());
+            }
+
+            constexpr double kTwoPi = 6.28318530717958647692;
+            constexpr double kToneFreq = 1000.0;
+            constexpr double kSampleRate = 48000.0;
+            constexpr float kToneAmp = 0.2f;
+            constexpr int kSettleFrames = 50;  // 0.5 s for DD a-priori SNR to settle on speech
+            constexpr int kEvalFrames = 50;    // 0.5 s measurement window
+
+            int sampleIdx = 0;
+            for (int f = 0; f < kSettleFrames; ++f) {
+                for (int i = 0; i < kFrame; ++i, ++sampleIdx) {
+                    const float tone = kToneAmp * static_cast<float>(std::sin(
+                                                      kTwoPi * kToneFreq * static_cast<double>(sampleIdx) / kSampleRate));
+                    frame[static_cast<std::size_t>(i)] = tone + nextLcgNoise(rng, 0.01f);
+                }
+                dd.Process(frame.data());
+            }
+
+            // Align clean tone reference by the exact 240-sample (5 ms) 50% OLA latency.
+            constexpr int kOlaDelay = rc::MicDenoiseDd::kHopSize;
+            double cleanSq = 0.0;
+            double rawNoiseSq = 0.0;
+            double outSq = 0.0;
+            double outErrSq = 0.0;
+            for (int f = 0; f < kEvalFrames; ++f) {
+                std::array<float, kFrame> delayedClean{};
+                for (int i = 0; i < kFrame; ++i, ++sampleIdx) {
+                    const float tone = kToneAmp * static_cast<float>(std::sin(
+                                                      kTwoPi * kToneFreq * static_cast<double>(sampleIdx) / kSampleRate));
+                    const float refTone = kToneAmp * static_cast<float>(std::sin(
+                                                         kTwoPi * kToneFreq * static_cast<double>(sampleIdx - kOlaDelay) / kSampleRate));
+                    const float noise = nextLcgNoise(rng, 0.01f);
+                    delayedClean[static_cast<std::size_t>(i)] = refTone;
+                    frame[static_cast<std::size_t>(i)] = tone + noise;
+                    cleanSq += static_cast<double>(refTone) * static_cast<double>(refTone);
+                    rawNoiseSq += static_cast<double>(noise) * static_cast<double>(noise);
+                }
+                dd.Process(frame.data());
+                for (int i = 0; i < kFrame; ++i) {
+                    const float y = frame[static_cast<std::size_t>(i)];
+                    CHECK(std::isfinite(y));
+                    const double err = static_cast<double>(y) - static_cast<double>(delayedClean[static_cast<std::size_t>(i)]);
+                    outSq += static_cast<double>(y) * static_cast<double>(y);
+                    outErrSq += err * err;
+                }
+            }
+            const double cleanRms = std::sqrt(cleanSq / static_cast<double>(kEvalFrames * kFrame));
+            const double outRms = std::sqrt(outSq / static_cast<double>(kEvalFrames * kFrame));
+            const double inSnrDb = 10.0 * std::log10(cleanSq / std::max(rawNoiseSq, 1e-12));
+            const double outSnrDb = 10.0 * std::log10(cleanSq / std::max(outErrSq, 1e-12));
+            CHECK(outRms >= 0.90 * cleanRms);
+            CHECK(outSnrDb >= inSnrDb + 3.0);
+        }
+
+        // 5. Determinism: two fresh MicDenoiseDd instances fed the identical 1 s signal
+        // produce bit-identical output arrays (0 ULP tolerance).
+        {
+            rc::MicDenoiseDd a;
+            rc::MicDenoiseDd b;
+            uint32_t rng = 0xCAFEBABEu;
+            std::vector<float> outA(static_cast<std::size_t>(kFramesPerSec * kFrame));
+            std::vector<float> outB(static_cast<std::size_t>(kFramesPerSec * kFrame));
+            for (int f = 0; f < kFramesPerSec; ++f) {
+                std::array<float, kFrame> frameA{};
+                std::array<float, kFrame> frameB{};
+                for (int i = 0; i < kFrame; ++i) {
+                    const float x = nextLcgNoise(rng, 0.05f);
+                    frameA[static_cast<std::size_t>(i)] = x;
+                    frameB[static_cast<std::size_t>(i)] = x;
+                }
+                a.Process(frameA.data());
+                b.Process(frameB.data());
+                for (int i = 0; i < kFrame; ++i) {
+                    const std::size_t pos = static_cast<std::size_t>(f * kFrame + i);
+                    outA[pos] = frameA[static_cast<std::size_t>(i)];
+                    outB[pos] = frameB[static_cast<std::size_t>(i)];
+                }
+            }
+            CHECK(outA == outB);
+        }
+
+        // 6. Reset(): Process(), Reset(), Process() with the same input matches a fresh instance's
+        // first frame within 1e-6 (proves no state leak across Reset()).
+        {
+            rc::MicDenoiseDd fresh;
+            rc::MicDenoiseDd reused;
+            uint32_t rng = 0x0BADF00Du;
+            std::array<float, kFrame> warmup{};
+            for (int f = 0; f < 25; ++f) {
+                for (int i = 0; i < kFrame; ++i) {
+                    warmup[static_cast<std::size_t>(i)] = nextLcgNoise(rng, 0.1f);
+                }
+                reused.Process(warmup.data());
+            }
+            reused.Reset();
+
+            std::array<float, kFrame> firstFresh{};
+            std::array<float, kFrame> firstReused{};
+            for (int i = 0; i < kFrame; ++i) {
+                const float x = nextLcgNoise(rng, 0.05f);
+                firstFresh[static_cast<std::size_t>(i)] = x;
+                firstReused[static_cast<std::size_t>(i)] = x;
+            }
+            fresh.Process(firstFresh.data());
+            reused.Process(firstReused.data());
+            for (int i = 0; i < kFrame; ++i) {
+                const float diff = std::fabs(firstFresh[static_cast<std::size_t>(i)] -
+                                             firstReused[static_cast<std::size_t>(i)]);
+                CHECK(diff <= 1e-6f);
+            }
+        }
+
+        // 7. Old path untouched / PC-build compile check: rc/mic_denoise.h compiles warning-free
+        // on PC without touching Android-only ApplySpectralSubtraction, and passes checks 1-6 above.
+        std::printf("mic_denoise_dd: ok\n");
+
+        // AudioResampler offline quality & safety suite (44.1k <-> 48k, 1:1 bypass, streaming)
+        {
+            auto require = [](bool cond, const char* msg) {
+                if (!cond) {
+                    std::fprintf(stderr, "audio_resampler test failed: %s\n", msg);
+                    std::abort();
+                }
+            };
+            constexpr double kPi = 3.14159265358979323846;
+
+            auto measureSine = [&](const std::vector<float>& y, double freqHz, double fs, size_t skip,
+                                   double& outAmpDb, double& outSnrDb) {
+                const size_t n = y.size() - 2 * skip;
+                double sc = 0.0, ss = 0.0, cc = 0.0, sn = 0.0, cs = 0.0;
+                const double w = 2.0 * kPi * freqHz / fs;
+                for (size_t i = 0; i < n; ++i) {
+                    const double v = y[skip + i];
+                    const double c = std::cos(w * double(i));
+                    const double s = std::sin(w * double(i));
+                    sc += v * c;
+                    ss += v * s;
+                    cc += c * c;
+                    sn += s * s;
+                    cs += c * s;
+                }
+                const double det = cc * sn - cs * cs;
+                const double a = (sc * sn - ss * cs) / det;
+                const double b = (cc * ss - cs * sc) / det;
+                const double amp = std::hypot(a, b);
+                double sig2 = 0.0, err2 = 0.0;
+                for (size_t i = 0; i < n; ++i) {
+                    const double v = y[skip + i];
+                    const double est = a * std::cos(w * double(i)) + b * std::sin(w * double(i));
+                    sig2 += est * est;
+                    const double e = v - est;
+                    err2 += e * e;
+                }
+                outAmpDb = 20.0 * std::log10(std::max(amp, 1e-12));
+                outSnrDb = 10.0 * std::log10(sig2 / std::max(err2, 1e-20));
+            };
+
+            // 1. 48k -> 48k 1:1 bit-exact passthrough (mono, stereo, PullMono)
+            {
+                rc::AudioResampler rsMono(48000, 48000, 1);
+                require(rsMono.IsBypass(), "48k->48k mono should be bypass");
+                std::vector<float> in(960);
+                for (size_t i = 0; i < in.size(); ++i) in[i] = float(std::sin(0.13 * double(i)) * 0.75);
+                std::vector<float> out(in.size(), 0.f);
+                const size_t n = rsMono.ProcessMono(in.data(), in.size(), out.data(), out.size());
+                require(n == in.size(), "1:1 mono count mismatch");
+                require(std::memcmp(in.data(), out.data(), in.size() * sizeof(float)) == 0,
+                        "1:1 mono must be bit-exact");
+
+                rc::AudioResampler rsStereo(48000, 48000, 2);
+                require(rsStereo.IsBypass(), "48k->48k stereo should be bypass");
+                std::vector<float> inS(480 * 2);
+                for (size_t i = 0; i < inS.size(); ++i) inS[i] = float(std::cos(0.07 * double(i)) * 0.5);
+                std::vector<float> outS(inS.size(), 0.f);
+                const size_t ns = rsStereo.ProcessStereo(inS.data(), 480, outS.data(), 480);
+                require(ns == 480, "1:1 stereo count mismatch");
+                require(std::memcmp(inS.data(), outS.data(), inS.size() * sizeof(float)) == 0,
+                        "1:1 stereo must be bit-exact");
+
+                rc::AudioResampler rsPull(48000, 48000, 1);
+                size_t idx = 0;
+                for (size_t i = 0; i < in.size(); ++i) {
+                    const float y = rsPull.PullMono([&]() { return in[idx++]; });
+                    require(std::memcmp(&y, &in[i], sizeof(float)) == 0, "1:1 PullMono must be bit-exact");
+                }
+            }
+
+            // 2. Pure sine sweep 44.1k -> 48k (passband flatness + THD+N/SNR) + stopband anti-aliasing
+            {
+                const double freqs[] = {100.0, 1000.0, 5000.0, 10000.0, 15000.0, 18000.0};
+                for (double f : freqs) {
+                    const size_t nIn = 22050;  // 0.5 s @ 44.1 kHz
+                    std::vector<float> in(nIn);
+                    for (size_t i = 0; i < nIn; ++i) {
+                        in[i] = float(std::sin(2.0 * kPi * f * double(i) / 44100.0));
+                    }
+                    rc::AudioResampler rs(44100, 48000, 1);
+                    std::vector<float> out(rs.MaxOutputFrames(nIn));
+                    const size_t nOut = rs.ProcessMono(in.data(), nIn, out.data(), out.size());
+                    out.resize(nOut);
+                    double ampDb = 0.0, snrDb = 0.0;
+                    measureSine(out, f, 48000.0, 256, ampDb, snrDb);
+                    require(std::abs(ampDb) <= 0.25, "44.1k->48k passband amplitude error > 0.25 dB");
+                    require(snrDb >= 65.0, "44.1k->48k THD+N/SNR < 65 dB");
+                }
+
+                // 48k -> 44.1k stopband anti-aliasing (23 kHz input -> >= 40 dB attenuation)
+                {
+                    const size_t nIn = 24000;
+                    std::vector<float> in(nIn);
+                    for (size_t i = 0; i < nIn; ++i) {
+                        in[i] = float(std::sin(2.0 * kPi * 23000.0 * double(i) / 48000.0));
+                    }
+                    rc::AudioResampler rs(48000, 44100, 1);
+                    std::vector<float> out(rs.MaxOutputFrames(nIn));
+                    const size_t nOut = rs.ProcessMono(in.data(), nIn, out.data(), out.size());
+                    double rms = 0.0;
+                    for (size_t i = 256; i + 256 < nOut; ++i) rms += double(out[i]) * double(out[i]);
+                    rms = std::sqrt(rms / double(nOut - 512));
+                    const double attenDb = -20.0 * std::log10(std::max(rms / 0.70710678, 1e-12));
+                    require(attenDb >= 40.0, "48k->44.1k 23 kHz stopband attenuation < 40 dB");
+                }
+
+                // PullMono 48k -> 44.1k 1 kHz sine check
+                {
+                    rc::AudioResampler pullRs(48000, 44100, 1);
+                    size_t pIdx = 0;
+                    std::vector<float> pullOut(22050);
+                    for (size_t i = 0; i < pullOut.size(); ++i) {
+                        pullOut[i] = pullRs.PullMono([&]() -> float {
+                            return float(std::sin(2.0 * kPi * 1000.0 * double(pIdx++) / 48000.0));
+                        });
+                    }
+                    double ampDb = 0.0, snrDb = 0.0;
+                    measureSine(pullOut, 1000.0, 44100.0, 256, ampDb, snrDb);
+                    require(std::abs(ampDb) <= 0.05, "PullMono 48k->44.1k amp error > 0.05 dB");
+                    require(snrDb >= 70.0, "PullMono 48k->44.1k SNR < 70 dB");
+                }
+            }
+
+            // 3. Phase continuity & boundary burst alignment (480, 192, 96, 1) vs single-shot
+            {
+                const size_t nIn = 4410;  // 100 ms @ 44.1 kHz
+                std::vector<float> in(nIn);
+                for (size_t i = 0; i < nIn; ++i) {
+                    in[i] = float(std::sin(2.0 * kPi * 1000.0 * double(i) / 44100.0));
+                }
+                rc::AudioResampler ref(44100, 48000, 1);
+                std::vector<float> refOut(ref.MaxOutputFrames(nIn));
+                const size_t refN = ref.ProcessMono(in.data(), nIn, refOut.data(), refOut.size());
+                refOut.resize(refN);
+                require(refN >= 4799 && refN <= 4801, "44.1k->48k 100 ms output count out of range");
+
+                const size_t bursts[] = {480, 192, 96, 1};
+                for (size_t b : bursts) {
+                    rc::AudioResampler rs(44100, 48000, 1);
+                    std::vector<float> chunkOut;
+                    std::vector<float> tmp(rs.MaxOutputFrames(b));
+                    for (size_t off = 0; off < nIn; off += b) {
+                        const size_t cnt = std::min(b, nIn - off);
+                        const size_t got = rs.ProcessMono(in.data() + off, cnt, tmp.data(), tmp.size());
+                        chunkOut.insert(chunkOut.end(), tmp.begin(), tmp.begin() + got);
+                    }
+                    require(chunkOut.size() == refOut.size(), "chunked output length mismatch");
+                    require(std::memcmp(chunkOut.data(), refOut.data(), refOut.size() * sizeof(float)) == 0,
+                            "chunked output must be bit-identical to single-shot");
+                    // 1st/2nd difference check for 1 kHz @ 48 kHz (theoretical max: D1=0.1309, D2=0.0171)
+                    for (size_t i = 100; i + 2 < chunkOut.size(); ++i) {
+                        const float d1 = std::abs(chunkOut[i + 1] - chunkOut[i]);
+                        const float d2 = std::abs(chunkOut[i + 2] - 2.f * chunkOut[i + 1] + chunkOut[i]);
+                        require(d1 < 0.14f, "phase discontinuity: 1st diff spike");
+                        require(d2 < 0.025f, "phase discontinuity: 2nd diff spike");
+                    }
+                }
+            }
+
+            // 4. Silence in -> silence out, NaN/Inf safety, DC transparency
+            {
+                rc::AudioResampler rs(44100, 48000, 1);
+                std::vector<float> zeros(4410, 0.f);
+                std::vector<float> out(rs.MaxOutputFrames(zeros.size()), 1.f);
+                const size_t n = rs.ProcessMono(zeros.data(), zeros.size(), out.data(), out.size());
+                for (size_t i = 0; i < n; ++i) require(out[i] == 0.f, "silence in must produce silence out");
+
+                std::vector<float> dirty(480, 0.1f);
+                dirty[10] = std::numeric_limits<float>::quiet_NaN();
+                dirty[20] = std::numeric_limits<float>::infinity();
+                dirty[30] = -std::numeric_limits<float>::infinity();
+                const size_t nd = rs.ProcessMono(dirty.data(), dirty.size(), out.data(), out.size());
+                for (size_t i = 0; i < nd; ++i) require(std::isfinite(out[i]), "output must be finite");
+
+                rc::AudioResampler dcRs(44100, 48000, 2);
+                std::vector<float> dcIn(4410 * 2, 0.5f);
+                std::vector<float> dcOut(dcRs.MaxOutputFrames(4410) * 2);
+                const size_t nDc = dcRs.ProcessStereo(dcIn.data(), 4410, dcOut.data(), dcOut.size() / 2);
+                for (size_t i = 64; i + 64 < nDc; ++i) {
+                    require(std::abs(dcOut[i * 2] - 0.5f) < 1e-5f, "stereo L DC error > 1e-5");
+                    require(std::abs(dcOut[i * 2 + 1] - 0.5f) < 1e-5f, "stereo R DC error > 1e-5");
+                }
+            }
+
+            // 5. Determinism (two instances bit-identical) & Reset state cleanliness
+            {
+                const size_t nIn = 4410;
+                std::vector<float> in(nIn);
+                for (size_t i = 0; i < nIn; ++i) {
+                    in[i] = float(std::sin(2.0 * kPi * 1234.5 * double(i) / 44100.0));
+                }
+                rc::AudioResampler a(44100, 48000, 1);
+                rc::AudioResampler b(44100, 48000, 1);
+                std::vector<float> outA(a.MaxOutputFrames(nIn)), outB(b.MaxOutputFrames(nIn));
+                const size_t nA = a.ProcessMono(in.data(), nIn, outA.data(), outA.size());
+                const size_t nB = b.ProcessMono(in.data(), nIn, outB.data(), outB.size());
+                require(nA == nB && std::memcmp(outA.data(), outB.data(), nA * sizeof(float)) == 0,
+                        "two fresh instances must be bit-identical");
+
+                std::vector<float> noise(1000, 0.9f);
+                std::vector<float> tmp(b.MaxOutputFrames(noise.size()));
+                b.ProcessMono(noise.data(), noise.size(), tmp.data(), tmp.size());
+                b.Reset();
+                std::vector<float> outB2(b.MaxOutputFrames(nIn));
+                const size_t nB2 = b.ProcessMono(in.data(), nIn, outB2.data(), outB2.size());
+                require(nB2 == nA && std::memcmp(outA.data(), outB2.data(), nA * sizeof(float)) == 0,
+                        "Reset() must eliminate all prior state");
+            }
+
+            std::printf("audio_resampler: ok\n");
+        }
+    }
+
+    // JitterBuffer smooth fractional-rate drift correction tests
+    {
+        constexpr int kRate = 48000;
+        constexpr int kCh = 2;
+        constexpr int kTargetMs = 18;
+        constexpr int kMaxMs = 120;
+        constexpr int kTargetFrames = kRate * kTargetMs / 1000;  // 864
+        constexpr int kDeadband = kTargetFrames / 6;             // 144 (3 ms)
+        constexpr int kPopFrames = 480;                          // 10 ms
+        constexpr int kBlocks = 500;                             // 5 s
+        constexpr double kPi = 3.14159265358979323846;
+
+        auto makeSine = [](int startSample, int frames) {
+            std::vector<int16_t> buf(size_t(frames) * size_t(kCh));
+            for (int i = 0; i < frames; ++i) {
+                const double phase = 2.0 * kPi * 1000.0 * double(startSample + i) / double(kRate);
+                const int16_t s = int16_t(std::lround(16384.0 * std::sin(phase)));
+                buf[size_t(i) * size_t(kCh)] = s;
+                buf[size_t(i) * size_t(kCh) + 1] = s;
+            }
+            return buf;
+        };
+
+        auto maxFirstDiff = [](const std::vector<int16_t>& v) {
+            int m = 0;
+            const size_t n = v.size() / size_t(kCh);
+            for (size_t i = 1; i < n; ++i) {
+                const int d = std::abs(int(v[i * size_t(kCh)]) - int(v[(i - 1) * size_t(kCh)]));
+                if (d > m) m = d;
+            }
+            return m;
+        };
+
+        auto maxSecondDiff = [](const std::vector<int16_t>& v) {
+            int m = 0;
+            const size_t n = v.size() / size_t(kCh);
+            for (size_t i = 2; i < n; ++i) {
+                const int d2 = std::abs(int(v[i * size_t(kCh)]) - 2 * int(v[(i - 1) * size_t(kCh)]) +
+                                        int(v[(i - 2) * size_t(kCh)]));
+                if (d2 > m) m = d2;
+            }
+            return m;
+        };
+
+        const auto refSine = makeSine(0, 480);
+        const int sineMaxD1 = maxFirstDiff(refSine);   // ~2139 for a 1 kHz sine at 48 kHz
+        const int sineMaxD2 = maxSecondDiff(refSine);  // ~281
+        CHECK(sineMaxD1 > 2000 && sineMaxD1 < 2200);
+        CHECK(sineMaxD2 > 250 && sineMaxD2 < 320);
+
+        // 1. Zero mismatch: smooth mode must be bit-identical to the legacy path.
+        {
+            rc::JitterBuffer legacy, smooth;
+            legacy.Configure(kCh, kRate, 30, 150);
+            smooth.Configure(kCh, kRate, 30, 150);
+            smooth.SetDriftSmooth(true);
+            std::vector<int16_t> outL, outS;
+            std::vector<int16_t> blkL(size_t(kPopFrames) * size_t(kCh));
+            std::vector<int16_t> blkS(size_t(kPopFrames) * size_t(kCh));
+            int pos = 0;
+            for (int b = 0; b < kBlocks; ++b) {
+                const auto in = makeSine(pos, kPopFrames);
+                pos += kPopFrames;
+                legacy.Push(in.data(), kPopFrames);
+                smooth.Push(in.data(), kPopFrames);
+                const int rL = legacy.Pop(blkL.data(), kPopFrames);
+                const int rS = smooth.Pop(blkS.data(), kPopFrames);
+                CHECK(rL == rS);
+                outL.insert(outL.end(), blkL.begin(), blkL.end());
+                outS.insert(outS.end(), blkS.begin(), blkS.end());
+            }
+            CHECK(outL == outS);
+        }
+
+        // 2, 3, 4. Click metrics and convergence for a producer that runs fast (481/480)
+        // and slow (479/480) against a 480-frame consumer.
+        auto testMismatch = [&](int pushFrames, const char* tag) {
+            rc::JitterBuffer legacy, smooth;
+            legacy.Configure(kCh, kRate, kTargetMs, kMaxMs);
+            smooth.Configure(kCh, kRate, kTargetMs, kMaxMs);
+            smooth.SetDriftSmooth(true);
+
+            int pos = 0;
+            const int prePrime = kTargetFrames - pushFrames;
+            if (prePrime > 0) {
+                const auto p = makeSine(pos, prePrime);
+                pos += prePrime;
+                legacy.Push(p.data(), prePrime);
+                smooth.Push(p.data(), prePrime);
+            }
+
+            std::vector<int16_t> outL, outS;
+            std::vector<int16_t> blkL(size_t(kPopFrames) * size_t(kCh));
+            std::vector<int16_t> blkS(size_t(kPopFrames) * size_t(kCh));
+            int maxAbsErrLast2s = 0;
+            for (int b = 0; b < kBlocks; ++b) {
+                const auto in = makeSine(pos, pushFrames);
+                pos += pushFrames;
+                legacy.Push(in.data(), pushFrames);
+                smooth.Push(in.data(), pushFrames);
+                if (b >= kBlocks - 200) {
+                    const int targetFrames = smooth.TargetMs() * kRate / 1000;
+                    const int err = std::abs(smooth.BufferedFrames() - targetFrames);
+                    if (err > maxAbsErrLast2s) maxAbsErrLast2s = err;
+                }
+                const int rL = legacy.Pop(blkL.data(), kPopFrames);
+                const int rS = smooth.Pop(blkS.data(), kPopFrames);
+                CHECK(rL == kPopFrames);
+                CHECK(rS == kPopFrames);
+                outL.insert(outL.end(), blkL.begin(), blkL.end());
+                outS.insert(outS.end(), blkS.begin(), blkS.end());
+            }
+
+            const int legD1 = maxFirstDiff(outL);
+            const int smoD1 = maxFirstDiff(outS);
+            const int legD2 = maxSecondDiff(outL);
+            const int smoD2 = maxSecondDiff(outS);
+            std::printf(
+                "jitter_drift %s: legD1=%d (%.2fx) smoD1=%d (%.2fx) legD2=%d (%.2fx) smoD2=%d (%.2fx) last2sErr=%d\n",
+                tag, legD1, double(legD1) / double(sineMaxD1), smoD1, double(smoD1) / double(sineMaxD1), legD2,
+                double(legD2) / double(sineMaxD2), smoD2, double(smoD2) / double(sineMaxD2), maxAbsErrLast2s);
+            // A one-sample skip/hold is a click: it shows up as a spike in the second
+            // difference. Smooth mode must stay inside the signal's own second difference.
+            CHECK(smoD1 <= sineMaxD1 * 3 / 2);
+            CHECK(smoD2 <= sineMaxD2 * 3 / 2);
+            CHECK(legD2 > sineMaxD2 * 4);
+            if (pushFrames > kPopFrames) {
+                CHECK(legD1 > sineMaxD1 * 18 / 10);
+            }
+            // Convergence inside the dead band plus 1 ms of proportional steady-state offset.
+            CHECK(maxAbsErrLast2s <= kDeadband + 48);
+        };
+        testMismatch(481, "push481_pop480");
+        testMismatch(479, "push479_pop480");
+
+        // 5. Slew bound: a 10 ms (480 frame) step excess must be corrected back inside the
+        // dead band without overshooting through it more than once.
+        {
+            rc::JitterBuffer jb;
+            jb.Configure(kCh, kRate, 30, 150);  // target = 1440 frames, deadband = 240
+            jb.SetDriftSmooth(true);
+            int pos = 0;
+            const auto init = makeSine(pos, 1920);
+            pos += 1920;
+            jb.Push(init.data(), 1920);
+
+            std::vector<int16_t> blk(size_t(kPopFrames) * size_t(kCh));
+            int totalPushed = 0;
+            int totalPopped = 0;
+            int crossings = 0;
+            int prevSide = 1;
+            for (int b = 0; b < 400; ++b) {
+                const int errBefore = jb.BufferedFrames() - (jb.TargetMs() * kRate / 1000);
+                const int side = (errBefore > 240) ? 1 : (errBefore < -240 ? -1 : 0);
+                if (side != 0 && prevSide != 0 && side != prevSide) ++crossings;
+                if (side != 0) prevSide = side;
+
+                const int r = jb.Pop(blk.data(), kPopFrames);
+                CHECK(r == kPopFrames);
+                totalPopped += r;
+
+                const auto in = makeSine(pos, kPopFrames);
+                pos += kPopFrames;
+                jb.Push(in.data(), kPopFrames);
+                totalPushed += kPopFrames;
+            }
+            const int endErr = jb.BufferedFrames() - (jb.TargetMs() * kRate / 1000);
+            CHECK(std::abs(endErr) <= 240);
+            const int consumed = totalPushed + (1920 - jb.BufferedFrames());
+            CHECK(std::abs(consumed - totalPopped) * 100 < totalPopped);
+            CHECK(crossings <= 2);
+        }
+
+        // 6. Underrun behaviour is unchanged in smooth mode.
+        {
+            rc::JitterBuffer jb;
+            jb.Configure(kCh, kRate, 20, 150);  // target = 960 frames
+            jb.SetDriftSmooth(true);
+            const auto init = makeSine(0, 1000);
+            jb.Push(init.data(), 1000);
+            std::vector<int16_t> blk(size_t(kPopFrames) * size_t(kCh), 1234);
+            CHECK(jb.Pop(blk.data(), kPopFrames) == kPopFrames);
+            CHECK(jb.Pop(blk.data(), kPopFrames) == kPopFrames);
+            const int remBeforeUnderrun = jb.BufferedFrames();
+            CHECK(remBeforeUnderrun > 0 && remBeforeUnderrun < kPopFrames);
+            const int realShort = jb.Pop(blk.data(), kPopFrames);
+            CHECK(realShort >= remBeforeUnderrun && realShort <= remBeforeUnderrun + 2);
+            CHECK(realShort < kPopFrames);
+            for (int i = realShort * kCh; i < kPopFrames * kCh; ++i) {
+                CHECK(blk[size_t(i)] == 0);
+            }
+            std::fill(blk.begin(), blk.end(), int16_t(777));
+            CHECK(jb.Pop(blk.data(), kPopFrames) == 0);
+            for (int16_t s : blk) CHECK(s == 0);
+            CHECK(jb.TargetMs() == 40);  // grew by 20 ms, exactly like the legacy path
+        }
+
+        // 7. Determinism and no state leak across Clear().
+        {
+            auto runScript = [&](rc::JitterBuffer& jb) {
+                std::vector<int16_t> out;
+                std::vector<int16_t> blk(size_t(kPopFrames) * size_t(kCh));
+                int pos = 0;
+                const auto prime = makeSine(pos, kTargetFrames - 481);
+                pos += kTargetFrames - 481;
+                jb.Push(prime.data(), int(prime.size()) / kCh);
+                for (int b = 0; b < 300; ++b) {
+                    const auto in = makeSine(pos, 481);
+                    pos += 481;
+                    jb.Push(in.data(), 481);
+                    jb.Pop(blk.data(), kPopFrames);
+                    out.insert(out.end(), blk.begin(), blk.end());
+                }
+                return out;
+            };
+            rc::JitterBuffer a, b;
+            a.Configure(kCh, kRate, kTargetMs, kMaxMs);
+            a.SetDriftSmooth(true);
+            b.Configure(kCh, kRate, kTargetMs, kMaxMs);
+            b.SetDriftSmooth(true);
+            const auto outA = runScript(a);
+            const auto outB = runScript(b);
+            CHECK(outA == outB);
+            a.Clear();
+            const auto outAfterClear = runScript(a);
+            CHECK(outA == outAfterClear);
+        }
+
+        // 8. Guard rails: null / non-positive frames / unconfigured / target 0.
+        {
+            rc::JitterBuffer jb;
+            jb.SetDriftSmooth(true);
+            std::vector<int16_t> blk(16, 42);
+            CHECK(jb.Pop(nullptr, 10) == 0);
+            CHECK(jb.Pop(blk.data(), 0) == 0);
+            CHECK(jb.Pop(blk.data(), -5) == 0);
+            CHECK(jb.Pop(blk.data(), 8) == 0);
+            for (int16_t s : blk) CHECK(s == 0);
+
+            jb.Configure(kCh, kRate, 0, 100);
+            CHECK(jb.TargetMs() == 0);
+            const auto in = makeSine(0, 480);
+            jb.Push(in.data(), 480);
+            std::vector<int16_t> out(480 * kCh, 0);
+            CHECK(jb.Pop(out.data(), 480) == 480);
+            CHECK(out == in);
+
+            jb.Configure(0, kRate, 20, 100);
+            CHECK(jb.Pop(out.data(), 10) == 0);
+        }
+
+        std::printf("jitter_drift_smooth: ok\n");
+    }
+
+    // Mic redundancy: a lost frame recovered from its redundant copy must decode to
+    // exactly the PCM the original packet would have produced. That is the whole point
+    // of paying twice the uplink: no concealing, no guesswork.
+    {
+        constexpr int kRateM = 48000;
+        constexpr int kFrameM = 480;
+        constexpr int kFramesM = 12;
+        constexpr int kLostM = 7;
+
+        rc::AudioEncoder mEnc;
+        CHECK(mEnc.Init(kRateM, 1, 48000, true));
+        std::vector<std::vector<uint8_t>> packets = std::vector<std::vector<uint8_t>>(static_cast<size_t>(kFramesM));
+        std::vector<int16_t> frame(static_cast<size_t>(kFrameM), 0);
+        int encoded = 0;
+        for (int f = 0; f < kFramesM; ++f) {
+            const double t0 = double(f * kFrameM) / double(kRateM);
+            for (int i = 0; i < kFrameM; ++i) {
+                const double t = t0 + double(i) / double(kRateM);
+                const double env = 0.35 + 0.65 * std::fabs(std::sin(2.0 * 3.141592653589793 * 3.0 * t));
+                const double s = (0.50 * std::sin(2.0 * 3.141592653589793 * 300.0 * t) +
+                                  0.30 * std::sin(2.0 * 3.141592653589793 * 900.0 * t)) * env;
+                frame[size_t(i)] = int16_t(std::lround(s * 11000.0));
+            }
+            packets[size_t(f)].resize(1000);
+            const int n = mEnc.Encode(frame.data(), kFrameM, packets[size_t(f)].data(), 1000);
+            CHECK(n > 0);
+            if (n > 0) {
+                packets[size_t(f)].resize(size_t(n));
+                ++encoded;
+            }
+        }
+        CHECK(encoded == kFramesM);
+
+        // Reference: decode every packet in order, keep the frame that will "get lost".
+        std::vector<int16_t> refLost(size_t(kFrameM), 0);
+        int refOk = 0;
+        {
+            rc::AudioDecoder ref;
+            CHECK(ref.Init(kRateM, 1));
+            int16_t buf[kFrameM] = {};
+            for (int f = 0; f < kFramesM; ++f) {
+                const int n = ref.Decode(packets[size_t(f)].data(), int(packets[size_t(f)].size()), buf, kFrameM);
+                CHECK(n == kFrameM);
+                if (n == kFrameM) {
+                    ++refOk;
+                    if (f == kLostM) std::memcpy(refLost.data(), buf, sizeof(buf));
+                }
+            }
+        }
+        CHECK(refOk == kFramesM);
+
+        // Cache the redundant copy of the lost frame, then play 0..kLost-1, recover,
+        // and continue with the next packet.
+        rc::MicRedundancyCache cache;
+        rc::AudioPacketHeader rh{};
+        rh.stream = uint8_t(rc::AudioStream::MicToPcRedundancy);
+        rh.channels = 1;
+        rh.frameSamples = kFrameM;
+        rh.sequence = uint32_t(kLostM + 1);
+        rh.timestampNs = 123456789;
+        CHECK(cache.Store(rh, packets[size_t(kLostM)].data(), packets[size_t(kLostM)].size()));
+
+        const uint8_t* cached = nullptr;
+        uint16_t cachedSize = 0;
+        CHECK(!cache.Take(uint32_t(kLostM + 99), &cached, &cachedSize));
+        CHECK(cache.Take(rh.sequence, &cached, &cachedSize));
+        CHECK(cached != nullptr);
+        CHECK(cachedSize == packets[size_t(kLostM)].size());
+        CHECK(std::memcmp(cached, packets[size_t(kLostM)].data(), cachedSize) == 0);
+        // Lookups are idempotent: the slot is not consumed by a hit.
+        const uint8_t* cachedAgain = nullptr;
+        uint16_t cachedAgainSize = 0;
+        CHECK(cache.Take(rh.sequence, &cachedAgain, &cachedAgainSize));
+        CHECK(cachedAgain == cached && cachedAgainSize == cachedSize);
+        // Oversized payloads are refused instead of being truncated.
+        std::vector<uint8_t> tooBig(rc::MicRedundancyCache::kMaxPayload + 1, 0x5A);
+        rc::AudioPacketHeader bh{};
+        bh.sequence = 424242;
+        bh.frameSamples = kFrameM;
+        bh.channels = 1;
+        CHECK(!cache.Store(bh, tooBig.data(), tooBig.size()));
+        CHECK(!cache.Take(bh.sequence, &cached, &cachedSize));
+
+        int16_t recLost[kFrameM] = {};
+        int recoveredSamples = 0;
+        {
+            rc::AudioDecoder rec;
+            CHECK(rec.Init(kRateM, 1));
+            int16_t buf[kFrameM] = {};
+            for (int f = 0; f < kLostM; ++f) {
+                const int n = rec.Decode(packets[size_t(f)].data(), int(packets[size_t(f)].size()), buf, kFrameM);
+                CHECK(n == kFrameM);
+            }
+            uint16_t takenSize = 0;
+            const uint8_t* taken = nullptr;
+            CHECK(cache.Take(rh.sequence, &taken, &takenSize));
+            const int n = taken ? rec.Decode(taken, int(takenSize), recLost, kFrameM) : -1;
+            CHECK(n == kFrameM);
+            if (n == kFrameM) recoveredSamples = n;
+            // Carry on with the packet that follows the loss, as MicPlayer does.
+            const int nNext =
+                rec.Decode(packets[size_t(kLostM + 1)].data(), int(packets[size_t(kLostM + 1)].size()), buf, kFrameM);
+            CHECK(nNext == kFrameM);
+        }
+        CHECK(recoveredSamples == kFrameM);
+        CHECK(std::memcmp(recLost, refLost.data(), sizeof(recLost)) == 0);
+
+        // Clear() really forgets, so a stale copy can never be replayed after a restart.
+        cache.Clear();
+        CHECK(!cache.Take(rh.sequence, &cached, &cachedSize));
+
+        std::printf("mic_redundancy: ok (recovered bit-exact over %d samples)\n", recoveredSamples);
+    }
+
+    {
+        // Jitter buffer underrun fade: the hard cut to silence clicks twice, once where the
+        // PCM drops to zero mid-buffer and again where it returns at full amplitude. With
+        // the opt-in fade the drop is a raised cosine and the return starts from zero.
+        auto iabs = [](int v) { return v < 0 ? -v : v; };
+        constexpr int kRateU = 48000;
+        constexpr int kTargetMsU = 20;
+        constexpr int kTargetFramesU = kRateU * kTargetMsU / 1000;  // 960
+        constexpr int kPopFramesU = kRateU * 30 / 1000;              // 1440
+        constexpr int kFadeFramesU = kTargetFramesU / 4;             // 240 (5 ms)
+        constexpr int16_t kAmpU = 24000;
+
+        // Square wave with a 480-frame half period: no polarity flip lands inside a fade
+        // window, so a faded frame's magnitude can only move because of the fade itself.
+        std::vector<int16_t> sq(size_t(kTargetFramesU), 0);
+        for (int i = 0; i < kTargetFramesU; i++) sq[size_t(i)] = ((i / 480) % 2 == 0) ? kAmpU : int16_t(-kAmpU);
+        // Full-scale DC for the recovery: enough frames to clear the target the underrun
+        // raised (20 ms -> 40 ms).
+        std::vector<int16_t> sqAmp(size_t(kTargetFramesU * 3), kAmpU);
+
+        // 1) Default path (fade off): hard cut, and this is the reference every fade
+        //    assertion below is measured against.
+        rc::JitterBuffer jbOff;
+        jbOff.Configure(1, kRateU, kTargetMsU, 120);
+        jbOff.Push(sq.data(), kTargetFramesU);
+        std::vector<int16_t> ref(size_t(kPopFramesU), 0);
+        const int cutOff = jbOff.Pop(ref.data(), kPopFramesU);
+        // The legacy path repeats one frame each time the fill falls under half the target
+        // (5 times here), so the buffer runs dry at 965 rather than at 960.
+        CHECK(cutOff >= kTargetFramesU && cutOff < kPopFramesU);
+        CHECK(iabs(ref[size_t(cutOff - 2)]) == kAmpU);
+        CHECK(iabs(ref[size_t(cutOff - 1)]) == kAmpU);
+        for (int i = cutOff; i < kPopFramesU; i++) CHECK(ref[size_t(i)] == 0);
+
+        // 2) Fade on: identical up to the window, monotonic raised cosine inside it.
+        rc::JitterBuffer jbOn;
+        jbOn.Configure(1, kRateU, kTargetMsU, 120);
+        jbOn.SetUnderrunFade(true);
+        jbOn.Push(sq.data(), kTargetFramesU);
+        std::vector<int16_t> outOn(size_t(kPopFramesU), 0);
+        const int cutOn = jbOn.Pop(outOn.data(), kPopFramesU);
+        CHECK(cutOn == cutOff);
+        const int fadeStart = cutOn - kFadeFramesU;
+        int firstDiff = -1;
+        for (int k = 0; k < cutOn; k++) {
+            if (outOn[size_t(k)] != ref[size_t(k)] && firstDiff < 0) firstDiff = k;
+        }
+        CHECK(firstDiff == fadeStart);
+        for (int n = 1; n < kFadeFramesU; n++) {
+            CHECK(iabs(outOn[size_t(fadeStart + n)]) <= iabs(outOn[size_t(fadeStart + n - 1)]));
+        }
+        CHECK(iabs(outOn[size_t(fadeStart)]) >= kAmpU * 95 / 100);
+        CHECK(iabs(outOn[size_t(cutOn - 1)]) <= kAmpU / 50);
+        for (int i = cutOn; i < kPopFramesU; i++) CHECK(outOn[size_t(i)] == 0);
+
+        // 3) No step at the boundary: the largest sample-to-sample move around the cut is a
+        //    small fraction of the full-scale step the old path produced here.
+        int maxStepAtCut = 0;
+        for (int k = fadeStart - 1; k <= cutOn + 1; k++) {
+            const int d = iabs(int(outOn[size_t(k + 1)]) - int(outOn[size_t(k)]));
+            if (d > maxStepAtCut) maxStepAtCut = d;
+        }
+        CHECK(maxStepAtCut <= kAmpU / 8);
+
+        // 4) Fade-in on recovery: starts at zero, full amplitude by the end of the window.
+        jbOn.Push(sqAmp.data(), int(sqAmp.size()));
+        std::vector<int16_t> fadeIn(size_t(kFadeFramesU * 2), 0);
+        const int fadeInReal = jbOn.Pop(fadeIn.data(), int(fadeIn.size()));
+        CHECK(fadeInReal == int(fadeIn.size()));
+        CHECK(iabs(fadeIn[0]) <= kAmpU / 50);
+        CHECK(iabs(fadeIn[size_t(kFadeFramesU - 1)]) >= kAmpU * 9 / 10);
+        for (int n = 1; n < kFadeFramesU; n++) {
+            CHECK(iabs(fadeIn[size_t(n)]) >= iabs(fadeIn[size_t(n - 1)]));
+        }
+        CHECK(fadeIn[size_t(kFadeFramesU)] == kAmpU);
+
+        // 5) Counters, and a mid-session Clear() owes a fade-in too (it re-primes from
+        //    silence just like a recovery does).
+        CHECK(jbOff.UnderrunCount() >= 1);
+        CHECK(jbOn.UnderrunCount() >= 1);
+        jbOn.Clear();
+        jbOn.Push(sqAmp.data(), int(sqAmp.size()));
+        std::vector<int16_t> afterClear(size_t(kFadeFramesU * 2), 0);
+        CHECK(jbOn.Pop(afterClear.data(), int(afterClear.size())) == int(afterClear.size()));
+        CHECK(iabs(afterClear[0]) <= kAmpU / 50);
+        CHECK(iabs(afterClear[size_t(kFadeFramesU - 1)]) >= kAmpU * 9 / 10);
+
+        // 6) Determinism: an independent instance reproduces the first one byte for byte.
+        rc::JitterBuffer jbOn2;
+        jbOn2.Configure(1, kRateU, kTargetMsU, 120);
+        jbOn2.SetUnderrunFade(true);
+        jbOn2.Push(sq.data(), kTargetFramesU);
+        std::vector<int16_t> outOn2(size_t(kPopFramesU), 0);
+        CHECK(jbOn2.Pop(outOn2.data(), kPopFramesU) == cutOn);
+        CHECK(outOn2 == outOn);
+
+        // 7) Multi-burst fade-in stays monotonic even if SetTargetMs shrinks mid-ramp.
+        jbOn2.Push(sqAmp.data(), int(sqAmp.size()));
+        std::vector<int16_t> burst1(96, 0), burst2(96, 0), burst3(96, 0);
+        CHECK(jbOn2.Pop(burst1.data(), 96) == 96);
+        jbOn2.SetTargetMs(8);  // shrinks ComputeFadeFrames from 240 to 96 mid-ramp
+        CHECK(jbOn2.Pop(burst2.data(), 96) == 96);
+        CHECK(jbOn2.Pop(burst3.data(), 96) == 96);
+        std::vector<int16_t> stitched;
+        stitched.insert(stitched.end(), burst1.begin(), burst1.end());
+        stitched.insert(stitched.end(), burst2.begin(), burst2.end());
+        stitched.insert(stitched.end(), burst3.begin(), burst3.end());
+        for (size_t n = 1; n < size_t(kFadeFramesU); ++n) {
+            CHECK(iabs(stitched[n]) >= iabs(stitched[n - 1]));
+        }
+        CHECK(stitched[size_t(kFadeFramesU)] == kAmpU);
+
+        std::printf("underrun_fade: ok (cutAt=%d fadeOut=%d fadeIn=%d firstDiff=%d maxStepAtCut=%d)\n",
+                    cutOn, kFadeFramesU, kFadeFramesU, firstDiff, maxStepAtCut);
+    }
+
     CoUninitialize();
 
     std::error_code ec;

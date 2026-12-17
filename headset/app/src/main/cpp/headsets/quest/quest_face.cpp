@@ -16,7 +16,10 @@ T Proc(XrInstance instance, const char* name) {
     return reinterpret_cast<T>(f);
 }
 
-uint8_t Byte(float v) { return uint8_t(std::lround(std::clamp(v, 0.f, 1.f) * 255.f)); }
+uint8_t Byte(float v) {
+    if (!std::isfinite(v)) return 0;
+    return uint8_t(std::lround(std::clamp(v, 0.f, 1.f) * 255.f));
+}
 
 // Where an eye looks: -z rotated by its orientation, in the space the gaze was asked in.
 void Forward(const XrQuaternionf& q, float out[3]) {
@@ -28,15 +31,12 @@ void Forward(const XrQuaternionf& q, float out[3]) {
 }  // namespace
 
 bool QuestEyes::Supported(const XrContext& xr) {
-    static int supported = -1;
-    if (supported < 0) {
-        XrSystemEyeTrackingPropertiesFB eyes{XR_TYPE_SYSTEM_EYE_TRACKING_PROPERTIES_FB};
-        XrSystemProperties props{XR_TYPE_SYSTEM_PROPERTIES};
-        props.next = &eyes;
-        supported = xr.HasExtension(XR_FB_EYE_TRACKING_SOCIAL_EXTENSION_NAME) &&
-                    XR_SUCCEEDED(xrGetSystemProperties(xr.Instance(), xr.System(), &props)) && eyes.supportsEyeTracking;
-    }
-    return supported == 1;
+    if (!xr.HasExtension(XR_FB_EYE_TRACKING_SOCIAL_EXTENSION_NAME)) return false;
+    if (xr.Instance() == XR_NULL_HANDLE || xr.System() == XR_NULL_SYSTEM_ID) return false;
+    XrSystemEyeTrackingPropertiesFB eyes{XR_TYPE_SYSTEM_EYE_TRACKING_PROPERTIES_FB};
+    XrSystemProperties props{XR_TYPE_SYSTEM_PROPERTIES};
+    props.next = &eyes;
+    return XR_SUCCEEDED(xrGetSystemProperties(xr.Instance(), xr.System(), &props)) && eyes.supportsEyeTracking;
 }
 
 void QuestEyes::Stop() {

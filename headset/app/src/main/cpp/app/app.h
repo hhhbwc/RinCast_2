@@ -132,9 +132,15 @@ class App {
     void ConnectCloud(const CloudPc& pc);
     void Disconnect();  // requests a disconnect; handled at the start of the next frame
     void LaunchSteamVr();
+    // Asks the PC to close SteamVR. Only offered once it is running, and only from the desktop
+    // dock: starting it is one press, but until now there was no way back from the desktop.
+    void StopSteamVr();
     void LaunchGame(const std::string& id);
     void ExitVr(bool byUser = false);
     void Recenter();
+    // Where the keyboard opens: in front of the eyes, and always under the dock's bottom edge.
+    // Returns the pose; callers write it to the keyboard window.
+    Pose PlaceKeyboard();
     // Applies the curve and distance settings to the screens where they are now.
     void UpdateScreenShape(float previousDistance);
     // Why the last connection failed, until retried or dismissed. While the connection is
@@ -152,7 +158,7 @@ class App {
     float TimeOnHomeWithoutPcs(bool noPcs);
     void ApplyAccessibility();
     void ToggleWindow(const std::string& id, bool show);
-    void ToggleWindow(const std::string& id) { ToggleWindow(id, !IsVisible(id)); }
+    void ToggleWindow(const std::string& id);
     bool IsVisible(const std::string& id);
     void ShowMonitors(bool show);
     bool MonitorsVisible() const { return m_monitorsVisible; }
@@ -317,7 +323,9 @@ class App {
     float m_abHeld = 0;
     float m_gripsHeld = 0;  // both grips, for the keyboard
     float m_sticksHeld = 0; // L3 + R3, for stats overlay
+    bool m_sticksChord = false;
     float m_r3Held = 0;     // R3 long-press in desktop mode, for recenter
+    bool m_r3Recentered = false;
     int m_lastMouseHand = 1;
     std::string m_spokenProblem;
     Vec3 m_smoothDir[2];
@@ -327,6 +335,8 @@ class App {
     std::mutex m_decoderMutex;
     std::map<uint8_t, std::shared_ptr<VideoDecoder>> m_decoders;
     std::map<uint8_t, int64_t> m_decoderRetryNs;
+    std::map<uint8_t, int> m_decoderFailStreak;
+    std::string m_runtimeCodecFallback;
     std::map<uint8_t, DesktopStreamInfo> m_desktopStreams;
     std::map<uint8_t, XrSwapchainGl> m_monitorLayers;
     std::map<uint8_t, bool> m_monitorFresh;
@@ -411,6 +421,13 @@ class App {
             acquireFailed = releaseFailed = 0;
         }
     } m_latchDiag;
+    struct GpuSyncDiagnostics {
+        uint32_t releases = 0, alreadyComplete = 0, blocked = 0, timedOut = 0, fenceFailed = 0;
+        uint64_t waitNsTotal = 0, waitNsMax = 0;
+        uint32_t skewSamples = 0;
+        uint64_t skewNsTotal = 0, skewNsMax = 0;
+        void ResetWindow() { *this = GpuSyncDiagnostics{}; }
+    } m_gpuSyncDiag;
     size_t m_vrMetadataBytes = 0;
     int64_t m_generatedLogNs = 0;
     // Zero-generation causal trace: at most 6 fixed-size samples per logging window,
@@ -453,6 +470,11 @@ class App {
     // time drawing it.
     void TimeVrDraw(bool begin);
     void LogVrTiming(const FrameState& frame, int64_t wokeNs);
+    // Hands a VR swapchain image back only after the draws into it have actually completed, so
+    // the compositor can never sample a half-drawn eye.  Fences are polled with a zero timeout
+    // first: when the runtime's implicit sync already covered it nothing blocks, and the log
+    // says so.  count==2 (split eyes) also yields the right-eye tail after the left finished.
+    void SyncGpuBeforeRelease(const GLsync* fences, int count);
     int64_t m_vrLatchNs = 0;
     int64_t m_vrLatchedDisplayNs = 0;
     double m_timingWakeLeadNs = 0, m_timingLatchNs = 0, m_timingSubmitNs = 0, m_timingGpuNs = 0;
@@ -565,8 +587,21 @@ class App {
         float menuHeld = 0;
         bool menuLongFired = false;
         int lastMenuPress = 0;
+        bool primary = false;
+        bool stickClickDown = false;
+        float stickClickHeld = 0.f;
     } m_handState[2];
     int64_t m_lastMenuPressNs = 0;
+    struct DockDragLink {
+        bool active = false;
+        Pose dockStartPose;
+        struct MonitorRel {
+            std::string id;
+            Vec3 localPos;
+            Quat localRot;
+        };
+        std::vector<MonitorRel> monitors;
+    } m_dockDragLink;
     WindowHit m_hits[2];
     WindowManager::HandRay m_rays[2];
     uint32_t m_pointerSeq = 0;

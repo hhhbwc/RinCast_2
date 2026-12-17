@@ -144,7 +144,13 @@ class Data {
 
     // BetterFrame's sizes and where it opens
     std::array<float, 2> pitchMinimal{0.084f, 0.064f}, pitchFull{0.072f, 0.062f}, pitchAdvanced{0.066f, 0.058f};
-    float scale = 0.6f, distance = 0.72f, drop = 0.68f, tilt = 15;
+    // Closer and higher than before (0.72 / 0.68 / 15): at 0.72 m and 43 degrees below the eye
+    // line the keys were small and far down, so the keyboard had to be dragged into place before
+    // it could be typed on. Keyboard::PlaceInFront pushes it further down only as far as it must
+    // to stay clear of the dock, so these are the "nothing above it" values.
+    // Only the fallback: Data::Load overwrites all four from assets/keyboard/data.json
+    // "defaults", so that file has to be changed for a new placement to reach the headset.
+    float scale = 0.78f, distance = 1.05f, drop = 0.68f, tilt = 6;
 
    private:
     static std::string Find(const std::map<std::string, std::string>& m, const std::string& k) {

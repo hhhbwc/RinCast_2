@@ -22,6 +22,7 @@ class QuestBody {
     XrBodyTrackerFB m_tracker = XR_NULL_HANDLE;
     PFN_xrDestroyBodyTrackerFB m_destroy = nullptr;
     PFN_xrLocateBodyJointsFB m_locate = nullptr;
+    bool m_fullBody = false;
     int m_retryFrames = 0;
 };
 

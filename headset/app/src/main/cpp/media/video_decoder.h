@@ -90,7 +90,7 @@ class VideoDecoder {
 #ifdef __ANDROID__
     bool HasFrame() const { return m_image != nullptr; }
 #else
-    bool HasFrame() const { return m_shown >= 0; }
+    bool HasFrame() const { std::lock_guard lock(m_pictureMutex); return m_shown >= 0; }
 #endif
     int Width() const { return m_width; }
     int Height() const { return m_height; }
@@ -187,7 +187,7 @@ class VideoDecoder {
     // EGLImage is bound (guarded by m_pictureMutex).  Geometry and picture stay in sync.
     float m_pendingCrop[4] = {0, 0, 1, 1};
     std::atomic<bool> m_captureReady{false};
-    std::mutex m_pictureMutex;
+    mutable std::mutex m_pictureMutex;
     std::deque<int> m_ready;  // decoded, not latched yet (newest last)
     int m_shown = -1;         // bound to the texture now
     int m_retiredPicture = -1;  // shown the frame before: the GPU may still read it

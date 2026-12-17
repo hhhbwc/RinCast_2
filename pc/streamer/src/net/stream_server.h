@@ -42,6 +42,8 @@ class StreamServer {
     using ApprovalCallback = std::function<void(const HelloInfo& hello)>;
     using RendezvousHandler = std::function<void(const uint8_t* data, size_t size, const rc::NetAddress& from)>;
 
+    ~StreamServer();
+
     bool Start();
     void Stop();
 

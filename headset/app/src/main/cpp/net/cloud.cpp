@@ -1,5 +1,8 @@
 #include "cloud.h"
 
+#include <algorithm>
+#include <cstdint>
+
 #include "../platform/jni_bridge.h"
 #include "rc/platform.h"
 
@@ -17,17 +20,17 @@ std::string JsonStr(const json& obj, const char* key, const std::string& fallbac
 }
 
 // Reads a 64-bit integer field from a JSON object without throwing on wrong-typed values.
-// Prevents nlohmann::json::type_error crashes when numeric fields arrive as strings or nulls.
+// Prevents nlohmann::json::type_error crashes and unsigned->signed wraparound when numeric fields arrive malformed.
 // Called by Cloud methods in cloud.cpp.
 int64_t JsonInt64(const json& obj, const char* key, int64_t fallback = 0) {
     if (!obj.is_object()) return fallback;
     const auto it = obj.find(key);
     if (it == obj.end() || it->is_boolean()) return fallback;
-    if (it->is_number_integer()) return it->get<int64_t>();
     if (it->is_number_unsigned()) {
         const uint64_t u = it->get<uint64_t>();
         return u > uint64_t(INT64_MAX) ? INT64_MAX : int64_t(u);
     }
+    if (it->is_number_integer()) return it->get<int64_t>();
     return fallback;
 }
 
@@ -68,9 +71,20 @@ void Cloud::Start(const std::string& serverUrl, const std::string& refreshToken,
         std::lock_guard lock(m_mutex);
         m_server = serverUrl;
         m_refresh = refreshToken;
+        m_access.clear();
+        m_accessExpiry = 0;
         m_userName = userName;
+        m_userCode.clear();
+        m_verificationUrl.clear();
+        m_deviceCode.clear();
+        m_error.clear();
+        m_pcs.clear();
+        m_pollInterval = 3;
+        m_codeExpiry = 0;
         m_persist = std::move(persist);
     }
+    m_signInRequested = false;
+    m_refreshNow = false;
     {
         std::lock_guard lock(m_requestMutex);
         m_stopping = false;
@@ -122,7 +136,7 @@ void Cloud::RequestLoop() {
             request = std::move(m_requests.front());
             m_requests.pop_front();
         }
-        request();
+        if (request) request();
     }
 }
 
@@ -153,18 +167,29 @@ std::vector<CloudPc> Cloud::Pcs() {
 }
 
 void Cloud::BeginSignIn() {
+    std::lock_guard lock(m_mutex);
+    m_deviceCode.clear();
+    m_userCode.clear();
+    m_verificationUrl.clear();
+    m_error.clear();
+    m_codeExpiry = 0;
     m_state = SignInState::RequestingCode;
     m_signInRequested = true;
 }
 
 void Cloud::CancelSignIn() {
+    m_signInRequested = false;
     std::lock_guard lock(m_mutex);
     m_deviceCode.clear();
     m_userCode.clear();
+    m_verificationUrl.clear();
+    m_error.clear();
+    m_codeExpiry = 0;
     m_state = m_refresh.empty() ? SignInState::SignedOut : SignInState::SignedIn;
 }
 
 void Cloud::SignOut() {
+    m_signInRequested = false;
     std::lock_guard refreshLock(m_refreshMutex);
     std::string refresh;
     std::function<void(const std::string&, const std::string&)> persist;
@@ -179,8 +204,11 @@ void Cloud::SignOut() {
         m_pcs.clear();
         m_deviceCode.clear();
         m_userCode.clear();
+        m_verificationUrl.clear();
+        m_error.clear();
+        m_codeExpiry = 0;
+        m_state = SignInState::SignedOut;
     }
-    m_state = SignInState::SignedOut;
     if (persist && m_running) persist("", "");
     if (!refresh.empty()) EnqueueRequest([this, refresh] { Api("POST", "/auth/logout", json{{"refreshToken", refresh}}); });
 }
@@ -197,11 +225,21 @@ json Cloud::Api(const std::string& method, const std::string& path, const json& 
         if (status) *status = 0;
         return json::object();
     }
-    const auto r = Platform::Http(method, server + "/api/v1" + path, body.is_null() ? "" : body.dump(), access, timeoutMs);
+    std::string payload;
+    if (!body.is_null()) {
+        try {
+            payload = body.dump(-1, ' ', false, json::error_handler_t::replace);
+        } catch (...) {
+            if (status) *status = 0;
+            return json::object();
+        }
+    }
+    const auto r = Platform::Http(method, server + "/api/v1" + path, payload, access, timeoutMs);
     if (status) *status = r.status;
     if (r.body.empty()) return json::object();
     try {
-        return json::parse(r.body);
+        json parsed = json::parse(r.body);
+        return parsed.is_object() ? std::move(parsed) : json::object();
     } catch (...) {
         return json::object();
     }
@@ -237,9 +275,11 @@ bool Cloud::EnsureAccess(bool forceRefresh) {
             m_pcs.clear();
             m_deviceCode.clear();
             m_userCode.clear();
+            m_verificationUrl.clear();
+            m_codeExpiry = 0;
             m_error = "Your sign-in expired. Sign in again to reach PCs on other networks.";
+            if (m_state == SignInState::SignedIn) m_state = SignInState::SignedOut;
         }
-        m_state = SignInState::SignedOut;
         if (persist && m_running) persist("", "");
         if (!refresh.empty())
             EnqueueRequest([this, refresh] { Api("POST", "/auth/logout", json{{"refreshToken", refresh}}); });
@@ -248,7 +288,11 @@ bool Cloud::EnsureAccess(bool forceRefresh) {
     if (status != 200) return false;
     const std::string access = JsonStr(r, "accessToken");
     if (access.empty()) {
-        ClearAccess();
+        std::lock_guard lock(m_mutex);
+        if (m_refresh == refresh) {
+            m_access.clear();
+            m_accessExpiry = 0;
+        }
         return false;
     }
     std::string newRefresh, name;
@@ -257,11 +301,13 @@ bool Cloud::EnsureAccess(bool forceRefresh) {
         std::lock_guard lock(m_mutex);
         if (m_refresh != refresh || m_state != SignInState::SignedIn) return false;
         m_access = access;
-        m_refresh = JsonStr(r, "refreshToken", m_refresh);
+        const std::string nextRefresh = JsonStr(r, "refreshToken");
+        if (!nextRefresh.empty()) m_refresh = nextRefresh;
         const int64_t windowSec = ComputeCloudAccessWindowSec(JsonInt64(r, "expiresIn", 3600));
         m_accessExpiry = rc::NowNs() + windowSec * 1'000'000'000LL;
         const json user = JsonObj(r, "user");
-        if (!user.empty()) m_userName = JsonStr(user, "name", m_userName);
+        const std::string nextName = JsonStr(user, "name");
+        if (!nextName.empty()) m_userName = nextName;
         newRefresh = m_refresh;
         name = m_userName;
         persist = m_persist;
@@ -272,9 +318,12 @@ bool Cloud::EnsureAccess(bool forceRefresh) {
 
 void Cloud::Run() {
     int64_t lastList = 0;
+    bool hasListed = false;
     int64_t lastPoll = 0;
+    bool hasPolled = false;
     while (m_running) {
         rc::SleepMs(200);
+        if (!m_running) break;
         const int64_t now = rc::NowNs();
 
         if (m_signInRequested.exchange(false)) {
@@ -286,28 +335,49 @@ void Cloud::Run() {
             std::lock_guard lock(m_mutex);
             if (m_state != SignInState::RequestingCode) continue;
             if (status == 200) {
-                m_deviceCode = JsonStr(r, "deviceCode");
-                m_userCode = JsonStr(r, "userCode");
+                const std::string deviceCode = JsonStr(r, "deviceCode");
+                const std::string userCode = JsonStr(r, "userCode");
+                if (deviceCode.empty() || userCode.empty()) {
+                    m_deviceCode.clear();
+                    m_userCode.clear();
+                    m_verificationUrl.clear();
+                    m_error = "Sign-in is unavailable right now.";
+                    m_state = SignInState::Error;
+                    continue;
+                }
+                m_deviceCode = deviceCode;
+                m_userCode = userCode;
                 m_verificationUrl = JsonStr(r, "verificationUri");
                 m_pollInterval = int(ClampCloudLifetimeSec(JsonInt64(r, "interval", 3), 2, 60));
                 const int64_t codeSec = ClampCloudLifetimeSec(JsonInt64(r, "expiresIn", 600), 30, 86400);
-                m_codeExpiry = now + codeSec * 1'000'000'000LL;
+                m_codeExpiry = rc::NowNs() + codeSec * 1'000'000'000LL;
                 m_error.clear();
                 m_state = SignInState::WaitingForApproval;
+                hasPolled = false;
+                lastPoll = 0;
             } else {
+                m_deviceCode.clear();
+                m_userCode.clear();
+                m_verificationUrl.clear();
                 m_error = status == 0 ? "Can't reach the RinCast server. Check your internet connection."
                                       : JsonStr(r, "message", "Sign-in is unavailable right now.");
                 m_state = SignInState::Error;
             }
         }
 
-        if (m_state == SignInState::WaitingForApproval && now - lastPoll > int64_t(m_pollInterval) * 1'000'000'000LL) {
+        if (m_state == SignInState::WaitingForApproval &&
+            (!hasPolled || now - lastPoll >= int64_t(m_pollInterval) * 1'000'000'000LL)) {
+            hasPolled = true;
             lastPoll = now;
             std::string deviceCode;
             {
                 std::lock_guard lock(m_mutex);
+                if (m_state != SignInState::WaitingForApproval) continue;
                 deviceCode = m_deviceCode;
                 if (now > m_codeExpiry) {
+                    m_deviceCode.clear();
+                    m_userCode.clear();
+                    m_verificationUrl.clear();
                     m_state = SignInState::Error;
                     m_error = "The code expired. Try again.";
                     continue;
@@ -316,12 +386,18 @@ void Cloud::Run() {
             if (deviceCode.empty()) continue;
             int status = 0;
             const json r = Api("POST", "/device/token", json{{"deviceCode", deviceCode}}, &status);
+            if (!m_running) break;
             if (status == 200) {
                 const std::string access = JsonStr(r, "accessToken");
                 if (access.empty()) {
                     std::lock_guard lock(m_mutex);
-                    m_error = "Sign-in response was missing an access token.";
-                    m_state = SignInState::Error;
+                    if (m_deviceCode == deviceCode && m_state == SignInState::WaitingForApproval) {
+                        m_deviceCode.clear();
+                        m_userCode.clear();
+                        m_verificationUrl.clear();
+                        m_error = "Sign-in response was missing an access token.";
+                        m_state = SignInState::Error;
+                    }
                     continue;
                 }
                 std::string refresh, name;
@@ -333,11 +409,13 @@ void Cloud::Run() {
                         m_access = access;
                         m_refresh = JsonStr(r, "refreshToken");
                         const int64_t windowSec = ComputeCloudAccessWindowSec(JsonInt64(r, "expiresIn", 3600));
-                        m_accessExpiry = now + windowSec * 1'000'000'000LL;
+                        m_accessExpiry = rc::NowNs() + windowSec * 1'000'000'000LL;
                         const json user = JsonObj(r, "user");
                         m_userName = JsonStr(user, "name");
                         m_deviceCode.clear();
                         m_userCode.clear();
+                        m_verificationUrl.clear();
+                        m_error.clear();
                         refresh = m_refresh;
                         name = m_userName;
                         persist = m_persist;
@@ -352,6 +430,9 @@ void Cloud::Run() {
             } else if (JsonStr(r, "error") == "expired_token") {
                 std::lock_guard lock(m_mutex);
                 if (m_state == SignInState::WaitingForApproval && m_deviceCode == deviceCode) {
+                    m_deviceCode.clear();
+                    m_userCode.clear();
+                    m_verificationUrl.clear();
                     m_state = SignInState::Error;
                     m_error = "The code expired. Try again.";
                 }
@@ -360,12 +441,14 @@ void Cloud::Run() {
             }
         }
 
-        if (m_state == SignInState::SignedIn && (m_refreshNow.exchange(false) || now - lastList > 15'000'000'000LL)) {
+        if (m_state == SignInState::SignedIn &&
+            (m_refreshNow.exchange(false) || !hasListed || now - lastList >= 15'000'000'000LL)) {
+            hasListed = true;
             lastList = now;
             if (!EnsureAccess()) continue;
             int status = 0;
             json r = Api("GET", "/pcs", json(), &status);
-            if (status == 401 && EnsureAccess(true)) {
+            if (status == 401 && m_running && EnsureAccess(true)) {
                 r = Api("GET", "/pcs", json(), &status);
             }
             if (status == 200) {
@@ -376,7 +459,7 @@ void Cloud::Run() {
                                    JsonBool(p, "busy")});
                 }
                 std::lock_guard lock(m_mutex);
-                m_pcs = std::move(pcs);
+                if (m_state == SignInState::SignedIn) m_pcs = std::move(pcs);
             }
         }
     }
@@ -404,6 +487,7 @@ void Cloud::Connect(const std::string& pcId, const std::string& pcName,
         }
         ConnectTarget t;
         t.name = JsonStr(r, "pcName", pcName);
+        if (t.name.empty()) t.name = pcName;
         t.cloudSession = JsonStr(r, "sessionId");
         t.connectSecret = JsonStr(r, "connectSecret");
         t.sessionToken = JsonStr(r, "relayToken");
@@ -433,3 +517,4 @@ void Cloud::Connect(const std::string& pcId, const std::string& pcName,
 }
 
 }  // namespace rv
+

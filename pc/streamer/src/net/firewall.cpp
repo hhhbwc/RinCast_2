@@ -102,8 +102,9 @@ std::wstring Quote(const std::wstring& s) {
 
 // One elevated PowerShell script; exit code 0 when it went through.
 bool RunScript(const std::wstring& script) {
-    wchar_t system[MAX_PATH];
-    GetSystemDirectoryW(system, MAX_PATH);
+    wchar_t system[MAX_PATH]{};
+    const UINT n = GetSystemDirectoryW(system, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return false;
     const std::wstring ps = std::wstring(system) + L"\\WindowsPowerShell\\v1.0\\powershell.exe";
     const std::wstring wrapped = L"$ErrorActionPreference='Stop'; try { " + script + L" } catch { exit 1 }";
     return RunElevated(ps, L"-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + Base64(wrapped), true) == 0;

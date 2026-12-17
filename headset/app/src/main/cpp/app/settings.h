@@ -56,7 +56,7 @@ struct HeadsetSettings {
     // Desktop
     float curvature = 0.35f;            // 0 flat .. 1 strongly curved
     bool sharpLayers = true;            // monitors as compositor layers
-    float screenDistance = 1.35f;
+    float screenDistance = 2.4f;
     bool desktopInput = true;           // send pointer and click events to PC monitors
     bool usePcKeyboard = false;         // prefer Windows touch keyboard over built-in 3D keyboard
     bool usePcKeyboardV22Migrated = true;  // V2.2: one-time migration from legacy default usePcKeyboard=true
@@ -64,6 +64,7 @@ struct HeadsetSettings {
     // Audio
     bool streamAudio = true;
     bool micPassthrough = true;
+    int micNoiseSuppression = 1;        // 0 = off, 1 = light, 2 = strong
     float volume = 1.0f;
     float micVolume = 1.0f;             // 0 .. 2
     bool music = true;                  // while no PC is connected

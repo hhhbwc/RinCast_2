@@ -58,7 +58,12 @@ class Keyboard {
     void SetVisible(bool visible);
     void SetDirectVk(bool on);
     // Where it opens: BetterFrame's spot, in front, below the eyes, leaning back like a laptop.
-    Pose PlaceInFront(const Pose& head) const;
+    // Where the keyboard opens. `below`/`belowHeightM` describe a panel it must stay under
+    // (the dock): the keyboard is pushed down until its top edge sits `gapM` clear of that
+    // panel's bottom edge as seen from the eye, so the two can never cover each other however
+    // either one is later resized. Pass nullptr for the plain in-front placement.
+    Pose PlaceInFront(const Pose& head, const Pose* below = nullptr, float belowHeightM = 0.f,
+                      float gapM = 0.05f) const;
     static const std::vector<std::string>& ThemeNames();
     State& PreviewState() { return m_st; }  // (tools/ui-preview)
     // Opens its language ("lang") or key layout ("fmt") picker, as BetterFrame's settings do.
@@ -130,7 +135,7 @@ class Keyboard {
     void ModsUsed();
     bool ShiftHeld() const;
     bool DirectVkActive() const;
-    void ReleaseDirectShift();
+    void ClearComposition();
     void Flash(const std::string& msg, float secs = 2.5f);
     void Sound(bool big);
 
@@ -154,6 +159,7 @@ class Keyboard {
     bool DrawSwipe(Swipe& sw) const;
     float KeyW() const;
     std::map<std::string, Pt> SwipeKeys(float* kw) const;
+    void WarmSwipe();
     void FinishSwipe(int slot, float now);
     void PickSuggestion(int i);
     void NoteWord(const Key& k);
@@ -177,6 +183,7 @@ class Keyboard {
     // layout
     std::vector<Item> m_items;
     std::string m_layoutKey;
+    uint64_t m_emojiListVersion = 0;
     float m_W = 1600, m_H = 700, m_top = 0;  // image size; canvas margin above it
     float m_upx = 100, m_uph = 80, m_gap = 10, m_margin = 20, m_widthM = 0.6f;
     float m_barPx = 20, m_pickCap = 20;  // the top bar's text size; the language picker's
@@ -208,10 +215,6 @@ class Keyboard {
     float m_msgUntil = 0;
     bool m_visible = false;
     bool m_directVk = true;
-    // DirectVk Shift gesture (product decision): single tap sends VK_SHIFT down+up to toggle
-    // Windows IME CN/EN rather than latching Shift for the next letter; hold Shift + tap with
-    // the other hand types uppercase/symbols, double-tap toggles Caps Lock.
-    bool m_directShiftDown = false;
     float m_now = 0;
 
     // romaji, Korean, Vietnamese
@@ -225,7 +228,6 @@ class Keyboard {
     int m_wordSel = -1;
     bool m_wordsDue = false;
     float m_previewT = 0;
-    size_t m_previewN = 0;
 };
 
 }  // namespace rv::kb

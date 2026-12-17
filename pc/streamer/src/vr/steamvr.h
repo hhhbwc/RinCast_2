@@ -68,6 +68,7 @@ bool IsRunning();
 void Launch();
 // Puts SteamVR's own driver choice back if a forced one was left behind; call once at start.
 void WatchForcedDriver();
+void StopForcedDriverWatch();
 void Shutdown();
 void Restart();
 

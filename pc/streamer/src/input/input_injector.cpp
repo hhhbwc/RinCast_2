@@ -7,12 +7,14 @@
 #include <shellapi.h>
 #include <windows.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <thread>
@@ -37,21 +39,27 @@ bool IsExtended(unsigned short vk) {
     return false;
 }
 
+void FillKeyInput(INPUT& in, unsigned short vk, bool down) {
+    in = {};
+    in.type = INPUT_KEYBOARD;
+    in.ki.wVk = vk;
+    const UINT vsc = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX);
+    in.ki.wScan = WORD(vsc & 0xFFu);
+    const bool extended = IsExtended(vk) || ((vsc & 0xFF00u) == 0xE000u);
+    in.ki.dwFlags = (down ? 0 : KEYEVENTF_KEYUP) | (extended ? KEYEVENTF_EXTENDEDKEY : 0);
+}
+
 std::atomic<bool> g_blocked{false};
 thread_local bool g_inReleaseAll = false;
 
-std::vector<INPUT> BuildHeldReleaseBatch() {
-    std::set<int> buttons;
-    std::set<unsigned short> keys;
-    {
-        std::lock_guard lock(g_mutex);
-        buttons = g_buttonsDown;
-        keys = g_keysDown;
-        g_buttonsDown.clear();
-        g_keysDown.clear();
-        g_wheelX = 0.f;
-        g_wheelY = 0.f;
-    }
+std::vector<INPUT> BuildHeldReleaseBatchLocked() {
+    std::set<int> buttons = std::move(g_buttonsDown);
+    std::set<unsigned short> keys = std::move(g_keysDown);
+    g_buttonsDown.clear();
+    g_keysDown.clear();
+    g_wheelX = 0.f;
+    g_wheelY = 0.f;
+
     std::vector<INPUT> out;
     out.reserve(buttons.size() + keys.size());
     for (int b : buttons) {
@@ -72,17 +80,22 @@ std::vector<INPUT> BuildHeldReleaseBatch() {
     }
     for (unsigned short vk : keys) {
         INPUT in{};
-        in.type = INPUT_KEYBOARD;
-        in.ki.wVk = vk;
-        in.ki.wScan = WORD(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX) & 0xFF);
-        in.ki.dwFlags = KEYEVENTF_KEYUP | (IsExtended(vk) ? KEYEVENTF_EXTENDEDKEY : 0);
+        FillKeyInput(in, vk, false);
         out.push_back(in);
     }
     return out;
 }
 
+std::vector<INPUT> BuildHeldReleaseBatch() {
+    std::lock_guard lock(g_mutex);
+    return BuildHeldReleaseBatchLocked();
+}
+
 // Async CaptureHost sender: keeps the network receive thread completely non-blocking.
-struct CapturePipeState {
+// Each worker thread owns its own shared_ptr<CapturePipeWorker> so a timed-out detach
+// during ShutdownCaptureHost() can never touch destroyed static globals on process exit
+// or clobber a subsequent worker's workerDone flag on ConfigureCaptureHost() re-entry.
+struct CapturePipeWorker {
     static constexpr size_t kQueueCap = 256;
     static constexpr uint32_t kIpcMagic = 0x52434348u;
     static constexpr uint32_t kOpSendInput = 1;
@@ -109,12 +122,9 @@ struct CapturePipeState {
     std::wstring pipePath;
     uint8_t nonce[16]{};
     uint32_t expectedServerPid = 0;
-    bool configured = false;
     bool stop = false;
-    bool workerDone = true;
-    uint64_t generation = 0;
+    bool workerDone = false;
     uint64_t dropped = 0;
-    std::thread worker;
 
     static bool ParseHex16(const std::wstring& hex, uint8_t out[16]) {
         if (hex.size() != 32) return false;
@@ -155,17 +165,54 @@ struct CapturePipeState {
         return true;
     }
 
-    void RunWorker(uint64_t myGen) {
+    static bool IsAbsoluteMoveOnlyInput(const INPUT& in) {
+        if (in.type != INPUT_MOUSE) return false;
+        const DWORD flags = in.mi.dwFlags;
+        return (flags & MOUSEEVENTF_MOVE) != 0 && (flags & MOUSEEVENTF_ABSOLUTE) != 0 &&
+               (flags & ~(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)) == 0;
+    }
+
+    static bool HasReleaseEvent(const std::vector<INPUT>& b) {
+        for (const INPUT& in : b) {
+            if (in.type == INPUT_KEYBOARD && (in.ki.dwFlags & KEYEVENTF_KEYUP)) return true;
+            if (in.type == INPUT_MOUSE &&
+                (in.mi.dwFlags & (MOUSEEVENTF_LEFTUP | MOUSEEVENTF_RIGHTUP | MOUSEEVENTF_MIDDLEUP | MOUSEEVENTF_XUP))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void EvictOneLocked(bool preferBackOnTie) {
+        if (queue.empty()) return;
+        auto it = std::find_if(queue.begin(), queue.end(), [](const std::vector<INPUT>& b) {
+            return b.size() == 1 && IsAbsoluteMoveOnlyInput(b[0]);
+        });
+        if (it == queue.end()) {
+            it = std::find_if(queue.begin(), queue.end(),
+                              [](const std::vector<INPUT>& b) { return !HasReleaseEvent(b); });
+        }
+        if (it != queue.end()) {
+            queue.erase(it);
+        } else if (preferBackOnTie) {
+            queue.pop_back();
+        } else {
+            queue.pop_front();
+        }
+        ++dropped;
+    }
+
+    static void RunWorker(std::shared_ptr<CapturePipeWorker> state) {
         HANDLE pipe = INVALID_HANDLE_VALUE;
         uint64_t seq = 0;
-        DWORD backoffMs = 250;
+        uint32_t backoffMs = 250;
         ULONGLONG nextConnectMs = 0;
         bool fastRetryUsed = false;
         int connectFails = 0;
 
         auto isStale = [&]() -> bool {
-            std::lock_guard lock(mutex);
-            return stop || generation != myGen;
+            std::lock_guard lock(state->mutex);
+            return state->stop;
         };
 
         auto releaseHeldOnDisconnect = [&] {
@@ -175,19 +222,19 @@ struct CapturePipeState {
             g_inReleaseAll = true;
             const UINT localSent = SendInput(UINT(rel.size()), rel.data(), sizeof(INPUT));
             g_inReleaseAll = false;
-            if (localSent == 0) {
-                // Likely on a secure desktop where local SendInput is blocked: prepend key-ups
-                // in chunks <= 64 so they are never dropped even under queue pressure.
-                std::lock_guard lock(mutex);
-                if (!stop && generation == myGen) {
+            if (localSent < rel.size()) {
+                // Secure desktop or partial injection: prepend only unsent releases in chunks <= 64
+                // so they are never dropped even under queue pressure.
+                std::lock_guard lock(state->mutex);
+                if (!state->stop) {
                     std::vector<std::vector<INPUT>> chunks;
-                    for (size_t off = 0; off < rel.size(); off += 64) {
+                    for (size_t off = localSent; off < rel.size(); off += 64) {
                         const size_t n = std::min<size_t>(64, rel.size() - off);
                         chunks.emplace_back(rel.begin() + off, rel.begin() + off + n);
                     }
                     for (auto it = chunks.rbegin(); it != chunks.rend(); ++it) {
-                        if (queue.size() >= kQueueCap) queue.pop_back();
-                        queue.push_front(std::move(*it));
+                        if (state->queue.size() >= kQueueCap) state->EvictOneLocked(true);
+                        state->queue.push_front(std::move(*it));
                     }
                 }
             }
@@ -202,6 +249,7 @@ struct CapturePipeState {
         };
 
         auto reloadPipeInfo = [&]() -> bool {
+            if (isStale()) return false;
             std::vector<uint8_t> bytes;
             if (!ReadFileBytes(DataDir() / L"capture-pipe.json", bytes)) return false;
             try {
@@ -214,12 +262,14 @@ struct CapturePipeState {
                         const std::wstring newPath = L"\\\\.\\pipe\\" + newPipe;
                         uint32_t newPid = 0;
                         if (j.contains("pid") && j["pid"].is_number_unsigned()) newPid = j["pid"].get<uint32_t>();
-                        std::lock_guard lock(mutex);
-                        const bool changed = (newPath != pipePath) || (std::memcmp(nonce, newNonce, 16) != 0) ||
-                                             (newPid != 0 && newPid != expectedServerPid);
-                        pipePath = newPath;
-                        std::memcpy(nonce, newNonce, 16);
-                        expectedServerPid = newPid;
+                        std::lock_guard lock(state->mutex);
+                        if (state->stop) return false;
+                        const bool changed = (newPath != state->pipePath) ||
+                                             (std::memcmp(state->nonce, newNonce, 16) != 0) ||
+                                             (newPid != 0 && newPid != state->expectedServerPid);
+                        state->pipePath = newPath;
+                        std::memcpy(state->nonce, newNonce, 16);
+                        state->expectedServerPid = newPid;
                         return changed;
                     }
                 }
@@ -237,27 +287,32 @@ struct CapturePipeState {
             uint8_t nonceCopy[16]{};
             uint32_t expectedPidCopy = 0;
             {
-                std::lock_guard lock(mutex);
-                if (!configured || stop) return false;
-                path = pipePath;
-                std::memcpy(nonceCopy, nonce, 16);
-                expectedPidCopy = expectedServerPid;
+                std::lock_guard lock(state->mutex);
+                if (state->stop) return false;
+                path = state->pipePath;
+                std::memcpy(nonceCopy, state->nonce, 16);
+                expectedPidCopy = state->expectedServerPid;
             }
             if (expectedPidCopy == 0) {
                 reloadPipeInfo();
-                std::lock_guard lock(mutex);
-                path = pipePath;
-                std::memcpy(nonceCopy, nonce, 16);
-                expectedPidCopy = expectedServerPid;
+                std::lock_guard lock(state->mutex);
+                if (state->stop) return false;
+                path = state->pipePath;
+                std::memcpy(nonceCopy, state->nonce, 16);
+                expectedPidCopy = state->expectedServerPid;
             }
 
             auto handleFail = [&] {
                 ++connectFails;
                 const bool changed = reloadPipeInfo();
-                const uint32_t delay = rc_ipc::ComputePipeRetryDelayMs(reinterpret_cast<uint32_t&>(backoffMs), changed,
-                                                                        fastRetryUsed, 250, 1500);
+                const uint32_t delay = rc_ipc::ComputePipeRetryDelayMs(backoffMs, changed, fastRetryUsed, 250, 1500);
                 nextConnectMs = now + delay;
             };
+
+            if (path.empty()) {
+                handleFail();
+                return false;
+            }
 
             HANDLE h = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
                                    SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
@@ -296,31 +351,45 @@ struct CapturePipeState {
         while (true) {
             std::vector<INPUT> batch;
             {
-                std::unique_lock lock(mutex);
-                cv.wait(lock, [&] { return stop || generation != myGen || !queue.empty(); });
-                if (stop || generation != myGen) break;
+                std::unique_lock lock(state->mutex);
+                state->cv.wait(lock, [&] { return state->stop || !state->queue.empty(); });
+                if (state->stop) break;
                 if (pipe == INVALID_HANDLE_VALUE) {
                     const ULONGLONG now = GetTickCount64();
                     if (now < nextConnectMs) {
                         const ULONGLONG waitMs = std::min<ULONGLONG>(nextConnectMs - now, 250);
-                        cv.wait_for(lock, std::chrono::milliseconds(waitMs),
-                                    [&] { return stop || generation != myGen; });
+                        state->cv.wait_for(lock, std::chrono::milliseconds(waitMs), [&] { return state->stop; });
                         continue;
                     }
                 }
-                if (queue.empty()) continue;
-                batch = std::move(queue.front());
-                queue.pop_front();
+                if (state->queue.empty()) continue;
+                batch = std::move(state->queue.front());
+                state->queue.pop_front();
+                // Drain consecutive queued batches up to the 64-INPUT IPC limit to cut pipe round-trips.
+                while (!state->queue.empty() && batch.size() + state->queue.front().size() <= 64) {
+                    auto& next = state->queue.front();
+                    batch.insert(batch.end(), next.begin(), next.end());
+                    state->queue.pop_front();
+                }
             }
             if (batch.empty() || batch.size() > 64) continue;
             if (!ensureConnected()) {
+                bool stillActive = false;
                 {
-                    std::lock_guard lock(mutex);
-                    if (!stop && generation == myGen && queue.size() < kQueueCap) {
-                        queue.push_front(std::move(batch));
+                    std::lock_guard lock(state->mutex);
+                    stillActive = !state->stop;
+                    if (stillActive) {
+                        if (state->queue.size() < kQueueCap) {
+                            state->queue.push_front(std::move(batch));
+                        } else if (HasReleaseEvent(batch)) {
+                            state->EvictOneLocked(true);
+                            state->queue.push_front(std::move(batch));
+                        } else {
+                            ++state->dropped;
+                        }
                     }
                 }
-                g_blocked.store(true, std::memory_order_relaxed);
+                if (stillActive) g_blocked.store(true, std::memory_order_relaxed);
                 continue;
             }
             IpcInputHeader hdr{kIpcMagic, kOpSendInput, ++seq, uint32_t(batch.size())};
@@ -328,27 +397,51 @@ struct CapturePipeState {
             if (!WriteAll(pipe, &hdr, sizeof(hdr)) ||
                 !WriteAll(pipe, batch.data(), DWORD(batch.size() * sizeof(INPUT))) ||
                 !ReadAll(pipe, &sent, sizeof(sent))) {
+                // Preserve key-up / mouse-up events from the failed batch (their held state was
+                // already removed before Send(), so BuildHeldReleaseBatch() will not emit them).
+                std::vector<INPUT> failedUps;
+                for (const INPUT& in : batch) {
+                    const bool isKeyUp = (in.type == INPUT_KEYBOARD) && ((in.ki.dwFlags & KEYEVENTF_KEYUP) != 0);
+                    const bool isMouseUp =
+                        (in.type == INPUT_MOUSE) &&
+                        ((in.mi.dwFlags &
+                          (MOUSEEVENTF_LEFTUP | MOUSEEVENTF_RIGHTUP | MOUSEEVENTF_MIDDLEUP | MOUSEEVENTF_XUP)) != 0);
+                    if (isKeyUp || isMouseUp) failedUps.push_back(in);
+                }
                 closePipe(true);
-                g_blocked.store(true, std::memory_order_relaxed);
+                if (!failedUps.empty()) {
+                    std::lock_guard lock(state->mutex);
+                    if (!state->stop) {
+                        if (state->queue.size() >= kQueueCap) state->EvictOneLocked(true);
+                        state->queue.push_front(std::move(failedUps));
+                    }
+                }
+                if (!isStale()) g_blocked.store(true, std::memory_order_relaxed);
                 continue;
             }
-            g_blocked.store(sent == 0, std::memory_order_relaxed);
+            if (!isStale()) g_blocked.store(sent < batch.size(), std::memory_order_relaxed);
         }
         closePipe(false);
         {
-            std::lock_guard lock(mutex);
-            workerDone = true;
+            std::lock_guard lock(state->mutex);
+            state->workerDone = true;
         }
-        doneCv.notify_all();
+        state->doneCv.notify_all();
     }
 
     bool Enqueue(const INPUT* inputs, UINT count) {
         if (!inputs || count == 0 || count > 64) return false;
         std::lock_guard lock(mutex);
-        if (!configured || stop) return false;
+        if (stop) return false;
+        // Coalesce consecutive absolute move-only events at the tail to avoid flooding the IPC queue.
+        if (count == 1 && IsAbsoluteMoveOnlyInput(inputs[0]) && !queue.empty() && queue.back().size() == 1 &&
+            IsAbsoluteMoveOnlyInput(queue.back()[0])) {
+            queue.back()[0] = inputs[0];
+            cv.notify_one();
+            return true;
+        }
         if (queue.size() >= kQueueCap) {
-            queue.pop_front();
-            ++dropped;
+            EvictOneLocked(false);
         }
         queue.emplace_back(inputs, inputs + count);
         cv.notify_one();
@@ -356,9 +449,71 @@ struct CapturePipeState {
     }
 };
 
+struct CapturePipeState {
+    std::mutex lifecycleMutex;
+    std::mutex activeMutex;
+    std::shared_ptr<CapturePipeWorker> active;
+    std::thread worker;
+
+    bool Enqueue(const INPUT* inputs, UINT count) {
+        std::shared_ptr<CapturePipeWorker> w;
+        {
+            std::lock_guard lock(activeMutex);
+            w = active;
+        }
+        return w && w->Enqueue(inputs, count);
+    }
+
+    void ShutdownLocked() {
+        std::shared_ptr<CapturePipeWorker> oldWorker;
+        std::thread oldThread;
+        {
+            std::lock_guard lock(activeMutex);
+            oldWorker = std::move(active);
+            oldThread = std::move(worker);
+        }
+        if (oldWorker) {
+            {
+                std::lock_guard lock(oldWorker->mutex);
+                oldWorker->stop = true;
+                oldWorker->queue.clear();
+            }
+            oldWorker->cv.notify_all();
+        }
+        if (oldThread.joinable()) {
+            bool finished = false;
+            if (oldWorker) {
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+                while (!finished) {
+                    // Re-issue CancelSynchronousIo across wait slices in case the worker entered
+                    // ReadFile/WriteFile right after the first cancellation attempt.
+                    CancelSynchronousIo(reinterpret_cast<HANDLE>(oldThread.native_handle()));
+                    std::unique_lock lock(oldWorker->mutex);
+                    if (oldWorker->workerDone) {
+                        finished = true;
+                        break;
+                    }
+                    const auto now = std::chrono::steady_clock::now();
+                    if (now >= deadline) break;
+                    const auto sliceEnd = std::min(deadline, now + std::chrono::milliseconds(100));
+                    finished = oldWorker->doneCv.wait_until(lock, sliceEnd, [&] { return oldWorker->workerDone; });
+                }
+            } else {
+                CancelSynchronousIo(reinterpret_cast<HANDLE>(oldThread.native_handle()));
+            }
+            if (finished) {
+                oldThread.join();
+            } else {
+                oldThread.detach();
+            }
+        }
+    }
+};
+
 CapturePipeState g_capturePipe;
 
 void Send(INPUT* inputs, UINT count) {
+    if (!inputs || count == 0) return;
     static thread_local ULONGLONG lastCheckMs = 0;
     const ULONGLONG nowMs = GetTickCount64();
     if (nowMs - lastCheckMs >= 100) {
@@ -366,36 +521,40 @@ void Send(INPUT* inputs, UINT count) {
         SwitchThreadToInputDesktop();
     }
     UINT sent = SendInput(count, inputs, sizeof(INPUT));
-    if (sent == 0) {
+    if (sent < count) {
         lastCheckMs = nowMs;
         if (SwitchThreadToInputDesktop()) {
-            sent = SendInput(count, inputs, sizeof(INPUT));
+            sent += SendInput(count - sent, inputs + sent, sizeof(INPUT));
         }
     }
-    if (sent == 0 && !g_inReleaseAll && g_capturePipe.Enqueue(inputs, count)) {
-        return;
+    if (sent < count && !g_inReleaseAll) {
+        bool allEnqueued = true;
+        for (UINT off = sent; off < count; off += 64) {
+            const UINT n = std::min<UINT>(64, count - off);
+            if (!g_capturePipe.Enqueue(inputs + off, n)) {
+                allEnqueued = false;
+                break;
+            }
+        }
+        if (allEnqueued) return;
     }
-    g_blocked.store(sent == 0, std::memory_order_relaxed);
+    g_blocked.store(sent < count, std::memory_order_relaxed);
 }
 
 }  // namespace
 
 void MoveMouse(const MonitorInfo& monitor, float u, float v) {
     if (!std::isfinite(u) || !std::isfinite(v)) return;
-    u = std::clamp(u, 0.f, 1.f);
-    v = std::clamp(v, 0.f, 1.f);
     const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
     const int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
     const int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
     const int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-    const float monW = float(std::max<long>(1L, monitor.desktopRect.right - monitor.desktopRect.left - 1));
-    const float monH = float(std::max<long>(1L, monitor.desktopRect.bottom - monitor.desktopRect.top - 1));
-    const float px = float(monitor.desktopRect.left) + u * monW;
-    const float py = float(monitor.desktopRect.top) + v * monH;
+    LONG dx = 0, dy = 0;
+    if (!ComputeVirtualDesktopCursor(monitor.desktopRect, u, v, vx, vy, vw, vh, dx, dy)) return;
     INPUT in{};
     in.type = INPUT_MOUSE;
-    in.mi.dx = LONG(std::lround((px - vx) * 65535.0 / std::max(vw - 1, 1)));
-    in.mi.dy = LONG(std::lround((py - vy) * 65535.0 / std::max(vh - 1, 1)));
+    in.mi.dx = dx;
+    in.mi.dy = dy;
     in.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
     Send(&in, 1);
 }
@@ -414,17 +573,17 @@ void MouseButton(int button, bool down) {
             break;
         default: return;
     }
-    {
-        std::lock_guard lock(g_mutex);
-        if (down)
-            g_buttonsDown.insert(button);
-        else
-            g_buttonsDown.erase(button);
-    }
+    std::lock_guard lock(g_mutex);
+    if (down)
+        g_buttonsDown.insert(button);
+    else
+        g_buttonsDown.erase(button);
     Send(&in, 1);
 }
 
 void MouseWheel(float dx, float dy) {
+    if (!std::isfinite(dx)) dx = 0.f;
+    if (!std::isfinite(dy)) dy = 0.f;
     INPUT ins[2]{};
     UINT count = 0;
     {
@@ -448,23 +607,19 @@ void MouseWheel(float dx, float dy) {
 }
 
 void Key(unsigned short vk, bool down) {
-    if (vk == 0 || vk > 254) return;
+    if (vk == 0 || vk > 254 || vk == VK_PACKET) return;
     INPUT in{};
-    in.type = INPUT_KEYBOARD;
-    in.ki.wVk = vk;
-    in.ki.wScan = WORD(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX) & 0xFF);
-    in.ki.dwFlags = (down ? 0 : KEYEVENTF_KEYUP) | (IsExtended(vk) ? KEYEVENTF_EXTENDEDKEY : 0);
-    {
-        std::lock_guard lock(g_mutex);
-        if (down)
-            g_keysDown.insert(vk);
-        else
-            g_keysDown.erase(vk);
-    }
+    FillKeyInput(in, vk, down);
+    std::lock_guard lock(g_mutex);
+    if (down)
+        g_keysDown.insert(vk);
+    else
+        g_keysDown.erase(vk);
     Send(&in, 1);
 }
 
 void Text(const std::wstring& text) {
+    if (text.empty()) return;
     auto batches = BuildTextInputBatches(text, 64);
     for (auto& batch : batches) {
         if (!batch.empty()) Send(batch.data(), UINT(batch.size()));
@@ -495,9 +650,13 @@ void TogglePcKeyboard() {
     }
     if (needUninit) CoUninitialize();
     if (toggled) return;
-    const HINSTANCE r1 = ShellExecuteW(
-        nullptr, L"open", L"C:\\Program Files\\Common Files\\microsoft shared\\ink\\TabTip.exe",
-        nullptr, nullptr, SW_SHOWNORMAL);
+    std::wstring tabTipPath = L"C:\\Program Files\\Common Files\\microsoft shared\\ink\\TabTip.exe";
+    wchar_t commonProgFiles[MAX_PATH]{};
+    const DWORD cch = GetEnvironmentVariableW(L"CommonProgramFiles", commonProgFiles, MAX_PATH);
+    if (cch > 0 && cch < MAX_PATH) {
+        tabTipPath = std::wstring(commonProgFiles) + L"\\microsoft shared\\ink\\TabTip.exe";
+    }
+    const HINSTANCE r1 = ShellExecuteW(nullptr, L"open", tabTipPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     if (reinterpret_cast<INT_PTR>(r1) > 32) return;
     wchar_t sysDir[MAX_PATH]{};
     const UINT n = GetSystemDirectoryW(sysDir, MAX_PATH);
@@ -508,69 +667,50 @@ void TogglePcKeyboard() {
 }
 
 void ReleaseAll() {
-    std::set<int> buttons;
-    std::set<unsigned short> keys;
-    {
-        std::lock_guard lock(g_mutex);
-        buttons = g_buttonsDown;
-        keys = g_keysDown;
-        g_wheelX = 0.f;
-        g_wheelY = 0.f;
+    std::lock_guard lock(g_mutex);
+    std::vector<INPUT> rel = BuildHeldReleaseBatchLocked();
+    for (size_t off = 0; off < rel.size(); off += 64) {
+        const UINT n = UINT(std::min<size_t>(64, rel.size() - off));
+        Send(rel.data() + off, n);
     }
-    for (int b : buttons) MouseButton(b, false);
-    for (unsigned short k : keys) Key(k, false);
 }
 
 bool InputBlocked() { return g_blocked.load(std::memory_order_relaxed); }
 
 void ConfigureCaptureHost(const std::wstring& pipeName, const std::wstring& nonceHex) {
     uint8_t nonce[16]{};
-    if (pipeName.empty() || !CapturePipeState::ParseHex16(nonceHex, nonce)) return;
-    ShutdownCaptureHost();
-    uint64_t gen = 0;
+    if (pipeName.empty() || !CapturePipeWorker::ParseHex16(nonceHex, nonce)) return;
+    std::lock_guard lifecycleLock(g_capturePipe.lifecycleMutex);
+    g_capturePipe.ShutdownLocked();
+    auto state = std::make_shared<CapturePipeWorker>();
+    state->pipePath = L"\\\\.\\pipe\\" + pipeName;
+    std::memcpy(state->nonce, nonce, 16);
+    state->expectedServerPid = 0;
+    state->stop = false;
+    state->workerDone = false;
     {
-        std::lock_guard lock(g_capturePipe.mutex);
-        g_capturePipe.pipePath = L"\\\\.\\pipe\\" + pipeName;
-        std::memcpy(g_capturePipe.nonce, nonce, 16);
-        g_capturePipe.expectedServerPid = 0;
-        g_capturePipe.configured = true;
-        g_capturePipe.stop = false;
-        g_capturePipe.workerDone = false;
-        g_capturePipe.queue.clear();
-        gen = ++g_capturePipe.generation;
+        std::lock_guard activeLock(g_capturePipe.activeMutex);
+        g_capturePipe.active = state;
+        g_capturePipe.worker = std::thread([state] { CapturePipeWorker::RunWorker(state); });
     }
-    g_capturePipe.worker = std::thread([gen] { g_capturePipe.RunWorker(gen); });
 }
 
 void ShutdownCaptureHost() {
-    {
-        std::lock_guard lock(g_capturePipe.mutex);
-        g_capturePipe.stop = true;
-        g_capturePipe.configured = false;
-        ++g_capturePipe.generation;
-        g_capturePipe.queue.clear();
-    }
-    g_capturePipe.cv.notify_all();
-    if (g_capturePipe.worker.joinable()) {
-        // Cancel any blocking synchronous pipe ReadFile/WriteFile so shutdown never hangs.
-        CancelSynchronousIo(reinterpret_cast<HANDLE>(g_capturePipe.worker.native_handle()));
-        std::unique_lock lock(g_capturePipe.mutex);
-        const bool finished = g_capturePipe.doneCv.wait_for(
-            lock, std::chrono::seconds(3), [&] { return g_capturePipe.workerDone; });
-        lock.unlock();
-        if (finished) {
-            g_capturePipe.worker.join();
-        } else {
-            g_capturePipe.worker.detach();
-        }
-    }
+    std::lock_guard lifecycleLock(g_capturePipe.lifecycleMutex);
+    g_capturePipe.ShutdownLocked();
 }
 
 bool GetCaptureHostConfig(std::wstring& outPipePath, uint8_t outNonce[16]) {
-    std::lock_guard lock(g_capturePipe.mutex);
-    if (!g_capturePipe.configured || g_capturePipe.pipePath.empty()) return false;
-    outPipePath = g_capturePipe.pipePath;
-    std::memcpy(outNonce, g_capturePipe.nonce, 16);
+    std::shared_ptr<CapturePipeWorker> state;
+    {
+        std::lock_guard activeLock(g_capturePipe.activeMutex);
+        state = g_capturePipe.active;
+    }
+    if (!state) return false;
+    std::lock_guard lock(state->mutex);
+    if (state->stop || state->pipePath.empty()) return false;
+    outPipePath = state->pipePath;
+    std::memcpy(outNonce, state->nonce, 16);
     return true;
 }
 
@@ -590,3 +730,4 @@ void WakeDisplays() {
 }
 
 }  // namespace rcs::input
+

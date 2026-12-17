@@ -2,7 +2,9 @@
 // Exercises GPU compute dispatch, QueueRead + Flush, HasPendingRead wake polling,
 // ResetPrevious across bridge skips, duplicate headsetTargetNs submit fallback,
 // and AttachMotionField -> DecodeVrMotionMetadata wire compatibility.
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -235,6 +237,91 @@ bool TestRefineTopRow(ID3D11Device* device, ID3D11DeviceContext* ctx) {
     return true;
 }
 
+bool TestLowContrastMotionAndStaticNoise(ID3D11Device* device, ID3D11DeviceContext* ctx) {
+    auto makeFrame = [&](int shiftX, int noiseSeed) -> ComPtr<ID3D11ShaderResourceView> {
+        std::vector<uint8_t> pixels(size_t(kWidth) * kHeight * 4);
+        for (uint32_t y = 0; y < kHeight; y++) {
+            for (uint32_t x = 0; x < kWidth; x++) {
+                const int sx = int(x) + shiftX;
+                const bool cell = (((sx >= 0 ? sx : -sx) / 16) + int(y / 16)) % 2 == 0;
+                int v = cell ? 136 : 120;  // realistic low/mid-contrast VR surface (~16/255)
+                if (noiseSeed != 0) {
+                    uint32_t h = (x + uint32_t(noiseSeed) * 131u) * 374761393u + y * 668265263u;
+                    h = (h ^ (h >> 13)) * 1274126177u;
+                    h ^= (h >> 16);
+                    v += int(h % 5u) - 2;  // +-2/255 TAA/shading shimmer
+                }
+                const uint8_t b = uint8_t(std::clamp(v, 0, 255));
+                const size_t idx = (size_t(y) * kWidth + x) * 4;
+                pixels[idx + 0] = b;
+                pixels[idx + 1] = b;
+                pixels[idx + 2] = b;
+                pixels[idx + 3] = 255;
+            }
+        }
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = kWidth;
+        td.Height = kHeight;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_IMMUTABLE;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SUBRESOURCE_DATA init{pixels.data(), kWidth * 4, 0};
+        ComPtr<ID3D11Texture2D> tex;
+        ComPtr<ID3D11ShaderResourceView> srv;
+        if (FAILED(device->CreateTexture2D(&td, &init, &tex)) ||
+            FAILED(device->CreateShaderResourceView(tex.Get(), nullptr, &srv)))
+            return nullptr;
+        return srv;
+    };
+
+    // 1) Low-contrast 8 px motion with +-2/255 shading shimmer must be detected cleanly.
+    {
+        rcs::MotionEstimator motion;
+        if (!motion.Init(device, kWidth, kHeight)) return false;
+        auto f0 = makeFrame(0, 1);
+        auto f1 = makeFrame(8, 2);
+        if (!f0 || !f1) return false;
+        if (motion.Process(ctx, f0.Get(), kIdentityTurn, kFov)) return false;
+        if (!motion.Process(ctx, f1.Get(), kIdentityTurn, kFov)) return false;
+        std::vector<float> field;
+        if (!motion.Read(ctx, field)) return false;
+        std::vector<int8_t> grid;
+        rc::ApplyMotionHysteresis(field, grid);
+        const auto gate = rc::JudgeMotionField(grid, int(kGridWidth), int(kGridHeight));
+        std::printf("low-contrast moving: worth=%d moving=%d coherent=%d global=%d\n",
+                    int(gate.worth), gate.moving, gate.coherent, gate.global);
+        if (!gate.worth || gate.coherent < int(kGridWidth * kGridHeight / 2)) {
+            std::printf("FAIL: low-contrast VR motion was suppressed by refine margin\n");
+            return false;
+        }
+    }
+    // 2) Static low-contrast frame with +-2/255 shimmer must stay rejected (zero false motion).
+    {
+        rcs::MotionEstimator motion;
+        if (!motion.Init(device, kWidth, kHeight)) return false;
+        auto f0 = makeFrame(0, 1);
+        auto f1 = makeFrame(0, 2);
+        if (!f0 || !f1) return false;
+        if (motion.Process(ctx, f0.Get(), kIdentityTurn, kFov)) return false;
+        if (!motion.Process(ctx, f1.Get(), kIdentityTurn, kFov)) return false;
+        std::vector<float> field;
+        if (!motion.Read(ctx, field)) return false;
+        std::vector<int8_t> grid;
+        rc::ApplyMotionHysteresis(field, grid);
+        const auto gate = rc::JudgeMotionField(grid, int(kGridWidth), int(kGridHeight));
+        std::printf("low-contrast static-noise: worth=%d moving=%d\n", int(gate.worth), gate.moving);
+        if (gate.worth || gate.moving > 0) {
+            std::printf("FAIL: static low-contrast noise produced spurious motion\n");
+            return false;
+        }
+    }
+    std::printf("PASS: low-contrast moving VR surface detected and static shimmer rejected\n");
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -257,7 +344,8 @@ int main() {
     const bool halfOk = TestHalfDecode();
     const bool coarseMeanOk = TestCoarseBoundaryMeanError(device.Get(), ctx.Get());
     const bool refineTopOk = TestRefineTopRow(device.Get(), ctx.Get());
-    if (!boundariesOk || !halfOk || !coarseMeanOk || !refineTopOk) return 1;
+    const bool lowContrastOk = TestLowContrastMotionAndStaticNoise(device.Get(), ctx.Get());
+    if (!boundariesOk || !halfOk || !coarseMeanOk || !refineTopOk || !lowContrastOk) return 1;
     rcs::MotionEstimator motion;
     if (!motion.Init(device.Get(), kWidth, kHeight)) {
         std::printf("FAIL: MotionEstimator::Init failed\n");

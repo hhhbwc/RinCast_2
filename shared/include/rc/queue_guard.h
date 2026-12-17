@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 
 #include "rc/stream_profile.h"
@@ -97,13 +98,27 @@ public:
         if (!targetKbps) return r;
         if (m_firstReportNs < 0) m_firstReportNs = nowNs;
         const bool starting = nowNs - m_firstReportNs < m_cfg.startupGraceNs;
-        const uint32_t hardFloor = std::max<uint32_t>(targetKbps / m_cfg.minDivisor, 1000);
-        const bool measured = queueMs >= 0;
+        const uint32_t hardFloor =
+            std::min(targetKbps, std::max<uint32_t>(targetKbps / std::max<uint32_t>(m_cfg.minDivisor, 1u), 1000u));
+        const bool measured = std::isfinite(queueMs) && queueMs >= 0.0;
+        const double targetMs = (std::isfinite(m_cfg.targetMs) && m_cfg.targetMs >= 0.0) ? m_cfg.targetMs : 45.0;
+        const double bandMs = (std::isfinite(m_cfg.bandMs) && m_cfg.bandMs >= 0.0) ? m_cfg.bandMs : 12.0;
+        const double floorExtraMs =
+            (std::isfinite(m_cfg.floorExtraMs) && m_cfg.floorExtraMs >= 0.0) ? m_cfg.floorExtraMs : 25.0;
+        const double safeFloorMs = (std::isfinite(queueFloorMs) && queueFloorMs >= 0.0) ? queueFloorMs : 0.0;
+        const int64_t ceilingRiseNs = std::max<int64_t>(m_cfg.ceilingRiseNs, 0);
+
+        // If targetKbps was lowered below an active cap, release the stale cap so neither
+        // reporting nor subsequent dips operate above the new target.
+        if (m_cap > targetKbps) {
+            m_cap = 0;
+            r.action = Action::Released;
+        }
 
         // The band, raised above the device's own queue so a link that simply has a deep
         // idle queue is not treated as congested for its whole life.
-        const double climbUnder = std::max(m_cfg.targetMs - m_cfg.bandMs, queueFloorMs + 2.0);
-        const double dipAt = std::max(m_cfg.targetMs + m_cfg.bandMs, queueFloorMs + m_cfg.floorExtraMs);
+        const double climbUnder = std::max(targetMs - bandMs, safeFloorMs + 2.0);
+        const double dipAt = std::max(targetMs + bandMs, safeFloorMs + floorExtraMs);
 
         // Back under the band means the episode the last dip was about is over: forget its
         // queue, so a new flood is allowed to dip again and a stale huge value cannot disable
@@ -127,11 +142,10 @@ public:
         // creeps up risePercent every period whatever the path does (field 2026-11-22:
         // climbed to 114664 at 22:50:36 and to 118104 at 22:51:36 - exactly 1.0300, one climb
         // a minute, with dips still in the log between them).
-        if (m_ceiling && nowNs - m_ceilingNs > m_cfg.ceilingRiseNs &&
-            nowNs - m_lastDipNs > m_cfg.ceilingRiseNs) {
-            const uint32_t step = std::max<uint32_t>(m_ceiling * m_cfg.ceilingRisePercent / 100, 1);
-            const uint32_t raised = m_ceiling + step;
-            m_ceiling = raised >= targetKbps ? 0 : raised;  // cleared: try the target again
+        if (m_ceiling && nowNs - m_ceilingNs > ceilingRiseNs && nowNs - m_lastDipNs > ceilingRiseNs) {
+            const uint64_t step = std::max<uint64_t>(uint64_t(m_ceiling) * m_cfg.ceilingRisePercent / 100, 1);
+            const uint64_t raised = uint64_t(m_ceiling) + step;
+            m_ceiling = raised >= targetKbps ? 0 : static_cast<uint32_t>(raised);  // cleared: try the target again
             m_ceilingNs = nowNs;
         }
 
@@ -147,7 +161,8 @@ public:
             // record means nothing being drained.
             if (congestion && measured && m_lastDipQueueMs > 0 && queueMs <= m_lastDipQueueMs) return false;
             const uint32_t base = m_cap ? m_cap : targetKbps;
-            const uint32_t next = std::max<uint32_t>(uint64_t(base) * permille / 1000, hardFloor);
+            const uint32_t next =
+                std::max<uint32_t>(static_cast<uint32_t>(uint64_t(base) * permille / 1000), hardFloor);
             // The level that failed is the new ceiling: climbing straight back to it is what
             // made the stream pump between two levels every few seconds. Only a fresh episode
             // counts - while the queue from the last dip is still draining, every 400 ms looks
@@ -158,7 +173,7 @@ public:
             // gone, not that the floor is the rate it carries. Recording it there set the
             // ceiling to the floor itself, aim fell under the current cap, and the climb then
             // walked the rate *down* - the stream sat at 16 Mb/s and could not climb out.
-            const bool meaningful = base > hardFloor + hardFloor / 20;
+            const bool meaningful = uint64_t(base) > uint64_t(hardFloor) + uint64_t(hardFloor) / 20;
             if (congestion && meaningful && nowNs - m_lastDipNs > 2'000'000'000LL) {
                 m_ceiling = base;
                 m_ceilingNs = nowNs;
@@ -167,7 +182,7 @@ public:
             m_cap = next;
             m_lastDipNs = nowNs;
             m_lastDipQueueMs = queueMs;  // both dip paths only fire on a measured queue past dipAt
-            m_episodeDips++;             // how far into this episode this dip is
+            if (m_episodeDips < 5u) ++m_episodeDips;  // how far into this episode this dip is
             // What getting back up costs is rung by how many dips this episode has taken, not
             // by how deep this one was. It has to be latched here rather than read by the
             // climb: the first report under the band both ends the episode (the reset above)
@@ -195,10 +210,10 @@ public:
         };
         const auto climb = [&](uint32_t permille) {
             const uint32_t base = m_cap ? m_cap : targetKbps;
-            uint32_t next = uint32_t(uint64_t(base) * permille / 1000);
-            if (next <= base) next = base + 1;
+            uint64_t next64 = uint64_t(base) * permille / 1000;
+            if (next64 <= base) next64 = uint64_t(base) + 1;
             const uint32_t aim = AimKbps(targetKbps);
-            if (next >= aim) {
+            if (next64 >= aim) {
                 if (aim >= targetKbps) {
                     m_cap = 0;
                     r.action = Action::Released;
@@ -212,7 +227,7 @@ public:
                     r.action = Action::Climb;
                 }
             } else {
-                m_cap = next;
+                m_cap = static_cast<uint32_t>(next64);
                 r.action = Action::Climb;
             }
             m_lastClimbNs = nowNs;
@@ -227,8 +242,8 @@ public:
         // on every report, and one burst walked 140 -> 30 Mb/s in ten seconds.
         if (keyframeRequested && !starting && measured && queueMs > dipAt &&
             nowNs - m_lastKeyDipNs > 2'000'000'000LL) {
-            m_lastKeyDipNs = nowNs;
             if (dip(650, true)) {
+                m_lastKeyDipNs = nowNs;
                 r.capKbps = m_cap;
                 return r;
             }
@@ -280,7 +295,7 @@ private:
     // Where the climb is allowed to stop: just under the last rate that failed.
     uint32_t AimKbps(uint32_t targetKbps) const {
         if (!m_ceiling) return targetKbps;
-        const uint32_t under = m_ceiling * 97 / 100;
+        const uint32_t under = static_cast<uint32_t>(uint64_t(m_ceiling) * 97 / 100);
         return std::min(targetKbps, std::max<uint32_t>(under, 2000u));
     }
 
@@ -299,3 +314,4 @@ private:
 };
 
 }  // namespace rc
+

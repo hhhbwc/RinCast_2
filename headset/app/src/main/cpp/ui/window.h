@@ -38,6 +38,11 @@ struct Window {
     // can hold Shift while the other types, and says what each part of its canvas is. None lets
     // the ray through; Handle, ResizeRight and Tilt move, size and turn it like its chrome would.
     bool twoHands = false;
+    // A grip press anywhere on its content starts a move, not just on its handle bar. The
+    // keyboard needs this: its grab bar is a thin strip under the keys, and having to aim at
+    // it first made the keyboard unusable without repositioning. twoHands is unaffected - it
+    // only widens where a drag may START, while both hands' triggers still reach the keys.
+    bool gripDragAnywhere = false;
     PointerState hands[2];
     std::function<HitZone(Vec2 canvasPx)> zoneAt;
     float roll = 0;             // radians, turned around the way it faces (the keyboard's tilt handle)
@@ -76,6 +81,14 @@ struct WindowHit {
     Vec3 normal;
 };
 
+// "Is the user looking steeply up/down" with a hysteresis deadband [0.25, 0.40] on |forward.y|,
+// so a gaze hovering near 14.5 degrees does not flip-flop between the two placements.
+bool UpdateSteepHysteresis(float absY, bool& steep);
+// The one shared state every placed panel reads (dock, home, keyboard). Without sharing, the
+// keyboard and the dock could sit on opposite sides of the deadband and land in two different
+// frames - which showed up as them overlapping and facing each other at odd angles.
+bool& SharedPlaceSteep();
+
 class WindowManager {
    public:
     bool Init(UiRenderer* ui, SceneRenderer* scene);
@@ -94,12 +107,19 @@ class WindowManager {
 
     struct HandRay {
         bool valid = false;
+        bool isHand = false;
         Vec3 origin, dir;
+        Quat orientation;
+        bool hasOrientation = false;
         bool triggerDown = false;
         bool triggerPressed = false;
         bool triggerReleased = false;
+        bool gripDown = false;
+        bool gripPressed = false;
+        bool gripReleased = false;
         float scroll = 0;        // thumbstick y (for UI scrolling)
         float push = 0;          // thumbstick y while dragging (distance)
+        float resize = 0;        // thumbstick x while dragging (width scale)
     };
     // Handles move/resize and routes pointers to UI windows.
     // Returns per hand the hit (for laser drawing / video pointer).
@@ -144,6 +164,9 @@ class WindowManager {
         HitZone zone = HitZone::None;
         float distance = 1;
         Vec3 offsetLocal;     // window centre relative to the grab point, in window space
+        Quat startHandRot;    // controller orientation when drag began
+        Quat startWinRot;     // window orientation when drag began
+        bool useHandRot = false;
         float startWidth = 1;
         float startSpan = 1;
         float angle0 = 0, roll0 = 0;  // tilting

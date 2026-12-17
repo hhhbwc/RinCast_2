@@ -56,7 +56,11 @@ void ClickPlayer::Render(int16_t* out, int frames) {
 #ifdef __ANDROID__
 bool ClickPlayer::Open() {
     AAudioStreamBuilder* b = nullptr;
-    AAudio_createStreamBuilder(&b);
+    const aaudio_result_t br = AAudio_createStreamBuilder(&b);
+    if (br != AAUDIO_OK || !b) {
+        RC_LOGW("Keyboard: failed to create audio stream builder: %s", AAudio_convertResultToText(br));
+        return false;
+    }
     AAudioStreamBuilder_setDirection(b, AAUDIO_DIRECTION_OUTPUT);
     AAudioStreamBuilder_setPerformanceMode(b, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);  // a click is late or it's wrong
     AAudioStreamBuilder_setSharingMode(b, AAUDIO_SHARING_MODE_SHARED);
@@ -68,12 +72,18 @@ bool ClickPlayer::Open() {
     AAudioStreamBuilder_setDataCallback(b, Callback, this);
     const aaudio_result_t r = AAudioStreamBuilder_openStream(b, &m_stream);
     AAudioStreamBuilder_delete(b);
-    if (r != AAUDIO_OK) {
+    if (r != AAUDIO_OK || !m_stream) {
         RC_LOGW("Keyboard: no audio output for clicks: %s", AAudio_convertResultToText(r));
         m_stream = nullptr;
         return false;
     }
-    AAudioStream_requestStart(m_stream);
+    const aaudio_result_t sr = AAudioStream_requestStart(m_stream);
+    if (sr != AAUDIO_OK) {
+        RC_LOGW("Keyboard: failed to start audio output for clicks: %s", AAudio_convertResultToText(sr));
+        AAudioStream_close(m_stream);
+        m_stream = nullptr;
+        return false;
+    }
     return true;
 }
 

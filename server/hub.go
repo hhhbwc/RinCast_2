@@ -15,7 +15,7 @@ import (
 // connect sessions. Nothing here needs to survive a restart; clients simply
 // re-register.
 type Hub struct {
-	mu          sync.Mutex
+	mu          sync.RWMutex
 	deviceCodes map[string]*DeviceCode // by device code
 	userCodes   map[string]string      // user code -> device code
 	presence    map[string]*Presence   // by PC id
@@ -48,6 +48,13 @@ type Presence struct {
 	LocalAddrs []string
 	events     []PCEvent
 	notify     chan struct{}
+	dropped    bool
+}
+
+// EventWaiter holds a captured Presence reference created by PrepareWait so
+// AwaitEvents can block without recreating a retired presence entry.
+type EventWaiter struct {
+	presence *Presence
 }
 
 type ConnectSession struct {
@@ -69,6 +76,9 @@ type ConnectSession struct {
 const (
 	rolePC      = 0
 	roleHeadset = 1
+
+	maxDeviceCodes = 10000
+	maxSessions    = 10000
 )
 
 // presenceTTL is how long a PC counts as online after it was last heard from.
@@ -93,12 +103,22 @@ func NewHub() *Hub {
 func (h *Hub) NewDeviceCode(deviceID, name, model string, ttl time.Duration) *DeviceCode {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	now := time.Now()
+	if len(h.deviceCodes) >= maxDeviceCodes {
+		h.pruneDeviceCodesLocked(now)
+	}
 	var userCode string
-	for {
+	for attempts := 0; attempts < 1000; attempts++ {
 		userCode = randomUserCode()
 		if _, taken := h.userCodes[userCode]; !taken {
 			break
 		}
+		if attempts == 10 {
+			h.pruneExpiredDeviceCodesLocked(now)
+		}
+	}
+	if prevKey, taken := h.userCodes[userCode]; taken {
+		delete(h.deviceCodes, prevKey)
 	}
 	dc := &DeviceCode{
 		DeviceCode: randomToken(32),
@@ -106,21 +126,55 @@ func (h *Hub) NewDeviceCode(deviceID, name, model string, ttl time.Duration) *De
 		DeviceID:   deviceID,
 		DeviceName: name,
 		Model:      model,
-		ExpiresAt:  time.Now().Add(ttl),
+		ExpiresAt:  now.Add(ttl),
 	}
 	h.deviceCodes[dc.DeviceCode] = dc
 	h.userCodes[userCode] = dc.DeviceCode
-	return dc
+	cp := *dc
+	return &cp
+}
+
+func (h *Hub) pruneExpiredDeviceCodesLocked(now time.Time) {
+	for k, dc := range h.deviceCodes {
+		if dc.Consumed || now.After(dc.ExpiresAt) {
+			if h.userCodes[dc.UserCode] == k {
+				delete(h.userCodes, dc.UserCode)
+			}
+			delete(h.deviceCodes, k)
+		}
+	}
+}
+
+func (h *Hub) pruneDeviceCodesLocked(now time.Time) {
+	h.pruneExpiredDeviceCodesLocked(now)
+	for len(h.deviceCodes) >= maxDeviceCodes {
+		var oldestKey string
+		var oldestExp time.Time
+		for k, dc := range h.deviceCodes {
+			if oldestKey == "" || dc.ExpiresAt.Before(oldestExp) {
+				oldestKey = k
+				oldestExp = dc.ExpiresAt
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		if dc := h.deviceCodes[oldestKey]; dc != nil && h.userCodes[dc.UserCode] == oldestKey {
+			delete(h.userCodes, dc.UserCode)
+		}
+		delete(h.deviceCodes, oldestKey)
+	}
 }
 
 func (h *Hub) DeviceCodeByUserCode(code string) *DeviceCode {
-	h.mu.Lock()
-	defer h.mu.Unlock()
+	h.mu.RLock()
+	defer h.mu.RUnlock()
 	dc := h.deviceCodes[h.userCodes[normalizeUserCode(code)]]
 	if dc == nil || time.Now().After(dc.ExpiresAt) || dc.Consumed {
 		return nil
 	}
-	return dc
+	cp := *dc
+	return &cp
 }
 
 func (h *Hub) ApproveDeviceCode(code, userID string) *DeviceCode {
@@ -130,8 +184,12 @@ func (h *Hub) ApproveDeviceCode(code, userID string) *DeviceCode {
 	if dc == nil || time.Now().After(dc.ExpiresAt) || dc.Consumed {
 		return nil
 	}
+	if dc.ApprovedUserID != "" && dc.ApprovedUserID != userID {
+		return nil
+	}
 	dc.ApprovedUserID = userID
-	return dc
+	cp := *dc
+	return &cp
 }
 
 // PollDeviceCode returns (code, tooFast). Consumes it when approved.
@@ -148,6 +206,7 @@ func (h *Hub) PollDeviceCode(deviceCode string, minInterval time.Duration) (*Dev
 	if dc.ApprovedUserID != "" {
 		dc.Consumed = true
 		delete(h.userCodes, dc.UserCode)
+		delete(h.deviceCodes, deviceCode)
 	}
 	cp := *dc
 	return &cp, tooFast
@@ -175,8 +234,8 @@ func (h *Hub) Touch(pcID string, busy *bool) {
 }
 
 func (h *Hub) Online(pcID string) (online bool, busy bool, lastSeen time.Time) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
+	h.mu.RLock()
+	defer h.mu.RUnlock()
 	p := h.presence[pcID]
 	if p == nil {
 		return false, false, time.Time{}
@@ -192,48 +251,131 @@ func (h *Hub) SetLocalAddrs(pcID string, addrs []string) {
 
 // LocalAddrs returns the addresses a PC advertised; never nil.
 func (h *Hub) LocalAddrs(pcID string) []string {
-	h.mu.Lock()
-	defer h.mu.Unlock()
+	h.mu.RLock()
+	defer h.mu.RUnlock()
 	if p := h.presence[pcID]; p != nil && p.LocalAddrs != nil {
 		return append([]string{}, p.LocalAddrs...)
 	}
 	return []string{}
 }
 
-func (h *Hub) PushEvent(pcID string, ev PCEvent) {
-	h.mu.Lock()
-	p := h.presenceLocked(pcID)
+func (h *Hub) appendEventLocked(p *Presence, ev PCEvent) {
 	p.events = append(p.events, ev)
 	if len(p.events) > 32 {
-		p.events = p.events[len(p.events)-32:]
+		drop := len(p.events) - 32
+		copy(p.events, p.events[drop:])
+		for i := 32; i < len(p.events); i++ {
+			p.events[i] = PCEvent{}
+		}
+		p.events = p.events[:32]
 	}
-	ch := p.notify
-	h.mu.Unlock()
+}
+
+// PushEvent queues an event for a PC and wakes one parked long-poll waiter. The
+// send happens under h.mu because dropLocked closes p.notify under the same lock,
+// and a send on a closed channel panics.
+func (h *Hub) PushEvent(pcID string, ev PCEvent) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	p := h.presenceLocked(pcID)
+	h.appendEventLocked(p, ev)
 	select {
-	case ch <- struct{}{}:
+	case p.notify <- struct{}{}:
 	default:
 	}
 }
 
-// WaitEvents long-polls for PC events.
-func (h *Hub) WaitEvents(pcID string, wait time.Duration, done <-chan struct{}) []PCEvent {
-	deadline := time.NewTimer(wait)
-	defer deadline.Stop()
+// PushAndDrop atomically queues a final event (such as "unlinked") onto an
+// active presence and retires it under a single lock so no concurrent push or
+// waiter can interleave between them.
+func (h *Hub) PushAndDrop(pcID string, ev PCEvent) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	p := h.presence[pcID]
+	if p == nil {
+		return
+	}
+	h.appendEventLocked(p, ev)
+	h.dropLocked(pcID)
+}
+
+// DropPresence retires a PC's in-memory presence and wakes every parked long-poll
+// waiter at once. Queued events stay on the retired object so a waiter that is
+// already parked can still drain the last one — handleDeletePC pushes "unlinked"
+// before calling this, and without it the PC would read the next 404 as
+// "re-register" and put itself back into the account. The object is out of the
+// map, so nothing can append to it afterwards and a PC re-registered under the
+// same id starts with an empty queue.
+func (h *Hub) DropPresence(pcID string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.dropLocked(pcID)
+}
+
+// dropLocked retires one presence entry. The caller must hold h.mu.
+func (h *Hub) dropLocked(pcID string) {
+	p := h.presence[pcID]
+	if p == nil {
+		return
+	}
+	p.dropped = true
+	p.LocalAddrs = nil
+	delete(h.presence, pcID)
+	// Closing broadcasts to all waiters; a buffered send would reach only one.
+	close(p.notify)
+}
+
+// PrepareWait captures (or creates) the PC's presence entry and refreshes its
+// LastSeen timestamp so callers can synchronize with deletion before blocking.
+func (h *Hub) PrepareWait(pcID string) *EventWaiter {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	p := h.presenceLocked(pcID)
+	p.LastSeen = time.Now()
+	return &EventWaiter{presence: p}
+}
+
+// AwaitEvents blocks on a previously prepared EventWaiter until events arrive,
+// the presence is retired, the wait duration elapses, or done is closed.
+func (h *Hub) AwaitEvents(w *EventWaiter, wait time.Duration, done <-chan struct{}) []PCEvent {
+	if w == nil || w.presence == nil {
+		return []PCEvent{}
+	}
+	p := w.presence
+	var deadline *time.Timer
+	defer func() {
+		if deadline != nil {
+			deadline.Stop()
+		}
+	}()
 	for {
 		h.mu.Lock()
-		p := h.presenceLocked(pcID)
-		p.LastSeen = time.Now()
+		if !p.dropped {
+			p.LastSeen = time.Now()
+		}
 		if len(p.events) > 0 {
 			evs := p.events
 			p.events = nil
 			h.mu.Unlock()
 			return evs
 		}
+		if p.dropped || wait <= 0 {
+			h.mu.Unlock()
+			return []PCEvent{}
+		}
 		ch := p.notify
 		h.mu.Unlock()
+		if deadline == nil {
+			deadline = time.NewTimer(wait)
+		}
 		select {
 		case <-ch:
 		case <-deadline.C:
+			h.mu.Lock()
+			if !p.dropped {
+				p.LastSeen = time.Now()
+			}
+			h.mu.Unlock()
 			return []PCEvent{}
 		case <-done:
 			return []PCEvent{}
@@ -241,13 +383,58 @@ func (h *Hub) WaitEvents(pcID string, wait time.Duration, done <-chan struct{}) 
 	}
 }
 
+// WaitEvents long-polls for PC events. The presence object is captured once on
+// entry, so a waiter parked across a DropPresence drains what was queued and then
+// leaves instead of building a fresh entry for a PC that no longer exists.
+func (h *Hub) WaitEvents(pcID string, wait time.Duration, done <-chan struct{}) []PCEvent {
+	return h.AwaitEvents(h.PrepareWait(pcID), wait, done)
+}
+
 // --- connect sessions ---
+
+func cloneSession(s *ConnectSession) *ConnectSession {
+	cp := *s
+	for i := range cp.Observed {
+		if s.Observed[i] != nil {
+			cp.Observed[i] = append([]string(nil), s.Observed[i]...)
+		}
+	}
+	for i := range cp.Candidates {
+		if s.Candidates[i] != nil {
+			cp.Candidates[i] = append([]string(nil), s.Candidates[i]...)
+		}
+	}
+	return &cp
+}
+
+func (h *Hub) pruneSessionsLocked(now time.Time) {
+	for id, s := range h.sessions {
+		if now.Sub(s.LastActive) > 2*time.Minute {
+			delete(h.sessions, id)
+		}
+	}
+	for len(h.sessions) >= maxSessions {
+		var oldestID string
+		var oldestActive time.Time
+		for id, s := range h.sessions {
+			if oldestID == "" || s.LastActive.Before(oldestActive) {
+				oldestID = id
+				oldestActive = s.LastActive
+			}
+		}
+		if oldestID == "" {
+			break
+		}
+		delete(h.sessions, oldestID)
+	}
+}
 
 func (h *Hub) NewSession(userID, pcID, headsetID, headsetName string) *ConnectSession {
 	secret := make([]byte, 32)
 	if _, err := rand.Read(secret); err != nil {
 		panic(err)
 	}
+	now := time.Now()
 	s := &ConnectSession{
 		ID:          randomID(),
 		UserID:      userID,
@@ -255,13 +442,17 @@ func (h *Hub) NewSession(userID, pcID, headsetID, headsetName string) *ConnectSe
 		HeadsetID:   headsetID,
 		HeadsetName: headsetName,
 		Secret:      hex.EncodeToString(secret),
-		CreatedAt:   time.Now(),
-		LastActive:  time.Now(),
+		CreatedAt:   now,
+		LastActive:  now,
 	}
 	h.mu.Lock()
+	if len(h.sessions) >= maxSessions {
+		h.pruneSessionsLocked(now)
+	}
 	h.sessions[s.ID] = s
+	cp := cloneSession(s)
 	h.mu.Unlock()
-	return s
+	return cp
 }
 
 // SessionToken authorizes one side of a session at the rendezvous. (Sent to
@@ -279,6 +470,9 @@ const maxCandidates = 16
 // reported. Returns everything known about the peer so far (observed endpoints
 // first, then its own candidates), deduplicated.
 func (h *Hub) RegisterEndpoint(sessionID string, role int, token string, addr *net.UDPAddr, candidates []string) (self string, peer []string, ok bool) {
+	if (role != rolePC && role != roleHeadset) || addr == nil {
+		return "", nil, false
+	}
 	if !hmac.Equal([]byte(token), []byte(h.SessionToken(sessionID, role))) {
 		return "", nil, false
 	}
@@ -301,8 +495,11 @@ func (h *Hub) RegisterEndpoint(sessionID string, role int, token string, addr *n
 
 // PeerAddrs returns what is known about one side of a session.
 func (h *Hub) PeerAddrs(sessionID string, role int) []string {
-	h.mu.Lock()
-	defer h.mu.Unlock()
+	if role != rolePC && role != roleHeadset {
+		return nil
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
 	if s := h.sessions[sessionID]; s != nil {
 		return h.peerAddrs(s, role)
 	}
@@ -333,7 +530,7 @@ func addOnce(list []string, v string, limit int) []string {
 }
 
 // validCandidate normalizes "ip:port" / "[ipv6]:port" and rejects anything that
-// is not a concrete unicast address (no hostnames, wildcards or multicast).
+// is not a concrete unicast address (no hostnames, wildcards, broadcast or multicast).
 func validCandidate(c string) string {
 	host, port, err := net.SplitHostPort(c)
 	if err != nil {
@@ -341,7 +538,7 @@ func validCandidate(c string) string {
 	}
 	ip := net.ParseIP(host)
 	p, err := strconv.Atoi(port)
-	if ip == nil || err != nil || p <= 0 || p > 65535 || ip.IsUnspecified() || ip.IsMulticast() || ip.IsLoopback() {
+	if ip == nil || err != nil || p <= 0 || p > 65535 || ip.IsUnspecified() || ip.IsMulticast() || ip.IsLoopback() || ip.Equal(net.IPv4bcast) {
 		return ""
 	}
 	return net.JoinHostPort(ip.String(), strconv.Itoa(p))
@@ -369,10 +566,36 @@ func (h *Hub) DropSessions(userID string) {
 	}
 }
 
-func (h *Hub) Session(id string) *ConnectSession {
+// DropSessionsForPC ends connect sessions targeting a specific PC.
+func (h *Hub) DropSessionsForPC(pcID string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.sessions[id]
+	for id, s := range h.sessions {
+		if s.PCID == pcID {
+			delete(h.sessions, id)
+		}
+	}
+}
+
+// DropSessionsForHeadset ends connect sessions initiated by a specific headset.
+func (h *Hub) DropSessionsForHeadset(headsetID string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for id, s := range h.sessions {
+		if s.HeadsetID == headsetID {
+			delete(h.sessions, id)
+		}
+	}
+}
+
+func (h *Hub) Session(id string) *ConnectSession {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	s := h.sessions[id]
+	if s == nil {
+		return nil
+	}
+	return cloneSession(s)
 }
 
 // Sweep expires stale state. Call periodically.
@@ -380,8 +603,10 @@ func (h *Hub) Sweep(now time.Time) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for k, dc := range h.deviceCodes {
-		if now.After(dc.ExpiresAt.Add(time.Minute)) {
-			delete(h.userCodes, dc.UserCode)
+		if dc.Consumed || now.After(dc.ExpiresAt.Add(time.Minute)) {
+			if h.userCodes[dc.UserCode] == k {
+				delete(h.userCodes, dc.UserCode)
+			}
 			delete(h.deviceCodes, k)
 		}
 	}
@@ -396,17 +621,23 @@ func (h *Hub) Sweep(now time.Time) {
 			p.LocalAddrs = nil
 		}
 		if now.Sub(p.LastSeen) > 24*time.Hour {
-			delete(h.presence, id)
+			// Same retirement path as DropPresence, so parked waiters are woken
+			// and told the entry is gone instead of hanging until their deadline.
+			h.dropLocked(id)
 		}
 	}
 }
 
 // ObservedEndpoints returns where the rendezvous has seen one side send from.
 func (h *Hub) ObservedEndpoints(sessionID string, role int) []string {
-	h.mu.Lock()
-	defer h.mu.Unlock()
+	if role != rolePC && role != roleHeadset {
+		return nil
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
 	if s := h.sessions[sessionID]; s != nil {
 		return append([]string(nil), s.Observed[role]...)
 	}
 	return nil
 }
+

@@ -69,6 +69,38 @@ void LogEvery5s(const char* reason) {
     count = 0;
 }
 
+inline LONG ReadSharedLong(const volatile LONG& value) {
+    return value;
+}
+
+inline int64_t ReadSharedInt64(const volatile int64_t& value) {
+    return value;
+}
+
+// Bounded copy from shared memory: never scans past SrcN or triggers wcscpy_s's
+// invalid-parameter abort if a concurrent writer tears the null terminator.
+template <size_t DstN, size_t SrcN>
+void CopySharedTextureName(wchar_t (&dst)[DstN], const wchar_t (&src)[SrcN]) {
+    static_assert(DstN > 0, "Destination buffer must be non-empty");
+    constexpr size_t kCopy = (DstN - 1) < SrcN ? (DstN - 1) : SrcN;
+    std::memcpy(dst, src, kCopy * sizeof(wchar_t));
+    dst[kCopy] = L'\0';
+}
+
+// Sleep coarsely until spinMarginNs before targetNs (avoiding Sleep(0) and Windows
+// 1 ms timer overshoot), then spin with YieldProcessor() for sub-millisecond wakeup.
+void SleepUntilNs(int64_t targetNs, int64_t spinMarginNs, const std::atomic<bool>* running = nullptr) {
+    const int64_t now = rcvr::QpcNowNs();
+    const int64_t coarse = targetNs - spinMarginNs;
+    if (coarse > now) {
+        const int64_t sleepMs = (coarse - now) / 1'000'000;
+        if (sleepMs > 0) Sleep(DWORD(sleepMs));
+    }
+    while ((!running || running->load(std::memory_order_acquire)) && rcvr::QpcNowNs() < targetNs) {
+        YieldProcessor();
+    }
+}
+
 // Without a universe and room setup, SteamVR has no standing or play space and OpenXR games
 // lose their stage space. The Quest keeps its own boundary, so this is a default 2 m square
 // around the floor origin that is never drawn. SteamVR keeps any room setup already saved for
@@ -247,7 +279,6 @@ class Controller : public vr::ITrackedDeviceServerDriver {
         : m_hand(hand), m_serial(std::move(serial)), m_names(std::move(names)) {}
 
     vr::EVRInitError Activate(uint32_t id) override {
-        m_id.store(id, std::memory_order_release);
         auto* props = vr::VRProperties();
         const auto c = props->TrackedDeviceToPropertyContainer(id);
         const bool left = m_hand == 0;
@@ -308,8 +339,14 @@ class Controller : public vr::ITrackedDeviceServerDriver {
         in->CreateSkeletonComponent(c, left ? "/input/skeleton/left" : "/input/skeleton/right",
                                     left ? "/skeleton/hand/left" : "/skeleton/hand/right", "/pose/raw",
                                     vr::VRSkeletalTracking_Estimated, nullptr, 0, &m_skeleton);
+        m_hasPushedPose = false;
+        m_lastConnected = false;
+        m_inputsInitialized = false;
+        m_skelInitialized = false;
+        m_skelWasTracked = false;
         // Games that read the skeleton before the first pose would otherwise get a frozen hand.
         UpdateControllerSkeleton({});
+        m_id.store(id, std::memory_order_release);
         return vr::VRInitError_None;
     }
 
@@ -319,64 +356,90 @@ class Controller : public vr::ITrackedDeviceServerDriver {
     void DebugRequest(const char*, char* response, uint32_t size) override {
         if (size) response[0] = 0;
     }
-    vr::DriverPose_t GetPose() override { return m_lastPose; }
+    vr::DriverPose_t GetPose() override {
+        std::lock_guard lock(m_poseMutex);
+        return m_lastPose;
+    }
 
-    uint32_t Id() const { return m_id; }
+    uint32_t Id() const { return m_id.load(std::memory_order_acquire); }
     vr::VRInputComponentHandle_t HapticHandle() const { return m_haptic; }
 
     void Update(const rcvr::TrackingSnapshot& t, const rcvr::HandSnapshot* tracked, bool headsetConnected, double timeOffset) {
-        if (m_id == vr::k_unTrackedDeviceIndexInvalid) return;
+        const uint32_t id = m_id.load(std::memory_order_acquire);
+        if (id == vr::k_unTrackedDeviceIndexInvalid) return;
         const auto& s = t.controllers[m_hand];
         // While the hand is tracked instead, the hand's own device stands in (VRChat's advice
         // for streaming drivers: one device per kind of input, switched by connected/valid).
         const bool connected = headsetConnected && (s.flags & 1) && !(s.flags & 4);
         const bool valid = connected && (s.flags & 2);
+        if (!connected && m_hasPushedPose && !m_lastConnected) return;
         // OpenXR grip pose -> SteamVR Oculus Touch "raw" pose.
         static const RigidPose toOculus[2] = {GripToOculus(0), GripToOculus(1)};
         const RigidPose& l = toOculus[m_hand];
-        m_lastPose = MakePose(s.pose, valid, connected, timeOffset, true, &l.q, l.t);
-        vr::VRServerDriverHost()->TrackedDevicePoseUpdated(m_id, m_lastPose, sizeof(m_lastPose));
+        const vr::DriverPose_t pose = MakePose(s.pose, valid, connected, timeOffset, true, &l.q, l.t);
+        {
+            std::lock_guard lock(m_poseMutex);
+            m_lastPose = pose;
+        }
+        vr::VRServerDriverHost()->TrackedDevicePoseUpdated(id, pose, sizeof(pose));
+        m_hasPushedPose = true;
+        m_lastConnected = connected;
+
         auto* in = vr::VRDriverInput();
+        auto setBool = [&](vr::VRInputComponentHandle_t h, bool& cache, bool v) {
+            if (!m_inputsInitialized || cache != v) {
+                cache = v;
+                in->UpdateBooleanComponent(h, v, 0);
+            }
+        };
+        auto setScalar = [&](vr::VRInputComponentHandle_t h, float& cache, float v) {
+            if (!m_inputsInitialized || cache != v) {
+                cache = v;
+                in->UpdateScalarComponent(h, v, 0);
+            }
+        };
         if (!connected) {
-            in->UpdateBooleanComponent(m_system, false, 0);
-            in->UpdateBooleanComponent(m_systemTouch, false, 0);
-            in->UpdateBooleanComponent(m_btn1, false, 0);
-            in->UpdateBooleanComponent(m_btn1Touch, false, 0);
-            in->UpdateBooleanComponent(m_btn2, false, 0);
-            in->UpdateBooleanComponent(m_btn2Touch, false, 0);
-            in->UpdateScalarComponent(m_trigger, 0.f, 0);
-            in->UpdateBooleanComponent(m_triggerClick, false, 0);
-            in->UpdateBooleanComponent(m_triggerTouch, false, 0);
-            in->UpdateScalarComponent(m_grip, 0.f, 0);
-            in->UpdateBooleanComponent(m_gripClick, false, 0);
-            in->UpdateBooleanComponent(m_gripTouch, false, 0);
-            in->UpdateScalarComponent(m_stickX, 0.f, 0);
-            in->UpdateScalarComponent(m_stickY, 0.f, 0);
-            in->UpdateBooleanComponent(m_stickClick, false, 0);
-            in->UpdateBooleanComponent(m_stickTouch, false, 0);
-            in->UpdateBooleanComponent(m_thumbrest, false, 0);
+            setBool(m_system, m_cachedInputs.system, false);
+            setBool(m_systemTouch, m_cachedInputs.systemTouch, false);
+            setBool(m_btn1, m_cachedInputs.btn1, false);
+            setBool(m_btn1Touch, m_cachedInputs.btn1Touch, false);
+            setBool(m_btn2, m_cachedInputs.btn2, false);
+            setBool(m_btn2Touch, m_cachedInputs.btn2Touch, false);
+            setScalar(m_trigger, m_cachedInputs.trigger, 0.f);
+            setBool(m_triggerClick, m_cachedInputs.triggerClick, false);
+            setBool(m_triggerTouch, m_cachedInputs.triggerTouch, false);
+            setScalar(m_grip, m_cachedInputs.grip, 0.f);
+            setBool(m_gripClick, m_cachedInputs.gripClick, false);
+            setBool(m_gripTouch, m_cachedInputs.gripTouch, false);
+            setScalar(m_stickX, m_cachedInputs.stickX, 0.f);
+            setScalar(m_stickY, m_cachedInputs.stickY, 0.f);
+            setBool(m_stickClick, m_cachedInputs.stickClick, false);
+            setBool(m_stickTouch, m_cachedInputs.stickTouch, false);
+            setBool(m_thumbrest, m_cachedInputs.thumbrest, false);
+            m_inputsInitialized = true;
             return;
         }
         const uint32_t b = s.buttons;
         const bool left = m_hand == 0;
         auto bit = [&](uint32_t mask) { return (b & mask) != 0; };
-        in->UpdateBooleanComponent(m_system, left && bit(1u << 4), 0);  // menu button on left = system
-        in->UpdateBooleanComponent(m_systemTouch, left && bit(1u << 4), 0);
-        in->UpdateBooleanComponent(m_btn1, bit(left ? 1u << 2 : 1u << 0), 0);
-        in->UpdateBooleanComponent(m_btn1Touch, bit(left ? 1u << 18 : 1u << 16), 0);
-        in->UpdateBooleanComponent(m_btn2, bit(left ? 1u << 3 : 1u << 1), 0);
-        in->UpdateBooleanComponent(m_btn2Touch, bit(left ? 1u << 19 : 1u << 17), 0);
-        in->UpdateScalarComponent(m_trigger, s.trigger, 0);
-        in->UpdateBooleanComponent(m_triggerClick, s.trigger > 0.85f, 0);
-        in->UpdateBooleanComponent(m_triggerTouch, bit(1u << 21) || s.trigger > 0.05f, 0);
-        in->UpdateScalarComponent(m_grip, s.grip, 0);
-        in->UpdateBooleanComponent(m_gripClick, s.grip > 0.85f, 0);
-        in->UpdateBooleanComponent(m_gripTouch, s.grip > 0.1f, 0);
-        in->UpdateScalarComponent(m_stickX, s.thumbstick[0], 0);
-        in->UpdateScalarComponent(m_stickY, s.thumbstick[1], 0);
-        in->UpdateBooleanComponent(m_stickClick, bit(1u << 6), 0);
-        in->UpdateBooleanComponent(m_stickTouch, bit(1u << 20) || bit(1u << 6), 0);
-        in->UpdateBooleanComponent(m_thumbrest, bit(1u << 22), 0);
+        setBool(m_system, m_cachedInputs.system, left && bit(1u << 4));  // menu button on left = system
+        setBool(m_systemTouch, m_cachedInputs.systemTouch, left && bit(1u << 4));
+        setBool(m_btn1, m_cachedInputs.btn1, bit(left ? 1u << 2 : 1u << 0));
+        setBool(m_btn1Touch, m_cachedInputs.btn1Touch, bit(left ? 1u << 18 : 1u << 16));
+        setBool(m_btn2, m_cachedInputs.btn2, bit(left ? 1u << 3 : 1u << 1));
+        setBool(m_btn2Touch, m_cachedInputs.btn2Touch, bit(left ? 1u << 19 : 1u << 17));
+        setScalar(m_trigger, m_cachedInputs.trigger, s.trigger);
+        setBool(m_triggerClick, m_cachedInputs.triggerClick, s.trigger > 0.85f);
+        setBool(m_triggerTouch, m_cachedInputs.triggerTouch, bit(1u << 21) || s.trigger > 0.05f);
+        setScalar(m_grip, m_cachedInputs.grip, s.grip);
+        setBool(m_gripClick, m_cachedInputs.gripClick, s.grip > 0.85f);
+        setBool(m_gripTouch, m_cachedInputs.gripTouch, s.grip > 0.1f);
+        setScalar(m_stickX, m_cachedInputs.stickX, s.thumbstick[0]);
+        setScalar(m_stickY, m_cachedInputs.stickY, s.thumbstick[1]);
+        setBool(m_stickClick, m_cachedInputs.stickClick, bit(1u << 6));
+        setBool(m_stickTouch, m_cachedInputs.stickTouch, bit(1u << 20) || bit(1u << 6));
+        setBool(m_thumbrest, m_cachedInputs.thumbrest, bit(1u << 22));
+        m_inputsInitialized = true;
         if (tracked) UpdateTrackedSkeleton(*tracked);
         else UpdateControllerSkeleton(s);
     }
@@ -394,12 +457,18 @@ class Controller : public vr::ITrackedDeviceServerDriver {
         vr::VRBoneTransform_t bones[rcvr::kHandBones];
         ToBones(h, bones);
         Publish(bones, bones);
+        m_skelInitialized = true;
+        m_skelWasTracked = true;
     }
 
     // The fingers the controller can feel: thumb on a surface, index on the trigger, the rest on the grip.
     void UpdateControllerSkeleton(const rcvr::BridgeController& s) {
         constexpr uint32_t kThumb = (1u << 16) | (1u << 17) | (1u << 18) | (1u << 19) | (1u << 20) | (1u << 22);
         const bool thumb = (s.buttons & kThumb) != 0, index = (s.buttons & (1u << 21)) != 0 || s.trigger > 0;
+        const bool unchanged = m_skelInitialized && !m_skelWasTracked && m_lastThumb == thumb && m_lastIndex == index &&
+                               m_thumbProgress == 0.f && m_indexProgress == 0.f && s.trigger == m_lastSkelTrigger &&
+                               s.grip == m_lastSkelGrip;
+        if (unchanged) return;
         auto advance = [](bool& last, bool current, float& progress) {
             progress = last == current ? 0 : progress + 1.f / 15;
             if (progress > 1) {
@@ -413,6 +482,10 @@ class Controller : public vr::ITrackedDeviceServerDriver {
         HeldPose(true, s, thumb, index, with);
         HeldPose(false, s, thumb, index, without);
         Publish(with, without);
+        m_lastSkelTrigger = s.trigger;
+        m_lastSkelGrip = s.grip;
+        m_skelInitialized = true;
+        m_skelWasTracked = false;
     }
 
     void HeldPose(bool withController, const rcvr::BridgeController& s, bool thumb, bool index, vr::VRBoneTransform_t* out) const {
@@ -440,16 +513,26 @@ class Controller : public vr::ITrackedDeviceServerDriver {
         }
     }
 
+    struct CachedInputs {
+        bool system = false, systemTouch = false, btn1 = false, btn1Touch = false, btn2 = false, btn2Touch = false,
+             triggerClick = false, triggerTouch = false, gripClick = false, gripTouch = false, stickClick = false,
+             stickTouch = false, thumbrest = false;
+        float trigger = 0.f, grip = 0.f, stickX = 0.f, stickY = 0.f;
+    };
+
     int m_hand;
     std::string m_serial;
     ModelNames m_names;
     std::atomic<uint32_t> m_id{vr::k_unTrackedDeviceIndexInvalid};
+    mutable std::mutex m_poseMutex;
     vr::DriverPose_t m_lastPose{};
     vr::VRInputComponentHandle_t m_system{}, m_systemTouch{}, m_btn1{}, m_btn1Touch{}, m_btn2{}, m_btn2Touch{},
         m_triggerClick{}, m_triggerTouch{}, m_trigger{}, m_gripClick{}, m_gripTouch{}, m_grip{}, m_stickX{},
         m_stickY{}, m_stickClick{}, m_stickTouch{}, m_thumbrest{}, m_haptic{}, m_skeleton{};
-    bool m_lastThumb = false, m_lastIndex = false;
-    float m_thumbProgress = 0, m_indexProgress = 0;
+    CachedInputs m_cachedInputs{};
+    bool m_hasPushedPose = false, m_lastConnected = false, m_inputsInitialized = false;
+    bool m_lastThumb = false, m_lastIndex = false, m_skelInitialized = false, m_skelWasTracked = false;
+    float m_thumbProgress = 0, m_indexProgress = 0, m_lastSkelTrigger = 0.f, m_lastSkelGrip = 0.f;
 };
 
 // A hand the headset tracks without a controller, as its own device: VRChat (and SteamVR's
@@ -463,7 +546,6 @@ class HandDevice : public vr::ITrackedDeviceServerDriver {
     HandDevice(int hand, std::string serial) : m_hand(hand), m_serial(std::move(serial)) {}
 
     vr::EVRInitError Activate(uint32_t id) override {
-        m_id.store(id, std::memory_order_release);
         auto* props = vr::VRProperties();
         const auto c = props->TrackedDeviceToPropertyContainer(id);
         const bool left = m_hand == 0;
@@ -473,6 +555,7 @@ class HandDevice : public vr::ITrackedDeviceServerDriver {
         props->SetStringProperty(c, vr::Prop_ModelNumber_String, left ? "RinCast Hand (Left)" : "RinCast Hand (Right)");
         props->SetStringProperty(c, vr::Prop_SerialNumber_String, m_serial.c_str());
         props->SetStringProperty(c, vr::Prop_RegisteredDeviceType_String, ("rincast/" + m_serial).c_str());
+        props->SetStringProperty(c, vr::Prop_RenderModelName_String, "{rincast}rincast_hand");
         props->SetStringProperty(c, vr::Prop_ControllerType_String, "rincast_hand");
         props->SetStringProperty(c, vr::Prop_InputProfilePath_String, "{rincast}/input/rincast_hand_profile.json");
         props->SetInt32Property(c, vr::Prop_ControllerRoleHint_Int32,
@@ -495,7 +578,14 @@ class HandDevice : public vr::ITrackedDeviceServerDriver {
                                     vr::VRSkeletalTracking_Full, nullptr, 0, &m_skeleton);
         rcvr::BridgePose none{};
         none.orientation[3] = 1;
-        m_lastPose = MakePose(none, false, false, 0, false);
+        {
+            std::lock_guard lock(m_poseMutex);
+            m_lastPose = MakePose(none, false, false, 0, false);
+        }
+        m_hasPushedPose = false;
+        m_lastConnected = false;
+        m_inputsInitialized = false;
+        m_id.store(id, std::memory_order_release);
         return vr::VRInitError_None;
     }
 
@@ -505,30 +595,56 @@ class HandDevice : public vr::ITrackedDeviceServerDriver {
     void DebugRequest(const char*, char* response, uint32_t size) override {
         if (size) response[0] = 0;
     }
-    vr::DriverPose_t GetPose() override { return m_lastPose; }
+    vr::DriverPose_t GetPose() override {
+        std::lock_guard lock(m_poseMutex);
+        return m_lastPose;
+    }
 
     void Update(const rcvr::TrackingSnapshot& t, const rcvr::HandSnapshot* bones, bool headsetConnected, double timeOffset) {
-        if (m_id == vr::k_unTrackedDeviceIndexInvalid) return;
+        const uint32_t id = m_id.load(std::memory_order_acquire);
+        if (id == vr::k_unTrackedDeviceIndexInvalid) return;
         const auto& s = t.controllers[m_hand];
         const bool connected = headsetConnected && (s.flags & 1) && (s.flags & 4);
         const bool valid = connected && (s.flags & 2);
+        if (!connected && m_hasPushedPose && !m_lastConnected) return;
         // The pose is already where a controller in that hand would be: see rc::HandDevicePose.
-        m_lastPose = MakePose(s.pose, valid, connected, timeOffset, false);
-        vr::VRServerDriverHost()->TrackedDevicePoseUpdated(m_id, m_lastPose, sizeof(m_lastPose));
+        const vr::DriverPose_t pose = MakePose(s.pose, valid, connected, timeOffset, false);
+        {
+            std::lock_guard lock(m_poseMutex);
+            m_lastPose = pose;
+        }
+        vr::VRServerDriverHost()->TrackedDevicePoseUpdated(id, pose, sizeof(pose));
+        m_hasPushedPose = true;
+        m_lastConnected = connected;
+
         auto* in = vr::VRDriverInput();
+        auto setBool = [&](vr::VRInputComponentHandle_t h, bool& cache, bool v) {
+            if (!m_inputsInitialized || cache != v) {
+                cache = v;
+                in->UpdateBooleanComponent(h, v, 0);
+            }
+        };
+        auto setScalar = [&](vr::VRInputComponentHandle_t h, float& cache, float v) {
+            if (!m_inputsInitialized || cache != v) {
+                cache = v;
+                in->UpdateScalarComponent(h, v, 0);
+            }
+        };
         if (!connected) {
-            in->UpdateBooleanComponent(m_system, false, 0);
-            in->UpdateScalarComponent(m_trigger, 0.f, 0);
-            in->UpdateBooleanComponent(m_triggerClick, false, 0);
-            in->UpdateScalarComponent(m_grip, 0.f, 0);
-            in->UpdateBooleanComponent(m_gripClick, false, 0);
+            setBool(m_system, m_cachedInputs.system, false);
+            setScalar(m_trigger, m_cachedInputs.trigger, 0.f);
+            setBool(m_triggerClick, m_cachedInputs.triggerClick, false);
+            setScalar(m_grip, m_cachedInputs.grip, 0.f);
+            setBool(m_gripClick, m_cachedInputs.gripClick, false);
+            m_inputsInitialized = true;
             return;
         }
-        in->UpdateBooleanComponent(m_system, m_hand == 0 && (s.buttons & (1u << 4)), 0);
-        in->UpdateScalarComponent(m_trigger, s.trigger, 0);
-        in->UpdateBooleanComponent(m_triggerClick, s.trigger > 0.85f, 0);
-        in->UpdateScalarComponent(m_grip, s.grip, 0);
-        in->UpdateBooleanComponent(m_gripClick, s.grip > 0.85f, 0);
+        setBool(m_system, m_cachedInputs.system, m_hand == 0 && (s.buttons & (1u << 4)));
+        setScalar(m_trigger, m_cachedInputs.trigger, s.trigger);
+        setBool(m_triggerClick, m_cachedInputs.triggerClick, s.trigger > 0.85f);
+        setScalar(m_grip, m_cachedInputs.grip, s.grip);
+        setBool(m_gripClick, m_cachedInputs.gripClick, s.grip > 0.85f);
+        m_inputsInitialized = true;
         if (bones) {
             vr::VRBoneTransform_t b[rcvr::kHandBones];
             ToBones(*bones, b);
@@ -538,11 +654,19 @@ class HandDevice : public vr::ITrackedDeviceServerDriver {
     }
 
    private:
+    struct CachedInputs {
+        bool system = false, triggerClick = false, gripClick = false;
+        float trigger = 0.f, grip = 0.f;
+    };
+
     int m_hand;
     std::string m_serial;
     std::atomic<uint32_t> m_id{vr::k_unTrackedDeviceIndexInvalid};
+    mutable std::mutex m_poseMutex;
     vr::DriverPose_t m_lastPose{};
     vr::VRInputComponentHandle_t m_system{}, m_triggerClick{}, m_trigger{}, m_gripClick{}, m_grip{}, m_haptic{}, m_skeleton{};
+    CachedInputs m_cachedInputs{};
+    bool m_hasPushedPose = false, m_lastConnected = false, m_inputsInitialized = false;
 };
 
 // ---------------------------------------------------------------------------
@@ -565,7 +689,6 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
     uint32_t Id() const { return m_id.load(std::memory_order_acquire); }
 
     vr::EVRInitError Activate(uint32_t id) override {
-        m_id.store(id, std::memory_order_release);
         auto* props = vr::VRProperties();
         const auto c = props->TrackedDeviceToPropertyContainer(id);
         props->SetStringProperty(c, vr::Prop_TrackingSystemName_String, "oculus");
@@ -602,6 +725,7 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
         props->SetStringProperty(c, vr::Prop_NamedIconPathDeviceStandby_String, "{oculus}/icons/quest_headset_standby.png");
         props->SetBoolProperty(c, vr::Prop_DoNotApplyPrediction_Bool, false);
         InitGraphics();
+        m_id.store(id, std::memory_order_release);
         return vr::VRInitError_None;
     }
 
@@ -616,7 +740,10 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
     void DebugRequest(const char*, char* response, uint32_t size) override {
         if (size) response[0] = 0;
     }
-    vr::DriverPose_t GetPose() override { return m_lastPose; }
+    vr::DriverPose_t GetPose() override {
+        std::lock_guard lock(m_poseMutex);
+        return m_lastPose;
+    }
 
     // ---- IVRDisplayComponent ----
     // What SteamVR renders an eye at before its own resolution setting. Usually the stream's
@@ -671,16 +798,17 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
         if (id == vr::k_unTrackedDeviceIndexInvalid) return;
         if (!rcvr::IsValidLiveDisplayConfig(c.eyeWidth, c.eyeHeight, c.refreshRate, c.ipd, &c.fovTan[0][0])) return;
         rcvr::DisplayConfig old;
+        float safeRate = 72.f;
         {
             std::lock_guard lock(m_cfgMutex);
             old = m_cfg;
+            safeRate = rcvr::SanitizeRefreshRate(c.refreshRate, old.refreshRate > 1 ? old.refreshRate : 72.f);
             std::memcpy(m_cfg.fovTan, c.fovTan, sizeof(m_cfg.fovTan));
             m_cfg.ipd = c.ipd;
-            m_cfg.refreshRate = c.refreshRate;
+            m_cfg.refreshRate = safeRate;
         }
         auto* props = vr::VRProperties();
         const auto container = props->TrackedDeviceToPropertyContainer(id);
-        const float safeRate = rcvr::SanitizeRefreshRate(c.refreshRate, old.refreshRate > 1 ? old.refreshRate : 72.f);
         if (safeRate != old.refreshRate) {
             m_vsyncPeriodNs.store(rcvr::VsyncPeriodNsFromHz(safeRate), std::memory_order_release);
             props->SetFloatProperty(container, vr::Prop_DisplayFrequency_Float, safeRate);
@@ -731,8 +859,9 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
     // virtual display interface this replaces doesn't say which one was used, and was
     // one sample off on most frames) lands in the wrong place: jitter while turning.
     void CreateSwapTextureSet(uint32_t pid, const SwapTextureSetDesc_t* desc, SwapTextureSet_t* out) override {
+        if (!out) return;
         std::memset(out, 0, sizeof(*out));
-        if (!m_device) return;
+        if (!desc || !m_device) return;
         D3D11_TEXTURE2D_DESC td{};
         td.Width = desc->nWidth;
         td.Height = desc->nHeight;
@@ -817,7 +946,7 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
         if (sync) sync.As(&syncMutex);
         if (syncMutex && !rcvr::AcquireKeyed(syncMutex.Get(), 100))
             return LogEvery5s("Frame dropped: SteamVR kept its frame locked for over 100 ms");
-        const LONG genBefore = s->configGeneration;
+        const LONG genBefore = ReadSharedLong(s->configGeneration);
         MemoryBarrier();
         const int slot = g_shared->bridge.AcquireSlot();
         ID3D11Texture2D* dst = slot >= 0 ? SlotTexture(slot, genBefore) : nullptr;
@@ -827,7 +956,8 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
             LogEvery5s(slot < 0   ? "Frame dropped: no free frame slot, RinCast Streamer isn't taking frames"
                        : !dst     ? "Frame dropped: couldn't open RinCast Streamer's texture"
                                   : "Frame dropped: RinCast Streamer kept its texture locked for over 20 ms");
-            if (slot >= 0 && s->configGeneration == genBefore) g_shared->bridge.AbandonSlot(slot);
+            MemoryBarrier();
+            if (slot >= 0 && ReadSharedLong(s->configGeneration) == genBefore) g_shared->bridge.AbandonSlot(slot);
             if (syncMutex) syncMutex->ReleaseSync(0);
             return;
         }
@@ -846,7 +976,8 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
         if (validLayers.empty()) {
             LogEvery5s("Frame dropped: no submitted layer had a valid driver swap texture");
             if (dstMutex) dstMutex->ReleaseSync(0);
-            g_shared->bridge.AbandonSlot(slot);
+            MemoryBarrier();
+            if (ReadSharedLong(s->configGeneration) == genBefore) g_shared->bridge.AbandonSlot(slot);
             if (syncMutex) syncMutex->ReleaseSync(0);
             return;
         }
@@ -862,9 +993,15 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
 
         D3D11_TEXTURE2D_DESC dd;
         dst->GetDesc(&dd);
+        const bool dst10Bit = dd.Format == DXGI_FORMAT_R10G10B10A2_TYPELESS ||
+                              dd.Format == DXGI_FORMAT_R10G10B10A2_UNORM;
+        ID3D11RenderTargetView* boundRtv = nullptr;
+        int boundBlend = -1;
+        bool drewAnyFrame = false;
         int reprojCount = 0;
         for (int eye = 0; eye < 2; eye++) {
             const D3D11_VIEWPORT vp{float(eye * dd.Width / 2), 0, float(dd.Width / 2), float(dd.Height), 0, 1};
+            m_ctx->RSSetViewports(1, &vp);
             const vr::HmdMatrix34_t& targetPose =
                 (textures[target.targetIdx][eye] != nullptr) ? layers[target.targetIdx][eye].mHmdPose : target.targetPose;
             bool drewAny = false;
@@ -876,10 +1013,18 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
                     reprojEnabled = rcvr::ComputeLayerReproj(layers[i][eye].mHmdPose, targetPose, reproj);
                     if (reprojEnabled) reprojCount++;
                 }
-                DrawLayer(textures[i][eye].Get(), layers[i][eye].bounds, dst, vp, drewAny,
-                          fovTan[eye], reproj, reprojEnabled);
-                drewAny = true;
+                if (DrawLayer(textures[i][eye].Get(), layers[i][eye].bounds, dst, dst10Bit, drewAny,
+                              boundRtv, boundBlend, fovTan[eye], reproj, reprojEnabled)) {
+                    drewAny = true;
+                    drewAnyFrame = true;
+                }
             }
+        }
+        if (drewAnyFrame) {
+            ID3D11ShaderResourceView* nullSrv = nullptr;
+            m_ctx->PSSetShaderResources(0, 1, &nullSrv);
+            ID3D11RenderTargetView* nullRtv = nullptr;
+            m_ctx->OMSetRenderTargets(1, &nullRtv, nullptr);
         }
         if (layers.size() > 1 && reprojCount > 0) {
             static int64_t lastReprojLogNs = 0;
@@ -890,13 +1035,18 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
                     layers.size(), target.targetIdx, reprojCount);
             }
         }
-        if (dstMutex) dstMutex->ReleaseSync(0);
         m_ctx->Flush();
+        if (dstMutex) dstMutex->ReleaseSync(0);
         if (syncMutex) syncMutex->ReleaseSync(0);
 
         MemoryBarrier();
-        if (s->configGeneration != genBefore || wcscmp(s->textureNames[slot], m_slotNames[slot]) != 0) {
+        wchar_t currentSlotName[64]{};
+        CopySharedTextureName(currentSlotName, s->textureNames[slot]);
+        MemoryBarrier();
+        const LONG genAfterRender = ReadSharedLong(s->configGeneration);
+        if (genAfterRender != genBefore || wcscmp(currentSlotName, m_slotNames[slot]) != 0) {
             // Generation or shared texture changed while rendering: skip publishing this stale frame.
+            if (genAfterRender == genBefore) g_shared->bridge.AbandonSlot(slot);
             return;
         }
 
@@ -919,6 +1069,8 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
         s->producerKind = LONG(rcvr::ProducerKind::SteamVR);
         s->producerPid = LONG(GetCurrentProcessId());
         InterlockedExchange64(&s->producerHeartbeatNs, rcvr::QpcNowNs());
+        MemoryBarrier();
+        if (ReadSharedLong(s->configGeneration) != genBefore) return;
         g_shared->bridge.PublishSlot(slot);
         m_heldSlot = slot;
         m_heldFrame = fs.frameIndex;
@@ -948,9 +1100,7 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
         const bool waited = WaitForStreamer();
         const int64_t after = rcvr::QpcNowNs();
         if (waited && after >= next) return;
-        const int64_t coarse = next - 1'500'000;
-        if (coarse > after) Sleep(DWORD((coarse - after) / 1'000'000));
-        while (rcvr::QpcNowNs() < next) YieldProcessor();
+        SleepUntilNs(next, 1'500'000);
     }
     // Until the streamer has taken the frame just presented; false if it didn't need waiting
     // for. A streamer that doesn't take frames (stuck, or not streaming) stops the holding for
@@ -960,7 +1110,7 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
         auto& bridge = g_shared->bridge;
         if (slot < 0 || !bridge.Streaming() || rcvr::QpcNowNs() < m_holdOffUntilNs) return false;
         if (!bridge.Untaken(slot, m_heldFrame)) return false;
-        if (!bridge.WaitTaken(slot, m_heldFrame, std::max<int64_t>(3 * m_vsyncPeriodNs, 40'000'000))) {
+        if (!bridge.WaitTaken(slot, m_heldFrame, std::max<int64_t>(3 * m_vsyncPeriodNs.load(std::memory_order_acquire), 40'000'000))) {
             m_holdOffUntilNs = rcvr::QpcNowNs() + 3'000'000'000LL;
             LogEvery5s("RinCast Streamer didn't take a frame for several refreshes; not holding SteamVR for it for 3 s");
         }
@@ -976,76 +1126,97 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
         return rcvr::NextVsyncNs(now, VsyncEpochNs(), m_vsyncPeriodNs.load(std::memory_order_acquire), last);
     }
 
-    int64_t VsyncPeriodNs() const { return m_vsyncPeriodNs; }
+    int64_t VsyncPeriodNs() const { return m_vsyncPeriodNs.load(std::memory_order_acquire); }
     // The streamer moves the vsync so frames reach the headset just before it shows them;
     // without a streamer, the driver keeps time on its own.
     int64_t VsyncEpochNs() const {
         const rcvr::Shared* s = g_shared->bridge.shared();
-        if (s && s->vsyncEpochNs && g_shared->bridge.StreamerAlive()) return s->vsyncEpochNs;
+        const int64_t epoch = s ? ReadSharedInt64(s->vsyncEpochNs) : 0;
+        if (epoch && g_shared->bridge.StreamerAlive()) return epoch;
         return m_vsyncEpochNs;
     }
 
     void Update(const rcvr::TrackingSnapshot& t, bool headsetConnected, double timeOffset) {
-        if (m_id == vr::k_unTrackedDeviceIndexInvalid) return;
+        const uint32_t id = m_id.load(std::memory_order_acquire);
+        if (id == vr::k_unTrackedDeviceIndexInvalid) return;
         const bool valid = headsetConnected && (t.flags & 1);
         // The headset already predicted this pose for the moment the frame is shown, and
         // tags each frame with it. SteamVR must render exactly this pose: with velocities
         // it would extrapolate a second time, and the headset would place the image for
         // a different pose than it was rendered with (swimming / zooming while moving).
         (void)timeOffset;
-        m_lastPose = MakePose(t.hmd, valid, true, 0.0, false);
-        vr::VRServerDriverHost()->TrackedDevicePoseUpdated(m_id, m_lastPose, sizeof(m_lastPose));
+        const vr::DriverPose_t pose = MakePose(t.hmd, valid, true, 0.0, false);
+        {
+            std::lock_guard lock(m_poseMutex);
+            m_lastPose = pose;
+        }
+        vr::VRServerDriverHost()->TrackedDevicePoseUpdated(id, pose, sizeof(pose));
     }
 
    private:
-    void InitGraphics() {
+    bool InitGraphics() {
+        auto fail = [&](const char* what, HRESULT hr = S_OK) {
+            if (FAILED(hr))
+                Log("%s failed (0x%08lX)", what, static_cast<unsigned long>(hr));
+            else
+                Log("%s failed", what);
+            m_vs.Reset();
+            m_ps.Reset();
+            m_sampler.Reset();
+            m_rectBuffer.Reset();
+            m_blend.Reset();
+            m_ctx.Reset();
+            m_device.Reset();
+            return false;
+        };
         ComPtr<IDXGIFactory1> factory;
         ComPtr<IDXGIAdapter1> adapter;
         if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
-            for (UINT i = 0; factory->EnumAdapters1(i, &adapter) != DXGI_ERROR_NOT_FOUND; i++) {
+            for (UINT i = 0;; i++) {
+                ComPtr<IDXGIAdapter1> candidate;
+                if (FAILED(factory->EnumAdapters1(i, &candidate)) || !candidate) break;
                 DXGI_ADAPTER_DESC1 d;
-                adapter->GetDesc1(&d);
-                if (d.AdapterLuid.LowPart == m_cfg.adapterLuid.LowPart && d.AdapterLuid.HighPart == m_cfg.adapterLuid.HighPart)
+                if (SUCCEEDED(candidate->GetDesc1(&d)) && d.AdapterLuid.LowPart == m_cfg.adapterLuid.LowPart &&
+                    d.AdapterLuid.HighPart == m_cfg.adapterLuid.HighPart) {
+                    adapter = std::move(candidate);
                     break;
-                adapter.Reset();
+                }
             }
         }
         const D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
         ComPtr<ID3D11Device> device;
-        if (FAILED(D3D11CreateDevice(adapter.Get(), adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE, nullptr,
-                                     D3D11_CREATE_DEVICE_BGRA_SUPPORT, &fl, 1, D3D11_SDK_VERSION, &device, nullptr,
-                                     &m_ctx))) {
-            Log("D3D11CreateDevice failed");
-            return;
-        }
-        device.As(&m_device);
+        HRESULT hr = D3D11CreateDevice(adapter.Get(), adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE, nullptr,
+                                       D3D11_CREATE_DEVICE_BGRA_SUPPORT, &fl, 1, D3D11_SDK_VERSION, &device, nullptr,
+                                       &m_ctx);
+        if (FAILED(hr)) return fail("D3D11CreateDevice", hr);
+        hr = device.As(&m_device);
+        if (FAILED(hr) || !m_device) return fail("QueryInterface(ID3D11Device1)", hr);
         // The copy of each frame for RinCast Streamer queues behind the game's own GPU work
         // otherwise: with a busy GPU it waits most of a frame, and the stream loses frames.
         // A relative priority, within this process's class: no privilege needed.
         ComPtr<IDXGIDevice> dxgi;
         if (SUCCEEDED(device.As(&dxgi))) {
-            const HRESULT hr = dxgi->SetGPUThreadPriority(7);
-            Log("GPU priority for the frame copy: %s", SUCCEEDED(hr) ? "raised" : "unchanged (refused)");
+            const HRESULT prioHr = dxgi->SetGPUThreadPriority(7);
+            Log("GPU priority for the frame copy: %s", SUCCEEDED(prioHr) ? "raised" : "unchanged (refused)");
         }
         ComPtr<ID3DBlob> vs, ps, err;
         D3DCompile(kBlitShader, strlen(kBlitShader), nullptr, nullptr, nullptr, "vs", "vs_5_0", 0, 0, &vs, &err);
         D3DCompile(kBlitShader, strlen(kBlitShader), nullptr, nullptr, nullptr, "ps", "ps_5_0", 0, 0, &ps, &err);
-        if (!vs || !ps) {
-            Log("Shader compile failed");
-            m_device.Reset();
-            m_ctx.Reset();
-            return;
-        }
-        m_device->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &m_vs);
-        m_device->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &m_ps);
+        if (!vs || !ps) return fail("Shader compile");
+        hr = m_device->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &m_vs);
+        if (FAILED(hr) || !m_vs) return fail("CreateVertexShader", hr);
+        hr = m_device->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &m_ps);
+        if (FAILED(hr) || !m_ps) return fail("CreatePixelShader", hr);
         D3D11_SAMPLER_DESC sd{};
         sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
         sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
-        m_device->CreateSamplerState(&sd, &m_sampler);
+        hr = m_device->CreateSamplerState(&sd, &m_sampler);
+        if (FAILED(hr) || !m_sampler) return fail("CreateSamplerState", hr);
         D3D11_BUFFER_DESC bd{};
         bd.ByteWidth = sizeof(rcvr::LayerConstants);
         bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-        m_device->CreateBuffer(&bd, nullptr, &m_rectBuffer);
+        hr = m_device->CreateBuffer(&bd, nullptr, &m_rectBuffer);
+        if (FAILED(hr) || !m_rectBuffer) return fail("CreateBuffer", hr);
         D3D11_BLEND_DESC bl{};
         auto& rt = bl.RenderTarget[0];
         rt.BlendEnable = TRUE;
@@ -1056,7 +1227,19 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
         rt.DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
         rt.BlendOpAlpha = D3D11_BLEND_OP_ADD;
         rt.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
-        m_device->CreateBlendState(&bl, &m_blend);
+        hr = m_device->CreateBlendState(&bl, &m_blend);
+        if (FAILED(hr) || !m_blend) return fail("CreateBlendState", hr);
+
+        // Bind pipeline state that never varies across layers on this dedicated context.
+        m_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        m_ctx->IASetInputLayout(nullptr);
+        m_ctx->VSSetShader(m_vs.Get(), nullptr, 0);
+        m_ctx->VSSetConstantBuffers(0, 1, m_rectBuffer.GetAddressOf());
+        m_ctx->PSSetShader(m_ps.Get(), nullptr, 0);
+        m_ctx->PSSetConstantBuffers(0, 1, m_rectBuffer.GetAddressOf());
+        m_ctx->PSSetSamplers(0, 1, m_sampler.GetAddressOf());
+        m_ctx->RSSetState(nullptr);
+        return true;
     }
 
     ComPtr<ID3D11Texture2D> OpenBackbuffer(vr::SharedTextureHandle_t handle) {
@@ -1074,7 +1257,7 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
     ID3D11Texture2D* SlotTexture(int slot, LONG expectedGen) {
         rcvr::Shared* s = g_shared->bridge.shared();
         if (!s || slot < 0 || slot >= rcvr::kFrameSlots) return nullptr;
-        const LONG gen = s->configGeneration;
+        const LONG gen = ReadSharedLong(s->configGeneration);
         MemoryBarrier();
         auto resetSlots = [&](LONG newGen) {
             for (auto& t : m_slots) t.Reset();
@@ -1087,17 +1270,27 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
             return nullptr;
         }
         wchar_t name[64]{};
-        wcscpy_s(name, s->textureNames[slot]);
-        name[63] = L'\0';
+        CopySharedTextureName(name, s->textureNames[slot]);
         MemoryBarrier();
-        if (s->configGeneration != expectedGen) return nullptr;
+        if (ReadSharedLong(s->configGeneration) != expectedGen) return nullptr;
+        auto eraseSlotRtvs = [&](ID3D11Texture2D* tex) {
+            if (!tex) return;
+            for (auto it = m_dstRtvs.begin(); it != m_dstRtvs.end();) {
+                if (it->first.first == tex)
+                    it = m_dstRtvs.erase(it);
+                else
+                    ++it;
+            }
+        };
         if (name[0] == L'\0') {
+            eraseSlotRtvs(m_slots[slot].Get());
             m_slots[slot].Reset();
             m_slotNames[slot][0] = L'\0';
             return nullptr;
         }
         if (m_textureGeneration != expectedGen || wcscmp(m_slotNames[slot], name) != 0 || !m_slots[slot]) {
             if (m_textureGeneration != expectedGen) resetSlots(expectedGen);
+            eraseSlotRtvs(m_slots[slot].Get());
             m_slots[slot].Reset();
             m_slotNames[slot][0] = L'\0';
             ComPtr<ID3D11Texture2D> opened;
@@ -1107,9 +1300,12 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
                 return nullptr;
             }
             MemoryBarrier();
-            if (s->configGeneration != expectedGen || wcscmp(s->textureNames[slot], name) != 0) return nullptr;
+            wchar_t verifyName[64]{};
+            CopySharedTextureName(verifyName, s->textureNames[slot]);
+            MemoryBarrier();
+            if (ReadSharedLong(s->configGeneration) != expectedGen || wcscmp(verifyName, name) != 0) return nullptr;
             m_slots[slot] = std::move(opened);
-            wcscpy_s(m_slotNames[slot], name);
+            CopySharedTextureName(m_slotNames[slot], name);
         }
         return m_slots[slot].Get();
     }
@@ -1119,11 +1315,12 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
     // the stored values pass through unchanged: an sRGB texture is decoded on sampling
     // and encoded again on writing, plain 8/10-bit ones are copied as they are, and float
     // (linear) ones are encoded to sRGB.
-    void DrawLayer(ID3D11Texture2D* src, const vr::VRTextureBounds_t& b, ID3D11Texture2D* dst, const D3D11_VIEWPORT& vp,
-                   bool blend, const float fovTan[4] = nullptr, const float reproj[9] = nullptr, bool reprojEnabled = false) {
+    bool DrawLayer(ID3D11Texture2D* src, const vr::VRTextureBounds_t& b, ID3D11Texture2D* dst, bool dst10Bit,
+                   bool blend, ID3D11RenderTargetView*& boundRtv, int& boundBlend, const float fovTan[4] = nullptr,
+                   const float reproj[9] = nullptr, bool reprojEnabled = false) {
         D3D11_TEXTURE2D_DESC sdesc;
         src->GetDesc(&sdesc);
-        if (sdesc.SampleDesc.Count > 1) return;  // SteamVR resolves before handing layers over
+        if (sdesc.SampleDesc.Count > 1) return false;  // SteamVR resolves before handing layers over
         DXGI_FORMAT srvFormat = sdesc.Format;
         bool srgbOut = false;
         switch (sdesc.Format) {
@@ -1147,16 +1344,12 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
             srvd.Format = srvFormat;
             srvd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
             srvd.Texture2D.MipLevels = 1;
-            if (FAILED(m_device->CreateShaderResourceView(src, &srvd, &srv))) return;
+            if (FAILED(m_device->CreateShaderResourceView(src, &srvd, &srv))) return false;
             if (m_srcSrvs.size() >= 64) m_srcSrvs.clear();
             m_srcSrvs[src] = {srvFormat, srv};
         }
-        D3D11_TEXTURE2D_DESC ddesc{};
-        dst->GetDesc(&ddesc);
-        const bool dst10Bit = ddesc.Format == DXGI_FORMAT_R10G10B10A2_TYPELESS ||
-                              ddesc.Format == DXGI_FORMAT_R10G10B10A2_UNORM;
         const DXGI_FORMAT rtvFormat = dst10Bit ? DXGI_FORMAT_R10G10B10A2_UNORM
-                                             : (srgbOut ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM);
+                                               : (srgbOut ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM);
         ComPtr<ID3D11RenderTargetView> rtv;
         const std::pair<ID3D11Texture2D*, DXGI_FORMAT> rtvKey{dst, rtvFormat};
         if (auto it = m_dstRtvs.find(rtvKey); it != m_dstRtvs.end()) {
@@ -1165,7 +1358,7 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
             D3D11_RENDER_TARGET_VIEW_DESC rtvd{};
             rtvd.Format = rtvFormat;
             rtvd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
-            if (FAILED(m_device->CreateRenderTargetView(dst, &rtvd, &rtv))) return;
+            if (FAILED(m_device->CreateRenderTargetView(dst, &rtvd, &rtv))) return false;
             if (m_dstRtvs.size() >= 16) m_dstRtvs.clear();
             m_dstRtvs[rtvKey] = rtv;
         }
@@ -1209,23 +1402,18 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
             lc.reproj2[3] = (dst10Bit && srgbOut) ? 1.0f : 0.0f;
         }
         m_ctx->UpdateSubresource(m_rectBuffer.Get(), 0, nullptr, &lc, 0, 0);
-        m_ctx->RSSetViewports(1, &vp);
-        m_ctx->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
-        m_ctx->OMSetBlendState(blend ? m_blend.Get() : nullptr, nullptr, 0xFFFFFFFF);
-        m_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        m_ctx->IASetInputLayout(nullptr);
-        m_ctx->VSSetShader(m_vs.Get(), nullptr, 0);
-        m_ctx->VSSetConstantBuffers(0, 1, m_rectBuffer.GetAddressOf());
-        m_ctx->PSSetShader(m_ps.Get(), nullptr, 0);
-        m_ctx->PSSetConstantBuffers(0, 1, m_rectBuffer.GetAddressOf());
+        if (rtv.Get() != boundRtv) {
+            m_ctx->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
+            boundRtv = rtv.Get();
+        }
+        const int wantBlend = blend ? 1 : 0;
+        if (wantBlend != boundBlend) {
+            m_ctx->OMSetBlendState(blend ? m_blend.Get() : nullptr, nullptr, 0xFFFFFFFF);
+            boundBlend = wantBlend;
+        }
         m_ctx->PSSetShaderResources(0, 1, srv.GetAddressOf());
-        m_ctx->PSSetSamplers(0, 1, m_sampler.GetAddressOf());
-        m_ctx->RSSetState(nullptr);
         m_ctx->Draw(3, 0);
-        ID3D11ShaderResourceView* nullSrv = nullptr;
-        m_ctx->PSSetShaderResources(0, 1, &nullSrv);
-        ID3D11RenderTargetView* nullRtv = nullptr;
-        m_ctx->OMSetRenderTargets(1, &nullRtv, nullptr);
+        return true;
     }
 
     // Caller holds m_layerMutex.
@@ -1241,6 +1429,7 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
     std::mutex m_cfgMutex;  // fov / ipd / refresh can change live (ApplyLiveConfig)
     std::string m_serial;
     std::atomic<uint32_t> m_id{vr::k_unTrackedDeviceIndexInvalid};
+    mutable std::mutex m_poseMutex;
     vr::DriverPose_t m_lastPose{};
     std::atomic<int64_t> m_vsyncPeriodNs;
     int64_t m_vsyncEpochNs;
@@ -1311,7 +1500,6 @@ class BodyTrackerDevice : public vr::ITrackedDeviceServerDriver {
     const std::string& Serial() const { return m_serial; }
 
     vr::EVRInitError Activate(uint32_t id) override {
-        m_id.store(id, std::memory_order_release);
         auto* props = vr::VRProperties();
         const auto c = props->TrackedDeviceToPropertyContainer(id);
         const std::string registered = "htc/vive_tracker" + m_serial;
@@ -1331,6 +1519,7 @@ class BodyTrackerDevice : public vr::ITrackedDeviceServerDriver {
         props->SetBoolProperty(c, vr::Prop_DeviceProvidesBatteryStatus_Bool, false);
         // SteamVR's "Manage Trackers" setting: what the tracker is worn on.
         vr::VRSettings()->SetString("trackers", ("/devices/" + registered).c_str(), m_info.role);
+        m_id.store(id, std::memory_order_release);
         return vr::VRInitError_None;
     }
 
@@ -1340,18 +1529,27 @@ class BodyTrackerDevice : public vr::ITrackedDeviceServerDriver {
     void DebugRequest(const char*, char* response, uint32_t size) override {
         if (size) response[0] = 0;
     }
-    vr::DriverPose_t GetPose() override { return m_lastPose; }
+    vr::DriverPose_t GetPose() override {
+        std::lock_guard lock(m_poseMutex);
+        return m_lastPose;
+    }
 
     void Update(const rcvr::BridgePose& pose, bool valid) {
-        if (m_id == vr::k_unTrackedDeviceIndexInvalid) return;
-        m_lastPose = MakePose(pose, valid, valid, 0.0, false);
-        vr::VRServerDriverHost()->TrackedDevicePoseUpdated(m_id, m_lastPose, sizeof(m_lastPose));
+        const uint32_t id = m_id.load(std::memory_order_acquire);
+        if (id == vr::k_unTrackedDeviceIndexInvalid) return;
+        const vr::DriverPose_t nextPose = MakePose(pose, valid, valid, 0.0, false);
+        {
+            std::lock_guard lock(m_poseMutex);
+            m_lastPose = nextPose;
+        }
+        vr::VRServerDriverHost()->TrackedDevicePoseUpdated(id, nextPose, sizeof(nextPose));
     }
 
    private:
     std::string m_serial;
     TrackerInfo m_info;
     std::atomic<uint32_t> m_id{vr::k_unTrackedDeviceIndexInvalid};
+    mutable std::mutex m_poseMutex;
     vr::DriverPose_t m_lastPose{};
 };
 
@@ -1366,14 +1564,14 @@ class Provider : public vr::IServerTrackedDeviceProvider {
         timeBeginPeriod(1);
         Log("RinCast driver loaded");
         TryAddDevices();
-        m_running = true;
+        m_running.store(true, std::memory_order_release);
         m_thread = std::thread([this] { TrackingLoop(); });
         return vr::VRInitError_None;
     }
 
     void Cleanup() override {
         m_devicesReady.store(false, std::memory_order_release);
-        m_running = false;
+        m_running.store(false, std::memory_order_release);
         if (m_thread.joinable()) m_thread.join();
         m_hmd.reset();
         m_controllers[0].reset();
@@ -1418,10 +1616,11 @@ class Provider : public vr::IServerTrackedDeviceProvider {
         m_lastAttemptNs = now;
         if (!g_shared->bridge.Open()) return;
         rcvr::Shared* s = g_shared->bridge.shared();
-        const LONG gen = s->configGeneration;
+        const LONG gen = ReadSharedLong(s->configGeneration);
+        MemoryBarrier();
         const rcvr::DisplayConfig cfg = s->config;
         MemoryBarrier();
-        if (s->configGeneration != gen ||
+        if (ReadSharedLong(s->configGeneration) != gen ||
             !rcvr::IsValidLiveDisplayConfig(cfg.eyeWidth, cfg.eyeHeight, cfg.refreshRate, cfg.ipd, &cfg.fovTan[0][0])) {
             return;  // never saw a valid headset configuration yet
         }
@@ -1448,11 +1647,11 @@ class Provider : public vr::IServerTrackedDeviceProvider {
         rcvr::BodySnapshot b;
         if (!m_hmd || !s || !rcvr::ReadBody(s, b)) return;
         for (int i = 0; i < rcvr::kBodyTrackers; i++) {
-            if (m_trackerAdded[i] || !(b.validMask & (1u << i))) continue;
+            if (m_trackerAdded[i].load(std::memory_order_acquire) || !(b.validMask & (1u << i))) continue;
             m_trackers[i] = std::make_unique<BodyTrackerDevice>(m_hmd->Serial(), kTrackers[i]);
             vr::VRServerDriverHost()->TrackedDeviceAdded(m_trackers[i]->Serial().c_str(), vr::TrackedDeviceClass_GenericTracker,
                                                          m_trackers[i].get());
-            m_trackerAdded[i] = true;  // the tracking thread may use it from here on
+            m_trackerAdded[i].store(true, std::memory_order_release);  // the tracking thread may use it from here on
             Log("Added body tracker %s", kTrackers[i].name);
         }
     }
@@ -1463,7 +1662,7 @@ class Provider : public vr::IServerTrackedDeviceProvider {
         // Turned off on the headset, or the headset left VR: the trackers go offline.
         const bool fresh = connected && rcvr::QpcNowNs() - b.receivedPcNs < 500'000'000LL;
         for (int i = 0; i < rcvr::kBodyTrackers; i++) {
-            if (!m_trackerAdded[i]) continue;
+            if (!m_trackerAdded[i].load(std::memory_order_acquire)) continue;
             const bool valid = fresh && (b.validMask & (1u << i));
             if (valid || m_trackerWasValid[i]) m_trackers[i]->Update(b.poses[i], valid);
             m_trackerWasValid[i] = valid;
@@ -1481,16 +1680,17 @@ class Provider : public vr::IServerTrackedDeviceProvider {
         int64_t lastPoseReportNs = lastFrameReportNs;
         double poseWaitMs = 0, poseWaitMaxMs = 0;
         int poseWaits = 0, poseRepeats = 0;
-        while (m_running) {
+        while (m_running.load(std::memory_order_acquire)) {
             if (!m_devicesReady.load(std::memory_order_acquire) || !m_hmd || !g_shared->bridge.shared()) {
                 Sleep(50);
                 continue;
             }
             rcvr::Shared* s = g_shared->bridge.shared();
-            if (const LONG gen = s->configGeneration; gen != configGeneration) {
+            if (const LONG gen = ReadSharedLong(s->configGeneration); gen != configGeneration) {
+                MemoryBarrier();
                 const rcvr::DisplayConfig cfg = s->config;
                 MemoryBarrier();
-                if (s->configGeneration == gen &&
+                if (ReadSharedLong(s->configGeneration) == gen &&
                     rcvr::IsValidLiveDisplayConfig(cfg.eyeWidth, cfg.eyeHeight, cfg.refreshRate, cfg.ipd,
                                                    &cfg.fovTan[0][0])) {
                     if (configGeneration != -1) m_hmd->ApplyLiveConfig(cfg);
@@ -1503,8 +1703,8 @@ class Provider : public vr::IServerTrackedDeviceProvider {
             lastVsync = nextVsync;
             // Wake ~1 ms before vsync so the pose is in place when the compositor samples it.
             const int64_t wake = nextVsync - 1'000'000;
-            if (wake > now) Sleep(DWORD(std::max<int64_t>(0, (wake - now) / 1'000'000)));
-            while (rcvr::QpcNowNs() < wake) YieldProcessor();
+            SleepUntilNs(wake, 2'000'000, &m_running);
+            if (!m_running.load(std::memory_order_acquire)) break;
 
             rcvr::TrackingSnapshot t;
             const bool have = rcvr::ReadTracking(s, t);
@@ -1592,7 +1792,8 @@ class Provider : public vr::IServerTrackedDeviceProvider {
                 poseWaits = poseRepeats = 0;
             }
             // Direct mode: SteamVR paces its frames by these.
-            while (rcvr::QpcNowNs() < nextVsync) YieldProcessor();
+            while (m_running.load(std::memory_order_acquire) && rcvr::QpcNowNs() < nextVsync) YieldProcessor();
+            if (!m_running.load(std::memory_order_acquire)) break;
             vr::VRServerDriverHost()->VsyncEvent(0.0);
             InterlockedExchange64(&s->producerHeartbeatNs, rcvr::QpcNowNs());
         }
@@ -1619,3 +1820,4 @@ extern "C" __declspec(dllexport) void* HmdDriverFactory(const char* interfaceNam
     if (returnCode) *returnCode = vr::VRInitError_Init_InterfaceNotFound;
     return nullptr;
 }
+

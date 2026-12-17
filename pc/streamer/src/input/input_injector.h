@@ -34,6 +34,26 @@ inline bool ConsumeWheelDelta(float& accum, float delta, int32_t& outStep, float
     return outStep != 0;
 }
 
+// Maps normalized monitor coordinates (u, v in [0, 1]) to clamped [0, 65535]
+// MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK coordinates, handling negative
+// virtual-desktop origins (secondary monitors left/above primary) and stale rects.
+inline bool ComputeVirtualDesktopCursor(const RECT& monitorRect, float u, float v, int vx, int vy, int vw, int vh,
+                                        LONG& outDx, LONG& outDy) {
+    if (!std::isfinite(u) || !std::isfinite(v) || vw <= 0 || vh <= 0) return false;
+    if (monitorRect.right <= monitorRect.left || monitorRect.bottom <= monitorRect.top) return false;
+    u = std::clamp(u, 0.f, 1.f);
+    v = std::clamp(v, 0.f, 1.f);
+    const double monW = double(std::max<long>(0L, monitorRect.right - monitorRect.left - 1));
+    const double monH = double(std::max<long>(0L, monitorRect.bottom - monitorRect.top - 1));
+    const double px = double(monitorRect.left) + double(u) * monW;
+    const double py = double(monitorRect.top) + double(v) * monH;
+    const double normX = vw > 1 ? (px - double(vx)) * 65535.0 / double(vw - 1) : 0.0;
+    const double normY = vh > 1 ? (py - double(vy)) * 65535.0 / double(vh - 1) : 0.0;
+    outDx = LONG(std::clamp(std::lround(normX), 0L, 65535L));
+    outDy = LONG(std::clamp(std::lround(normY), 0L, 65535L));
+    return true;
+}
+
 // u, v in [0, 1] across the monitor's logical area.
 void MoveMouse(const MonitorInfo& monitor, float u, float v);
 // button: 0 left, 1 right, 2 middle, 3 back, 4 forward

@@ -34,6 +34,13 @@ const char* SessionPath(const rc::NetAddress& address, bool usb, bool vpn, bool 
     return remote ? "remote" : "internet";
 }
 
+const char* HandshakePathLabel(bool usb, bool vpn, bool remote) {
+    if (usb) return "USB";
+    if (remote) return "Cloud";
+    if (vpn) return "VPN";
+    return "LAN";
+}
+
 void LogSessionEnd(bool warning, const char* reason, rc::Connection* connection, int64_t nowNs, bool usb, bool vpn,
                    bool remote) {
     if (!connection) {
@@ -105,6 +112,8 @@ void Discovery::SetUsbNetwork(uint64_t handle, uint32_t ifIndex) {
     if (!bound) {
         RC_LOGW("USB network: no socket on it");
         m_usbSocket.Close();
+        m_usbHandle = 0;
+        m_usbIndex = 0;
         return;
     }
     RC_LOGI("USB network: looking for PCs on interface %u", ifIndex);
@@ -117,6 +126,8 @@ void Discovery::Stop() {
     {
         std::lock_guard lock(m_usbMutex);
         m_usbSocket.Close();
+        m_usbHandle = 0;
+        m_usbIndex = 0;
     }
     m_socket.Close();
 }
@@ -188,7 +199,12 @@ void Discovery::Run() {
             {
                 std::lock_guard lock(m_mutex);
                 known = m_extraTargets;
-                for (const auto& [id, pc] : m_pcs) known.push_back({pc.address.ip, rc::kDiscoveryPort});
+                for (const auto& [id, pc] : m_pcs) {
+                    if (pc.viaUsb) continue;  // probed via AllNodesV6 on m_usbSocket below
+                    rc::NetAddress probeAddr = pc.address;
+                    probeAddr.port = rc::kDiscoveryPort;
+                    known.push_back(probeAddr);
+                }
             }
             for (const auto& a : known)
                 if (a.valid()) m_socket.SendTo(a, probe.data(), probe.size());
@@ -277,7 +293,8 @@ void Discovery::Run() {
 // ---------------------------------------------------------------------------
 
 void StreamClient::Connect(const ConnectTarget& target, const json& hello) {
-    Disconnect();
+    std::lock_guard lifecycle(m_lifecycleMutex);
+    DisconnectLocked();
     m_running = true;
     m_state = State::Connecting;
     {
@@ -285,6 +302,7 @@ void StreamClient::Connect(const ConnectTarget& target, const json& hello) {
         m_status = "Connecting to " + target.name + "...";
         m_serverName = target.name;
         m_statusFromConnectTimeout = false;  // a fresh attempt gets fresh texts (StatusText)
+        m_diagnosis.clear();
     }
     m_remote = !target.cloudSession.empty();
     m_vpn = !m_remote && target.viaVpn;
@@ -293,6 +311,20 @@ void StreamClient::Connect(const ConnectTarget& target, const json& hello) {
 }
 
 void StreamClient::Disconnect() {
+    std::lock_guard lifecycle(m_lifecycleMutex);
+    DisconnectLocked();
+}
+
+void StreamClient::DisconnectLocked() {
+    if (m_thread.joinable() && m_thread.get_id() == std::this_thread::get_id()) {
+        // Joining ourselves would deadlock, so the thread only stops itself. m_state still has to
+        // move off Connected: App::UpdateMode reads it, and a stale Connected there would keep a
+        // session alive with nothing behind it. The connection and the stream table are left to
+        // the teardown that follows from the render thread - this thread may still be using them.
+        m_running.store(false);
+        m_state = State::Failed;
+        return;
+    }
     const bool wasRunning = m_running.exchange(false);
     if (wasRunning) {
         {
@@ -301,6 +333,9 @@ void StreamClient::Disconnect() {
         }
         if (m_thread.joinable()) m_thread.join();
         m_socket.Close();
+    } else if (m_thread.joinable()) {
+        m_thread.join();
+        m_socket.Close();
     }
     std::lock_guard lock(m_mutex);
     if (m_connection)
@@ -308,6 +343,8 @@ void StreamClient::Disconnect() {
     m_connection.reset();
     std::lock_guard sl(m_streamsMutex);
     m_streams.clear();
+    m_pendingKeyframe.clear();
+    m_feedbackNow = false;
     if (m_state != State::Failed) m_state = State::Idle;
 }
 
@@ -338,6 +375,22 @@ std::string StreamClient::StatusText() {
     if (m_status == "The PC ended the session.") return Tr("notice.pcEndedSession");
     if (m_status == "The PC refused the connection.") return Tr("notice.pcRefused");
     if (m_status == "Connection lost.") return Tr("notice.connectionLost");
+    if (m_status == "Network unavailable") return Tr("notice.networkUnavailable");
+    if (m_status == "Connected") return Tr("net.connected");
+    static constexpr char kConnectingPrefix[] = "Connecting to ";
+    static constexpr char kConnectingSuffix[] = "...";
+    constexpr size_t kPrefixLen = sizeof(kConnectingPrefix) - 1;
+    constexpr size_t kSuffixLen = sizeof(kConnectingSuffix) - 1;
+    if (m_status.size() >= kPrefixLen + kSuffixLen &&
+        m_status.compare(0, kPrefixLen, kConnectingPrefix, kPrefixLen) == 0 &&
+        m_status.compare(m_status.size() - kSuffixLen, kSuffixLen, kConnectingSuffix, kSuffixLen) == 0) {
+        const std::string name = m_status.substr(kPrefixLen, m_status.size() - kPrefixLen - kSuffixLen);
+        std::string out = Tr("computers.connectingToEllipsis");
+        if (const size_t pos = out.find("{name}"); pos != std::string::npos) {
+            out.replace(pos, 6, name);
+        }
+        return out;
+    }
     return m_status;
 }
 
@@ -441,6 +494,7 @@ void StreamClient::ResetStream(uint8_t streamId) {
     ++m_streamGenerations[streamId];
     m_streams.erase(streamId);
     m_pendingKeyframe[streamId] = true;
+    m_feedbackNow = true;
 }
 
 void StreamClient::ReportDecode(uint8_t streamId, double decodeMs, double latencyMs) {
@@ -578,7 +632,8 @@ void StreamClient::SendFeedback() {
             fb.decodeMs = float(s.decodeMs);
             fb.networkMs = st.framesComplete ? float(st.spreadMsSum / st.framesComplete) : 0.f;
             fb.totalLatencyMs = float(s.latencyMs);
-            fb.receivedKbps = uint32_t(st.bytesReceived * 8 * 1000 / uint64_t(windowNs / 1000));  // bits/ms = kbps
+            const uint64_t kbps = uint64_t(st.bytesReceived) * 8000ULL / uint64_t(windowNs / 1000);  // bits/ms = kbps
+            fb.receivedKbps = uint32_t(std::min<uint64_t>(kbps, UINT32_MAX));
 
             // Diagnostics only: fold this feedback window into the VR receive-side totals.
             // All values come from st/fb that already exist; nothing here changes what is sent.
@@ -588,25 +643,24 @@ void StreamClient::SendFeedback() {
                 m_rxDiagFragRecovered += st.fragmentsRecovered;
                 m_rxDiagFragLost += st.fragmentsLost;
                 m_rxDiagFramesLost += st.framesLost;
-                m_rxDiagQueueMs += std::max(0.f, fb.queueDelayMs);   // -1 = not measured; count as 0
-                m_rxDiagDecodeMs += fb.decodeMs;
-                m_rxDiagNetworkMs += fb.networkMs;
-                m_rxDiagLatencyMs += fb.totalLatencyMs;
-                // A81 M3: the base behind this window's relative queue. Local log only, NOT
-                // sent: VideoFeedbackPayload's only spare slot is the uint16_t reserved at
-                // offset 2 (rc/protocol.h:321) - too small for a cross-clock value, and the
-                // feedback parse (client_session.cpp) has no gate telling "old APK sent 0"
-                // from a real 0. Freezing the wire is the card's hard constraint.
-                if (fb.queueDelayMs >= 0) {
+                if (fb.queueDelayMs >= 0.f) {
+                    m_rxDiagQueueMs += fb.queueDelayMs;
+                    ++m_rxDiagQueueSamples;
                     m_rxDiagBaseMs = double(s.delay.lastBaseNs) / 1e6;
                     m_rxDiagBaseSeen = true;
                 }
-                ++m_rxDiagSamples;
+                if (st.framesComplete > 0) {
+                    m_rxDiagDecodeMs += fb.decodeMs;
+                    m_rxDiagNetworkMs += fb.networkMs;
+                    m_rxDiagLatencyMs += fb.totalLatencyMs;
+                    ++m_rxDiagSamples;
+                }
             }
             feedback.push_back(fb);
         }
         for (auto& [id, pending] : m_pendingKeyframe) {
-            if (pending && !m_streams.count(id)) {
+            const auto it = m_streams.find(id);
+            if (pending && (it == m_streams.end() || !it->second.reassembler)) {
                 rc::VideoFeedbackPayload fb{};
                 fb.streamId = id;
                 fb.requestKeyframe = 1;
@@ -618,9 +672,13 @@ void StreamClient::SendFeedback() {
     }
 
     // Once per second: log the VR receive side locally, so logcat alone is a complete chain.
-    if (m_rxDiagSamples && now - m_rxDiagStartNs >= 1'000'000'000LL) {
+    const bool rxDiagActive =
+        m_rxDiagSamples || m_rxDiagBytes || m_rxDiagFragRecv || m_rxDiagFragRecovered || m_rxDiagFragLost ||
+        m_rxDiagFramesLost || m_rxDiagQueueSamples;
+    if (!rxDiagActive) {
+        m_rxDiagStartNs = now;
+    } else if (now - m_rxDiagStartNs >= 1'000'000'000LL) {
         const double secs = double(now - m_rxDiagStartNs) / 1e9;
-        const uint32_t n = m_rxDiagSamples;
         const uint32_t fragTotal = m_rxDiagFragRecv + m_rxDiagFragRecovered + m_rxDiagFragLost;
         const double lossPct = fragTotal ? double(m_rxDiagFragLost) * 100.0 / fragTotal : 0.0;
         // A81 M3: trailing field = what the relative queue is measured against (raw
@@ -629,17 +687,23 @@ void StreamClient::SendFeedback() {
         char baseBuf[24];
         if (m_rxDiagBaseSeen) snprintf(baseBuf, sizeof(baseBuf), "%.1f", m_rxDiagBaseMs);
         else snprintf(baseBuf, sizeof(baseBuf), "n/a");
+        const uint32_t framesLostRate =
+            m_rxDiagFramesLost ? std::max<uint32_t>(1u, uint32_t(double(m_rxDiagFramesLost) / secs + 0.5)) : 0u;
+        const double queueAvgMs = m_rxDiagQueueSamples ? (m_rxDiagQueueMs / m_rxDiagQueueSamples) : 0.0;
+        const double decodeAvgMs = m_rxDiagSamples ? (m_rxDiagDecodeMs / m_rxDiagSamples) : 0.0;
+        const double networkAvgMs = m_rxDiagSamples ? (m_rxDiagNetworkMs / m_rxDiagSamples) : 0.0;
+        const double latencyAvgMs = m_rxDiagSamples ? (m_rxDiagLatencyMs / m_rxDiagSamples) : 0.0;
         RC_LOGI("rc vr rx 1s: %.1f Mbps in, loss %.1f%% (%u frags lost of %u, FEC recovered %u), "
                 "%u frames lost/s, queue %.1f ms, decode %.1f ms, net spread %.1f ms, total latency %.1f ms, "
                 "delayBase %s ms",
                 double(m_rxDiagBytes) * 8.0 / secs / 1e6, lossPct,
                 m_rxDiagFragLost, fragTotal, m_rxDiagFragRecovered,
-                uint32_t(double(m_rxDiagFramesLost) / secs),
-                m_rxDiagQueueMs / n, m_rxDiagDecodeMs / n, m_rxDiagNetworkMs / n, m_rxDiagLatencyMs / n,
+                framesLostRate,
+                queueAvgMs, decodeAvgMs, networkAvgMs, latencyAvgMs,
                 baseBuf);
         m_rxDiagStartNs = now;
         m_rxDiagBytes = m_rxDiagFragRecv = m_rxDiagFragRecovered = m_rxDiagFragLost = 0;
-        m_rxDiagFramesLost = m_rxDiagSamples = 0;
+        m_rxDiagFramesLost = m_rxDiagSamples = m_rxDiagQueueSamples = 0;
         m_rxDiagQueueMs = m_rxDiagDecodeMs = m_rxDiagNetworkMs = m_rxDiagLatencyMs = 0;
         m_rxDiagBaseMs = 0;
         m_rxDiagBaseSeen = false;
@@ -722,9 +786,9 @@ void StreamClient::Run(ConnectTarget target, json hello) {
 #endif
     rc::NetInit();
     if (!m_socket.Open(0)) {
-        m_state = State::Failed;
         std::lock_guard lock(m_mutex);
         m_status = "Network unavailable";
+        m_state = State::Failed;
         return;
     }
     m_socket.SetBuffers(4 << 20, 16 << 20);
@@ -761,15 +825,23 @@ void StreamClient::Run(ConnectTarget target, json hello) {
     const auto helloBytes = rc::BuildHandshake(hp);
     // Remote sessions: tell the rendezvous where we can be reached; it passes that to the
     // PC (which punches toward us) and gives us the PC's addresses. Nothing is relayed.
-    const std::string registerMsg =
-        "RCRV" + json{{"op", "register"},
-                      {"session", target.cloudSession},
-                      {"role", 1},
-                      {"token", target.sessionToken},
-                      {"candidates", OwnCandidates(m_socket.LocalPort(), m_socket.DualStack())}}
-                     .dump();
+    std::string registerMsg;
+    json ownCandidates;
     if (m_remote) {
-        RC_LOGI("Remote connect: own addresses %s", OwnCandidates(m_socket.LocalPort(), m_socket.DualStack()).dump().c_str());
+        ownCandidates = OwnCandidates(m_socket.LocalPort(), m_socket.DualStack());
+        registerMsg = "RCRV" + json{{"op", "register"},
+                                    {"session", target.cloudSession},
+                                    {"role", 1},
+                                    {"token", target.sessionToken},
+                                    {"candidates", ownCandidates}}
+                                   .dump();
+    }
+    const char* pathLabel = HandshakePathLabel(m_usb, m_vpn, m_remote);
+    RC_LOGI("Handshake start: path=%s target='%s' direct=%s rendezvous=%zu localPort=%u dualStack=%d", pathLabel,
+            target.name.c_str(), target.direct.valid() ? target.direct.ToString().c_str() : "none",
+            target.rendezvous.size(), unsigned(m_socket.LocalPort()), int(m_socket.DualStack()));
+    if (m_remote) {
+        RC_LOGI("Remote connect: own addresses %s", ownCandidates.dump().c_str());
         for (const auto& rv : target.rendezvous) RC_LOGI("Remote connect: rendezvous %s", rv.ToString().c_str());
         for (const auto& a : target.pcLocalAddrs) RC_LOGI("Remote connect: PC address from the server %s", a.ToString().c_str());
     }
@@ -780,20 +852,21 @@ void StreamClient::Run(ConnectTarget target, json hello) {
     int64_t lastHello = 0, lastRegister = 0;
     int64_t deadline = start + (m_remote ? 25'000'000'000LL : 15'000'000'000LL);
     decltype(keys.publicKey) serverPublicKey{};
+    bool loggedPendingApproval = false;
 
     // ---- handshake ----
     while (m_running && !m_connection) {
         const int64_t now = rc::NowNs();
         if (now > deadline) {
-            m_state = State::Failed;
             std::lock_guard lock(m_mutex);
-            RC_LOGW("Connect timed out (registered with the rendezvous: %d, PC addresses: %zu)", int(m_rvRegistered),
-                    m_peers.size());
+            RC_LOGW("Connect timed out (path=%s, elapsedMs=%.0f, registered with the rendezvous: %d, PC addresses: %zu)",
+                    pathLabel, double(now - start) / 1e6, int(m_rvRegistered), m_peers.size());
             // TASK-OPLOGIC-FIX-HMD-2026-11-22 §1.3: the timeout text used to be hard-coded
             // English here. It is a string-table key now ("computers.timeout.*", or the PC's
             // "computers.diag.*" when server.info carried a diagnosis short code), resolved
             // in StatusText() — Tr() here would race SetLanguage on the UI thread.
             m_statusFromConnectTimeout = true;
+            m_state = State::Failed;
             return;
         }
         if (m_remote) {
@@ -824,7 +897,18 @@ void StreamClient::Run(ConnectTarget target, json hello) {
         const int n = m_socket.RecvFrom(buf, sizeof(buf), from, 20);
         if (n <= 0) continue;
         if (n >= 4 && std::memcmp(buf, "RCRV", 4) == 0) {
+            size_t prevPeers = 0;
+            {
+                std::lock_guard lock(m_mutex);
+                prevPeers = m_peers.size();
+            }
             HandleRendezvous(buf, size_t(n), from, target);
+            size_t nextPeers = 0;
+            {
+                std::lock_guard lock(m_mutex);
+                nextPeers = m_peers.size();
+            }
+            if (nextPeers > prevPeers) lastHello = 0;  // punch newly learned PC addresses immediately
             continue;
         }
         rc::HandshakePacket reply;
@@ -851,10 +935,17 @@ void StreamClient::Run(ConnectTarget target, json hello) {
             // keeps its approval bound to that one. Wait exactly like a pending approval instead of
             // giving up - once the user settles it on the PC, the retry connects on its own.
             if (reason == "pending_approval" || reason == "approval_conflict") {
+                if (!loggedPendingApproval) {
+                    loggedPendingApproval = true;
+                    RC_LOGI("Handshake waiting for PC approval from %s (path=%s, reason=%s)",
+                            from.ToString().c_str(), pathLabel, reason.c_str());
+                }
                 m_state = State::WaitingApproval;
                 deadline = std::max<int64_t>(deadline, ExtendConnectDeadlineNs(start, now, 120'000'000'000LL));
             } else if (!m_remote || (target.direct.valid() && from == target.direct) ||
                        !peersSnapshot.empty()) {
+                RC_LOGW("Handshake rejected by %s (path=%s, reason=%s)", from.ToString().c_str(), pathLabel,
+                        reason.empty() ? "unspecified" : reason.c_str());
                 m_state = State::Failed;
                 return;
             } else {
@@ -892,14 +983,20 @@ void StreamClient::Run(ConnectTarget target, json hello) {
             }
         });
         conn->SetPacketHandler([this](rc::PacketType t, const uint8_t* p, size_t s) { OnPacket(t, p, s); });
+        std::string connectedName;
+        const uint32_t sessionId = reply.sessionId;
+        const size_t mtu = m_remote || m_vpn ? rc::kMaxDatagramWan : rc::kMaxDatagramLan;
         {
             std::lock_guard lock(m_mutex);
             m_connection = std::move(conn);
             m_serverName = JsonStrField(w, "name", target.name);
+            connectedName = m_serverName;
             m_status = "Connected";
         }
         m_state = State::Connected;
-        RC_LOGI("Connected to %s via %s", m_serverName.c_str(), from.ToString().c_str());
+        RC_LOGI("Connected to %s via %s (path=%s/%s, sessionId=%u, mtu=%zu, handshakeMs=%.0f)",
+                connectedName.c_str(), from.ToString().c_str(), pathLabel, SessionPath(from, m_usb, m_vpn, m_remote),
+                sessionId, mtu, double(rc::NowNs() - start) / 1e6);
     }
 
 
@@ -915,16 +1012,28 @@ void StreamClient::Run(ConnectTarget target, json hello) {
         m_lastFeedbackNs = sessionStart;
         m_rxDiagStartNs = sessionStart;
         m_rxDiagBytes = m_rxDiagFragRecv = m_rxDiagFragRecovered = m_rxDiagFragLost = 0;
-        m_rxDiagFramesLost = m_rxDiagSamples = 0;
+        m_rxDiagFramesLost = m_rxDiagSamples = m_rxDiagQueueSamples = 0;
         m_rxDiagQueueMs = m_rxDiagDecodeMs = m_rxDiagNetworkMs = m_rxDiagLatencyMs = 0;
         m_rxDiagBaseMs = 0;
         m_rxDiagBaseSeen = false;
     }
     int64_t lastProbe = 0;
     int64_t lastFeedback = sessionStart;
-    while (m_running) {
-        const int n = m_socket.RecvFrom(buf, sizeof(buf), from, 2);
-        if (n > 0) {
+    bool feedbackReady = true;
+    rc::Connection* c = nullptr;
+    {
+        std::lock_guard lock(m_mutex);
+        c = m_connection.get();
+    }
+    while (m_running && c) {
+        constexpr int kMaxBurst = 64;
+        bool stopped = false;
+        for (int burst = 0; burst < kMaxBurst && m_running; ++burst) {
+            const int n = m_socket.RecvFrom(buf, sizeof(buf), from, burst == 0 ? 2 : 0);
+            if (n <= 0) {
+                if (n < 0 && !m_running) stopped = true;
+                break;
+            }
             if (n >= 4 && std::memcmp(buf, "RCRV", 4) == 0) {
                 HandleRendezvous(buf, size_t(n), from, target);
                 continue;
@@ -955,37 +1064,33 @@ void StreamClient::Run(ConnectTarget target, json hello) {
                 }
                 continue;
             }
-            rc::Connection* c;
-            {
-                std::lock_guard lock(m_mutex);
-                c = m_connection.get();
-            }
-            if (c) c->HandleDatagram(buf, size_t(n), from);
-        } else if (n < 0 && !m_running) {
-            break;
+            c->HandleDatagram(buf, size_t(n), from);
+            if (feedbackReady && m_feedbackNow.load(std::memory_order_relaxed)) break;
         }
+        if (stopped) break;
         const int64_t now = rc::NowNs();
-        rc::Connection* c;
-        std::vector<rc::NetAddress> peers;
-        {
-            std::lock_guard lock(m_mutex);
-            c = m_connection.get();
-            peers = m_peers;
-        }
-        if (!c) break;
         c->Tick(now);
         // Every 100 ms, and right away when a frame went missing: every millisecond until
         // the PC hears about it is a millisecond of frozen picture. (The PC ignores
         // repeats while its answer is on the way.)
-        const bool urgent = m_feedbackNow && now - lastFeedback > 5'000'000LL;
+        const bool canUrgent = now - lastFeedback > 5'000'000LL;
+        const bool urgent = m_feedbackNow.load(std::memory_order_relaxed) && canUrgent;
         if (urgent || now - lastFeedback > 100'000'000LL) {
-            m_feedbackNow = false;
+            m_feedbackNow.store(false, std::memory_order_relaxed);
             lastFeedback = now;
+            feedbackReady = false;
             SendFeedback();
+        } else {
+            feedbackReady = canUrgent;
         }
         // Probe better paths: often for the first 10 s, then every 5 s.
         if (m_remote && now - lastProbe > (now - sessionStart < 10'000'000'000LL ? 500'000'000LL : 5'000'000'000LL)) {
             lastProbe = now;
+            std::vector<rc::NetAddress> peers;
+            {
+                std::lock_guard lock(m_mutex);
+                peers = m_peers;
+            }
             const int current = PathRank(c->Remote());
             if (current < 3) {
                 for (const auto& a : target.pcLocalAddrs)

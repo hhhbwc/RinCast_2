@@ -111,15 +111,21 @@ class AmfEncoder final : public VideoEncoder {
             }
             if (!isModernRdna) {
                 amf::AMFComponentPtr av1Probe;
-                if (lib.factory->CreateComponent(m_context, ComponentId(rc::VideoCodec::AV1), &av1Probe) == AMF_OK) {
-                    isModernRdna = true;
-                    if (av1Probe) av1Probe->Terminate();
+                if (lib.factory->CreateComponent(m_context, ComponentId(rc::VideoCodec::AV1), &av1Probe) == AMF_OK &&
+                    av1Probe) {
+                    amf::AMFCapsPtr av1Caps;
+                    if (av1Probe->GetCaps(&av1Caps) == AMF_OK && av1Caps &&
+                        av1Caps->GetAccelerationType() != amf::AMF_ACCEL_NOT_SUPPORTED) {
+                        isModernRdna = true;
+                    }
+                    av1Probe->Terminate();
                 }
             }
         }
-        const bool balancedPreset = config.desktop || isModernRdna;
-        const int sliceCount = (!config.desktop && config.bitrateKbps >= 40000 && config.sliceCount > 1) ? config.sliceCount : 1;
-        bool aq = config.adaptiveQuant || isModernRdna, twoPass = config.twoPass;
+        const bool balancedPreset = m_config.desktop || isModernRdna;
+        const int sliceCount =
+            (!m_config.desktop && m_config.bitrateKbps >= 40000 && m_config.sliceCount > 1) ? m_config.sliceCount : 1;
+        bool aq = m_config.adaptiveQuant, twoPass = m_config.twoPass;
         auto optional = [&](const wchar_t* name, auto value, bool& flag) {
             if (flag && m_encoder->SetProperty(name, value) != AMF_OK) {
                 RC_LOGW("AMF: %ls not supported by this driver", name);
@@ -127,7 +133,7 @@ class AmfEncoder final : public VideoEncoder {
             }
         };
 
-        switch (config.codec) {
+        switch (m_config.codec) {
             case rc::VideoCodec::H264:
                 m_encoder->SetProperty(AMF_VIDEO_ENCODER_USAGE, AMF_VIDEO_ENCODER_USAGE_ULTRA_LOW_LATENCY);
                 m_encoder->SetProperty(AMF_VIDEO_ENCODER_FRAMESIZE, size);
@@ -153,6 +159,8 @@ class AmfEncoder final : public VideoEncoder {
                 m_encoder->SetProperty(AMF_VIDEO_ENCODER_OUTPUT_COLOR_PRIMARIES, AMF_COLOR_PRIMARIES_BT709);
                 m_encoder->SetProperty(AMF_VIDEO_ENCODER_OUTPUT_TRANSFER_CHARACTERISTIC,
                                        AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709);
+                m_encoder->SetProperty(AMF_VIDEO_ENCODER_OUTPUT_COLOR_PROFILE,
+                                       AMF_VIDEO_CONVERTER_COLOR_PROFILE_709);
                 break;
             case rc::VideoCodec::HEVC:
                 m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_USAGE, AMF_VIDEO_ENCODER_HEVC_USAGE_ULTRA_LOW_LATENCY);
@@ -181,6 +189,8 @@ class AmfEncoder final : public VideoEncoder {
                 m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_OUTPUT_COLOR_PRIMARIES, AMF_COLOR_PRIMARIES_BT709);
                 m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_OUTPUT_TRANSFER_CHARACTERISTIC,
                                        AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709);
+                m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_OUTPUT_COLOR_PROFILE,
+                                       AMF_VIDEO_CONVERTER_COLOR_PROFILE_709);
                 break;
             case rc::VideoCodec::AV1:
                 m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_USAGE, AMF_VIDEO_ENCODER_AV1_USAGE_ULTRA_LOW_LATENCY);
@@ -204,10 +214,19 @@ class AmfEncoder final : public VideoEncoder {
                 m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_QUALITY_PRESET,
                                        balancedPreset ? AMF_VIDEO_ENCODER_AV1_QUALITY_PRESET_BALANCED
                                                       : AMF_VIDEO_ENCODER_AV1_QUALITY_PRESET_SPEED);
-                optional(AMF_VIDEO_ENCODER_AV1_AQ_MODE,
-                         int64_t(aq ? AMF_VIDEO_ENCODER_AV1_AQ_MODE_CAQ : AMF_VIDEO_ENCODER_AV1_AQ_MODE_NONE), aq);
+                if (aq) {
+                    optional(AMF_VIDEO_ENCODER_AV1_AQ_MODE, int64_t(AMF_VIDEO_ENCODER_AV1_AQ_MODE_CAQ), aq);
+                } else {
+                    m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_AQ_MODE,
+                                           int64_t(AMF_VIDEO_ENCODER_AV1_AQ_MODE_NONE));
+                }
                 optional(AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_PREENCODE, true, twoPass);
                 if (m_config.tenBit) m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_COLOR_BIT_DEPTH, AMF_COLOR_BIT_DEPTH_10);
+                m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_OUTPUT_COLOR_PRIMARIES, AMF_COLOR_PRIMARIES_BT709);
+                m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_OUTPUT_TRANSFER_CHARACTERISTIC,
+                                       AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709);
+                m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_OUTPUT_COLOR_PROFILE,
+                                       AMF_VIDEO_CONVERTER_COLOR_PROFILE_709);
                 break;
         }
         const amf::AMF_SURFACE_FORMAT fmt = m_config.tenBit ? amf::AMF_SURFACE_P010 : amf::AMF_SURFACE_NV12;
@@ -217,26 +236,39 @@ class AmfEncoder final : public VideoEncoder {
             Shutdown();
             return false;
         }
-        m_foveated = config.foveated && !config.desktop;
-        m_roiSupported = m_foveated && !RoiDisabledForCodec(config.codec).load(std::memory_order_relaxed);
+        m_foveated = m_config.foveated && !m_config.desktop;
+        m_roiSupported = m_foveated && !RoiDisabledForCodec(m_config.codec).load(std::memory_order_relaxed);
         m_roiActive = false;
-        m_roiBlockSize = config.codec == rc::VideoCodec::H264 ? 16u : 64u;
+        m_roiBlockSize = m_config.codec == rc::VideoCodec::H264 ? 16u : 64u;
         for (auto& s : m_roiPool) s = nullptr;
         m_roiSlot = kRoiPoolSize - 1;
         m_roiBw = m_roiBh = 0;
         m_dynFoveaValid = false;
         std::memset(m_fov, 0, sizeof(m_fov));
-        RC_LOGI("AMF %s %ux%u @%.0f fps, %u kbps%s%s%s", CodecName(config.codec), config.width, config.height,
-                config.fps, config.bitrateKbps, aq ? ", AQ" : "", twoPass ? ", two-pass" : "",
-                m_roiSupported ? ", ROI foveation" : "");
+        const char* accelName = "unknown";
+        amf::AMFCapsPtr encCaps;
+        if (m_encoder->GetCaps(&encCaps) == AMF_OK && encCaps) {
+            switch (encCaps->GetAccelerationType()) {
+                case amf::AMF_ACCEL_NOT_SUPPORTED: accelName = "not_supported"; break;
+                case amf::AMF_ACCEL_HARDWARE: accelName = "hardware"; break;
+                case amf::AMF_ACCEL_GPU: accelName = "gpu"; break;
+                case amf::AMF_ACCEL_SOFTWARE: accelName = "software"; break;
+                default: accelName = "other"; break;
+            }
+        }
+        RC_LOGI("AMF %s %ux%u @%.0f fps, %u kbps%s%s%s [accel=%s fmt=%s slices=%d]", CodecName(m_config.codec),
+                m_config.width, m_config.height, m_config.fps, m_config.bitrateKbps, aq ? ", AQ" : "",
+                twoPass ? ", two-pass" : "", m_roiSupported ? ", ROI foveation" : "", accelName,
+                m_config.tenBit ? "P010" : "NV12", sliceCount);
         return true;
     }
 
     bool Encode(ID3D11Texture2D* input, bool forceKeyframe, EncodedFrame& out) override {
         if (!input || !m_encoder || !m_context) return false;
+        if (forceKeyframe) m_forceNextKeyframe = true;
         amf::AMFSurfacePtr surface;
         if (m_context->CreateSurfaceFromDX11Native(input, &surface, nullptr) != AMF_OK) return false;
-        const bool requestedKeyframe = forceKeyframe || m_frames == 0;
+        const bool requestedKeyframe = m_frames == 0 || m_forceNextKeyframe;
         if (requestedKeyframe) ApplyKeyframeProperties(surface);
         bool attachedRoi = false;
         const wchar_t* roiProp = RoiPropertyName(m_config.codec);
@@ -266,6 +298,10 @@ class AmfEncoder final : public VideoEncoder {
             return false;
         }
         m_frames++;
+        if (res == AMF_NEED_MORE_INPUT) {
+            m_forceNextKeyframe = false;
+            return false;
+        }
         // Ultra-low-latency usage produces output for each input without lookahead.
         // QueryOutput blocks for up to kQueryTimeoutMs on drivers that support it, which
         // returns the moment the frame is done; older drivers return AMF_REPEAT at once,
@@ -277,7 +313,12 @@ class AmfEncoder final : public VideoEncoder {
             res = m_encoder->QueryOutput(&data);
             if (res == AMF_OK && data) {
                 amf::AMFBufferPtr buffer(data);
-                if (!buffer || !buffer->GetNative()) return false;
+                if (!buffer || !buffer->GetNative()) {
+                    m_encoder->Flush();
+                    DrainAfterFlush();
+                    m_forceNextKeyframe = true;
+                    return false;
+                }
                 const auto* p = static_cast<const uint8_t*>(buffer->GetNative());
                 out.data.assign(p, p + buffer->GetSize());
                 out.timestamp = ts;
@@ -302,12 +343,21 @@ class AmfEncoder final : public VideoEncoder {
                         break;
                     }
                 }
+                m_forceNextKeyframe = false;
                 return true;
             }
-            if (res != AMF_REPEAT && res != AMF_OK) return false;
+            if (res != AMF_REPEAT && res != AMF_OK) {
+                m_encoder->Flush();
+                DrainAfterFlush();
+                m_forceNextKeyframe = true;
+                return false;
+            }
             std::this_thread::yield();
         }
-        RC_LOGW("AMF: no output within %d ms", kQueryTimeoutMs);
+        RC_LOGW("AMF: no output within %d ms; flushing encoder to prevent frame desync", kQueryTimeoutMs);
+        m_encoder->Flush();
+        DrainAfterFlush();
+        m_forceNextKeyframe = true;
         return false;
     }
 
@@ -339,7 +389,8 @@ class AmfEncoder final : public VideoEncoder {
     }
 
     void SetFoveation(const float fovTan[2][4]) override {
-        if (!m_foveated || !m_roiSupported || (!m_dynFoveaValid && std::memcmp(fovTan, m_fov, sizeof(m_fov)) == 0))
+        if (!m_foveated || !m_roiSupported || !fovTan ||
+            (!m_dynFoveaValid && std::memcmp(fovTan, m_fov, sizeof(m_fov)) == 0))
             return;
         std::memcpy(m_fov, fovTan, sizeof(m_fov));
         m_dynFoveaValid = false;
@@ -353,7 +404,7 @@ class AmfEncoder final : public VideoEncoder {
 
     void SetDynamicFoveation(const float foveaStart[2][2], float foveaSize, float densityX, float densityY,
                              uint32_t bitrateKbps) override {
-        if (!m_foveated || !m_roiSupported || m_config.width == 0 || m_config.height == 0) return;
+        if (!m_foveated || !m_roiSupported || !foveaStart || m_config.width == 0 || m_config.height == 0) return;
         const int tier = bitrateKbps <= 100000 ? 2 : (bitrateKbps <= 160000 ? 1 : 0);
         if (m_dynFoveaValid && std::memcmp(foveaStart, m_dynFoveaStart, sizeof(m_dynFoveaStart)) == 0 &&
             m_dynFoveaSize == foveaSize && m_dynDensityX == densityX && m_dynDensityY == densityY &&
@@ -378,13 +429,25 @@ class AmfEncoder final : public VideoEncoder {
 
    private:
     static constexpr int kQueryTimeoutMs = 100;
+    static constexpr int64_t kFlushDrainTimeoutNs = 200'000'000LL;
     static constexpr size_t kRoiPoolSize = 3;
+
+    void DrainAfterFlush() {
+        if (!m_encoder) return;
+        const int64_t drainDeadline = rc::NowNs() + kFlushDrainTimeoutNs;
+        while (rc::NowNs() < drainDeadline) {
+            amf::AMFDataPtr stale;
+            const AMF_RESULT dr = m_encoder->QueryOutput(&stale);
+            if (dr != AMF_OK || !stale) break;
+        }
+    }
 
     void Shutdown() {
         for (auto& s : m_roiPool) s = nullptr;
         m_roiActive = false;
         m_dynFoveaValid = false;
         m_frames = 0;
+        m_forceNextKeyframe = false;
         if (m_encoder) {
             m_encoder->Terminate();
             m_encoder = nullptr;
@@ -444,9 +507,12 @@ class AmfEncoder final : public VideoEncoder {
         amf::AMFPlane* plane = m_roiPool[nextSlot]->GetPlaneAt(0);
         if (!plane || !plane->GetNative()) return false;
         const int32_t hPitch = plane->GetHPitch();
+        const int32_t vPitch = plane->GetVPitch();
         const int32_t offX = plane->GetOffsetX();
         const int32_t offY = plane->GetOffsetY();
-        if (offX < 0 || offY < 0 || (int64_t(offX) + int64_t(bw)) * int64_t(sizeof(uint32_t)) > int64_t(hPitch))
+        if (hPitch <= 0 || vPitch <= 0 || offX < 0 || offY < 0 ||
+            (int64_t(offX) + int64_t(bw)) * int64_t(sizeof(uint32_t)) > int64_t(hPitch) ||
+            int64_t(offY) + int64_t(bh) > int64_t(vPitch))
             return false;
         auto* base = static_cast<uint8_t*>(plane->GetNative());
         for (uint32_t by = 0; by < bh; by++) {
@@ -475,6 +541,7 @@ class AmfEncoder final : public VideoEncoder {
     float m_dynDensityY = 0.0f;
     int m_dynBitrateTier = -1;
     uint64_t m_frames = 0;
+    bool m_forceNextKeyframe = false;
 };
 
 // TASK-A66: a creatable HEVC component does not imply Main10 - older VCE generations
@@ -482,12 +549,21 @@ class AmfEncoder final : public VideoEncoder {
 // real max profile; when it cannot answer, keep the old "HEVC implies Main10" rule.
 bool HevcMain10Supported(amf::AMFContext* ctx, amf::AMFFactory* factory) {
     amf::AMFComponentPtr component;
-    if (factory->CreateComponent(ctx, AMFVideoEncoder_HEVC, &component) != AMF_OK) return false;
+    if (factory->CreateComponent(ctx, AMFVideoEncoder_HEVC, &component) != AMF_OK || !component) return false;
+    bool supported = true;
     amf::AMFCapsPtr caps;
-    if (component->GetCaps(&caps) != AMF_OK || !caps) return true;
-    int64_t profile = 0;
-    if (caps->GetProperty(AMF_VIDEO_ENCODER_HEVC_CAP_MAX_PROFILE, &profile) != AMF_OK) return true;
-    return profile >= AMF_VIDEO_ENCODER_HEVC_PROFILE_MAIN_10;
+    if (component->GetCaps(&caps) == AMF_OK && caps) {
+        if (caps->GetAccelerationType() == amf::AMF_ACCEL_NOT_SUPPORTED) {
+            supported = false;
+        } else {
+            int64_t profile = 0;
+            if (caps->GetProperty(AMF_VIDEO_ENCODER_HEVC_CAP_MAX_PROFILE, &profile) == AMF_OK) {
+                supported = profile >= AMF_VIDEO_ENCODER_HEVC_PROFILE_MAIN_10;
+            }
+        }
+    }
+    component->Terminate();
+    return supported;
 }
 
 }  // namespace
@@ -496,11 +572,22 @@ bool AmfProbe(ID3D11Device* device, EncoderCaps& caps) {
     auto& lib = AmfLib::Get();
     if (!lib.factory) return false;
     amf::AMFContextPtr ctx;
-    if (lib.factory->CreateContext(&ctx) != AMF_OK || ctx->InitDX11(device) != AMF_OK) return false;
+    if (lib.factory->CreateContext(&ctx) != AMF_OK || !ctx) return false;
+    if (ctx->InitDX11(device) != AMF_OK) {
+        ctx->Terminate();
+        return false;
+    }
     caps.backend = "amf";
     auto test = [&](const wchar_t* id) {
         amf::AMFComponentPtr c;
-        return lib.factory->CreateComponent(ctx, id, &c) == AMF_OK;
+        if (lib.factory->CreateComponent(ctx, id, &c) != AMF_OK || !c) return false;
+        bool ok = true;
+        amf::AMFCapsPtr compCaps;
+        if (c->GetCaps(&compCaps) == AMF_OK && compCaps) {
+            ok = compCaps->GetAccelerationType() != amf::AMF_ACCEL_NOT_SUPPORTED;
+        }
+        c->Terminate();
+        return ok;
     };
     caps.h264 = test(AMFVideoEncoderVCE_AVC);
     caps.hevc = test(AMFVideoEncoder_HEVC);
@@ -512,7 +599,7 @@ bool AmfProbe(ID3D11Device* device, EncoderCaps& caps) {
     caps.maxWidth = 7680;
     caps.maxHeight = 4320;
     ctx->Terminate();
-    return caps.h264 || caps.hevc;
+    return caps.h264 || caps.hevc || caps.av1;
 }
 
 std::unique_ptr<VideoEncoder> CreateAmfEncoder() { return std::make_unique<AmfEncoder>(); }

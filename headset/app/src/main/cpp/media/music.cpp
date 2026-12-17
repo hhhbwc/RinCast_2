@@ -62,7 +62,11 @@ void MusicPlayer::Update(bool wanted) {
 #ifdef __ANDROID__
 bool MusicPlayer::Open() {
     AAudioStreamBuilder* b = nullptr;
-    AAudio_createStreamBuilder(&b);
+    const aaudio_result_t br = AAudio_createStreamBuilder(&b);
+    if (br != AAUDIO_OK || !b) {
+        RC_LOGW("Music: failed to create audio stream builder: %s", AAudio_convertResultToText(br));
+        return false;
+    }
     AAudioStreamBuilder_setDirection(b, AAUDIO_DIRECTION_OUTPUT);
     // Latency doesn't matter for music; battery does.
     AAudioStreamBuilder_setPerformanceMode(b, AAUDIO_PERFORMANCE_MODE_POWER_SAVING);
@@ -76,12 +80,18 @@ bool MusicPlayer::Open() {
     AAudioStreamBuilder_setErrorCallback(b, ErrorCallback, this);
     const aaudio_result_t r = AAudioStreamBuilder_openStream(b, &m_stream);
     AAudioStreamBuilder_delete(b);
-    if (r != AAUDIO_OK) {
+    if (r != AAUDIO_OK || !m_stream) {
         RC_LOGW("Music: no audio output: %s", AAudio_convertResultToText(r));
         m_stream = nullptr;
         return false;
     }
-    AAudioStream_requestStart(m_stream);
+    const aaudio_result_t sr = AAudioStream_requestStart(m_stream);
+    if (sr != AAUDIO_OK) {
+        RC_LOGW("Music: failed to start audio output: %s", AAudio_convertResultToText(sr));
+        AAudioStream_close(m_stream);
+        m_stream = nullptr;
+        return false;
+    }
     return true;
 }
 
@@ -93,12 +103,13 @@ void MusicPlayer::Close() {
 }
 
 aaudio_data_callback_result_t MusicPlayer::Callback(AAudioStream*, void* user, void* audio, int32_t frames) {
+    if (!user || !audio || frames <= 0) return AAUDIO_CALLBACK_RESULT_CONTINUE;
     static_cast<MusicPlayer*>(user)->m_mixer.Render(static_cast<int16_t*>(audio), frames);
     return AAUDIO_CALLBACK_RESULT_CONTINUE;
 }
 
 void MusicPlayer::ErrorCallback(AAudioStream*, void* user, aaudio_result_t error) {
-    if (error == AAUDIO_ERROR_DISCONNECTED) static_cast<MusicPlayer*>(user)->m_restart = true;
+    if (error != AAUDIO_OK && user) static_cast<MusicPlayer*>(user)->m_restart = true;
 }
 
 #else  // PulseAudio: a thread renders 20 ms blocks; latency doesn't matter for music

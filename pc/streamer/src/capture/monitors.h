@@ -30,6 +30,7 @@ struct MonitorInfo {
     LUID adapterLuid{};
     double refreshHz = 60;
     int rotation = 0;           // 0/90/180/270
+    float sdrWhiteLevel = 1.0f; // Windows HDR SDR white level multiplier (SDRWhiteLevel / 1000.0f)
 };
 
 std::vector<MonitorInfo> EnumerateMonitors();

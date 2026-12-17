@@ -1,0 +1,8 @@
+# Minimal zero-area render model for RinCast HandDevice (prevents SteamVR generic_controller Xbox gamepad fallback)
+mtllib rincast_hand.mtl
+o rincast_hand
+v 0.0 0.0 0.0
+vt 0.0 0.0
+vn 0.0 1.0 0.0
+usemtl invisible
+f 1/1/1 1/1/1 1/1/1

@@ -29,9 +29,11 @@ class ColorConverter {
     ComPtr<ID3D11SamplerState> m_sampler;
     ComPtr<ID3D11RasterizerState> m_raster;
     ComPtr<ID3D11Buffer> m_params;
+    ComPtr<ID3D11Buffer> m_paramsHdr;
     // SRV cache for the most recent input texture.
     ID3D11Texture2D* m_lastInput = nullptr;
     ComPtr<ID3D11ShaderResourceView> m_inputSrv;
+    bool m_inputIsHdrFloat = false;
     UINT m_width = 0, m_height = 0;
     bool m_tenBit = false;
 };

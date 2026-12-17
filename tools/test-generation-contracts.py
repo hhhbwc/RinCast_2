@@ -31,9 +31,13 @@ CLOUD = "headset/app/src/main/cpp/net/cloud.cpp"
 NVENC = "pc/streamer/src/encode/nvenc_encoder.cpp"
 GENERATION = "shared/include/rc/frame_generation.h"
 POLICY = "shared/include/rc/link_policy.h"
+from functools import lru_cache
+
 TOKENS = re.compile(r'R"(?P<raw>[\s\S]*?)\)"|"(?:\\.|[^"\\])*"|(?<![\w])\'(?:\\.|[^\'\\])*\'|//[^\n]*|/\*[\s\S]*?\*/|[{}]')
+WHITESPACE = re.compile(r"\s+")
 
 
+@lru_cache(maxsize=64)
 def mask_noncode(source, keep_strings=False):
     masked = list(source)
     for match in TOKENS.finditer(source):
@@ -48,10 +52,12 @@ def mask_noncode(source, keep_strings=False):
     return "".join(masked)
 
 
+@lru_cache(maxsize=128)
 def compact(source):
-    return re.sub(r"\s+", "", mask_noncode(source, keep_strings=True))
+    return WHITESPACE.sub("", mask_noncode(source, keep_strings=True))
 
 
+@lru_cache(maxsize=64)
 def strip_comments(source):
     result = []
     end = 0
@@ -64,10 +70,12 @@ def strip_comments(source):
     return "".join(result)
 
 
+@lru_cache(maxsize=64)
 def glsl(source):
-    return re.sub(r"\s+", "", strip_comments(source))
+    return WHITESPACE.sub("", strip_comments(source))
 
 
+@lru_cache(maxsize=128)
 def block(source, signature, start=0):
     masked = mask_noncode(source)
     start = masked.index(signature, start)
@@ -83,6 +91,7 @@ def block(source, signature, start=0):
     raise AssertionError(f"unclosed block: {signature}")
 
 
+@lru_cache(maxsize=32)
 def shader(source, name):
     masked = mask_noncode(source)
     assignment = re.search(rf"\b{re.escape(name)}\s*=", masked)
@@ -248,11 +257,17 @@ def audit(scene, app, xr, xrh, vr, mailbox, decoder, sky, stream, generation, po
 
     for name in ("kKeptMovedFs", "kExternalMovedFs"):
         body = glsl(shader(scene, name))
-        require(body.count("vec2motionUv=uv*uField;") == 1 and
-                body.count("texture(uMotion,motionUv).rg") == 1,
-                f"{name}: normalized block-center sampling contract")
-        require("uv*uField-vec2(0.5)" not in body and "uv-0.5/uField" not in body,
-                f"{name}: no texel/UV offset in normalized sampling")
+        require("uniformhighpsampler2DuMotion;" in body,
+                f"{name}: highp sampler2D uMotion prevents mediump motion-field artifacts")
+        require(body.count("vec2motionUv=vec2(eye*0.5+(uv.x-eye*0.5)*uField.x,uv.y*uField.y);") == 1 and
+                body.count("DecodeMotion(texture(uMotion,motionUv).rg)") == 1 and
+                "vec2DecodeMotion(vec2raw){return(raw*255.0-128.0)/127.0;}" in body,
+                f"{name}: per-eye normalized block-center sampling and biased RG8 decode contract")
+        require("floatdLen=length(delta);" in body and "if(dLen>0.025)delta*=(0.025/dLen);" in body,
+                f"{name}: clamp extrapolated UV displacement magnitude to 0.025")
+        require("uv*uField-vec2(0.5)" not in body and "uv-0.5/uField" not in body and
+                "vec2motionUv=uv*uField;" not in body,
+                f"{name}: no global-UV right-eye shift or texel offset in normalized sampling")
         require("uniformvec2uMotionHalfTexel;" in body and "uniformvec2uHalfTexel;" in body,
                 f"{name}: explicit motion and colour half-texel safety uniforms")
         require("motionUv.x=clamp(motionUv.x,eye*0.5+uMotionHalfTexel.x,0.5+eye*0.5-uMotionHalfTexel.x);" in body and
@@ -295,31 +310,37 @@ def audit(scene, app, xr, xrh, vr, mailbox, decoder, sky, stream, generation, po
         require(f"if(!dstFbo||!{ready}||!{texture}||!m_motionTexture)returnfalse;" in body,
                 f"{name}: reject missing FBO/program/texture")
 
+    upload = compact(block(scene, "void SceneRenderer::UploadMotion("))
+    require("glActiveTexture(GL_TEXTURE0);" in upload and
+            "GL_RG8," in upload and "GL_UNSIGNED_BYTE," in upload and
+            "GL_RG8_SNORM" not in upload and "rc::EncodeMotionUnormByte(" in upload,
+            "UploadMotion: use biased GL_RG8 unsigned upload on GL_TEXTURE0 instead of GL_RG8_SNORM")
+
     generate = block(app, "void App::GenerateFrame(")
     gen = compact(generate)
     require(gen.count("rc::MotionFieldExtent(") == 2, "GenerateFrame: safe field extent on both axes")
     require(gen.count("rc::MotionFieldUvScale(") == 2, "GenerateFrame: field UV scale on both axes")
-    require("m_vrEyeWidth>0?uint32_t(m_vrEyeWidth)*2u:uint32_t(m_vrSwapchain.width)" in gen and
-            "m_vrEyeHeight>0?uint32_t(m_vrEyeHeight):uint32_t(m_vrSwapchain.height)" in gen and
+    require("m_vrMeta.eyeWidth>0?uint32_t(m_vrMeta.eyeWidth)*2u:m_vrEyeWidth>0?uint32_t(m_vrEyeWidth)*2u:uint32_t(m_vrSwapchain.width)" in gen and
+            "m_vrMeta.eyeHeight>0?uint32_t(m_vrMeta.eyeHeight):m_vrEyeHeight>0?uint32_t(m_vrEyeHeight):uint32_t(m_vrSwapchain.height)" in gen and
             "rc::MotionFieldUvScale(m_motionWidth,m_motionBlock,pictureW)" in gen and
             "rc::MotionFieldUvScale(m_motionHeight,m_motionBlock,pictureH)" in gen,
-            "GenerateFrame: scale motion field UVs by source VR picture size, not upscaled swapchain")
+            "GenerateFrame: scale motion field UVs by actual PC render size (m_vrMeta), not upscaled swapchain")
     require("m_motionWidth*m_motionBlock" not in gen and "m_motionHeight*m_motionBlock" not in gen,
             "GenerateFrame: no signed dimension multiplication")
     for name in ("DrawKeptMoved", "DrawExternalMoved"):
         require(re.search(rf"m_scene\.{name}\([^;]*fieldU,fieldV\);", gen) is not None,
                 f"GenerateFrame: {name} receives fieldU/fieldV")
     require("constboolreleased=m_xr.ReleaseImage(m_vrSwapchain);" in gen and
-            "drew=released&&drew;" in gen,
-            "GenerateFrame: release failure invalidates generated success")
+            gen.count("drew=released&&drew;") == 2,
+            "GenerateFrame: release failure invalidates generated success in both split-eye and single-swapchain paths")
     require(ordered(gen, "drew=released&&drew", "m_generatedFrames++"),
             "GenerateFrame: release checked before generated counter")
-    require("++m_generationDiag.acquireFailed;m_vrHasFrame=false;" in gen and
-            "if(!drew){m_vrHasFrame=false;return;}" in gen,
+    require(gen.count("++m_generationDiag.acquireFailed;m_vrHasFrame=false;") == 2 and
+            gen.count("if(!drew){m_vrHasFrame=false;return;}") == 2,
             "GenerateFrame: invalidate projection after acquire, draw or release failure")
     for counter in ("acquireFailed", "drawFailed", "releaseFailed", "generated"):
-        require(f"++m_generationDiag.{counter};" in gen,
-                f"GenerateFrame: wire {counter} diagnostic counter")
+        require(gen.count(f"++m_generationDiag.{counter};") == 2,
+                f"GenerateFrame: wire {counter} diagnostic counter in both split-eye and single-swapchain paths")
     require(ordered(gen, "m_generationDiag.last=decision;", "if(!decision.draw)"),
             "GenerateFrame: retain last decision before early rejection")
     require("++m_generationDiag.calls;" in gen and
@@ -341,7 +362,7 @@ def audit(scene, app, xr, xrh, vr, mailbox, decoder, sky, stream, generation, po
     require("ExternalGenerationReady()" not in latch,
             "LatchVideo: producer must not depend on consumer readiness")
     for branch, counter in (
-        ("if(!dec->Latch(info)){", "noImage"),
+        ("if(!latched){", "noImage"),
         ("if(!haveMeta||!haveFoveation){", "metadataMissing"),
         ("if(!m_vrSwapchain.handle){", "swapchainMissing"),
         ("if(!fbo){", "acquireFailed"),
@@ -379,8 +400,10 @@ def audit(scene, app, xr, xrh, vr, mailbox, decoder, sky, stream, generation, po
             "UpdateUiLayers: release failure invalidates UI layer reuse")
 
     motion = compact(block(app, "void App::ReadMotion("))
-    require("m_motionMetadataBytes=metadata.size();" in motion and "m_lastMotionHeader=h;" in motion,
-            "ReadMotion: retain metadata size and last parsed header")
+    require("constsize_tbase=sizeof(rc::VrFrameMetadata)+(m_vrFoveated?sizeof(rc::VrFoveationMetadata):0);" in motion and
+            "m_motionMetadataBytes=metadata.size()>base?metadata.size()-base:0;" in motion and
+            "m_lastMotionHeader=h;" in motion,
+            "ReadMotion: retain the motion packet's own size and last parsed header")
     require("m_motionMoves=false;m_motionConsistent=false;m_motionFrameNs=0;" in motion,
             "ReadMotion: clear previous motion validity and interval before checking packet headers")
     require("rc::DecodeVrMotionMetadata(" in motion,
@@ -569,7 +592,7 @@ def audit(scene, app, xr, xrh, vr, mailbox, decoder, sky, stream, generation, po
     metadata = section(latch, "if(!haveMeta||!haveFoveation){", "continue;")
     require("++m_motionFailureCounts[1];" in metadata,
             "LatchVideo: classify missing frame/foveation metadata as short-header")
-    require("m_generatedFramesWindow++;" in compact(app) and
+    require(gen.count("m_generatedFramesWindow++;") == 2 and
             "m_diagFlowDisplays,m_generatedFramesWindow," in compact(app) and
             "m_diagFlowDisplays-m_diagFlowShown-int(m_generatedFramesWindow)" in compact(app) and
             "m_generatedFramesWindow=0;" in compact(app),
@@ -613,7 +636,7 @@ def audit(scene, app, xr, xrh, vr, mailbox, decoder, sky, stream, generation, po
 
     require('GlCheck("skydraw")' not in compact(sky),
             "Sky rendering: no synchronous glGetError on the per-eye normal path")
-    disconnect = compact(block(stream, "void StreamClient::Disconnect("))
+    disconnect = compact(block(stream, "void StreamClient::DisconnectLocked("))
     require("if(wasRunning||m_connection)" not in disconnect and
             "if(m_connection)LogSessionEnd(false,\"local-close\"" in disconnect,
             "Session diagnostics: local-close requires a live connection")
@@ -634,13 +657,25 @@ def audit(scene, app, xr, xrh, vr, mailbox, decoder, sky, stream, generation, po
             "PC motion: poll pending GPU readbacks during frame wait instead of waiting for next arrival")
     require("pollMotion()" in vr_wait,
             "PC motion: keep draining pending GPU readbacks while pacing WaitForEncoder")
-    require(ordered(vr_encode, "if(m_config.motionField&&job.motionQueued)WaitForMotionField(job.frameIndex,job.headsetTargetNs);",
+    require(ordered(vr_encode, "if(m_config.motionField&&job.motionQueued&&!SkipMotionWait())WaitForMotionField(job.frameIndex,job.headsetTargetNs);",
                     "rc::AttachMotionField(m_config.motionField,m_motionResults,job.frameIndex,job.headsetTargetNs,frameMeta,&motionRejectedOversize);") and
             ordered(vr_encode, "if(job.foveated){", "rc::AttachMotionField(m_config.motionField,m_motionResults,job.frameIndex,job.headsetTargetNs,frameMeta,&motionRejectedOversize);"),
             "PC motion: sync in-flight readback and append motion after frame/foveation metadata")
     require("rc::ShouldResetMotionPrevious(fs.frameIndex,lastMotionFrameIndex,motionSkipPending)" in vr_run and
             "motion.ResetPrevious();" in vr_gap and "m_motionResults.Clear()" not in vr_gap,
             "PC motion: shared gap decision resets only previous state and preserves the mailbox")
+    # The if that guards the motion-estimation block must exclude pressure-skipped frames.
+    # Matched on the guard itself, not on a whole condition string: the guard has since gained
+    # !skipMotionForIdle and !skipMotionForStride, and a literal copied from the earlier form made
+    # this check fail - and its mutation go stale - with the behaviour unchanged.
+    motion_process_pos = vr_run.find("motion.Process(ctx.Get(),view.Get(),turn,fs.fovTan)")
+    guard_pos = vr_run.rfind("if(converted&&motionReady", 0, motion_process_pos if motion_process_pos >= 0 else 0)
+    guard_end = vr_run.find("{", guard_pos) if guard_pos >= 0 else -1
+    guard_cond = vr_run[guard_pos:guard_end] if guard_pos >= 0 and guard_end > guard_pos else ""
+    require("ShouldSkipMotionForGpuPressure(" in vr_run and
+            "!skipMotionForPressure" in guard_cond and
+            vr_run.count("motion.ResetPrevious();") >= 2,
+            "PC motion: GPU pressure gate skips motion compute and calls ResetPrevious()")
     require(ordered(vr_run, "motionPreviousTimestamp=fs.headsetTargetNs;", "if(!converted){") and
             "motionQueued=true;" in vr_run and "job.motionQueued=motionQueued;" in vr_run,
             "PC motion: advance source timing before conversion failure and wait only for queued readbacks")
@@ -714,6 +749,10 @@ def audit(scene, app, xr, xrh, vr, mailbox, decoder, sky, stream, generation, po
             "Generation quota: rejected attempts preserve credit; only a draw spends it")
     require("elseif(amount>out.cap)" in gen,
             "Generation diagnostics: amount rejection must use the published decision cap")
+    decide = compact(block(generation, "GenerationDecision DecideFrameGeneration("))
+    require("if(out.inconsistent)out.reason=GenerationRejectReason::InconsistentMotion;" in decide and
+            "if(in.force)out.cap=std::min(out.cap,1.5f);" in decide,
+            "Generation cadence: a gate-rejected field is never drawn; forced mode caps accepted ones at 1.5f")
     quota = compact(block(policy, "struct FrameGenerationQuota"))
     require("intcredit=0;" in quota and "boolHasCredit()const{returncredit>0;}" in quota and
             "credit=enabled?std::clamp(count,0,4):0;" in quota and "--credit;" in quota,
@@ -738,16 +777,20 @@ def audit_estimator(estimator):
             expected.count("constintleft=blockOrigin.x<eyeW?0:eyeW;") == 2,
             "Motion GPU: candidate eye membership comes from the current block, not the shifted window")
     for name, body in (("coarse", coarse), ("refine", refine)):
-        require("if(id.x>=uint(size.x/32.0)||id.y>=uint(size.y/32.0))return;" in body,
+        require("if(id.x>=uint(size.x/32.0)||id.x>=eyeBlocks*2u||id.y>=uint(size.y/32.0))return;" in body,
                 f"Motion GPU: {name} dispatch guards padded threads")
-    require("constintleft=id.x<eyeBlocks?0:int(eyeBlocks)*2;" in coarse and
-            "clamp(int(id.x)*2-1,left,left+int(eyeBlocks)*2-4)" in coarse and
-            "CoarseSad(int2(id.xy)*2,corner,o,base)" in coarse and
+    require("constintleft=id.x<eyeBlocks?0:eyeW;" in coarse and
+            "clamp(blockOrigin.x-1,left,max(left,left+eyeW-4))" in coarse and
+            "CoarseSad(blockOrigin,corner,o,base)" in coarse and
             "p.x<left||p.x>=right||q.x<left||q.x>=right" in coarse and
             "count>=4?sad*(16.0/float(count))+0.5*(abs(offset.x-base.x)+abs(offset.y-base.y)):1e9" in coarse,
             "Motion GPU: coarse boundary windows stay inside their own eye and compare mean error")
+    require("for(intdy=-3;dy<=3;dy++){for(intdx=-3;dx<=3;dx++){" in coarse and
+            "for(intdy=-3;dy<=3;dy++){for(intdx=-3;dx<=3;dx++){" in refine and
+            "if(abs(bestOffset.x-base.x)>12||abs(bestOffset.y-base.y)>12)bestOffset=base;" in refine,
+            "Motion GPU: coarse [-3, 3] search radius matches refine range without dead work")
     require("int2n=int2(id.xy)+near[i];" in refine and
-            "n.x<0||n.y<0||n.x>=int(size.x/32.0)||n.y>=int(size.y/32.0)" in refine and
+            "n.x<0||n.y<0||n.x>=int(eyeBlocks*2u)||n.y>=int(size.y/32.0)" in refine and
             "(n.x<int(eyeBlocks))!=(int(id.x)<int(eyeBlocks))" in refine and
             "SameEye(int2(id.xy)*8,corner,c,8,4.0)" in refine,
             "Motion GPU: refine neighbours are in bounds and cannot cross the eye seam")
@@ -796,9 +839,15 @@ def self_test(scene, app, xr, xrh, vr, mailbox, decoder, sky, stream, generation
     if "texture(uMotion,uv*uField).rg" in glsl("// texture(uMotion, uv * uField).rg\n"):
         raise AssertionError("a shader comment satisfied a source contract")
     mutations = (
-        (scene, "vec2 motionUv = uv * uField;", "vec2 motionUv = uv * uField - vec2(0.5);", "shader sampling"),
+        (scene, "vec2 motionUv = vec2(eye * 0.5 + (uv.x - eye * 0.5) * uField.x, uv.y * uField.y);", "vec2 motionUv = uv * uField;", "shader sampling"),
+        (scene, "uniform highp sampler2D uMotion;", "uniform sampler2D uMotion;", "kKeptMovedFs highp motion sampler"),
+        (scene, "uniform highp sampler2D uMotion;", "uniform sampler2D uMotion;", "kExternalMovedFs highp motion sampler", 1),
+        (scene, "if (dLen > 0.025) delta *= (0.025 / dLen);", "", "kKeptMovedFs displacement clamp"),
+        (scene, "if (dLen > 0.025) delta *= (0.025 / dLen);", "", "kExternalMovedFs displacement clamp", 1),
+        (scene, "GL_RG8,", "GL_RG8_SNORM,", "UploadMotion biased GL_RG8 upload"),
+        (scene, "glActiveTexture(GL_TEXTURE0);\n    if (rc::NeedsTextureResize(", "if (rc::NeedsTextureResize(", "UploadMotion binds GL_TEXTURE0"),
         (app, "rc::MotionFieldUvScale(m_motionWidth, m_motionBlock, pictureW)", "1.f", "field uniform caller"),
-        (app, "const uint32_t pictureW = m_vrEyeWidth > 0 ? uint32_t(m_vrEyeWidth) * 2u : uint32_t(m_vrSwapchain.width);", "const uint32_t pictureW = uint32_t(m_vrSwapchain.width);", "upscaled swapchain UV scale regression"),
+        (app, "const uint32_t pictureW = m_vrMeta.eyeWidth > 0 ? uint32_t(m_vrMeta.eyeWidth) * 2u", "const uint32_t pictureW = m_vrEyeWidth > 0 ? uint32_t(m_vrEyeWidth) * 2u", "upscaled swapchain UV scale regression"),
         (app, "rc::VrFrameMetadata nextMeta;", "rc::VrFrameMetadata nextMeta = m_vrMeta;", "stale metadata"),
         (app, "drew = released && drew;", "m_xr.ReleaseImage(m_vrSwapchain);", "release success accounting"),
         (app, "if (!released) ++m_generationDiag.releaseFailed;", "", "release failure diagnostics"),
@@ -830,6 +879,8 @@ def self_test(scene, app, xr, xrh, vr, mailbox, decoder, sky, stream, generation
         (stream, '            m_state = State::Failed;\n            m_connection.reset();\n            break;', '            m_state = State::Failed;\n            break;', "remote session connection cleanup"),
         (generation, "    out.cap = float(std::clamp(in.motionIntervalSmoothNs > 0 ? in.motionIntervalSmoothNs / displayNs + 0.3 : 1.2, 1.0, 2.5));\n", "", "early decision diagnostic cap"),
         (generation, "else if (amount > out.cap)", "else if (amount > cap)", "decision cap consumer"),
+        (generation, "if (out.inconsistent) out.reason = GenerationRejectReason::InconsistentMotion;", "if (false && out.inconsistent) out.reason = GenerationRejectReason::InconsistentMotion;", "a gate-rejected field must never be drawn"),
+        (generation, "if (in.force) out.cap = std::min(out.cap, 1.5f);", "if (in.force) out.cap = std::min(out.cap, 2.5f);", "forced cap must stay at 1.5f"),
         (app, "++m_generationDiag.acquireFailed;\n        m_vrHasFrame = false;", "++m_generationDiag.acquireFailed;", "failed generation projection invalidation"),
         (app, "if (!drew) {\n        m_vrHasFrame = false;\n        return;\n    }", "if (!drew) return;", "draw or release failure projection invalidation"),
         (app, "                    m_monitorFresh[id] = false;\n", "", "monitor freshness invalidation"),
@@ -859,10 +910,11 @@ def self_test(scene, app, xr, xrh, vr, mailbox, decoder, sky, stream, generation
         (app, "m_client.RequestKeyframe(id);", "(void)id;", "decoder recovery keyframe request"),
         (app, "m_diagFlowDisplays - m_diagFlowShown - int(m_generatedFramesWindow)", "m_diagFlowDisplays - m_diagFlowShown", "one-second repeated classification"),
         (app, "void App::ReadMotion(const std::vector<uint8_t>& metadata) {\n    m_motionMoves = false;\n    m_motionConsistent = false;\n    m_motionFrameNs = 0;", "void App::ReadMotion(const std::vector<uint8_t>& metadata) {\n    m_motionMoves = false;", "stale motion consistency across failed packets"),
+        (app, "    m_motionMetadataBytes = metadata.size() > base ? metadata.size() - base : 0;\n", "    m_motionMetadataBytes = metadata.size();\n", "motion packet size counts the whole metadata buffer"),
         (app, "in.sinceFrameNs = rc::ElapsedSinceLatchedFrameNs(m_xr.ToMonotonicNs(frame.predictedDisplayTime), m_vrLatchedDisplayNs,\n                                                     int64_t(m_vrMeta.trackingTimestampNs));", "in.sinceFrameNs = m_xr.ToMonotonicNs(frame.predictedDisplayTime) - int64_t(m_vrMeta.trackingTimestampNs);", "predicted latency skew in frame age"),
         (app, "m_vrLatchedDisplayNs = displayNs;", "m_vrLatchedDisplayNs = 0;", "latched display slot timestamp recording"),
         (vr, "frameHoldNs = WaitForEncoder(convertAvgNs, pollPendingMotion);", "frameHoldNs = WaitForEncoder(convertAvgNs);", "async motion polling during encoder wait"),
-        (vr, "if (m_config.motionField && job.motionQueued) WaitForMotionField(job.frameIndex, job.headsetTargetNs);", "if (false) WaitForMotionField(job.frameIndex, job.headsetTargetNs);", "encoder motion readback wait"),
+        (vr, "if (m_config.motionField && job.motionQueued && !SkipMotionWait())\n            WaitForMotionField(job.frameIndex, job.headsetTargetNs);", "if (false)\n            WaitForMotionField(job.frameIndex, job.headsetTargetNs);", "encoder motion readback wait"),
         (vr, "rc::ShouldResetMotionPrevious(fs.frameIndex, lastMotionFrameIndex, motionSkipPending)", "rc::ShouldResetMotionPrevious(fs.frameIndex, lastMotionFrameIndex, false)", "deliberate half-rate gap signal"),
         (vr, "motion.ResetPrevious();\n            lastMotionFrameIndex = 0;", "motion.Reset();\n            lastMotionFrameIndex = 0;\n            m_motionResults.Clear();", "transient bridge skip preserves mailbox"),
         (mailbox, "if (!previousFrameIndex) return false;", "if (!previousFrameIndex) return true;", "first motion frame reset"),
@@ -881,7 +933,7 @@ def self_test(scene, app, xr, xrh, vr, mailbox, decoder, sky, stream, generation
         (policy, "credit = enabled ? std::clamp(count, 0, 4) : 0;", "credit = enabled ? std::clamp(std::max(credit, count), 0, 4) : 0;", "cross-frame quota accumulation"),
         (policy, "int credit = 0;", "bool credit = false;", "single-credit quota regression"),
         (app, "const int generationSlots = rc::FrameGenerationSlots(slotIntervalNs, double(frame.period));", "const int generationSlots = 1;", "dynamic display-slot budget"),
-        (app, "ReadMotion(info.metadata);\n            const double slotIntervalNs", "const double slotIntervalNs", "current motion interval before quota arming"),
+        (app, "            ReadMotion(info.metadata);\n", "", "current motion interval before quota arming"),
         (app, "std::max(m_motionIntervalSmoothNs, double(m_motionFrameNs > 0 ? m_motionFrameNs : 0))", "m_motionIntervalSmoothNs", "quota slots lagging a rate drop behind the EMA"),
         (vr, "if (rc::ShouldLogMotionDiagnostics(m_config.motionField, hasMailboxActivity,\n                                          m_motionDiagStateKnown, m_motionDiagEnabled)) {", "if (true) {", "unconditional disabled motion logging"),
         (vr, "const bool hasMailboxActivity = rc::MotionMailboxHasActivity(motion, m_diagMotionPrev);", "const bool hasMailboxActivity = motionRequests != 0;", "encoded requests mistaken for motion activity"),
@@ -890,7 +942,7 @@ def self_test(scene, app, xr, xrh, vr, mailbox, decoder, sky, stream, generation
         (vr, "                m_sender.RequestKeyframe();\n            }\n            continue;", "            }\n            continue;", "oversize drop must request a keyframe"),
         (mailbox, "return enabled || hasMailboxActivity || !stateKnown || enabled != previousEnabled;", "return enabled || hasMailboxActivity || enabled != previousEnabled;", "first disabled motion observation"),
         (mailbox, "return current.pending || current.produced", "return false || current.produced", "pending motion mailbox diagnostic activity"),
-        (scene, "    uv.y = clamp(uv.y, uHalfTexel.y, 1.0 - uHalfTexel.y);\n    vec3 g = uSharpen > 0.001", "    vec3 g = uSharpen > 0.001", "kKeptMovedFs half-texel vertical clamp"),
+        (scene, "    uv.y = clamp(uv.y, uHalfTexel.y, 1.0 - uHalfTexel.y);\n    mediump vec3 g = uSharpen > 0.001", "    mediump vec3 g = uSharpen > 0.001", "kKeptMovedFs half-texel vertical clamp"),
         (scene, "    motionUv.x = clamp(motionUv.x, eye * 0.5 + uMotionHalfTexel.x, 0.5 + eye * 0.5 - uMotionHalfTexel.x);", "    motionUv.x = clamp(motionUv.x, eye * 0.5, 0.5 + eye * 0.5);", "kKeptMovedFs motion sampling eye seam safety"),
         (scene, "    motionUv.x = clamp(motionUv.x, eye * 0.5 + uMotionHalfTexel.x, 0.5 + eye * 0.5 - uMotionHalfTexel.x);", "    motionUv.x = clamp(motionUv.x, eye * 0.5, 0.5 + eye * 0.5);", "kExternalMovedFs motion sampling eye seam safety", 1),
         (scene, "    float eyeMin = cropMin.x + eye * 1.5 * uHalfTexel.x;", "    float eyeMin = max(cropMin.x, eye * 0.5 + uHalfTexel.x);", "external colour sampling uses the crop-space eye seam"),
@@ -901,8 +953,8 @@ def self_test(scene, app, xr, xrh, vr, mailbox, decoder, sky, stream, generation
         (scene, "    if (footprint >= hi - 1.0) return vec4(g.y, g.y, g.z, g.z);", "    if (footprint >= hi - 1.0) return vec4(g.y, g.y, g.w, g.w);", "GSR right boundary gather component order"),
         (scene, "vec2((base + 1.0) / width, uv.y)", "vec2((base + 0.5) / width, uv.y)", "GSR gather centre off a floor() discontinuity"),
         (scene, "base = clamp(base, lo, max(lo, hi - 2.0));", "base = clamp(base, lo, hi - 2.0);", "GSR reversed clamp guard"),
-        (scene, "        float std = 2.181818 / max(sum, 1e-5);", "        float std = 2.181818 / sum;", "GSR zero-variance divide guard"),
-        (scene, "    vec4 left = foveaWeight > 0.001 ? GatherEye(coord, eye) : vec4(color[mode]);", "    vec4 left = foveaWeight > 0.001 ? textureGather(uTex, coord, mode) : vec4(color[mode]);", "GSR initial gather eye isolation"),
+        (scene, "        float std = 2.181818 / max(sum, 1e-5);", "        float std = 2.181818 / sum;", "GSR zero-variance divide guard", 1),
+        (scene, "    vec4 left = (sharpenScale > 0.001 && foveaWeight > 0.001) ? GatherEye(coord, eye) : vec4(color[mode]);", "    vec4 left = (sharpenScale > 0.001 && foveaWeight > 0.001) ? textureGather(uTex, coord, mode) : vec4(color[mode]);", "GSR initial gather eye isolation"),
         (app, "m_scene.RememberExternal(texture.texture, texture.width, texture.height, texture.crop, foveation);", "m_scene.RememberExternal(texture.texture,dec->Width(),texture.height,texture.crop,foveation);", "external snapshot uses logical dimensions"),
         (app, "m_scene.RememberExternal(texture.texture, texture.width, texture.height, texture.crop, foveation);", "m_scene.RememberExternal(dec->Geometry().texture,dec->TextureWidth(),dec->TextureHeight(),dec->Geometry().crop,foveation);", "external geometry mixes separately locked getters"),
         (decoder, "PublishTextureGeometry(Texture(), int(desc.width), int(desc.height), nextCrop);", "PublishTextureGeometry(Texture(), int(m_width), int(m_height), nextCrop);", "Android actual buffer dimensions"),
@@ -954,8 +1006,12 @@ def self_test(scene, app, xr, xrh, vr, mailbox, decoder, sky, stream, generation
         (vr, "const uint32_t converted = BoundedConvertedCount(given, bridge);",
              "const uint32_t converted = given - bridge;",
              "bounded converted frame count"),
+        (vr, "ShouldSkipMotionForGpuPressure(", "SkipDisabled(", "PC GPU pressure motion skip helper"),
+        (vr, "if (converted && motionReady && !skipMotionForPressure && !skipMotionForIdle && !skipMotionForStride) {", "if (converted && motionReady) {", "PC GPU pressure motion skip gate"),
     )
     def replace_nth(source, old, new, occurrence):
+        if occurrence == -1:
+            return source.replace(old, new)
         parts = source.split(old)
         if len(parts) <= occurrence + 1:
             raise AssertionError(f"self-test mutation occurrence is missing: {old!r}")
@@ -974,14 +1030,16 @@ def self_test(scene, app, xr, xrh, vr, mailbox, decoder, sky, stream, generation
     print(f"PASS: {len(mutations)} injected regressions were rejected")
     estimator_mutations = (
         (estimator, "const int left = blockOrigin.x < eyeW ? 0 : eyeW;", "const int left = corner.x + offset.x < eyeW ? 0 : eyeW;", "GPU candidate eye origin"),
-        (estimator, "if (id.x >= uint(size.x / 32.0) || id.y >= uint(size.y / 32.0)) return;", "if (false) return;", "GPU coarse dispatch guard"),
-        (estimator, "if (id.x >= uint(size.x / 32.0) || id.y >= uint(size.y / 32.0)) return;", "if (false) return;", "GPU refine dispatch guard", 1),
+        (estimator, "if (id.x >= uint(size.x / 32.0) || id.x >= eyeBlocks * 2u || id.y >= uint(size.y / 32.0)) return;", "if (false) return;", "GPU coarse dispatch guard"),
+        (estimator, "if (id.x >= uint(size.x / 32.0) || id.x >= eyeBlocks * 2u || id.y >= uint(size.y / 32.0)) return;", "if (false) return;", "GPU refine dispatch guard", 1),
         (estimator, "p.x < left || p.x >= right || q.x < left || q.x >= right", "false", "GPU coarse same-eye candidate guard"),
         (estimator, "sad * (16.0 / float(count))", "sad", "GPU coarse valid-sample normalization"),
         (estimator, "n.x < 0 || n.y < 0", "false", "GPU refine negative neighbour rejection"),
         (estimator, "(n.x < int(eyeBlocks)) != (int(id.x) < int(eyeBlocks))", "false", "GPU refine seam neighbour guard"),
         (estimator, "if (id.x >= dimX || id.y >= dimY) return;", "if (false) return;", "GPU median dispatch guard"),
         (estimator, "if (exponent == 31) {", "if (false) {", "FP16 NaN/Inf decode"),
+        (estimator, "for (int dy = -3; dy <= 3; dy++) {\n        for (int dx = -3; dx <= 3; dx++) {", "for (int dy = -6; dy <= 6; dy++) {\n        for (int dx = -6; dx <= 6; dx++) {", "GPU coarse search radius matches refine"),
+        (estimator, "if (abs(bestOffset.x - base.x) > 12 || abs(bestOffset.y - base.y) > 12) bestOffset = base;", "", "GPU refine 48px range cap"),
     )
     for mutation in estimator_mutations:
         source, old, new, label = mutation[:4]
