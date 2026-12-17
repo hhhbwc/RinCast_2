@@ -22,6 +22,7 @@
 
 #include <EGL/egl.h>
 #include <dlfcn.h>
+#include <jni.h>
 
 #include <array>
 #include <cstdint>
@@ -122,6 +123,8 @@ class PicoLegacyBackend : public IXrBackend {
     // (see PICO_NEO2_PHASE1_RESEARCH_20261201.md §1). Never guessed.
     void* m_sdk = nullptr;
     android_app* m_androidApp = nullptr;
+    jclass m_vrActivityClass = nullptr;
+    jclass m_bridgeClass = nullptr;
     EGLDisplay m_eglDisplay = EGL_NO_DISPLAY;
     EGLConfig m_eglConfig = nullptr;
     EGLContext m_eglContext = EGL_NO_CONTEXT;
@@ -140,7 +143,7 @@ class PicoLegacyBackend : public IXrBackend {
     int64_t m_epochNs = 0;          // monotonic anchor for ToMonotonicNs
     int64_t m_lastDiagNs = 0;       // 5s periodic health log anchor
     int m_boundEye = -1;
-    std::array<XrSwapchainGl, 2> m_eyes;
+    std::array<XrSwapchainGl, 2> m_eyes{};
     std::array<Pose, 2> m_lastEyePoses{};
     std::array<Quat, 2> m_lastGoodQuats{{{0.f, 0.f, 0.f, 1.f}, {0.f, 0.f, 0.f, 1.f}}};
     GLsync m_frameFence = nullptr;

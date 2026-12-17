@@ -26,6 +26,7 @@
 #include <functional>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "../../streamer/src/version.h"
@@ -117,7 +118,7 @@ bool IsAdminOnlyPathAcl(const fs::path& path) {
             if (GetAclInformation(dacl, &asi, sizeof(asi), AclSizeInformation)) {
                 for (DWORD i = 0; i < asi.AceCount && ok; ++i) {
                     LPVOID rawAce = nullptr;
-                    if (!GetAce(dacl, i, &rawAce) || !rawAce) continue;
+                    if (!GetAce(dacl, i, &rawAce) || !rawAce) { ok = false; break; }
                     const auto* hdr = static_cast<const ACE_HEADER*>(rawAce);
                     if (hdr->AceType != ACCESS_ALLOWED_ACE_TYPE) continue;
                     if (hdr->AceFlags & INHERIT_ONLY_ACE) continue;
@@ -214,12 +215,14 @@ bool Pack(const fs::path& dir, const fs::path& out) {
         std::string rel = Narrow(fs::relative(e.path(), dir).wstring());
         std::replace(rel.begin(), rel.end(), '\\', '/');
         std::ifstream in(e.path(), std::ios::binary);
+        if (!in) return false;
         const uint64_t size = uint64_t(e.file_size());
         const uint32_t len = uint32_t(rel.size());
         o.write(reinterpret_cast<const char*>(&len), 4);
         o.write(rel.data(), len);
         o.write(reinterpret_cast<const char*>(&size), 8);
-        o << in.rdbuf();
+        if (size > 0) o << in.rdbuf();
+        if (!o) return false;
         count++;
     }
     o.write(reinterpret_cast<const char*>(&start), 8);
@@ -360,6 +363,7 @@ struct Options {
     std::wstring dir;
     bool allowPublic = false;
     bool keepSettings = false;
+    bool allowPartial = false;
 };
 
 bool IsSafeInstallDirArg(const std::wstring& dir) {
@@ -370,31 +374,55 @@ bool IsSafeInstallDirArg(const std::wstring& dir) {
     return true;
 }
 
-bool CreateAdminStagingDir(const wchar_t* prefix, fs::path& outDir) {
-    wchar_t base[MAX_PATH]{};
-    fs::path root;
-    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_COMMON_APPDATA, nullptr, 0, base)) && base[0]) {
-        root = fs::path(base) / L"RinCastSetup";
-        PSECURITY_DESCRIPTOR rootSd = nullptr;
-        SECURITY_ATTRIBUTES rootSa{sizeof(rootSa), nullptr, FALSE};
-        if (ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)",
-                                                               SDDL_REVISION_1, &rootSd, nullptr)) {
-            rootSa.lpSecurityDescriptor = rootSd;
-            CreateDirectoryW(root.c_str(), &rootSa);
-            LocalFree(rootSd);
+std::wstring QuoteArg(const std::wstring& s) {
+    std::wstring out = L"\"";
+    size_t bs = 0;
+    for (wchar_t c : s) {
+        if (c == L'\\') {
+            ++bs;
+        } else if (c == L'"') {
+            out.append(bs * 2 + 1, L'\\');
+            out += L'"';
+            bs = 0;
+        } else {
+            out.append(bs, L'\\');
+            out += c;
+            bs = 0;
         }
     }
-    if (root.empty() || !IsAdminOnlyPathAcl(root)) {
-        wchar_t temp[MAX_PATH]{};
-        GetTempPathW(MAX_PATH, temp);
-        root = fs::path(temp);
-    }
+    out.append(bs * 2, L'\\');
+    out += L'"';
+    return out;
+}
+
+bool CreateAdminStagingDir(const wchar_t* prefix, fs::path& outDir) {
     PSECURITY_DESCRIPTOR sd = nullptr;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)",
                                                            SDDL_REVISION_1, &sd, nullptr)) {
         return false;
     }
     SECURITY_ATTRIBUTES sa{sizeof(sa), sd, FALSE};
+
+    fs::path root;
+    const int kBaseCsidls[] = {CSIDL_PROGRAM_FILES_COMMON, CSIDL_PROGRAM_FILES};
+    for (int csidl : kBaseCsidls) {
+        wchar_t base[MAX_PATH]{};
+        if (SUCCEEDED(SHGetFolderPathW(nullptr, csidl, nullptr, 0, base)) && base[0]) {
+            const fs::path candidateRoot = fs::path(base) / L"RinCastSetup";
+            CreateDirectoryW(candidateRoot.c_str(), &sa);
+            const DWORD rootAttrs = GetFileAttributesW(candidateRoot.c_str());
+            if (rootAttrs != INVALID_FILE_ATTRIBUTES && (rootAttrs & FILE_ATTRIBUTE_DIRECTORY) &&
+                !(rootAttrs & FILE_ATTRIBUTE_REPARSE_POINT) && IsAdminOnlyPathAcl(candidateRoot)) {
+                root = candidateRoot;
+                break;
+            }
+        }
+    }
+    if (root.empty()) {
+        LocalFree(sd);
+        return false;
+    }
+
     const ULONGLONG tick = GetTickCount64();
     const DWORD pid = GetCurrentProcessId();
     for (int attempt = 0; attempt < 16; ++attempt) {
@@ -402,7 +430,8 @@ bool CreateAdminStagingDir(const wchar_t* prefix, fs::path& outDir) {
                                       L"-" + std::to_wstring(attempt));
         if (CreateDirectoryW(cand.c_str(), &sa)) {
             const DWORD attrs = GetFileAttributesW(cand.c_str());
-            if (attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_REPARSE_POINT)) {
+            if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) &&
+                !(attrs & FILE_ATTRIBUTE_REPARSE_POINT)) {
                 LocalFree(sd);
                 outDir = cand;
                 return true;
@@ -430,11 +459,15 @@ int Install(const Options& o, const Progress& p, std::wstring& error, std::wstri
         error = L"This setup file is damaged. Download it again.";
         return 1;
     }
-    std::wstring args = L"-InstallDir \"" + o.dir + L"\" -NoStart";
+    std::wstring args = L"-InstallDir " + QuoteArg(o.dir) + L" -NoStart";
     if (o.allowPublic) args += L" -AllowPublic";
+    if (o.allowPartial) args += L" -AllowPartial";
     const int code = RunScript(work / L"install.ps1", args, p, error, log);
     fs::remove_all(work, ec);
-    if (code != 0 && error.empty()) error = L"The installation stopped (" + std::to_wstring(code) + L").";
+    if (code != 0 && error.empty()) {
+        if (code == 2) error = L"RinCast was installed, but one or more setup steps failed. See details below.";
+        else error = L"The installation stopped (" + std::to_wstring(code) + L").";
+    }
     return code;
 }
 
@@ -488,6 +521,7 @@ struct App {
     std::wstring step, error, log;
     std::vector<std::wstring> warnings;
     int steps = 0;
+    int exitCode = 0;
     std::vector<Item> items;
     int hot = -1, pressed = -1;
     UINT dpi = 96;
@@ -621,9 +655,11 @@ void Paint(HDC dc, const RECT& client) {
                 heading(L"Remove RinCast");
                 para(L"This removes RinCast Streamer, its SteamVR driver, its firewall rules and its shortcuts. RinCast on "
                      L"your Quest stays.");
+                para(L"If \"Keep my settings\" is unchecked, %LOCALAPPDATA%\\RinCast (including settings.json and your PC ID) "
+                     L"will also be deleted.", kWarn);
                 y += g.S(6);
-                g.items.push_back({Item::Check, RECT{pad - g.S(8), y, pad + w, y + g.S(58)},
-                                   L"Keep my settings\nPaired headsets and settings stay, for installing again later.", 0,
+                g.items.push_back({Item::Check, RECT{pad - g.S(8), y, pad + w, y + g.S(68)},
+                                   L"Keep my settings\nKeep %LOCALAPPDATA%\\RinCast (settings.json, PC ID, and paired headsets) for reinstalling later.", 0,
                                    &g.options.keepSettings, nullptr});
                 AddButton(L"Cancel", 0, left, Close);
                 AddButton(L"Remove", 2, right, StartWork);
@@ -649,9 +685,28 @@ void Paint(HDC dc, const RECT& client) {
                 y += g.S(40);
             } else {
                 heading(L"RinCast was removed");
-                para(g.options.keepSettings ? L"Your settings stay, for installing again later." : L"Its settings were removed too.");
+                // uninstall.ps1 keeps %LOCALAPPDATA%\RinCast even without -KeepSettings when it
+                // could not restore the default audio devices: replaced-audio-defaults.txt in
+                // there is what a later manual restore needs, and it warns with this sentence.
+                bool audioRestoreFailed = false;
+                for (const auto& wtext : g.warnings) {
+                    if (wtext.find(L"Default audio devices could not be restored") != std::wstring::npos) {
+                        audioRestoreFailed = true;
+                        break;
+                    }
+                }
+                if (g.options.keepSettings)
+                    para(L"Your settings in %LOCALAPPDATA%\\RinCast stay, for installing again later.");
+                else if (audioRestoreFailed)
+                    para(L"%LOCALAPPDATA%\\RinCast stays because the default audio devices could not be "
+                         L"restored. replaced-audio-defaults.txt in it is what you need to undo that by hand.");
+                else
+                    para(L"%LOCALAPPDATA%\\RinCast (settings.json and PC ID) was removed too.");
             }
-            for (const auto& wtext : g.warnings) para(wtext, kWarn);
+            for (const auto& wtext : g.warnings) {
+                if (y + g.S(36) >= by) break;
+                para(wtext, kWarn);
+            }
             if (install && !g.openWhenDone) {
                 // Wider: the label is long.
                 const RECT open{client.right - pad - g.S(210), by, client.right - pad, by + bh};
@@ -666,9 +721,21 @@ void Paint(HDC dc, const RECT& client) {
             }
             break;
         case Page::Failed:
-            heading(install ? L"RinCast wasn't installed" : L"RinCast wasn't removed");
+            heading(install ? (g.exitCode == 2 ? L"RinCast installed with issues" : L"RinCast wasn't installed")
+                            : L"RinCast wasn't removed");
             para(g.error.empty() ? L"Something went wrong." : g.error, kText);
-            if (!g.log.empty())
+            if (!g.warnings.empty()) {
+                para(L"Issues (" + std::to_wstring(g.warnings.size()) + L"):", kWarn);
+                // Reserve the "Show the details" row while there is a log. HitTest returns the
+                // first rect containing the point, so a link pushed past `by` would sit on top
+                // of the Close button and swallow the clicks meant to dismiss this page.
+                const int linkRoom = g.log.empty() ? 0 : g.S(32);
+                for (const auto& wtext : g.warnings) {
+                    if (y + g.S(56) + linkRoom >= by) break;
+                    para(L"- " + wtext, kWarn);
+                }
+            }
+            if (!g.log.empty() && y + g.S(24) <= by)
                 g.items.push_back({Item::Link, RECT{pad, y, pad + w, y + g.S(24)}, L"Show the details", 0, nullptr, [] {
                                        wchar_t temp[MAX_PATH];
                                        GetTempPathW(MAX_PATH, temp);
@@ -761,8 +828,14 @@ void Activate(int i) {
 }
 
 void StartWork() {
+    if (g.page == Page::Working || g.worker.joinable()) return;
     g.page = Page::Working;
+    g.items.clear();
+    g.hot = -1;
+    g.pressed = -1;
     g.steps = 0;
+    g.exitCode = 0;
+    g.warnings.clear();
     InvalidateRect(g.hwnd, nullptr, FALSE);
     HWND hwnd = g.hwnd;
     const Options o = g.options;
@@ -848,6 +921,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g.log = r->second;
             delete r;
             if (g.worker.joinable()) g.worker.join();
+            g.exitCode = int(wp);
             g.page = wp == 0 ? Page::Done : Page::Failed;
             if (g.page == Page::Done && g.mode == Mode::Install && g.openWhenDone)
                 OpenOrWakeStreamerAsync((fs::path(g.options.dir) / L"RinCast Streamer.exe").wstring());
@@ -900,7 +974,7 @@ int RunWindow(HINSTANCE inst) {
         DispatchMessageW(&m);
     }
     if (g.worker.joinable()) g.worker.join();
-    return g.page == Page::Failed ? 1 : 0;
+    return g.page == Page::Failed ? (g.exitCode != 0 ? g.exitCode : 1) : 0;
 }
 
 // For developers: a page as a picture, without running anything. Pages: choose, update, working,
@@ -968,30 +1042,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
                               GetTokenInformation(tok, TokenElevation, &el, sizeof(el), &sz) && el.TokenIsElevated;
         if (tok) CloseHandle(tok);
         if (!elevated && !has(L"--no-elevate")) {
-            auto quoteArg = [](const std::wstring& s) {
-                std::wstring out = L"\"";
-                size_t bs = 0;
-                for (wchar_t c : s) {
-                    if (c == L'\\') {
-                        ++bs;
-                    } else if (c == L'"') {
-                        out.append(bs * 2 + 1, L'\\');
-                        out += L'"';
-                        bs = 0;
-                    } else {
-                        out.append(bs, L'\\');
-                        out += c;
-                        bs = 0;
-                    }
-                }
-                out.append(bs * 2, L'\\');
-                out += L'"';
-                return out;
-            };
             std::wstring params;
             for (const auto& a : args) {
                 if (!params.empty()) params += L' ';
-                params += quoteArg(a);
+                params += QuoteArg(a);
             }
             const fs::path selfExe = SelfPath();
             SHELLEXECUTEINFOW sei{sizeof(sei)};
@@ -1064,6 +1118,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     }
     g.options.allowPublic = has(L"--allow-public");
     g.options.keepSettings = has(L"--keep-settings");
+    g.options.allowPartial = has(L"--allow-partial");
 
     if (g.mode == Mode::Uninstall) {
         // The uninstaller lives in the folder it removes: run from a copy outside it.
@@ -1075,7 +1130,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
                 fs::copy_file(self, copy, fs::copy_options::overwrite_existing, ec);
                 if (!ec && IsSafeInstallDirArg(g.options.dir)) {
                     std::wstring cmd =
-                        L"\"" + copy.wstring() + L"\" --uninstall --from-temp --dir \"" + g.options.dir + L"\"";
+                        QuoteArg(copy.wstring()) + L" --uninstall --from-temp --dir " + QuoteArg(g.options.dir);
                     if (quiet) cmd += L" --quiet";
                     if (g.options.keepSettings) cmd += L" --keep-settings";
                     STARTUPINFOW si{sizeof(si)};

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstring>
 
 #include "rc/platform.h"
 
@@ -15,7 +16,11 @@ namespace {
 class HtcHeadset : public Headset {
    public:
     const char* Family() const override { return "HTC Vive"; }
-    const char* SettingsName() const override { return "VIVE settings"; }
+    const char* SettingsName() const override {
+        static constexpr const char* kKey = "device.htc.settings";
+        const char* localized = Tr(kKey);
+        return (localized && std::strcmp(localized, kKey) != 0) ? localized : "VIVE settings";
+    }
 
     bool PanelSize(uint32_t& width, uint32_t& height) const override {
         std::string model = SystemProperty("ro.product.model");
@@ -41,8 +46,10 @@ class HtcHeadset : public Headset {
             {"/interaction_profiles/htc/vive_controller", nullptr, false, true},
             {"/interaction_profiles/valve/index_controller", nullptr, false, true},
             {"/interaction_profiles/microsoft/motion_controller", nullptr, false, false},
+            {"/interaction_profiles/khr/generic_controller", "XR_KHR_generic_controller", false, false},
         };
     }
+
 
     std::vector<std::string> StartupPermissions() const override { return {"android.permission.HAND_TRACKING"}; }
     std::vector<std::string> GazePermissions() const override { return {"android.permission.EYE_TRACKING_FINE"}; }

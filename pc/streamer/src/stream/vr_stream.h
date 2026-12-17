@@ -130,6 +130,7 @@ class VrStream {
         DXGI_FORMAT format = DXGI_FORMAT_NV12;
         uint32_t width = 0, height = 0;  // encoded size
         uint32_t srcWidth = 0, srcHeight = 0;
+        uint64_t converterGen = 0;
         bool halfRate = false;
         bool foveated = false;  // squeezed around the gaze (foveaStart)
         bool motionQueued = false;
@@ -236,6 +237,10 @@ class VrStream {
     std::atomic<uint32_t> m_statEncW{0}, m_statEncH{0};
     std::atomic<uint32_t> m_statSrcW{0}, m_statSrcH{0};  // render size before encodeScale (ROUND18 L2)
     std::atomic<double> m_lastGameFps{0}, m_lastEncFps{0}, m_lastDroppedFps{0};
+    // 1 s window counters feeding m_lastGameFps/m_lastEncFps/m_lastDroppedFps in LogFrameFlow
+    // so rc diag 1s, AUTO ClassifyBottleneck, and headset LinkPolicy see 1 Hz live rates
+    // rather than 10 s stale step values.
+    std::atomic<uint32_t> m_diagGiven{0}, m_diagEncoded{0}, m_diagDropped{0};
     // Frame flow since the last report: given by the game, replaced in the bridge before
     // conversion, replaced while waiting for the encoder, encoded; conversion and encoding time,
     // and how long the game's frames were held back so the encoder could keep up.

@@ -36,6 +36,7 @@ function request(msg, timeoutMs = 30000, onTimeout) {
   });
 }
 function receive(msg) {
+  if (!msg || typeof msg !== "object") return;
   if (msg.requestId && pending.has(msg.requestId)) {
     pending.get(msg.requestId)(msg);
     pending.delete(msg.requestId);
@@ -43,7 +44,13 @@ function receive(msg) {
   }
   listeners.forEach((fn) => fn(msg));
 }
-if (native) native.addEventListener("message", (e) => receive(typeof e.data === "string" ? JSON.parse(e.data) : e.data));
+if (native) {
+  native.addEventListener("message", (e) => {
+    try {
+      receive(typeof e.data === "string" ? JSON.parse(e.data) : e.data);
+    } catch {}
+  });
+}
 
 // ---------------------------------------------------------------- state and notices
 let state = null;
@@ -75,12 +82,12 @@ function toast(text) {
 function showError(text) {
   $("#bannerText").textContent = text;
   $("#banner").hidden = false;
-  $("#main").scrollTop = 0;
 }
 $("#bannerClose").onclick = () => { $("#banner").hidden = true; };
 
 const confirmDialog = $("#confirm");
 function confirmAction(title, text, action, danger = true) {
+  if (confirmDialog.open) return Promise.resolve(false);
   $("#confirmTitle").textContent = title;
   $("#confirmText").textContent = text;
   $("#confirmYes").textContent = action;
@@ -104,13 +111,18 @@ listeners.push((msg) => {
       break;
     case "stats":
       if (state) state.session = msg.session;
-      if (msg.session) countPoor(msg.session);
+      if (msg.session) {
+        countPoor(msg.session);
+        history.push(liveNumbers(msg.session).mbps || 0);
+        if (history.length > 60) history.shift();
+      }
       if (state) renderDependents();
       renderHome();
       renderStatus();
       renderAutoscale();
       break;
     case "session":
+      if (!msg.connected) poorRuns.latency = poorRuns.fps = poorRuns.mbps = 0;
       request({ type: "getState" });
       if (msg.connected) toast(t("toast.connected", { name: msg.deviceName }));
       else if (msg.reason !== "replaced") toast(t("toast.disconnected", { name: msg.deviceName }));
@@ -163,11 +175,16 @@ function goTo(page, moveFocus) {
   });
   $$(".page").forEach((p) => p.classList.toggle("active", p.dataset.page === page));
   const active = $(".page.active");
+  if (!active) return;
   const title = $("h1", active);
   document.title = documentTitle(page, title.textContent);
   $("#main").scrollTop = 0;
   if (moveFocus) title.focus();
-  if (page !== "home") request({ type: "getState" });
+  if (page === "home") {
+    if (state) renderHome();
+  } else {
+    request({ type: "getState" });
+  }
   if (state) renderStatus();
 }
 $$(".rail [data-page]").forEach((b) =>
@@ -218,7 +235,9 @@ function rangeText(el, value = Number(el.value)) {
 function updateRangeLabel(el, text = rangeText(el)) {
   el.parentElement.querySelector("output").textContent = text;
   el.setAttribute("aria-valuetext", text);
-  el.style.setProperty("--fill", `${((el.value - el.min) / (el.max - el.min)) * 100}%`);
+  const span = Number(el.max) - Number(el.min);
+  const pct = span > 0 ? ((Number(el.value) - Number(el.min)) / span) * 100 : 0;
+  el.style.setProperty("--fill", `${pct}%`);
 }
 function renderRangeValue(el, value, text) {
   if (document.activeElement === el) return;
@@ -269,7 +288,7 @@ function commitSetting(el) {
   }
   if (key === "pcName" && !String(value).trim()) {
     settingError(el, t("err.pcName"));
-    el.value = state.settings.pcName;
+    el.value = state?.settings?.pcName ?? "";
     return;
   }
   settingError(el, "");
@@ -304,6 +323,7 @@ function submitSetting(key) {
     if (!state) return;
     bindSettings();
     renderDependents();
+    renderAutoscale();
     renderAudio();
     drawSpark();
   });
@@ -325,23 +345,27 @@ function wireSetting(el) {
   });
 }
 $$("[data-setting]").forEach(wireSetting);
-$("#externalEyeResetBtn")?.addEventListener("click", async () => {
+$("#externalEyeResetBtn")?.addEventListener("click", () => {
   const btn = $("#externalEyeResetBtn");
   const defaults = { externalEyeOffsetX: 0, externalEyeOffsetY: 0, externalEyeGainX: 1, externalEyeGainY: 1 };
-  if (btn) btn.disabled = true;
-  try {
-    const r = await request({ type: "setSettings", settings: defaults });
-    const failed = !r || r.ok === false || !r.settings;
-    if (r?.settings) acceptSettings(r.settings);
-    if (btn) settingError(btn, failed ? r?.error || t("err.save") : "");
-    if (state) {
-      bindSettings();
-      renderDependents();
+  if (btn) settingError(btn, "");
+  for (const [key, value] of Object.entries(defaults)) {
+    const el = $(`[data-setting="${key}"]`) || btn;
+    if (el) settingError(el, "");
+    const intent = settingIntents.get(key);
+    if (intent) {
+      intent.value = value;
+      intent.el = el;
+      intent.generation++;
+    } else {
+      settingIntents.set(key, { value, el, generation: 0 });
+      submitSetting(key);
     }
-  } catch (_) {
-    if (btn) settingError(btn, t("err.noResponse"));
-  } finally {
-    if (btn) btn.disabled = false;
+  }
+  overlaySettings();
+  if (state) {
+    bindSettings();
+    renderDependents();
   }
 });
 
@@ -359,9 +383,17 @@ function renderAutoscale() {
 document.querySelector('[data-setting="l7Autoscale"]')?.addEventListener("change", renderAutoscale);
 
 $("#l7Reset").addEventListener("click", async () => {
-  const r = await request({ type: "autoscaleReset" }, 10000);
-  if (r && !r.ok) toast(r.error || t("err.noResponse"));
-  renderAutoscale();
+  const btn = $("#l7Reset");
+  if (!btn || btn.disabled) return;
+  btn.disabled = true;
+  try {
+    const r = await request({ type: "autoscaleReset" }, 10000);
+    if (r && !r.ok) showError(r.error || t("err.noResponse"));
+    else await request({ type: "getState" });
+  } finally {
+    btn.disabled = false;
+    renderAutoscale();
+  }
 });
 
 // ---------------------------------------------------------------- language
@@ -380,6 +412,8 @@ function refreshForLanguage() {
   $("#homeActions").dataset.key = "";
   $("#devices").dataset.key = "";
   $("#issues").dataset.key = "";
+  $("#numbers").dataset.html = "";
+  $("#stages").dataset.html = "";
   accountKey = "";
   renderHome.announced = "";
   fillLanguageOptions();
@@ -492,7 +526,7 @@ function connectedBefore() {
 
 function setFacts(list, rows) {
   // Rewritten only when something changed, so text stays selectable while stats tick.
-  const html = rows.filter((r) => r && r[1]).map(([k, v, cls]) => `<dt>${esc(k)}</dt><dd${cls ? ` class="${cls}"` : ""}>${esc(v)}</dd>`).join("");
+  const html = rows.filter((r) => r && r[1]).map(([k, v, cls]) => `<dt>${esc(k)}</dt><dd${cls ? ` class="${esc(cls)}"` : ""}>${esc(v)}</dd>`).join("");
   if (list.dataset.html !== html) {
     list.dataset.html = html;
     list.innerHTML = html;
@@ -549,6 +583,7 @@ function renderHome() {
     $("#steps").hidden = !firstRun;
     setActions("", () => []);
     history.length = 0;
+    poorRuns.latency = poorRuns.fps = poorRuns.mbps = 0;
     const devices = (state.settings.trustedDevices || []).slice().sort((a, b) => (b.lastSeen || 0) - (a.lastSeen || 0));
     const last = devices[0];
     setFacts($("#facts"), [
@@ -624,22 +659,25 @@ function numberCells(s) {
 }
 
 function renderLive(s) {
-  const { vr, mbps, encodeMs } = liveNumbers(s);
+  const { vr, encodeMs } = liveNumbers(s);
   const paused = !!s.vr?.paused;  // A19 audit #2: the headset is on the desktop / in a menu
   const numbers = $("#numbers");
   numbers.hidden = false;
-  numbers.innerHTML = numberCells(s).map(([label, value, unit, poor]) => `<div><span>${esc(label)}</span><b class="${poor ? "poor" : ""}">${esc(value)}<small>${esc(unit)}</small></b></div>`).join("");
+  const numbersHtml = numberCells(s).map(([label, value, unit, poor]) => `<div><span>${esc(label)}</span><b class="${poor ? "poor" : ""}">${esc(value)}<small>${esc(unit)}</small></b></div>`).join("");
+  if (numbers.dataset.html !== numbersHtml) {
+    numbers.dataset.html = numbersHtml;
+    numbers.innerHTML = numbersHtml;
+  }
+  const rtt = Number(s.rttMs || 0).toFixed(1);
   setFacts($("#facts"), [
     paused && [t("live.status"), t("live.paused")],
     vr && [t("home.video"), t("home.videoVr", { codec: vr.codec, w: vr.eyeWidth, h: vr.eyeHeight, hz: Math.round(vr.refreshRate) })],
     !vr && (s.desktop || []).length && [t("home.video"), s.desktop.map((d) => d.name).join(", ")],
     !vr && !(s.desktop || []).length && [t("home.video"), t("home.videoNothing")],
     encodeMs && [t("home.encoding"), encodeMs < 14 ? `${encodeMs.toFixed(1)} ms` : t("home.gpuBusy", { ms: encodeMs.toFixed(1) }), encodeMs < 14 ? "" : "no"],
-    [t("home.network"), s.usb ? t("home.netUsb", { rtt: s.rttMs.toFixed(1) }) : s.vpn ? t("home.netVpn", { rtt: s.rttMs.toFixed(1) }) : s.remote ? t("home.netRemote", { rtt: s.rttMs.toFixed(1) }) : t("home.netLocal", { rtt: s.rttMs.toFixed(1) })],
+    [t("home.network"), s.usb ? t("home.netUsb", { rtt }) : s.vpn ? t("home.netVpn", { rtt }) : s.remote ? t("home.netRemote", { rtt }) : t("home.netLocal", { rtt })],
   ].filter(Boolean));
   renderStages(s);
-  history.push(mbps || 0);
-  if (history.length > 60) history.shift();
   drawSpark();
 }
 
@@ -663,10 +701,15 @@ function renderStages(s) {
   if (!rows.length) return;
   const total = rows.reduce((sum, [key]) => sum + Math.max(got[key], 0), 0) || 1;
   const biggest = Math.max(...rows.map(([key]) => got[key]));
-  $("#stages").innerHTML = rows.map(([key, label]) => {
+  const stagesEl = $("#stages");
+  const html = rows.map(([key, label]) => {
     const ms = Math.max(got[key], 0);
     return `<div class="stage${got[key] === biggest ? " big" : ""}"><span>${esc(t(label))}</span><i style="width:${((ms / total) * 100).toFixed(1)}%"></i><b>${ms < 10 ? ms.toFixed(1) : Math.round(ms)} ms</b></div>`;
   }).join("");
+  if (stagesEl.dataset.html !== html) {
+    stagesEl.dataset.html = html;
+    stagesEl.innerHTML = html;
+  }
 }
 
 // Live numbers while connected, for the pages that don't have them already.
@@ -689,29 +732,38 @@ function renderStatus() {
 
 function drawSpark() {
   const c = $("#spark");
-  if (!c.clientWidth || !state) return;
+  if (!c.clientWidth || !c.clientHeight || !state) return;
   const dpr = devicePixelRatio || 1;
+  const w = c.clientWidth;
   const h = c.clientHeight;
-  c.width = c.clientWidth * dpr;
-  c.height = h * dpr;
+  const targetW = Math.round(w * dpr);
+  const targetH = Math.round(h * dpr);
+  if (c.width !== targetW || c.height !== targetH) {
+    c.width = targetW;
+    c.height = targetH;
+  }
   const g = c.getContext("2d");
-  g.scale(dpr, dpr);
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, w, h);
   const s = state.session;
-  const limit = s?.vr ? s.headsetBitrateMbps || state.settings.vrBitrateMbps : state.settings.desktopBitrateMbps;
+  const limit = s?.vr ? (!state.settings.pcBitrateWins && s.headsetBitrateMbps > 0 ? s.headsetBitrateMbps : state.settings.vrBitrateMbps) : state.settings.desktopBitrateMbps;
   const peak = Math.max(...history, 0);
-  const w = c.clientWidth, max = Math.max(limit, peak);
+  const max = Math.max(limit || 0, peak, 1);
   $("#sparkRange").textContent = t("home.sparkLimit", { mbps: limit });
   c.setAttribute("aria-label", t("home.sparkAria", { peak: Math.round(peak), limit }));
   const forced = matchMedia("(forced-colors: active)").matches;
+  const styles = forced ? null : getComputedStyle(document.documentElement);
+  const lineColor = forced ? "CanvasText" : (styles.getPropertyValue("--line").trim() || "#555");
+  const accentColor = forced ? "CanvasText" : (styles.getPropertyValue("--accent").trim() || "#2ec4ff");
   // The limit, as the top of the chart.
-  g.fillStyle = forced ? "CanvasText" : "#555";
+  g.fillStyle = lineColor;
   g.fillRect(0, 0, w, 1);
   if (history.length < 2) return;
   const step = w / 59;
   const pts = history.map((v, i) => [w - (history.length - 1 - i) * step, h - (v / max) * (h - 2)]);
   g.beginPath();
   pts.forEach(([x, y], i) => (i ? g.lineTo(x, y) : g.moveTo(x, y)));
-  g.strokeStyle = forced ? "CanvasText" : "#2ec4ff";
+  g.strokeStyle = accentColor;
   g.lineWidth = 2;
   g.lineJoin = "round";
   g.stroke();
@@ -824,17 +876,38 @@ function renderDependents() {
   // What the encoder really ran: "96 / 100 Mbps" says spent vs cap. The extra
   // details (encoded size, QP, fps) go to their own line so the slider never
   // overflows when a profile switch changes the resolution.
+  const codecPick = session?.headsetCodec && session.headsetCodec !== "auto" ? session.headsetCodec : state.settings.codec;
   const encW = session?.vr?.encWidth || 0;
-  const qp = session?.vr?.qp || -1;
+  const encH = session?.vr?.encHeight || 0;
+  const qp = session?.vr?.qp ?? -1;
   const gameFps = Math.round(session?.vr?.gameFps || 0);
   const encFps = Math.round(session?.vr?.encFps || 0);
+  const autoscaleLevel = session?.vr?.autoscaleLevel;
   const liveBits = [];
-  if (actual && encW > 0) liveBits.push(`${Math.round(encW / 2)}²`);
-  if (actual && qp > 0) liveBits.push(`QP ${qp.toFixed(1)}`);
-  if (actual && encFps > 0) liveBits.push(`${gameFps}/${encFps} fps`);
+  if (actual) {
+    const rawCodec = session?.vr?.codec || (codecPick !== "auto" ? codecPick.toUpperCase() : "");
+    const isTenBit = session?.vr?.tenBit ?? (state.settings.tenBit && codecPick !== "h264");
+    if (rawCodec) liveBits.push(isTenBit ? `${rawCodec} 10-bit` : rawCodec);
+    if (encW > 0) {
+      const eyeW = Math.round(encW / 2);
+      liveBits.push(encH > 0 ? `${eyeW}×${encH}` : `${eyeW}²`);
+    }
+    if (encFps > 0) liveBits.push(`${gameFps}/${encFps} fps`);
+    if (qp > 0) {
+      liveBits.push(`QP ${qp.toFixed(1)}`);
+    }
+    if (session?.headsetFrameGeneration != null) {
+      liveBits.push(`${t("stat.frameGen")}: ${session.headsetFrameGeneration ? t("video.frameGenOn") : t("video.frameGenOff")}`);
+    }
+    if (autoscaleLevel != null && autoscaleLevel < 100) {
+      liveBits.push(`${t("video.l7Level")} ${autoscaleLevel}%`);
+    }
+  }
   const streamNote = $("#streamNote");
-  streamNote.textContent = liveBits.length ? liveBits.join(" · ") : "";
-  streamNote.hidden = !liveBits.length;
+  if (streamNote) {
+    streamNote.textContent = liveBits.length ? liveBits.join(" · ") : "";
+    streamNote.hidden = !liveBits.length;
+  }
   if (!brFocused) {
     renderRangeValue(brInput, fromHeadset ? session.headsetBitrateMbps : state.settings.vrBitrateMbps);
     const bitrateText = actual ? `${Math.round(actual)} / ${ceiling} Mbps` : `${ceiling} Mbps`;
@@ -866,7 +939,6 @@ function renderDependents() {
   // than H264's 4096 px limit, the config layer rebuilds the stream on HEVC. The
   // live stream's encoded width IS that frame (vr_stream.cpp sizes it exactly the
   // way the guard measures it), so the hint says so where the codec is chosen.
-  const codecPick = session?.headsetCodec && session.headsetCodec !== "auto" ? session.headsetCodec : state.settings.codec;
   const h264FrameW = session?.vr?.encWidth || 0;
   $("#codecHint").hidden = !(codecPick === "h264" && h264FrameW > 4096);
   // All three profiles read profileControlsVideo (each floors the fovea at its own
@@ -924,26 +996,32 @@ function renderOscEyeStatus() {
   const el = $("#externalEyeStatus");
   if (!el) return;
   if (!on) {
+    el.classList.remove("status-ok", "status-err");
     el.textContent = "";
     return;
   }
   const osc = state.oscEye || {};
   const port = osc.port || state.settings.externalEyeOscPort || 9945;
   if (osc.bindError) {
-    el.style.color = "#e05252";
+    el.classList.remove("status-ok");
+    el.classList.add("status-err");
     el.textContent = osc.bindError === 10048
       ? t("video.externalEyePortBusy", { port })
       : `${t("video.externalEyePortBusy", { port })} (WSA ${osc.bindError})`;
   } else if (osc.active) {
-    el.style.color = "#3fb950";
+    el.classList.remove("status-err");
+    el.classList.add("status-ok");
     const nx = Number(osc.lastNormX || 0);
     const ny = Number(osc.lastNormY || 0);
     const sx = `${nx >= 0 ? "+" : ""}${nx.toFixed(2)}`;
     const sy = `${ny >= 0 ? "+" : ""}${ny.toFixed(2)}`;
     el.textContent = `${t("video.externalEyeConnected", { hz: Math.round(osc.rateHz || 0), addr: osc.lastAddress || "" })} (X: ${sx}, Y: ${sy})`;
   } else {
-    el.style.color = "";
-    el.textContent = t("video.externalEyeWaiting", { port });
+    el.classList.remove("status-ok", "status-err");
+    const extra = osc.unrecognizedPackets > 0
+      ? ` (${osc.unrecognizedPackets}${osc.lastAddress ? `: ${osc.lastAddress}` : ""})`
+      : "";
+    el.textContent = `${t("video.externalEyeWaiting", { port })}${extra}`;
   }
 }
 
@@ -977,24 +1055,42 @@ function renderAudio() {
   }
 }
 
+const inFlightActions = new Set();
+
 async function allowUsbCable() {
-  toast(t("toast.acceptPrompt"));
-  const r = await request({ type: "allowUsbCable" }, 90000);
-  if (r.ok) toast(t("toast.usbAllowed"));
-  else showError(t("err.firewall"));
-  await request({ type: "getState" });
+  if (inFlightActions.has("firewall")) return;
+  inFlightActions.add("firewall");
+  try {
+    toast(t("toast.acceptPrompt"));
+    const r = await request({ type: "allowUsbCable" }, 90000);
+    if (r.ok) toast(t("toast.usbAllowed"));
+    else showError(t("err.firewall"));
+    await request({ type: "getState" });
+  } finally {
+    inFlightActions.delete("firewall");
+  }
 }
 
 async function setFirewall(allowPublic) {
-  toast(t("toast.acceptPrompt"));
-  const r = await request({ type: "setFirewall", allowPublic }, 90000);
-  if (r.ok) toast(t(allowPublic ? "toast.publicAllowed" : "toast.publicClosed"));
-  else showError(t("err.firewall"));
-  await request({ type: "getState" });
+  if (inFlightActions.has("firewall")) return;
+  inFlightActions.add("firewall");
+  try {
+    toast(t("toast.acceptPrompt"));
+    const r = await request({ type: "setFirewall", allowPublic }, 90000);
+    if (r.ok) toast(t(allowPublic ? "toast.publicAllowed" : "toast.publicClosed"));
+    else showError(t("err.firewall"));
+    await request({ type: "getState" });
+  } finally {
+    inFlightActions.delete("firewall");
+  }
 }
 
 // Opening up asks first, and says what it means. Closing doesn't need convincing.
 async function choosePublicNetworks(on) {
+  if (inFlightActions.has("firewall")) {
+    renderFirewall();
+    return;
+  }
   if (on) {
     const risk = state.settings.requireApproval
       ? t("confirm.public.riskGuarded")
@@ -1020,10 +1116,19 @@ function renderFirewall() {
 $("#allowPublic").addEventListener("change", (e) => choosePublicNetworks(e.target.checked));
 
 async function registerDriver() {
-  const r = await request({ type: "registerSteamVrDriver" });
-  if (r.ok) toast(t("toast.driverAdded"));
-  else showError(t("err.driverRegister"));
-  request({ type: "getState" });
+  if (inFlightActions.has("registerDriver")) return;
+  inFlightActions.add("registerDriver");
+  const btn = $("#registerDriver");
+  if (btn) btn.disabled = true;
+  try {
+    const r = await request({ type: "registerSteamVrDriver" });
+    if (r.ok) toast(t("toast.driverAdded"));
+    else showError(t("err.driverRegister"));
+    await request({ type: "getState" });
+  } finally {
+    inFlightActions.delete("registerDriver");
+    if (btn) btn.disabled = false;
+  }
 }
 
 function renderVr() {
@@ -1041,11 +1146,23 @@ function renderVr() {
   $("#getSteamVR").hidden = sys.steamvr.installed;
 }
 $$("#runtimeSeg input").forEach((b) => b.addEventListener("change", async () => {
-  toast(t("toast.acceptPrompt"));
-  const r = await request({ type: "setOpenXrRuntime", runtime: b.value });
-  if (r.ok) toast(t("toast.runtimeSwitch", { runtime: b.nextElementSibling.textContent }));
-  else showError(t("err.runtimeSwitch"));
-  request({ type: "getState" });
+  if (inFlightActions.has("runtime")) {
+    if (state) renderVr();
+    return;
+  }
+  inFlightActions.add("runtime");
+  try {
+    toast(t("toast.acceptPrompt"));
+    const r = await request({ type: "setOpenXrRuntime", runtime: b.value });
+    if (r.ok) toast(t("toast.runtimeSwitch", { runtime: b.nextElementSibling.textContent }));
+    else {
+      showError(t("err.runtimeSwitch"));
+      if (state) renderVr();
+    }
+    await request({ type: "getState" });
+  } finally {
+    inFlightActions.delete("runtime");
+  }
 }));
 $("#registerDriver").onclick = registerDriver;
 $("#getSteamVR").onclick = () => send({ type: "openUrl", url: "https://store.steampowered.com/app/250820/SteamVR/" });
@@ -1069,11 +1186,17 @@ function renderDevices() {
     <li><div class="meta"><b>${esc(d.name)}</b><small>${esc(t("devices.lastSeen", { date: d.lastSeen ? new Date(d.lastSeen * 1000).toLocaleDateString(locale()) : t("devices.never") }))}</small></div>
     <button class="btn" data-remove="${esc(d.id)}" data-name="${esc(d.name)}" aria-label="${esc(t("devices.removeAria", { name: d.name }))}">${esc(t("devices.remove"))}</button></li>`).join("");
   $$("[data-remove]", list).forEach((b) => (b.onclick = async () => {
+    if (b.disabled) return;
     if (!(await confirmAction(t("confirm.remove.title", { name: b.dataset.name }), t("confirm.remove.text"), t("confirm.remove.action")))) return;
-    const r = await request({ type: "removeTrusted", deviceId: b.dataset.remove });
-    if (r.ok === false) showError(t("err.removeDevice"));
-    else toast(t("toast.deviceRemoved"));
-    request({ type: "getState" });
+    b.disabled = true;
+    try {
+      const r = await request({ type: "removeTrusted", deviceId: b.dataset.remove });
+      if (r.ok === false) showError(t("err.removeDevice"));
+      else toast(t("toast.deviceRemoved"));
+      await request({ type: "getState" });
+    } finally {
+      if (b.isConnected) b.disabled = false;
+    }
   }));
 }
 
@@ -1115,22 +1238,33 @@ function renderSignedIn(view, c) {
   wireSetting($("#allowRemote"));
   $("#codeForm").onsubmit = async (e) => {
     e.preventDefault();
-    $("#codeError").textContent = "";
     const submit = $("#codeSubmit");
+    const codeInput = $("#code");
+    const errEl = $("#codeError");
+    if (!submit || submit.disabled) return;
+    errEl.textContent = "";
     submit.disabled = true;
     submit.textContent = t("account.approving");
-    const r = await request({ type: "approveCode", code: $("#code").value });
+    const r = await request({ type: "approveCode", code: codeInput.value });
+    if (!submit.isConnected) return;
     submit.disabled = false;
     submit.textContent = t("account.approve");
-    if (r.ok) { toast(t("toast.headsetSignedIn")); $("#code").value = ""; }
-    else $("#codeError").textContent = r.error || t("err.code");
+    if (r.ok) { toast(t("toast.headsetSignedIn")); codeInput.value = ""; }
+    else errEl.textContent = r.error || t("err.code");
   };
   $("#signOut").onclick = async () => {
+    const btn = $("#signOut");
+    if (!btn || btn.disabled) return;
     if (!(await confirmAction(t("confirm.signOut.title"), t("confirm.signOut.text"), t("confirm.signOut.action")))) return;
-    const r = await request({ type: "signOut" });
-    if (r.ok === false) showError(r.error || t("err.signOut"));
-    else toast(t("toast.signedOut"));
-    request({ type: "getState" });
+    btn.disabled = true;
+    try {
+      const r = await request({ type: "signOut" });
+      if (r.ok === false) showError(r.error || t("err.signOut"));
+      else toast(t("toast.signedOut"));
+      await request({ type: "getState" });
+    } finally {
+      if (btn.isConnected) btn.disabled = false;
+    }
   };
 }
 function renderSignedOut(view) {
@@ -1154,15 +1288,17 @@ function renderSignedOut(view) {
   $("#toggleAuth").onclick = () => { authMode = register ? "signIn" : "register"; renderAccount(); ($("#authName") || $("#authEmail")).focus(); };
   $("#authForm").onsubmit = async (e) => {
     e.preventDefault();
+    const btn = $("#authSubmit");
+    if (!btn || btn.disabled) return;
     const data = Object.fromEntries(new FormData(e.target));
     const err = $("#authError");
     err.textContent = "";
     if (!/^\S+@\S+\.\S+$/.test(data.email || "")) { err.textContent = t("err.email"); $("#authEmail").focus(); return; }
     if (register && (data.password || "").length < 8) { err.textContent = t("err.password"); $("#authPassword").focus(); return; }
-    const btn = $("#authSubmit");
     btn.disabled = true;
     btn.textContent = register ? t("account.creating") : t("account.signingIn");
     const r = await request({ type: authMode, ...data });
+    if (!btn.isConnected) return;
     btn.disabled = false;
     btn.textContent = register ? t("account.createSubmit") : t("account.signInSubmit");
     if (!r.ok) { err.textContent = r.error || t("err.auth"); return; }
@@ -1171,7 +1307,7 @@ function renderSignedOut(view) {
   };
 }
 
-$("#downloadLink").onclick = () => send({ type: "openUrl", url: state.downloadUrl });
+$("#downloadLink").onclick = () => { if (state?.downloadUrl) send({ type: "openUrl", url: state.downloadUrl }); };
 
 function renderRail() {
   $("#downloadLink").textContent = t("home.getIt", { site: state.downloadSite });
@@ -1198,9 +1334,33 @@ function renderAll() {
   if (state.pendingApproval) showApproval(state.pendingApproval);
 }
 
-window.addEventListener("resize", () => history.length && drawSpark());
+let sparkResizeRaf = 0;
+function scheduleSparkRedraw() {
+  if (!history.length || sparkResizeRaf) return;
+  sparkResizeRaf = requestAnimationFrame(() => {
+    sparkResizeRaf = 0;
+    drawSpark();
+  });
+}
+const sparkEl = $("#spark");
+if (sparkEl && typeof ResizeObserver === "function") {
+  new ResizeObserver(scheduleSparkRedraw).observe(sparkEl);
+} else {
+  window.addEventListener("resize", scheduleSparkRedraw);
+}
+function watchDpr() {
+  if (typeof matchMedia !== "function") return;
+  const mq = matchMedia(`(resolution: ${devicePixelRatio || 1}dppx)`);
+  mq.addEventListener("change", () => {
+    scheduleSparkRedraw();
+    watchDpr();
+  }, { once: true });
+}
+watchDpr();
 fillLanguageOptions();
-request({ type: "getState" });
+request({ type: "getState" }).then((r) => {
+  if (!state && r?.ok === false) showError(r.error || t("err.noResponse"));
+});
 
 // ---------------------------------------------------------------- design-preview mock
 function mock(msg) {
@@ -1238,3 +1398,4 @@ function mock(msg) {
     }, 1000);
   }
 }
+

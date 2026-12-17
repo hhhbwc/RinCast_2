@@ -22,6 +22,7 @@ import android.os.PowerManager;
 import android.speech.tts.TextToSpeech;
 
 import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
@@ -44,6 +45,7 @@ public class MainActivity extends NativeActivity {
     private WifiManager.WifiLock wifiHighPerfLock;
     private WifiManager.MulticastLock multicastLock;
     private PowerManager.WakeLock wakeLock;
+    private volatile boolean activityDestroyed = false;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -55,14 +57,19 @@ public class MainActivity extends NativeActivity {
 
     @Override
     protected void onDestroy() {
+        activityDestroyed = true;
         setStreamingLocks(false);
         setUsbNetwork(false);
-        for (int i = 0; i < uiSounds.length; i++) {
-            if (uiSounds[i] != null) {
-                try { uiSounds[i].release(); } catch (Throwable ignored) {}
-                uiSounds[i] = null;
+        synchronized (uiSoundsLock) {
+            uiSoundsDestroyed = true;
+            for (int i = 0; i < uiSounds.length; i++) {
+                if (uiSounds[i] != null) {
+                    try { uiSounds[i].release(); } catch (Throwable ignored) {}
+                    uiSounds[i] = null;
+                }
             }
         }
+        pendingSpeech = null;
         if (tts != null) {
             try { tts.shutdown(); } catch (Throwable ignored) {}
             tts = null;
@@ -83,7 +90,8 @@ public class MainActivity extends NativeActivity {
     private volatile int usbKbps = 0;
 
     public synchronized void setUsbNetwork(boolean on) {
-        final ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+        final ConnectivityManager cm =
+            (ConnectivityManager) getApplicationContext().getSystemService(Context.CONNECTIVITY_SERVICE);
         if (cm == null) return;
         if (!on) {
             if (usbCallback != null) {
@@ -93,9 +101,10 @@ public class MainActivity extends NativeActivity {
             usbState = 0;
             usbHandle = 0;
             usbInterface = "";
+            usbKbps = 0;
             return;
         }
-        if (usbCallback != null) return;
+        if (usbCallback != null || activityDestroyed) return;
         try {
             final NetworkRequest.Builder builder = new NetworkRequest.Builder();
             // NetworkCapabilities.TRANSPORT_USB was introduced in Android 12 (API 31).
@@ -110,26 +119,45 @@ public class MainActivity extends NativeActivity {
             final NetworkRequest request = builder.build();
             usbCallback = new ConnectivityManager.NetworkCallback() {
                 @Override public void onAvailable(Network network) {
-                    usbHandle = network.getNetworkHandle();
-                    LinkProperties lp = cm.getLinkProperties(network);
-                    if (lp != null && lp.getInterfaceName() != null) usbInterface = lp.getInterfaceName();
-                    usbState = 2;
+                    synchronized (MainActivity.this) {
+                        if (usbCallback != this) return;
+                        usbHandle = network.getNetworkHandle();
+                        LinkProperties lp = cm.getLinkProperties(network);
+                        if (lp != null && lp.getInterfaceName() != null) usbInterface = lp.getInterfaceName();
+                        usbState = 2;
+                    }
                 }
                 @Override public void onLinkPropertiesChanged(Network network, LinkProperties lp) {
-                    if (lp.getInterfaceName() != null) usbInterface = lp.getInterfaceName();
+                    synchronized (MainActivity.this) {
+                        if (usbCallback != this) return;
+                        if (lp != null && lp.getInterfaceName() != null) usbInterface = lp.getInterfaceName();
+                    }
                 }
                 @Override public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
-                    usbKbps = caps.getLinkDownstreamBandwidthKbps();
+                    synchronized (MainActivity.this) {
+                        if (usbCallback != this) return;
+                        if (caps != null) usbKbps = caps.getLinkDownstreamBandwidthKbps();
+                    }
                 }
                 @Override public void onLost(Network network) {
-                    usbHandle = 0;
-                    usbState = 1;
+                    synchronized (MainActivity.this) {
+                        if (usbCallback != this) return;
+                        usbHandle = 0;
+                        usbInterface = "";
+                        usbKbps = 0;
+                        usbState = 1;
+                    }
                 }
                 @Override public void onUnavailable() {
                     // Declined, or asked while in the background: the request is gone.
-                    synchronized (MainActivity.this) { usbCallback = null; }
-                    usbHandle = 0;
-                    usbState = 3;
+                    synchronized (MainActivity.this) {
+                        if (usbCallback != this) return;
+                        usbCallback = null;
+                        usbHandle = 0;
+                        usbInterface = "";
+                        usbKbps = 0;
+                        usbState = 3;
+                    }
                 }
             };
             usbState = 1;
@@ -138,6 +166,7 @@ public class MainActivity extends NativeActivity {
             usbCallback = null;
             usbHandle = 0;
             usbInterface = "";
+            usbKbps = 0;
             usbState = 3;
         }
     }
@@ -151,8 +180,22 @@ public class MainActivity extends NativeActivity {
      * Dynamically queries hardware decoder capabilities:
      * returns int[] of [h264, hevc, hevc10, av1, av110, maxWidth, maxHeight].
      */
+    private static int maxHeightForWidth(MediaCodecInfo.VideoCapabilities vc, int width) {
+        if (vc == null) return 0;
+        if (width > 0) {
+            try {
+                return vc.getSupportedHeightsFor(width).getUpper();
+            } catch (Throwable ignored) {}
+        }
+        try {
+            return vc.getSupportedHeights().getUpper();
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
     public int[] queryVideoDecoderCaps() {
-        final int[] result = new int[]{1, 1, 0, 0, 0, 4096, 4096};
+        final int[] result = new int[]{1, 0, 0, 0, 0, 1920, 1920};
         try {
             int maxW = 0, maxH = 0;
             int hevcMaxW = 0, hevcMaxH = 0;
@@ -167,26 +210,32 @@ public class MainActivity extends NativeActivity {
                     if (info == null || info.isEncoder()) continue;
                     if (Build.VERSION.SDK_INT >= 29) {
                         try {
-                            if (info.isSoftwareOnly()) continue;
+                            if (info.isSoftwareOnly() || info.isAlias()) continue;
                         } catch (Throwable ignored) {}
                     }
                     if (info.getName() == null) continue;
                     String name = info.getName().toLowerCase(java.util.Locale.ROOT);
                     if (name.contains(".secure") || name.startsWith("c2.android.") || name.startsWith("omx.google.") ||
-                        name.startsWith("omx.ffmpeg.") || name.startsWith("c2.google.")) {
+                        name.startsWith("omx.ffmpeg.") || name.startsWith("c2.google.") ||
+                        name.startsWith("c2.vda.") || name.startsWith("omx.ittiam.") ||
+                        name.contains(".sw.") || name.endsWith("_sw")) {
                         continue;
                     }
                     String[] types = info.getSupportedTypes();
                     if (types == null) continue;
                     for (String type : types) {
+                        if (type == null) continue;
                         if (type.equalsIgnoreCase("video/avc")) {
                             anyHw = true;
                             hasH264 = true;
                             try {
                                 MediaCodecInfo.CodecCapabilities caps = info.getCapabilitiesForType(type);
                                 if (caps != null && caps.getVideoCapabilities() != null) {
-                                    h264MaxW = Math.max(h264MaxW, caps.getVideoCapabilities().getSupportedWidths().getUpper());
-                                    h264MaxH = Math.max(h264MaxH, caps.getVideoCapabilities().getSupportedHeights().getUpper());
+                                    MediaCodecInfo.VideoCapabilities vc = caps.getVideoCapabilities();
+                                    int w = vc.getSupportedWidths().getUpper();
+                                    int h = maxHeightForWidth(vc, w);
+                                    h264MaxW = Math.max(h264MaxW, w);
+                                    h264MaxH = Math.max(h264MaxH, h);
                                 }
                             } catch (Throwable ignored) {}
                         } else if (type.equalsIgnoreCase("video/hevc")) {
@@ -197,6 +246,7 @@ public class MainActivity extends NativeActivity {
                                 if (caps != null) {
                                     if (caps.profileLevels != null) {
                                         for (MediaCodecInfo.CodecProfileLevel pl : caps.profileLevels) {
+                                            if (pl == null) continue;
                                             if (pl.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10 ||
                                                 pl.profile == 0x1000 || pl.profile == 0x2000) {
                                                 hasHevc10 = true;
@@ -205,8 +255,11 @@ public class MainActivity extends NativeActivity {
                                         }
                                     }
                                     if (caps.getVideoCapabilities() != null) {
-                                        hevcMaxW = Math.max(hevcMaxW, caps.getVideoCapabilities().getSupportedWidths().getUpper());
-                                        hevcMaxH = Math.max(hevcMaxH, caps.getVideoCapabilities().getSupportedHeights().getUpper());
+                                        MediaCodecInfo.VideoCapabilities vc = caps.getVideoCapabilities();
+                                        int w = vc.getSupportedWidths().getUpper();
+                                        int h = maxHeightForWidth(vc, w);
+                                        hevcMaxW = Math.max(hevcMaxW, w);
+                                        hevcMaxH = Math.max(hevcMaxH, h);
                                     }
                                 }
                             } catch (Throwable ignored) {}
@@ -218,6 +271,7 @@ public class MainActivity extends NativeActivity {
                                 if (caps != null) {
                                     if (caps.profileLevels != null) {
                                         for (MediaCodecInfo.CodecProfileLevel pl : caps.profileLevels) {
+                                            if (pl == null) continue;
                                             if (pl.profile == 0x2 /* AV1ProfileMain10 */ ||
                                                 pl.profile == 0x1000 || pl.profile == 0x2000) {
                                                 hasAv110 = true;
@@ -226,8 +280,11 @@ public class MainActivity extends NativeActivity {
                                         }
                                     }
                                     if (caps.getVideoCapabilities() != null) {
-                                        av1MaxW = Math.max(av1MaxW, caps.getVideoCapabilities().getSupportedWidths().getUpper());
-                                        av1MaxH = Math.max(av1MaxH, caps.getVideoCapabilities().getSupportedHeights().getUpper());
+                                        MediaCodecInfo.VideoCapabilities vc = caps.getVideoCapabilities();
+                                        int w = vc.getSupportedWidths().getUpper();
+                                        int h = maxHeightForWidth(vc, w);
+                                        av1MaxW = Math.max(av1MaxW, w);
+                                        av1MaxH = Math.max(av1MaxH, h);
                                     }
                                 }
                             } catch (Throwable ignored) {}
@@ -259,10 +316,10 @@ public class MainActivity extends NativeActivity {
     }
 
     /** Stable random id for this installation (used to recognize the headset). */
-    public String getRinCastDeviceId() {
+    public synchronized String getRinCastDeviceId() {
         SharedPreferences prefs = getSharedPreferences("rincast", Context.MODE_PRIVATE);
         String id = prefs.getString("deviceId", null);
-        if (id == null) {
+        if (id == null || id.isEmpty()) {
             id = UUID.randomUUID().toString().replace("-", "").substring(0, 24);
             prefs.edit().putString("deviceId", id).apply();
         }
@@ -270,11 +327,12 @@ public class MainActivity extends NativeActivity {
     }
 
     public String getDeviceModel() {
-        return Build.MODEL;
+        return Build.MODEL != null ? Build.MODEL : "Android";
     }
 
     public String getFilesPath() {
-        return getFilesDir().getAbsolutePath();
+        final File dir = getFilesDir();
+        return dir != null ? dir.getAbsolutePath() : "";
     }
 
     /** The system's language as a BCP 47 tag, e.g. "zh-CN", for the UI's "auto" language. */
@@ -304,7 +362,7 @@ public class MainActivity extends NativeActivity {
         try {
             wifi = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
         } catch (Throwable ignored) {}
-        if (enable) {
+        if (enable && !activityDestroyed) {
             if (wifiLock == null && wifi != null) {
                 try {
                     int mode = Build.VERSION.SDK_INT >= 29 ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY
@@ -327,7 +385,7 @@ public class MainActivity extends NativeActivity {
             }
             if (wakeLock == null) {
                 try {
-                    PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                    PowerManager pm = (PowerManager) getApplicationContext().getSystemService(Context.POWER_SERVICE);
                     if (pm != null) {
                         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "rincast:stream");
                         wakeLock.acquire();
@@ -335,16 +393,30 @@ public class MainActivity extends NativeActivity {
                 } catch (Throwable ignored) { wakeLock = null; }
             }
         } else {
-            if (wifiLock != null) { try { wifiLock.release(); } catch (Throwable ignored) {} wifiLock = null; }
-            if (wifiHighPerfLock != null) { try { wifiHighPerfLock.release(); } catch (Throwable ignored) {} wifiHighPerfLock = null; }
-            if (multicastLock != null) { try { multicastLock.release(); } catch (Throwable ignored) {} multicastLock = null; }
-            if (wakeLock != null) { try { wakeLock.release(); } catch (Throwable ignored) {} wakeLock = null; }
+            if (wifiLock != null) {
+                try { if (wifiLock.isHeld()) wifiLock.release(); } catch (Throwable ignored) {}
+                wifiLock = null;
+            }
+            if (wifiHighPerfLock != null) {
+                try { if (wifiHighPerfLock.isHeld()) wifiHighPerfLock.release(); } catch (Throwable ignored) {}
+                wifiHighPerfLock = null;
+            }
+            if (multicastLock != null) {
+                try { if (multicastLock.isHeld()) multicastLock.release(); } catch (Throwable ignored) {}
+                multicastLock = null;
+            }
+            if (wakeLock != null) {
+                try { if (wakeLock.isHeld()) wakeLock.release(); } catch (Throwable ignored) {}
+                wakeLock = null;
+            }
         }
     }
 
     // ---- Interface sounds and spoken labels -----------------------------------------
 
+    private final Object uiSoundsLock = new Object();
     private final AudioTrack[] uiSounds = new AudioTrack[3];
+    private boolean uiSoundsDestroyed = false;
     private TextToSpeech tts;
     private volatile boolean ttsReady = false;
     private volatile String pendingSpeech;
@@ -368,39 +440,57 @@ public class MainActivity extends NativeActivity {
                 .setEncoding(AudioFormat.ENCODING_PCM_16BIT).setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
             .setBufferSizeInBytes(pcm.length * 2)
             .setTransferMode(AudioTrack.MODE_STATIC).build();
+        if (track.getState() != AudioTrack.STATE_INITIALIZED) {
+            try { track.release(); } catch (Throwable ignored) {}
+            return null;
+        }
         track.write(pcm, 0, pcm.length);
         return track;
     }
 
     public void playUiSound(int kind) {
-        try {
-            if (kind < 0 || kind >= uiSounds.length) return;
-            if (uiSounds[0] == null) {
-                uiSounds[0] = makeSound(new double[] {1400}, 25, 0.12);
-                uiSounds[1] = makeSound(new double[] {660, 990}, 90, 0.2);
-                uiSounds[2] = makeSound(new double[] {440, 330}, 130, 0.22);
+        synchronized (uiSoundsLock) {
+            try {
+                if (uiSoundsDestroyed || activityDestroyed || kind < 0 || kind >= uiSounds.length) return;
+                if (uiSounds[0] == null) uiSounds[0] = makeSound(new double[] {1400}, 25, 0.12);
+                if (uiSounds[1] == null) uiSounds[1] = makeSound(new double[] {660, 990}, 90, 0.2);
+                if (uiSounds[2] == null) uiSounds[2] = makeSound(new double[] {440, 330}, 130, 0.22);
+                final AudioTrack t = uiSounds[kind];
+                if (t == null) return;
+                t.stop();
+                t.reloadStaticData();
+                t.play();
+            } catch (Throwable e) {
+                // Sounds are a nicety: never let them disturb the app.
             }
-            final AudioTrack t = uiSounds[kind];
-            if (t == null) return;
-            t.stop();
-            t.reloadStaticData();
-            t.play();
-        } catch (Throwable e) {
-            // Sounds are a nicety: never let them disturb the app.
         }
     }
 
     /** Asks for those of the permissions (separated by commas) that aren't granted yet. */
     public void requestPermissionList(String list) {
+        if (list == null || list.isEmpty() || activityDestroyed) return;
         final java.util.ArrayList<String> missing = new java.util.ArrayList<>();
-        for (String p : list.split(",")) {
-            if (!p.isEmpty() && checkSelfPermission(p) != PackageManager.PERMISSION_GRANTED) missing.add(p);
+        for (String raw : list.split(",")) {
+            final String p = raw.trim();
+            if (p.isEmpty()) continue;
+            try {
+                if (checkSelfPermission(p) != PackageManager.PERMISSION_GRANTED) missing.add(p);
+            } catch (Throwable ignored) {}
         }
-        if (!missing.isEmpty()) runOnUiThread(() -> requestPermissions(missing.toArray(new String[0]), 2));
+        if (!missing.isEmpty()) {
+            runOnUiThread(() -> {
+                if (activityDestroyed || isFinishing() || isDestroyed()) return;
+                try {
+                    requestPermissions(missing.toArray(new String[0]), 2);
+                } catch (Throwable ignored) {}
+            });
+        }
     }
 
     public void speak(String text) {
+        if (text == null || text.isEmpty() || activityDestroyed) return;
         runOnUiThread(() -> {
+            if (activityDestroyed || isFinishing() || isDestroyed()) return;
             try {
                 if (ttsReady && tts != null) {
                     tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "rincast-ui");
@@ -408,10 +498,21 @@ public class MainActivity extends NativeActivity {
                 }
                 pendingSpeech = text;
                 if (tts == null) {
-                    tts = new TextToSpeech(MainActivity.this, status -> {
+                    tts = new TextToSpeech(getApplicationContext(), status -> {
+                        if (activityDestroyed || isFinishing() || isDestroyed()) {
+                            ttsReady = false;
+                            pendingSpeech = null;
+                            if (tts != null) {
+                                try { tts.shutdown(); } catch (Throwable ignored) {}
+                                tts = null;
+                            }
+                            return;
+                        }
                         ttsReady = status == TextToSpeech.SUCCESS;
-                        if (ttsReady && tts != null && pendingSpeech != null) {
-                            try { tts.speak(pendingSpeech, TextToSpeech.QUEUE_FLUSH, null, "rincast-ui"); } catch (Throwable ignored) {}
+                        final String toSpeak = pendingSpeech;
+                        pendingSpeech = null;
+                        if (ttsReady && tts != null && toSpeak != null) {
+                            try { tts.speak(toSpeak, TextToSpeech.QUEUE_FLUSH, null, "rincast-ui"); } catch (Throwable ignored) {}
                         }
                     });
                 }
@@ -422,17 +523,27 @@ public class MainActivity extends NativeActivity {
     }
 
     private static boolean isLocalHost(String host) {
+        if (host == null) return false;
         final String h = host.toLowerCase(java.util.Locale.ROOT);
-        if (h.equals("localhost") || h.endsWith(".local") || h.equals("[::1]") || h.startsWith("[fe80:") || h.startsWith("[fd") || h.startsWith("[fc")) return true;
-        final String[] p = h.split("\\.");
-        if (p.length != 4) return false;
-        try {
-            final int a = Integer.parseInt(p[0]), b = Integer.parseInt(p[1]);
-            return a == 10 || a == 127 || (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168);
-        } catch (NumberFormatException e) {
-            return false;
+        if (h.equals("localhost") || (h.length() > 6 && h.endsWith(".local")) || h.equals("[::1]") ||
+            h.startsWith("[fe80:") || h.startsWith("[fd") || h.startsWith("[fc")) {
+            return true;
         }
+        final String[] p = h.split("\\.", -1);
+        if (p.length != 4) return false;
+        final int[] octets = new int[4];
+        for (int i = 0; i < 4; i++) {
+            if (!p[i].matches("\\d{1,3}")) return false;
+            final int v = Integer.parseInt(p[i]);
+            if (v < 0 || v > 255) return false;
+            octets[i] = v;
+        }
+        final int a = octets[0], b = octets[1];
+        return a == 10 || a == 127 || (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168);
     }
+
+    private static final int MAX_HTTP_RESPONSE_BYTES = 1024 * 1024;
+    private static final int DEFAULT_HTTP_TIMEOUT_MS = 10000;
 
     /**
      * Blocking HTTP(S) request, called from a native worker thread.
@@ -440,18 +551,27 @@ public class MainActivity extends NativeActivity {
      */
     public String httpRequest(String method, String url, String body, String bearer, int timeoutMs) {
         HttpURLConnection conn = null;
+        int status = 0;
         try {
+            if (method == null || method.isEmpty() || url == null || url.isEmpty()) {
+                throw new java.io.IOException("Invalid HTTP method or URL");
+            }
             // Sign-in tokens never travel unencrypted over the internet. Plain http is only
             // for a self-hosted server on the same network.
             final URL parsed = new URL(url);
-            if (parsed.getProtocol().equals("http") && !isLocalHost(parsed.getHost())) {
+            final String scheme = parsed.getProtocol();
+            if (!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme)) {
+                throw new java.io.IOException("Unsupported URL scheme: " + scheme);
+            }
+            if ("http".equalsIgnoreCase(scheme) && !isLocalHost(parsed.getHost())) {
                 throw new java.io.IOException("This server needs an https:// address.");
             }
+            final int effectiveTimeout = timeoutMs > 0 ? timeoutMs : DEFAULT_HTTP_TIMEOUT_MS;
             conn = (HttpURLConnection) parsed.openConnection();
             conn.setInstanceFollowRedirects(false);
             conn.setRequestMethod(method);
-            conn.setConnectTimeout(timeoutMs);
-            conn.setReadTimeout(timeoutMs);
+            conn.setConnectTimeout(effectiveTimeout);
+            conn.setReadTimeout(effectiveTimeout);
             conn.setRequestProperty("Accept", "application/json");
             conn.setRequestProperty("User-Agent", "RinCast-Headset/1.0");
             if (bearer != null && !bearer.isEmpty()) {
@@ -466,22 +586,41 @@ public class MainActivity extends NativeActivity {
                     os.write(bytes);
                 }
             }
-            int status = conn.getResponseCode();
+            status = conn.getResponseCode();
+            if (status <= 0) {
+                throw new java.io.IOException("Invalid HTTP response code: " + status);
+            }
+            long contentLength = conn.getContentLengthLong();
+            if (contentLength > MAX_HTTP_RESPONSE_BYTES) {
+                throw new java.io.IOException("Response body exceeds " + MAX_HTTP_RESPONSE_BYTES + " bytes");
+            }
             InputStream is = status >= 400 ? conn.getErrorStream() : conn.getInputStream();
             String text = "";
             if (is != null) {
-                ByteArrayOutputStream out = new ByteArrayOutputStream();
-                byte[] buf = new byte[8192];
-                int n;
-                while ((n = is.read(buf)) > 0) out.write(buf, 0, n);
-                is.close();
-                text = out.toString("UTF-8");
+                try (InputStream in = is) {
+                    ByteArrayOutputStream out = new ByteArrayOutputStream();
+                    byte[] buf = new byte[8192];
+                    int total = 0;
+                    int n;
+                    while ((n = in.read(buf)) > 0) {
+                        total += n;
+                        if (total > MAX_HTTP_RESPONSE_BYTES) {
+                            throw new java.io.IOException("Response body exceeds " + MAX_HTTP_RESPONSE_BYTES + " bytes");
+                        }
+                        out.write(buf, 0, n);
+                    }
+                    text = out.toString("UTF-8");
+                }
             }
             return status + "\n" + text;
         } catch (Exception e) {
-            return "0\n" + e.getClass().getSimpleName() + ": " + e.getMessage();
+            // Preserve HTTP error statuses (>= 400) so e.g. an oversized 401 error body
+            // still triggers token refresh, while preventing a mid-stream IOException on
+            // a 200 OK response from masquerading as HTTP 200.
+            return (status >= 400 ? status : 0) + "\n" + e.getClass().getSimpleName() + ": " + e.getMessage();
         } finally {
             if (conn != null) conn.disconnect();
         }
     }
 }
+

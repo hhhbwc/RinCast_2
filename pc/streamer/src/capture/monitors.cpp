@@ -10,16 +10,27 @@
 
 namespace rcs {
 
-// Maps GDI device names (\\.\DISPLAY1) to the monitor's friendly name and
-// refresh rate using the DisplayConfig API.
-static void QueryDisplayConfig(std::map<std::wstring, std::pair<std::wstring, double>>& out) {
+struct DisplayConfigInfo {
+    std::wstring friendlyName;
+    double refreshHz = 60.0;
+    float sdrWhiteLevel = 1.0f;
+};
+
+// Maps GDI device names (\\.\DISPLAY1) to the monitor's friendly name,
+// refresh rate, and HDR SDR white level using the DisplayConfig API.
+static void QueryDisplayConfig(std::map<std::wstring, DisplayConfigInfo>& out) {
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths;
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes;
     UINT32 pathCount = 0, modeCount = 0;
-    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount) != ERROR_SUCCESS) return;
-    std::vector<DISPLAYCONFIG_PATH_INFO> paths(pathCount);
-    std::vector<DISPLAYCONFIG_MODE_INFO> modes(modeCount);
-    if (::QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pathCount, paths.data(), &modeCount, modes.data(), nullptr) !=
-        ERROR_SUCCESS)
-        return;
+    LONG status = ERROR_INSUFFICIENT_BUFFER;
+    for (int attempt = 0; attempt < 4 && status == ERROR_INSUFFICIENT_BUFFER; attempt++) {
+        status = GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount);
+        if (status != ERROR_SUCCESS || pathCount == 0 || modeCount == 0) return;
+        paths.resize(pathCount);
+        modes.resize(modeCount);
+        status = ::QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pathCount, paths.data(), &modeCount, modes.data(), nullptr);
+    }
+    if (status != ERROR_SUCCESS) return;
     for (UINT32 i = 0; i < pathCount; i++) {
         const auto& path = paths[i];
         DISPLAYCONFIG_SOURCE_DEVICE_NAME source{};
@@ -37,26 +48,41 @@ static void QueryDisplayConfig(std::map<std::wstring, std::pair<std::wstring, do
         if (DisplayConfigGetDeviceInfo(&target.header) == ERROR_SUCCESS) friendly = target.monitorFriendlyDeviceName;
         const auto& rr = path.targetInfo.refreshRate;
         const double hz = SanitizeRefreshHz(rr.Numerator, rr.Denominator);
-        out[source.viewGdiDeviceName] = {friendly, hz};
+        float sdrWhiteLevel = 1.0f;
+        DISPLAYCONFIG_SDR_WHITE_LEVEL whiteLevel{};
+        whiteLevel.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
+        whiteLevel.header.size = sizeof(whiteLevel);
+        whiteLevel.header.adapterId = path.targetInfo.adapterId;
+        whiteLevel.header.id = path.targetInfo.id;
+        if (DisplayConfigGetDeviceInfo(&whiteLevel.header) == ERROR_SUCCESS && whiteLevel.SDRWhiteLevel > 0) {
+            sdrWhiteLevel = std::clamp(float(whiteLevel.SDRWhiteLevel) / 1000.0f, 1.0f, 12.5f);
+        }
+        auto [it, inserted] = out.emplace(source.viewGdiDeviceName, DisplayConfigInfo{friendly, hz, sdrWhiteLevel});
+        if (!inserted) {
+            if (it->second.friendlyName.empty() && !friendly.empty()) it->second.friendlyName = friendly;
+            if (hz > it->second.refreshHz) it->second.refreshHz = hz;
+            if (it->second.sdrWhiteLevel <= 1.0f && sdrWhiteLevel > 1.0f) it->second.sdrWhiteLevel = sdrWhiteLevel;
+        }
     }
 }
 
 std::vector<MonitorInfo> EnumerateMonitors() {
     std::vector<MonitorInfo> monitors;
-    std::map<std::wstring, std::pair<std::wstring, double>> names;
+    std::map<std::wstring, DisplayConfigInfo> names;
     QueryDisplayConfig(names);
 
     Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
     if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return monitors;
-    Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
-    for (UINT a = 0; factory->EnumAdapters1(a, &adapter) != DXGI_ERROR_NOT_FOUND; a++) {
+    for (UINT a = 0;; a++) {
+        Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
+        if (FAILED(factory->EnumAdapters1(a, &adapter)) || !adapter) break;
         DXGI_ADAPTER_DESC1 ad{};
-        adapter->GetDesc1(&ad);
-        Microsoft::WRL::ComPtr<IDXGIOutput> output;
-        for (UINT o = 0; adapter->EnumOutputs(o, &output) != DXGI_ERROR_NOT_FOUND; o++) {
+        if (FAILED(adapter->GetDesc1(&ad))) continue;
+        for (UINT o = 0;; o++) {
+            Microsoft::WRL::ComPtr<IDXGIOutput> output;
+            if (FAILED(adapter->EnumOutputs(o, &output)) || !output) break;
             DXGI_OUTPUT_DESC od{};
-            output->GetDesc(&od);
-            if (!od.AttachedToDesktop) continue;
+            if (FAILED(output->GetDesc(&od)) || !od.AttachedToDesktop) continue;
             MonitorInfo m;
             m.id = Narrow(od.DeviceName);
             m.desktopRect = od.DesktopCoordinates;
@@ -72,10 +98,11 @@ std::vector<MonitorInfo> EnumerateMonitors() {
             if (m.width <= 0 || m.height <= 0) continue;
             MONITORINFOEXW mi{};
             mi.cbSize = sizeof(mi);
-            if (GetMonitorInfoW(od.Monitor, &mi)) m.primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
+            if (od.Monitor && GetMonitorInfoW(od.Monitor, &mi)) m.primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
             if (auto it = names.find(od.DeviceName); it != names.end()) {
-                m.name = Narrow(it->second.first);
-                m.refreshHz = it->second.second;
+                m.name = Narrow(it->second.friendlyName);
+                m.refreshHz = it->second.refreshHz;
+                m.sdrWhiteLevel = it->second.sdrWhiteLevel;
             }
             if (m.name.empty()) m.name = m.primary ? "Primary display" : "Display";
             monitors.push_back(m);
@@ -83,7 +110,8 @@ std::vector<MonitorInfo> EnumerateMonitors() {
     }
     std::stable_sort(monitors.begin(), monitors.end(), [](const MonitorInfo& a, const MonitorInfo& b) {
         if (a.primary != b.primary) return a.primary;
-        return a.desktopRect.left < b.desktopRect.left;
+        if (a.desktopRect.left != b.desktopRect.left) return a.desktopRect.left < b.desktopRect.left;
+        return a.desktopRect.top < b.desktopRect.top;
     });
     for (size_t i = 0; i < monitors.size(); i++) monitors[i].index = int(i);
     return monitors;

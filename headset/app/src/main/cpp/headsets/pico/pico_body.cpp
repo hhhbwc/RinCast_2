@@ -3,6 +3,8 @@
 #include "app/strings.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cmath>
 #include <cstring>
 
 #include "rc/platform.h"
@@ -14,7 +16,7 @@ namespace {
 template <typename T>
 T Proc(XrInstance instance, const char* name) {
     PFN_xrVoidFunction f = nullptr;
-    xrGetInstanceProcAddr(instance, name, &f);
+    if (XR_FAILED(xrGetInstanceProcAddr(instance, name, &f))) return nullptr;
     return reinterpret_cast<T>(f);
 }
 
@@ -37,10 +39,13 @@ const XrBodyJointBD kJoints[rc::kBodyTrackerCount] = {
 };
 
 void Put(rc::Pose& p, const XrPosef& x) {
-    p.orientation[0] = x.orientation.x;
-    p.orientation[1] = x.orientation.y;
-    p.orientation[2] = x.orientation.z;
-    p.orientation[3] = x.orientation.w;
+    const auto& q = x.orientation;
+    const float len2 = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+    const float invLen = (std::isfinite(len2) && len2 > 1e-6f) ? (1.0f / std::sqrt(len2)) : 1.0f;
+    p.orientation[0] = q.x * invLen;
+    p.orientation[1] = q.y * invLen;
+    p.orientation[2] = q.z * invLen;
+    p.orientation[3] = q.w * invLen;
     p.position[0] = x.position.x;
     p.position[1] = x.position.y;
     p.position[2] = x.position.z;
@@ -48,12 +53,28 @@ void Put(rc::Pose& p, const XrPosef& x) {
 
 bool Valid(const XrPosef& p) {
     const auto& q = p.orientation;
-    return q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w > 0.5f;
+    const auto& pos = p.position;
+    if (!std::isfinite(q.x) || !std::isfinite(q.y) || !std::isfinite(q.z) || !std::isfinite(q.w)) return false;
+    if (!std::isfinite(pos.x) || !std::isfinite(pos.y) || !std::isfinite(pos.z)) return false;
+    const float len2 = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+    return std::isfinite(len2) && len2 > 0.5f && len2 < 2.0f;
 }
 
 }  // namespace
 
 void PicoBody::Init(XrContext& xr) {
+    Stop();
+    m_connectState = nullptr;
+    m_locations = nullptr;
+    m_setConfig = nullptr;
+    m_trackers = false;
+    m_create = nullptr;
+    m_destroy = nullptr;
+    m_locate = nullptr;
+    m_bodySupported = false;
+    m_state = nullptr;
+    m_calibrate = nullptr;
+
     if (xr.HasExtension(kBdMotionTrackingExtension) && xr.HasExtension(kPicoConfigurationExtension)) {
         m_connectState = Proc<PFN_xrGetMotionTrackerConnectStateBD>(xr.Instance(), "xrGetMotionTrackerConnectStateBD");
         m_locations = Proc<PFN_xrGetMotionTrackerLocationsBD>(xr.Instance(), "xrGetMotionTrackerLocationsBD");
@@ -83,39 +104,59 @@ void PicoBody::Stop() {
     if (m_body && m_destroy) m_destroy(m_body);
     m_body = XR_NULL_HANDLE;
     m_retryFrames = 0;
+    m_originSet = false;
     // Turned on again, the trackers may be worn somewhere else.
-    m_assigned = {};
+    for (Assigned& a : m_assigned) {
+        a.serial.clear();
+        a.role = -1;
+    }
 }
 
 bool PicoBody::Locate(XrContext& xr, XrTime time, rc::BodyTrackingPayload& out) {
     out = {};
-    if (m_trackers) return LocateTrackers(xr, time, out);
+    if (m_trackers && LocateTrackers(xr, time, out)) return true;
     if (m_bodySupported) return LocateWholeBody(xr, time, out);
     return false;
 }
 
 int PicoBody::ConnectedTrackers(XrContext& xr) {
-    if (!m_trackers) return 0;
+    if (!m_trackers || !m_connectState || xr.Instance() == XR_NULL_HANDLE) return 0;
     MotionTrackerConnectStateBD state{};
     if (XR_FAILED(m_connectState(xr.Instance(), &state))) return 0;
-    return std::clamp(int(state.trackerCount), 0, kMotionTrackerUsed);
+    const int maxCount = std::min(kMotionTrackerUsed, static_cast<int>(sizeof(state.serials) / sizeof(state.serials[0])));
+    return std::clamp(int(state.trackerCount), 0, maxCount);
 }
 
 int PicoBody::AssignRole(XrContext& xr, XrTime time, const XrPosef& pose) const {
     Pose head;
-    const bool haveHead = xr.LocateSpace(xr.ViewSpace(), time, head);
+    const bool haveHead = xr.LocateSpace(xr.ViewSpace(), time, head) &&
+                          std::isfinite(head.position.x) && std::isfinite(head.position.y) &&
+                          std::isfinite(head.position.z);
     const Vec3 p{pose.position.x, pose.position.y, pose.position.z};
     const float headY = haveHead ? head.position.y : 1.65f;
     // Which side of the head, looking ahead on the level.
     bool left = false;
     if (haveHead) {
         Vec3 right = head.Right();
-        right.y = 0;
-        left = Dot(p - head.position, Normalize(right)) < 0;
+        if (std::isfinite(right.x) && std::isfinite(right.y) && std::isfinite(right.z)) {
+            const float horizLen2 = right.x * right.x + right.z * right.z;
+            if (horizLen2 > 1e-6f) {
+                right.y = 0.0f;
+                left = Dot(p - head.position, right) < 0.0f;
+            } else if (right.y * right.y > 1e-6f) {
+                left = Dot(p - head.position, right) < 0.0f;
+            }
+        }
     }
     int order[rc::kBodyTrackerCount];
     int n = 0;
-    const auto want = [&](BodyTracker t) { order[n++] = Role(t); };
+    const auto want = [&](BodyTracker t) {
+        const int r = Role(t);
+        for (int i = 0; i < n; i++) {
+            if (order[i] == r) return;
+        }
+        if (n < rc::kBodyTrackerCount) order[n++] = r;
+    };
     if (p.y < 0.3f) {
         want(left ? BodyTracker::LeftFoot : BodyTracker::RightFoot);
         want(left ? BodyTracker::RightFoot : BodyTracker::LeftFoot);
@@ -131,38 +172,87 @@ int PicoBody::AssignRole(XrContext& xr, XrTime time, const XrPosef& pose) const 
         want(t);
     for (int i = 0; i < n; i++) {
         bool taken = false;
-        for (const Assigned& a : m_assigned) taken |= a.role == order[i];
+        for (const Assigned& a : m_assigned) {
+            if (!a.serial.empty() && a.role == order[i]) {
+                taken = true;
+                break;
+            }
+        }
         if (!taken) return order[i];
     }
     return -1;
 }
 
 bool PicoBody::LocateTrackers(XrContext& xr, XrTime time, rc::BodyTrackingPayload& out) {
-    if (!m_originSet) {
-        // Puts the trackers' poses in the stage, the app's space on PICO (see PreferStageSpace).
-        const XrResult r = m_setConfig(xr.Session(), kPicoConfigTrackingOrigin, "1");
-        if (XR_FAILED(r)) RC_LOGW("PICO tracking origin not set (%d)", int(r));
-        m_originSet = true;
+    if (!m_connectState || !m_locations || !m_setConfig || xr.Instance() == XR_NULL_HANDLE) return false;
+    if (!m_originSet && xr.Session() != XR_NULL_HANDLE) {
+        static std::atomic<int64_t> lastAttemptNs{0};
+        const int64_t now = rc::NowNs();
+        const int64_t prev = lastAttemptNs.load(std::memory_order_relaxed);
+        if (prev == 0 || now < prev || now - prev >= 1'000'000'000) {
+            lastAttemptNs.store(now, std::memory_order_relaxed);
+            // Puts the trackers' poses in the stage, the app's space on PICO (see PreferStageSpace).
+            const XrResult r = m_setConfig(xr.Session(), kPicoConfigTrackingOrigin, "1");
+            if (XR_SUCCEEDED(r)) {
+                m_originSet = true;
+            } else {
+                RC_LOGW("PICO tracking origin not set (%d)", int(r));
+            }
+        }
     }
     MotionTrackerConnectStateBD state{};
     if (XR_FAILED(m_connectState(xr.Instance(), &state))) return false;
-    const int count = std::clamp(int(state.trackerCount), 0, kMotionTrackerUsed);
+    const int maxCount = std::min(kMotionTrackerUsed, static_cast<int>(sizeof(state.serials) / sizeof(state.serials[0])));
+    const int count = std::clamp(int(state.trackerCount), 0, maxCount);
+
+    std::string serials[kMotionTrackerUsed];
     for (int i = 0; i < count; i++) {
+        const size_t len = strnlen(state.serials[i].serial, sizeof(state.serials[i].serial));
+        if (len > 0) serials[i].assign(state.serials[i].serial, len);
+    }
+    for (Assigned& a : m_assigned) {
+        if (a.serial.empty()) continue;
+        bool stillConnected = false;
+        for (int i = 0; i < count; i++) {
+            if (a.serial == serials[i]) {
+                stillConnected = true;
+                break;
+            }
+        }
+        if (!stillConnected) {
+            RC_LOGI("Motion Tracker %s disconnected (was body part %d)", a.serial.c_str(), a.role);
+            a.serial.clear();
+            a.role = -1;
+        }
+    }
+
+    for (int i = 0; i < count; i++) {
+        if (serials[i].empty()) continue;
         MotionTrackerLocationsBD loc{};
         if (XR_FAILED(m_locations(xr.Instance(), time, &state.serials[i], &loc)) || !Valid(loc.localPose.pose)) continue;
-        const std::string serial(state.serials[i].serial, strnlen(state.serials[i].serial, sizeof(state.serials[i].serial)));
+        const std::string& serial = serials[i];
         Assigned* slot = nullptr;
-        for (Assigned& a : m_assigned)
-            if (a.serial == serial) slot = &a;
+        for (Assigned& a : m_assigned) {
+            if (a.serial == serial) {
+                slot = &a;
+                break;
+            }
+        }
         if (!slot) {
-            for (Assigned& a : m_assigned)
-                if (a.serial.empty() && !slot) slot = &a;
+            for (Assigned& a : m_assigned) {
+                if (a.serial.empty()) {
+                    slot = &a;
+                    break;
+                }
+            }
             if (!slot) continue;
-            slot->role = AssignRole(xr, time, loc.localPose.pose);
+            const int role = AssignRole(xr, time, loc.localPose.pose);
+            if (role < 0 || role >= rc::kBodyTrackerCount) continue;
+            slot->role = role;
             slot->serial = serial;
             RC_LOGI("Motion Tracker %s worn as body part %d", serial.c_str(), slot->role);
         }
-        if (slot->role < 0) continue;
+        if (slot->role < 0 || slot->role >= rc::kBodyTrackerCount) continue;
         out.validMask |= uint16_t(1u << slot->role);
         Put(out.poses[slot->role], loc.localPose.pose);
     }
@@ -170,6 +260,7 @@ bool PicoBody::LocateTrackers(XrContext& xr, XrTime time, rc::BodyTrackingPayloa
 }
 
 bool PicoBody::LocateWholeBody(XrContext& xr, XrTime time, rc::BodyTrackingPayload& out) {
+    if (!m_create || !m_locate || xr.Session() == XR_NULL_HANDLE || xr.AppSpace() == XR_NULL_HANDLE) return false;
     if (!m_body) {
         if (m_retryFrames-- > 0) return false;
         m_retryFrames = 120;
@@ -181,20 +272,30 @@ bool PicoBody::LocateWholeBody(XrContext& xr, XrTime time, rc::BodyTrackingPaylo
             m_body = XR_NULL_HANDLE;
             return false;
         }
+        m_retryFrames = 0;
         RC_LOGI("PICO body tracking started");
     }
-    XrBodyJointLocationBD joints[XR_BODY_JOINT_COUNT_BD];
+    XrBodyJointLocationBD joints[XR_BODY_JOINT_COUNT_BD]{};
     XrBodyJointLocationsBD locations{XR_TYPE_BODY_JOINT_LOCATIONS_BD};
     locations.jointLocationCount = XR_BODY_JOINT_COUNT_BD;
     locations.jointLocations = joints;
     XrBodyJointsLocateInfoBD info{XR_TYPE_BODY_JOINTS_LOCATE_INFO_BD};
     info.baseSpace = xr.AppSpace();
     info.time = time;
-    if (XR_FAILED(m_locate(m_body, &info, &locations))) return false;
+    const XrResult lr = m_locate(m_body, &info, &locations);
+    if (XR_FAILED(lr)) {
+        if (lr == XR_ERROR_HANDLE_INVALID) {
+            m_body = XR_NULL_HANDLE;
+            m_retryFrames = 120;
+        }
+        return false;
+    }
     constexpr XrSpaceLocationFlags kValid = XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT;
     for (int i = 0; i < rc::kBodyTrackerCount; i++) {
-        const XrBodyJointLocationBD& j = joints[kJoints[i]];
-        if ((j.locationFlags & kValid) != kValid) continue;
+        const uint32_t jointIdx = static_cast<uint32_t>(kJoints[i]);
+        if (jointIdx >= XR_BODY_JOINT_COUNT_BD || jointIdx >= locations.jointLocationCount) continue;
+        const XrBodyJointLocationBD& j = joints[jointIdx];
+        if ((j.locationFlags & kValid) != kValid || !Valid(j.pose)) continue;
         out.validMask |= uint16_t(1u << i);
         Put(out.poses[i], j.pose);
     }
@@ -204,10 +305,11 @@ bool PicoBody::LocateWholeBody(XrContext& xr, XrTime time, rc::BodyTrackingPaylo
 std::string PicoBody::Status(XrContext& xr) {
     if (m_trackers) {
         const int n = ConnectedTrackers(xr);
-        if (n == 0) return Tr("device.pico.pairTrackers");
-        return Trf(n == 1 ? "device.pico.trackerOne" : "device.pico.trackerMany", {{"n", std::to_string(n)}});
+        if (n > 0) {
+            return Trf(n == 1 ? "device.pico.trackerOne" : "device.pico.trackerMany", {{"n", std::to_string(n)}});
+        }
     }
-    if (m_state) {
+    if (m_bodySupported && m_state && xr.Session() != XR_NULL_HANDLE) {
         XrBodyTrackingStateBD state{XR_TYPE_BODY_TRACKING_STATE_BD};
         if (XR_SUCCEEDED(m_state(xr.Session(), &state))) {
             switch (state.message) {
@@ -218,13 +320,15 @@ std::string PicoBody::Status(XrContext& xr) {
             if (state.status == XR_BODY_TRACKING_STATUS_VALID_BD) return Tr("device.pico.trackingBody");
         }
     }
+    if (m_trackers) return Tr("device.pico.pairTrackers");
     return Tr("device.pico.bodyHint");
 }
 
 void PicoBody::Calibrate(XrContext& xr) {
-    if (!m_calibrate) return;
+    if (!m_calibrate || xr.Session() == XR_NULL_HANDLE) return;
     const XrResult r = m_calibrate(xr.Session());
     if (XR_FAILED(r)) RC_LOGW("PICO calibration app did not open (%d)", int(r));
 }
 
 }  // namespace rv
+

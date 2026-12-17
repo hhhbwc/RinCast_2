@@ -60,6 +60,7 @@ struct ClientStreamSettings {
     int streamProfile = 1;             // Legacy wire field; A86: ignored, tuner owns the live rung.
     bool streamAudio = true;
     bool micPassthrough = true;
+    int micNoiseSuppression = 1;  // 0 = off, 1 = light (default), 2 = strong
 };
 
 class ClientSession : public std::enable_shared_from_this<ClientSession> {
@@ -165,6 +166,7 @@ class ClientSession : public std::enable_shared_from_this<ClientSession> {
     // reported to the headset once a second (rc::msg::kVrPoseWait).
     std::vector<int64_t> m_poseWaits;
     int64_t m_poseWaitPeriodNs = 0, m_poseWaitSentNs = 0;
+    int64_t m_lastStatsNs = 0;
     HelloInfo m_hello;
     std::string m_clientPk;
     // Headset log sync (rc::msg::kHmdLog), received on the network thread: the chunks
@@ -183,6 +185,10 @@ class ClientSession : public std::enable_shared_from_this<ClientSession> {
     bool m_slowPath;  // either way: smaller packets, a careful bitrate
     std::atomic<bool> m_closed{false};
     std::mutex m_lifecycleMutex;
+    std::condition_variable m_lifecycleCv;
+    bool m_closeDone = false;
+    std::thread::id m_closingThread;
+    std::thread::id m_workerThreadId;
     // AUTO LogOnly line throttle (same classification flapping across a tier edge).
     std::string m_lastAutoLogKey;
     int64_t m_lastAutoLogNs = 0;
@@ -213,6 +219,8 @@ class ClientSession : public std::enable_shared_from_this<ClientSession> {
     // (A87), so no stream rebuild is involved.
     int m_autoProfileEff = -1;
     int64_t m_autoSignalLogNs = 0;  // the 30 s AUTO: signals cadence
+    int64_t m_decodeBoundSinceNs = 0;        // continuous decode-over-budget streak for in-place Quality -> Balanced relief
+    int64_t m_decodeProfileHoldUntilNs = 0;  // suppress ProfileUp back into Quality after a decode-bound step-down
     // The synced settings the PC currently owns (key -> the value it pushed). The
     // headset takes a key back by sending a different value for it.
     std::map<std::string, json> m_ownedSettings;

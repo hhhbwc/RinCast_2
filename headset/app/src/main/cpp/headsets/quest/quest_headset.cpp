@@ -26,8 +26,14 @@ class QuestHeadset : public Headset {
     }
 
     std::vector<ControllerProfile> Controllers() const override {
-        return {{"/interaction_profiles/oculus/touch_controller", nullptr, true, true}};
+        return {
+            {"/interaction_profiles/facebook/touch_controller_pro", "XR_FB_touch_controller_pro", true, true},
+            {"/interaction_profiles/meta/touch_controller_plus", "XR_META_touch_controller_plus", true, true},
+            {"/interaction_profiles/oculus/touch_controller", nullptr, true, true},
+            {"/interaction_profiles/khr/generic_controller", "XR_KHR_generic_controller", false, false},
+        };
     }
+
 
     bool BodySupported(const XrContext& xr) const override { return QuestBody::Supported(xr); }
     bool LocateBody(XrContext& xr, XrTime time, rc::BodyTrackingPayload& out) override { return m_body.Locate(xr, time, out); }

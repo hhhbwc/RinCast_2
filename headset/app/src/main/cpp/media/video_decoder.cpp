@@ -44,6 +44,15 @@ const char* Mime(rc::VideoCodec c) {
     return "video/hevc";
 }
 
+const char* QtiLowLatencyDecoderName(rc::VideoCodec c) {
+    switch (c) {
+        case rc::VideoCodec::H264: return "c2.qti.avc.decoder.low_latency";
+        case rc::VideoCodec::HEVC: return "c2.qti.hevc.decoder.low_latency";
+        case rc::VideoCodec::AV1: return "c2.qti.av1.decoder.low_latency";
+    }
+    return nullptr;
+}
+
 // Splits an Annex-B stream into NAL units (start code included).
 std::vector<std::pair<size_t, size_t>> SplitNals(const std::vector<uint8_t>& d) {
     std::vector<size_t> starts;
@@ -98,7 +107,7 @@ DecoderCaps VideoDecoder::Capabilities() {
         if (AMediaCodec* av1 = AMediaCodec_createDecoderByType("video/av01")) {
             char* name = nullptr;
             rc::android_compat::MediaCodecGetName(av1, &name);
-            const bool software = !name || !strncmp(name, "c2.android.", 11) || !strncmp(name, "OMX.google.", 11);
+            const bool software = IsSoftwareDecoderName(name);
             caps.av1 = caps.av110 = !software;
             RC_LOGI("AV1 decoder: %s%s", name ? name : "?", software ? " (software, not used)" : "");
             if (name) rc::android_compat::MediaCodecReleaseName(av1, name);
@@ -216,6 +225,7 @@ void VideoDecoder::Shutdown() {
         std::lock_guard lock(m_statsMutex);
         m_inputTimes.clear();
     }
+    if (m_image || !m_retired.empty()) glFinish();
     ReleaseImage(m_image, m_eglImage);
     m_image = nullptr;
     m_eglImage = EGL_NO_IMAGE_KHR;
@@ -243,13 +253,24 @@ bool VideoDecoder::Configure(const std::vector<uint8_t>& keyframe) {
     // Tier 0: full low-latency + QCOM vendor low-latency extensions
     // Tier 1: standard low-latency + 1x operating rate + MAX_INPUT_SIZE (keeps high-res IDR intact)
     // Tier 2: universal safe baseline + MAX_INPUT_SIZE
+    std::string selectedComp;
+    std::string selectedKeys;
+    int selectedTier = -1;
+    const char* selectedLabel = "unknown";
     auto tryConfigure = [&](int tier) -> bool {
         if (m_codecHandle) {
             AMediaCodec_stop(m_codecHandle);
             AMediaCodec_delete(m_codecHandle);
             m_codecHandle = nullptr;
         }
-        m_codecHandle = AMediaCodec_createDecoderByType(Mime(m_codec));
+        if (tier == 0 && !s_compatPlain) {
+            if (const char* qtiLowLat = QtiLowLatencyDecoderName(m_codec)) {
+                m_codecHandle = AMediaCodec_createCodecByName(qtiLowLat);
+            }
+        }
+        if (!m_codecHandle) {
+            m_codecHandle = AMediaCodec_createDecoderByType(Mime(m_codec));
+        }
         if (!m_codecHandle) {
             RC_LOGE("No decoder for %s", Mime(m_codec));
             return false;
@@ -270,12 +291,14 @@ bool VideoDecoder::Configure(const std::vector<uint8_t>& keyframe) {
                                  boardLower.rfind("mt", 0) == 0);
         const bool isRockchip = (compLower.find("rk.") != std::string::npos || compLower.find("rockchip") != std::string::npos ||
                                  boardLower.rfind("rk", 0) == 0);
+        const bool isExynos = (compLower.find("exynos") != std::string::npos || compLower.find("sec.") != std::string::npos ||
+                               boardLower.rfind("exynos", 0) == 0 || boardLower.rfind("s5e", 0) == 0);
         const bool isLegacyOmx = (compLower.rfind("omx.", 0) == 0);
-        const bool isSoftware = (compLower.rfind("c2.android.", 0) == 0 || compLower.rfind("omx.google.", 0) == 0);
+        const bool isSoftware = IsSoftwareDecoderName(compName.c_str());
         const char* attemptLabel = tier == 0 ? "optimized" : (tier == 1 ? "std-low-latency" : "safe-fallback");
 
-        RC_LOGI("Decoder component: %s (attempt: %s, board: %s, qcom:%d mtk:%d rk:%d omx:%d sw:%d)",
-                compName.c_str(), attemptLabel, boardLower.c_str(),
+        RC_LOGI("Decoder component: %s (tier=%d, attempt: %s, board: %s, qcom:%d mtk:%d rk:%d omx:%d sw:%d)",
+                compName.c_str(), tier, attemptLabel, boardLower.c_str(),
                 isQualcomm, isMediatek, isRockchip, isLegacyOmx, isSoftware);
         {
             std::lock_guard lock(m_mutex);
@@ -297,25 +320,42 @@ bool VideoDecoder::Configure(const std::vector<uint8_t>& keyframe) {
         const int32_t clampedInputSize =
             static_cast<int32_t>(std::clamp<int64_t>(rawInputSize, 2 * 1024 * 1024, 16 * 1024 * 1024));
         AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_MAX_INPUT_SIZE, clampedInputSize);
+        std::string keysApplied = "max-input-size=" + std::to_string(clampedInputSize);
+        auto addKey = [&](const std::string& kv) {
+            if (!keysApplied.empty()) keysApplied += ",";
+            keysApplied += kv;
+        };
 
         if (tier < 2) {
             AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_MAX_WIDTH, m_width);
             AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_MAX_HEIGHT, m_height);
             AMediaFormat_setInt32(fmt, rc::android_compat::MediaFormatKeyPriority(), 0);
             AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_FRAME_RATE, int32_t(m_fps + 0.5f));
+            addKey("priority=0");
             if (!isLegacyOmx && !isRockchip && !isSoftware) {
                 AMediaFormat_setInt32(fmt, "low-latency", 1);
-                const float opRateMul = (tier == 0 && !isMediatek) ? 2.0f : 1.0f;
-                AMediaFormat_setInt32(fmt, rc::android_compat::MediaFormatKeyOperatingRate(), int32_t(m_fps * opRateMul + 0.5f));
+                const float opRateMul = (tier == 0 && !isMediatek && !isExynos) ? 2.0f : 1.0f;
+                const int32_t opRate = (tier == 0 && isQualcomm)
+                    ? std::max<int32_t>(240, int32_t(m_fps * opRateMul + 0.5f))
+                    : int32_t(m_fps * opRateMul + 0.5f);
+                AMediaFormat_setInt32(fmt, rc::android_compat::MediaFormatKeyOperatingRate(), opRate);
+                addKey("low-latency=1");
+                addKey("operating-rate=" + std::to_string(opRate));
             } else if (isLegacyOmx && isQualcomm) {
-                AMediaFormat_setInt32(fmt, rc::android_compat::MediaFormatKeyOperatingRate(), int32_t(m_fps + 0.5f));
+                const int32_t opRate = (tier == 0)
+                    ? std::max<int32_t>(240, int32_t(m_fps * 2.0f + 0.5f))
+                    : int32_t(m_fps + 0.5f);
+                AMediaFormat_setInt32(fmt, rc::android_compat::MediaFormatKeyOperatingRate(), opRate);
+                addKey("operating-rate=" + std::to_string(opRate));
             }
 
-            if (tier == 0 && isQualcomm && !isLegacyOmx && !s_compatPlain) {
+            if (tier == 0 && isQualcomm && !s_compatPlain) {
                 AMediaFormat_setInt32(fmt, "vendor.qti-ext-dec-low-latency.enable", 1);
+                AMediaFormat_setInt32(fmt, "vendor.rtc-ext-dec-low-latency.enable", 1);
                 AMediaFormat_setInt32(fmt, "vendor.qti-ext-dec-picture-order.enable", 1);
                 AMediaFormat_setInt32(fmt, "vendor.qti-ext-dec-info-misr.disable", 1);
                 AMediaFormat_setInt32(fmt, "vendor.qti-ext-dec-instant-decode.enable", 1);
+                addKey("qti-vendor-ll=1");
                 // Do NOT enable error-correction.conceal: on frame/slice error it renders smeared
                 // blocks and poisons DPB instead of letting clean IDR recovery happen.
             }
@@ -340,25 +380,31 @@ bool VideoDecoder::Configure(const std::vector<uint8_t>& keyframe) {
         AMediaFormat_delete(fmt);
         const media_status_t started = (st == AMEDIA_OK) ? AMediaCodec_start(m_codecHandle) : st;
         if (st != AMEDIA_OK || started != AMEDIA_OK) {
-            RC_LOGW("Decoder %s %dx%d: %s (attempt: %s) failed (st=%d started=%d)", Mime(m_codec), m_width, m_height,
-                    st != AMEDIA_OK ? "configure" : "start", attemptLabel, int(st), int(started));
+            RC_LOGW("Decoder %s %dx%d: %s failed (component=%s, tier=%d/%s, st=%d, started=%d, keys=[%s])",
+                    Mime(m_codec), m_width, m_height, st != AMEDIA_OK ? "configure" : "start",
+                    compName.empty() ? "unknown" : compName.c_str(), tier, attemptLabel, int(st), int(started),
+                    keysApplied.c_str());
             AMediaCodec_delete(m_codecHandle);
             m_codecHandle = nullptr;
             return false;
         }
+        selectedComp = compName.empty() ? "unknown" : compName;
+        selectedKeys = keysApplied;
+        selectedTier = tier;
+        selectedLabel = attemptLabel;
         return true;
     };
 
     bool ok = false;
     for (int tier = 0; tier <= 2 && !ok; ++tier) {
         if (tier > 0) {
-            RC_LOGW("Decoder %s %dx%d: Attempt %d failed, retrying tier %d", Mime(m_codec), m_width, m_height, tier,
-                    tier + 1);
+            RC_LOGW("Decoder %s %dx%d: Tier %d failed, falling back to Tier %d", Mime(m_codec), m_width, m_height,
+                    tier - 1, tier);
         }
         ok = tryConfigure(tier);
     }
     if (!ok) {
-        RC_LOGE("Decoder %s %dx%d: Both configuration attempts failed", Mime(m_codec), m_width, m_height);
+        RC_LOGE("Decoder %s %dx%d: all 3 configuration tiers (0/1/2) failed", Mime(m_codec), m_width, m_height);
         m_failed = true;
         return false;
     }
@@ -367,7 +413,8 @@ bool VideoDecoder::Configure(const std::vector<uint8_t>& keyframe) {
     m_configured = true;
     m_failed = false;  // a later keyframe got it going after all
     m_outputThread = std::thread([this] { OutputLoop(); });
-    RC_LOGI("Decoder %s %dx%d started", Mime(m_codec), m_width, m_height);
+    RC_LOGI("Decoder %s %dx%d started (component=%s, tier=%d/%s, keys=[%s], readerImages=%d)", Mime(m_codec), m_width,
+            m_height, selectedComp.c_str(), selectedTier, selectedLabel, selectedKeys.c_str(), m_readerMaxImages);
     return true;
 }
 
@@ -385,7 +432,14 @@ void VideoDecoder::InputLoop() {
         }
         if (!m_running) break;
         if (!m_configured) {
-            if (!p.keyframe || !Configure(p.data)) continue;
+            if (!p.keyframe) continue;
+            if (!Configure(p.data)) {
+                std::lock_guard lock(m_mutex);
+                m_queue.clear();
+                m_chain.OnQueueEviction();
+                m_needKeyframe = true;
+                continue;
+            }
         }
         ssize_t index = -1;
         for (int attempt = 0; attempt < 50 && m_running && index < 0; attempt++) {
@@ -451,12 +505,18 @@ void VideoDecoder::InputLoop() {
         }
         m_consecutiveInputStalls = 0;
         const int64_t queuedNs = rc::NowNs();
-        int64_t expected = 0;
-        m_pendingSinceNs.compare_exchange_strong(expected, queuedNs, std::memory_order_relaxed);
+        const uint32_t prevQueued = m_lastQueued.load(std::memory_order_relaxed);
+        const bool frameIndexRewound = (prevQueued != 0 && p.frameIndex <= prevQueued);
         {
             std::lock_guard lock(m_statsMutex);
+            if (frameIndexRewound) {
+                m_inputTimes.clear();
+                m_pendingSinceNs.store(0, std::memory_order_relaxed);
+            }
             m_inputTimes[int64_t(p.frameIndex)] = queuedNs;
             while (m_inputTimes.size() > 64) m_inputTimes.erase(m_inputTimes.begin());
+            int64_t expected = 0;
+            m_pendingSinceNs.compare_exchange_strong(expected, queuedNs, std::memory_order_relaxed);
         }
         {
             std::lock_guard lock(m_mutex);
@@ -468,23 +528,29 @@ void VideoDecoder::InputLoop() {
 
 void VideoDecoder::OutputLoop() {
     setpriority(PRIO_PROCESS, gettid(), -10);  // best effort
+    int64_t lastOutputNs = 0;
     while (m_running) {
         AMediaCodecBufferInfo info;
         const ssize_t index = AMediaCodec_dequeueOutputBuffer(m_codecHandle, &info, 10000);
         if (index >= 0) {
             const int64_t now = rc::NowNs();
-            m_pendingSinceNs.store(0, std::memory_order_relaxed);
+            lastOutputNs = now;
             double frameDecodeMs = -1;
             {
                 std::lock_guard lock(m_statsMutex);
-                auto it = m_inputTimes.find(info.presentationTimeUs);
+                const int64_t decodedKey = int64_t(info.presentationTimeUs);
+                auto it = m_inputTimes.find(decodedKey);
                 if (it != m_inputTimes.end()) {
                     frameDecodeMs = rc::NsToMs(now - it->second);
                     m_decodeMsSum += frameDecodeMs;
                     m_decodeMsMax = std::max(m_decodeMsMax, frameDecodeMs);
                     m_decodeCount++;
-                    m_inputTimes.erase(it);
+                    m_inputTimes.erase(m_inputTimes.begin(), std::next(it));
+                } else if (info.size != 0) {
+                    m_inputTimes.erase(m_inputTimes.begin(), m_inputTimes.upper_bound(decodedKey));
                 }
+                m_pendingSinceNs.store(m_inputTimes.empty() ? 0 : m_inputTimes.begin()->second,
+                                       std::memory_order_relaxed);
             }
             // R3: the per-frame cost feeds the diagnostics quantiles (outside the stats lock).
             if (frameDecodeMs >= 0 && m_decodeSampleSink) m_decodeSampleSink(frameDecodeMs);
@@ -522,7 +588,8 @@ void VideoDecoder::OutputLoop() {
         } else if (index == AMEDIACODEC_INFO_TRY_AGAIN_LATER) {
             const int64_t now = rc::NowNs();
             const int64_t pendingSince = m_pendingSinceNs.load(std::memory_order_relaxed);
-            if (pendingSince > 0 && (now - pendingSince) > 2'000'000'000LL) {
+            const int64_t stallBase = lastOutputNs > 0 ? std::max(pendingSince, lastOutputNs) : pendingSince;
+            if (pendingSince > 0 && (now - stallBase) > 2'000'000'000LL) {
                 Fail("decoder stalled (no output frames for 2s)",
                      rc::StrFormat("queuedFrame=%u decoded=%u pendingMs=%lld", m_lastQueued.load(), m_decoded.load(),
                                    static_cast<long long>(rc::NsToMs(now - pendingSince)))
@@ -592,6 +659,40 @@ void VideoDecoder::ReleaseImage(AImage* image, EGLImageKHR egl, GLsync fence) {
 
 bool VideoDecoder::Latch(DecodedFrameInfo& out) {
     if (!m_reader) return false;
+    auto drainRetired = [&](bool preAcquire) {
+        while (!m_retired.empty()) {
+            auto& front = m_retired.front();
+            const size_t effectiveCount =
+                preAcquire ? (m_retired.size() + (m_image ? 1u : 0u)) : m_retired.size();
+            const bool needSlot = preAcquire && effectiveCount >= size_t(m_readerMaxImages);
+            const int64_t waitNs =
+                (preAcquire && !needSlot) ? 0LL : ImageRetireWaitNs(effectiveCount, m_readerMaxImages);
+            bool fenceSignaled = false;
+            if (front.fence) {
+                const GLenum wait = glClientWaitSync(front.fence, GL_SYNC_FLUSH_COMMANDS_BIT,
+                                                     waitNs > 0 ? uint64_t(waitNs) : 0u);
+                fenceSignaled = (wait == GL_ALREADY_SIGNALED || wait == GL_CONDITION_SATISFIED);
+            }
+            const RetireAction action =
+                (preAcquire && !needSlot)
+                    ? (fenceSignaled ? RetireAction::ReleaseNow : RetireAction::WaitRetryLater)
+                    : DecideImageRetireAction(effectiveCount, m_readerMaxImages, front.fence != nullptr, fenceSignaled);
+            if (action == RetireAction::WaitRetryLater) break;
+            if (action == RetireAction::FinishAndRelease) {
+                static int64_t s_lastTimeoutWarnNs = 0;
+                const int64_t nowNs = rc::NowNs();
+                if (!s_lastTimeoutWarnNs || nowNs - s_lastTimeoutWarnNs >= 5'000'000'000LL) {
+                    s_lastTimeoutWarnNs = nowNs;
+                    RC_LOGW("VideoDecoder: glFinish before image reclaim at queue limit (retired=%zu, maxImages=%d)",
+                            m_retired.size(), m_readerMaxImages);
+                }
+                glFinish();
+            }
+            ReleaseImage(front.image, front.egl, front.fence);
+            m_retired.pop_front();
+        }
+    };
+    drainRetired(true);
     AImage* image = nullptr;
     const media_status_t acquireStatus = AImageReader_acquireLatestImage(m_reader, &image);
     if (acquireStatus != AMEDIA_OK) {
@@ -620,8 +721,8 @@ bool VideoDecoder::Latch(DecodedFrameInfo& out) {
         } else if (!m_behindSinceNs) {
             m_behindSinceNs = now;
         } else if (now - m_behindSinceNs > 500'000'000LL && now >= m_catchUpHeldUntilNs) {
-            const size_t dropped = m_held.size();
-            while (!m_held.empty()) {
+            const size_t dropped = CatchUpDropCount(m_held.size());
+            for (size_t i = 0; i < dropped && !m_held.empty(); ++i) {
                 const size_t index = m_held.front();
                 const media_status_t releaseStatus =
                     AMediaCodec_releaseOutputBuffer(m_codecHandle, index, false);
@@ -730,32 +831,7 @@ bool VideoDecoder::Latch(DecodedFrameInfo& out) {
         }
         m_retired.push_back({m_image, m_eglImage, fence});
     }
-    while (!m_retired.empty()) {
-        auto& front = m_retired.front();
-        const int64_t waitNs = ImageRetireWaitNs(m_retired.size(), m_readerMaxImages);
-        bool fenceSignaled = false;
-        if (front.fence) {
-            const GLenum wait = waitNs > 0
-                                    ? glClientWaitSync(front.fence, GL_SYNC_FLUSH_COMMANDS_BIT, uint64_t(waitNs))
-                                    : glClientWaitSync(front.fence, 0, 0);
-            fenceSignaled = (wait == GL_ALREADY_SIGNALED || wait == GL_CONDITION_SATISFIED || wait == GL_WAIT_FAILED);
-        }
-        const RetireAction action =
-            DecideImageRetireAction(m_retired.size(), m_readerMaxImages, front.fence != nullptr, fenceSignaled);
-        if (action == RetireAction::WaitRetryLater) break;
-        if (action == RetireAction::FinishAndRelease) {
-            static int64_t s_lastTimeoutWarnNs = 0;
-            const int64_t nowNs = rc::NowNs();
-            if (!s_lastTimeoutWarnNs || nowNs - s_lastTimeoutWarnNs >= 5'000'000'000LL) {
-                s_lastTimeoutWarnNs = nowNs;
-                RC_LOGW("VideoDecoder: glFinish before image reclaim at queue limit (retired=%zu, maxImages=%d)",
-                        m_retired.size(), m_readerMaxImages);
-            }
-            glFinish();
-        }
-        ReleaseImage(front.image, front.egl, front.fence);
-        m_retired.pop_front();
-    }
+    if (m_retired.size() > 1) drainRetired(false);
     m_image = image;
     m_eglImage = egl;
 

@@ -6,6 +6,8 @@
 
 #include <cctype>
 #include <cstddef>
+#include <iterator>
+#include <string_view>
 #include <unordered_map>
 
 namespace rv {
@@ -104,6 +106,7 @@ const Entry kEn[] = {
     {"computers.waitingPc", "Waiting for your PC"},
     {"computers.reconnecting", "Reconnecting"},
     {"computers.connectingTo", "Connecting to {name}"},
+    {"computers.connectingToEllipsis", "Connecting to {name}…"},
     {"computers.approvalHint", "On the PC, choose Allow once or Always allow."},
     {"computers.reconnectingText", "The connection dropped. Trying again."},
     {"computers.couldntConnect", "Couldn't connect"},
@@ -167,6 +170,9 @@ const Entry kEn[] = {
     {"vr.sharpen", "Sharpening (CAS)"},
     {"vr.vibrance", "Color vibrance"},
     {"vr.darkGamma", "Shadow depth"},
+    {"vr.upscaleRedundantWarn", "Resolution is already >= 100%; upscaling adds latency with limited benefit."},
+    {"vr.sharpenOverlapWarn", "Upscaling already sharpens edges; 15%–20% CAS avoids over-sharpening."},
+    {"vr.darkBandingWarn", "Enable HEVC/AV1 + 10-bit to avoid dark-scene banding."},
     {"vr.frameGen", "Frame generation"},
     {"vr.frameGenHint", "Interpolate frames for smoother motion"},
     {"vr.tracking", "Tracking"},
@@ -255,6 +261,10 @@ const Entry kEn[] = {
     {"general.audioSection", "Audio"},
     {"general.playSound", "Play PC sound in the headset"},
     {"general.volume", "Sound volume"},
+    {"general.micNoise", "Microphone noise suppression"},
+    {"general.micNoiseOff", "Off"},
+    {"general.micNoiseLight", "Light"},
+    {"general.micNoiseStrong", "Strong"},
     {"general.micVolume", "Microphone volume"},
     {"general.useMic", "Use the headset microphone"},
     {"general.micOnPc", "On the PC it's {mic}"},
@@ -304,16 +314,21 @@ const Entry kEn[] = {
     {"help.action3", "Scroll"},
     {"help.input4", "Press the stick"},
     {"help.action4", "Middle-click"},
-    {"help.input5", "Drag the bar under a window"},
+    {"help.input5", "Hold Grip on a window or bar (stick up/down: distance, left/right: size; drag dock to move screens together; pinch bar for hands)"},
     {"help.action5", "Move the window"},
-    {"help.input6", "Drag that bar's ends"},
+    {"help.input6", "Hold Grip on the bar's ends (or pinch ends)"},
     {"help.action6", "Resize the window"},
-    {"help.input7", "Left menu button"},
-    {"help.action7", "Show or hide the dock"},
-    {"help.input8", "In a game: left menu twice, or hold A and B"},
-    {"help.action8", "Open RinCast's menu"},
+    {"help.input7", "Left X / primary button, or Dock button"},
+    {"help.action7", "Show or hide keyboard"},
+    {"help.input8", "Short-press left menu button"},
+    {"help.action8", "Show or hide the dock"},
+    {"help.input9", "Hold system recenter, left menu (0.5 s), or right stick (0.6 s)"},
+    {"help.action9", "Recenter to view (lying down)"},
+    {"help.input10", "In a game: hold left menu (0.6 s), or hold A and B"},
+    {"help.action10", "Open RinCast's menu"},
     {"help.license", "Free and open source under the MIT license. Licenses for the parts it uses are in THIRD_PARTY_NOTICES.md, in every release. Not affiliated with Meta, Valve or Virtual Desktop."},
     {"dock.steamvr", "SteamVR"},
+    {"dock.stopSteamvr", "Close SteamVR"},
     {"dock.keyboard", "Keyboard"},
     {"dock.menu", "Menu"},
     {"a11y.backspace", "Backspace"},
@@ -334,7 +349,7 @@ const Entry kEn[] = {
     {"stage.decode", "Decode"},
     {"stage.nextFrame", "Wait vsync"},
     {"stage.compositor", "Compositor"},
-    {"notice.menuHint", "For RinCast's menu in a game: double-press the left menu button, or hold A and B."},
+    {"notice.menuHint", "For RinCast's menu in a game: hold the left menu button, or hold A and B."},
     {"notice.disconnected", "Disconnected"},
     {"notice.cantShow", "Your PC is sending the game, but this headset can't show it. Try H.264 or a lower VR quality in Settings."},
     {"notice.vrError", "VR couldn't start on your PC. Check that SteamVR opens there."},
@@ -353,6 +368,7 @@ const Entry kEn[] = {
     {"notice.pcEndedSession", "The PC ended the session."},
     {"notice.pcRefused", "The PC refused the connection."},
     {"notice.connectionLost", "Connection lost."},
+    {"notice.networkUnavailable", "Network unavailable"},
     {"launch.takeTime", "This can take a minute."},
     {"vrOverlay.hidePerf", "Hide performance"},
     {"vrOverlay.showPerf", "Show performance"},
@@ -452,6 +468,7 @@ const Entry kZhCN[] = {
     {"computers.waitingPc", "等待你的电脑"},
     {"computers.reconnecting", "重新连接中"},
     {"computers.connectingTo", "正在连接 {name}"},
+    {"computers.connectingToEllipsis", "正在连接 {name}…"},
     {"computers.approvalHint", "在电脑上选择“仅允许一次”或“始终允许”。"},
     {"computers.reconnectingText", "连接中断，正在重试。"},
     {"computers.couldntConnect", "无法连接"},
@@ -515,6 +532,9 @@ const Entry kZhCN[] = {
     {"vr.sharpen", "自适应锐化 (CAS)"},
     {"vr.vibrance", "色彩鲜艳度"},
     {"vr.darkGamma", "暗部加深"},
+    {"vr.upscaleRedundantWarn", "分辨率已达到或超过 100%，开启超分辨率会增加延迟且收益有限。"},
+    {"vr.sharpenOverlapWarn", "超分辨率已具备边缘锐化，CAS 设为 15%–20% 可避免过度锐化。"},
+    {"vr.darkBandingWarn", "请开启 HEVC/AV1 与 10-bit 色深，以避免暗部画面出现色带。"},
     {"vr.frameGen", "帧生成"},
     {"vr.frameGenHint", "低帧率时补帧提流畅"},
     {"vr.tracking", "追踪"},
@@ -604,6 +624,10 @@ const Entry kZhCN[] = {
     {"general.playSound", "在头显中播放电脑声音"},
     {"general.volume", "音量"},
     {"general.micVolume", "麦克风音量"},
+    {"general.micNoise", "麦克风降噪"},
+    {"general.micNoiseOff", "关闭"},
+    {"general.micNoiseLight", "轻度"},
+    {"general.micNoiseStrong", "强力"},
     {"general.useMic", "使用头显麦克风"},
     {"general.micOnPc", "电脑端使用：{mic}"},
     {"general.micPermission", "在{where}中允许 RinCast 使用麦克风"},
@@ -652,16 +676,21 @@ const Entry kZhCN[] = {
     {"help.action3", "滚动"},
     {"help.input4", "按下摇杆"},
     {"help.action4", "中键单击"},
-    {"help.input5", "拖动窗口下方的横条"},
+    {"help.input5", "抓握键按住窗口或下方横条（摇杆上下调远近、左右调大小；拖底栏同步移动桌面；手追捏合横条）"},
     {"help.action5", "移动窗口"},
-    {"help.input6", "拖动横条两端"},
+    {"help.input6", "抓握键拖动横条两端（手追捏合两端）"},
     {"help.action6", "调整窗口大小"},
-    {"help.input7", "左侧菜单键"},
-    {"help.action7", "显示或隐藏 Dock"},
-    {"help.input8", "游戏中：连按两次左菜单键，或按住 A 和 B"},
-    {"help.action8", "打开 RinCast 菜单"},
+    {"help.input7", "左手柄 X 键（主键），或点底栏键盘按钮"},
+    {"help.action7", "显示或隐藏键盘"},
+    {"help.input8", "短按左侧菜单键"},
+    {"help.action8", "显示或隐藏 Dock"},
+    {"help.input9", "长按系统重置键、左菜单键（0.5 秒）或右摇杆（0.6 秒）"},
+    {"help.action9", "居中到当前视野（支持躺着看）"},
+    {"help.input10", "游戏中：长按左侧菜单键（0.6 秒），或按住 A 和 B"},
+    {"help.action10", "打开 RinCast 菜单"},
     {"help.license", "基于 MIT 许可自由开源。所用组件的许可见每个发布包中的 THIRD_PARTY_NOTICES.md。与 Meta、Valve 或 Virtual Desktop 无关联。"},
     {"dock.steamvr", "SteamVR"},
+    {"dock.stopSteamvr", "关闭 SteamVR"},
     {"dock.keyboard", "键盘"},
     {"dock.menu", "菜单"},
     {"a11y.backspace", "退格"},
@@ -682,7 +711,7 @@ const Entry kZhCN[] = {
     {"stage.decode", "视频解码"},
     {"stage.nextFrame", "等待刷新"},
     {"stage.compositor", "合成显示"},
-    {"notice.menuHint", "游戏中打开 RinCast 菜单：连按两次左侧菜单键，或按住 A 和 B。"},
+    {"notice.menuHint", "游戏中打开 RinCast 菜单：长按左侧菜单键，或按住 A 和 B。"},
     {"notice.disconnected", "已断开"},
     {"notice.cantShow", "电脑已发送游戏画面，但头显无法显示。请尝试 H.264 或在设置中调低 VR 画质。"},
     {"notice.vrError", "电脑上的 VR 无法启动，请确认 SteamVR 能正常打开。"},
@@ -701,6 +730,7 @@ const Entry kZhCN[] = {
     {"notice.pcEndedSession", "电脑已结束本次串流。"},
     {"notice.pcRefused", "电脑未允许连接。"},
     {"notice.connectionLost", "连接已断开。"},
+    {"notice.networkUnavailable", "网络不可用"},
     {"launch.takeTime", "这可能需要一分钟。"},
     {"vrOverlay.hidePerf", "隐藏性能数据"},
     {"vrOverlay.showPerf", "显示性能数据"},
@@ -720,27 +750,27 @@ const Entry kZhTW[] = {
     {"nav.vrQuality", "VR 畫質"},
     {"nav.desktop", "桌面"},
     {"nav.environment", "環境"},
-    {"nav.controllers", "Controllers"},
-    {"ctrl.title", "Thumbstick deadzone"},
-    {"ctrl.subtitle", "Release both sticks and drag the slider until the inner ring covers any drift."},
-    {"ctrl.leftStick", "Left stick"},
-    {"ctrl.rightStick", "Right stick"},
-    {"ctrl.noStick", "No stick"},
-    {"ctrl.centered", "Centered"},
-    {"ctrl.filtered", "Drift filtered"},
-    {"ctrl.active", "Active"},
-    {"ctrl.raw", "Raw"},
-    {"ctrl.output", "Out"},
-    {"ctrl.linkBoth", "Link left & right sticks"},
-    {"ctrl.autoCalibrate", "Auto-calibrate"},
-    {"ctrl.calibrating", "Calibrating"},
-    {"ctrl.calibrationDone", "Deadzone calibrated"},
-    {"ctrl.calibrationFailed", "Calibration failed - release and keep the sticks still"},
-    {"ctrl.calibrationUnavailable", "No compatible thumbstick is connected"},
-    {"ctrl.reset", "Reset"},
-    {"ctrl.deadzoneBoth", "Deadzone (both sticks)"},
-    {"ctrl.deadzoneLeft", "Left stick deadzone"},
-    {"ctrl.deadzoneRight", "Right stick deadzone"},
+    {"nav.controllers", "手把"},
+    {"ctrl.title", "搖桿死區"},
+    {"ctrl.subtitle", "放開雙手搖桿並拖曳滑桿，直到內圈涵蓋所有飄移。"},
+    {"ctrl.leftStick", "左搖桿"},
+    {"ctrl.rightStick", "右搖桿"},
+    {"ctrl.noStick", "未連接搖桿"},
+    {"ctrl.centered", "已置中"},
+    {"ctrl.filtered", "已過濾飄移"},
+    {"ctrl.active", "輸出中"},
+    {"ctrl.raw", "原始"},
+    {"ctrl.output", "輸出"},
+    {"ctrl.linkBoth", "同步調整左右搖桿"},
+    {"ctrl.autoCalibrate", "自動校正"},
+    {"ctrl.calibrating", "正在校正"},
+    {"ctrl.calibrationDone", "死區校正完成"},
+    {"ctrl.calibrationFailed", "校正失敗，請放開搖桿並保持靜止"},
+    {"ctrl.calibrationUnavailable", "未連接相容的搖桿"},
+    {"ctrl.reset", "重設"},
+    {"ctrl.deadzoneBoth", "死區（左右搖桿）"},
+    {"ctrl.deadzoneLeft", "左搖桿死區"},
+    {"ctrl.deadzoneRight", "右搖桿死區"},
     {"nav.general", "一般"},
     {"nav.account", "帳號"},
     {"nav.help", "說明"},
@@ -800,6 +830,7 @@ const Entry kZhTW[] = {
     {"computers.waitingPc", "等待你的電腦"},
     {"computers.reconnecting", "重新連線中"},
     {"computers.connectingTo", "正在連線 {name}"},
+    {"computers.connectingToEllipsis", "正在連線 {name}…"},
     {"computers.approvalHint", "在電腦上選擇「僅允許一次」或「一律允許」。"},
     {"computers.reconnectingText", "連線中斷，正在重試。"},
     {"computers.couldntConnect", "無法連線"},
@@ -863,6 +894,9 @@ const Entry kZhTW[] = {
     {"vr.sharpen", "自適應銳化 (CAS)"},
     {"vr.vibrance", "色彩鮮豔度"},
     {"vr.darkGamma", "暗部加深"},
+    {"vr.upscaleRedundantWarn", "解析度已達到或超過 100%，開啟超解析度會增加延遲且效益有限。"},
+    {"vr.sharpenOverlapWarn", "超解析度已具備邊緣銳化，CAS 設為 15%–20% 可避免過度銳化。"},
+    {"vr.darkBandingWarn", "請開啟 HEVC/AV1 與 10-bit 色深，以避免暗部畫面出現色帶。"},
     {"vr.frameGen", "幀生成"},
     {"vr.frameGenHint", "低幀率時補幀提流暢"},
     {"vr.tracking", "追蹤"},
@@ -952,6 +986,10 @@ const Entry kZhTW[] = {
     {"general.playSound", "在頭戴裝置中播放電腦聲音"},
     {"general.volume", "音量"},
     {"general.micVolume", "麥克風音量"},
+    {"general.micNoise", "麥克風降噪"},
+    {"general.micNoiseOff", "關閉"},
+    {"general.micNoiseLight", "輕度"},
+    {"general.micNoiseStrong", "強力"},
     {"general.useMic", "使用頭戴裝置麥克風"},
     {"general.micOnPc", "電腦端使用：{mic}"},
     {"general.micPermission", "在{where}中允許 RinCast 使用麥克風"},
@@ -1000,16 +1038,21 @@ const Entry kZhTW[] = {
     {"help.action3", "捲動"},
     {"help.input4", "按下搖桿"},
     {"help.action4", "中鍵點按"},
-    {"help.input5", "拖曳視窗下方的橫條"},
+    {"help.input5", "抓握鍵按住視窗或下方橫條（搖桿上下調遠近、左右調大小；拖底欄同步移動桌面；手追捏合橫條）"},
     {"help.action5", "移動視窗"},
-    {"help.input6", "拖曳橫條兩端"},
+    {"help.input6", "抓握鍵拖曳橫條兩端（手追捏合兩端）"},
     {"help.action6", "調整視窗大小"},
-    {"help.input7", "左側選單鍵"},
-    {"help.action7", "顯示或隱藏 Dock"},
-    {"help.input8", "遊戲中：連按兩次左選單鍵，或按住 A 和 B"},
-    {"help.action8", "開啟 RinCast 選單"},
+    {"help.input7", "左手把 X 鍵（主鍵），或點底欄鍵盤按鈕"},
+    {"help.action7", "顯示或隱藏鍵盤"},
+    {"help.input8", "短按左側選單鍵"},
+    {"help.action8", "顯示或隱藏 Dock"},
+    {"help.input9", "長按系統重置鍵、左選單鍵（0.5 秒）或右搖桿（0.6 秒）"},
+    {"help.action9", "置中到目前視野（支援躺著看）"},
+    {"help.input10", "遊戲中：長按左側選單鍵（0.6 秒），或按住 A 和 B"},
+    {"help.action10", "開啟 RinCast 選單"},
     {"help.license", "基於 MIT 授權自由開源。所用元件的授權見每個發布包中的 THIRD_PARTY_NOTICES.md。與 Meta、Valve 或 Virtual Desktop 無關聯。"},
     {"dock.steamvr", "SteamVR"},
+    {"dock.stopSteamvr", "關閉 SteamVR"},
     {"dock.keyboard", "鍵盤"},
     {"dock.menu", "選單"},
     {"a11y.backspace", "退格"},
@@ -1030,7 +1073,7 @@ const Entry kZhTW[] = {
     {"stage.decode", "影片解碼"},
     {"stage.nextFrame", "等待重新整理"},
     {"stage.compositor", "合成顯示"},
-    {"notice.menuHint", "遊戲中開啟 RinCast 選單：連按兩次左側選單鍵，或按住 A 和 B。"},
+    {"notice.menuHint", "遊戲中開啟 RinCast 選單：長按左側選單鍵，或按住 A 和 B。"},
     {"notice.disconnected", "已中斷"},
     {"notice.cantShow", "電腦已傳送遊戲畫面，但頭戴裝置無法顯示。請嘗試 H.264 或在設定中調低 VR 畫質。"},
     {"notice.vrError", "電腦上的 VR 無法啟動，請確認 SteamVR 能正常開啟。"},
@@ -1049,6 +1092,7 @@ const Entry kZhTW[] = {
     {"notice.pcEndedSession", "電腦已結束本次串流。"},
     {"notice.pcRefused", "電腦未允許連線。"},
     {"notice.connectionLost", "連線已中斷。"},
+    {"notice.networkUnavailable", "網路無法使用"},
     {"launch.takeTime", "這可能需要一分鐘。"},
     {"vrOverlay.hidePerf", "隱藏效能資訊"},
     {"vrOverlay.showPerf", "顯示效能資訊"},
@@ -1068,27 +1112,27 @@ const Entry kDe[] = {
     {"nav.vrQuality", "VR-Qualität"},
     {"nav.desktop", "Desktop"},
     {"nav.environment", "Umgebung"},
-    {"nav.controllers", "Controllers"},
-    {"ctrl.title", "Thumbstick deadzone"},
-    {"ctrl.subtitle", "Release both sticks and drag the slider until the inner ring covers any drift."},
-    {"ctrl.leftStick", "Left stick"},
-    {"ctrl.rightStick", "Right stick"},
-    {"ctrl.noStick", "No stick"},
-    {"ctrl.centered", "Centered"},
-    {"ctrl.filtered", "Drift filtered"},
-    {"ctrl.active", "Active"},
-    {"ctrl.raw", "Raw"},
-    {"ctrl.output", "Out"},
-    {"ctrl.linkBoth", "Link left & right sticks"},
-    {"ctrl.autoCalibrate", "Auto-calibrate"},
-    {"ctrl.calibrating", "Calibrating"},
-    {"ctrl.calibrationDone", "Deadzone calibrated"},
-    {"ctrl.calibrationFailed", "Calibration failed - release and keep the sticks still"},
-    {"ctrl.calibrationUnavailable", "No compatible thumbstick is connected"},
-    {"ctrl.reset", "Reset"},
-    {"ctrl.deadzoneBoth", "Deadzone (both sticks)"},
-    {"ctrl.deadzoneLeft", "Left stick deadzone"},
-    {"ctrl.deadzoneRight", "Right stick deadzone"},
+    {"nav.controllers", "Controller"},
+    {"ctrl.title", "Stick-Totzone"},
+    {"ctrl.subtitle", "Beide Sticks loslassen und den Regler ziehen, bis der innere Ring jeden Drift abdeckt."},
+    {"ctrl.leftStick", "Linker Stick"},
+    {"ctrl.rightStick", "Rechter Stick"},
+    {"ctrl.noStick", "Kein Stick"},
+    {"ctrl.centered", "Zentriert"},
+    {"ctrl.filtered", "Drift gefiltert"},
+    {"ctrl.active", "Aktiv"},
+    {"ctrl.raw", "Roh"},
+    {"ctrl.output", "Ausgabe"},
+    {"ctrl.linkBoth", "Linken & rechten Stick koppeln"},
+    {"ctrl.autoCalibrate", "Auto-Kalibrierung"},
+    {"ctrl.calibrating", "Kalibriere"},
+    {"ctrl.calibrationDone", "Totzone kalibriert"},
+    {"ctrl.calibrationFailed", "Kalibrierung fehlgeschlagen – Sticks loslassen und ruhig halten"},
+    {"ctrl.calibrationUnavailable", "Kein kompatibler Stick verbunden"},
+    {"ctrl.reset", "Zurücksetzen"},
+    {"ctrl.deadzoneBoth", "Totzone (beide Sticks)"},
+    {"ctrl.deadzoneLeft", "Totzone linker Stick"},
+    {"ctrl.deadzoneRight", "Totzone rechter Stick"},
     {"nav.general", "Allgemein"},
     {"nav.account", "Konto"},
     {"nav.help", "Hilfe"},
@@ -1148,6 +1192,7 @@ const Entry kDe[] = {
     {"computers.waitingPc", "Warte auf deinen PC"},
     {"computers.reconnecting", "Verbinde erneut"},
     {"computers.connectingTo", "Verbinde mit {name}"},
+    {"computers.connectingToEllipsis", "Verbinde mit {name}…"},
     {"computers.approvalHint", "Wähle am PC „Einmal erlauben“ oder „Immer erlauben“."},
     {"computers.reconnectingText", "Die Verbindung wurde getrennt. Neuer Versuch."},
     {"computers.couldntConnect", "Verbindung fehlgeschlagen"},
@@ -1211,6 +1256,9 @@ const Entry kDe[] = {
     {"vr.sharpen", "Schärfung (CAS)"},
     {"vr.vibrance", "Farbbrillanz"},
     {"vr.darkGamma", "Schattentiefe"},
+    {"vr.upscaleRedundantWarn", "Die Auflösung ist bereits >= 100 %; Upscaling erhöht die Latenz bei geringem Nutzen."},
+    {"vr.sharpenOverlapWarn", "Upscaling schärft bereits Kanten; 15 %–20 % CAS vermeidet Überschärfung."},
+    {"vr.darkBandingWarn", "Aktiviere HEVC/AV1 + 10-Bit, um Banding in dunklen Szenen zu vermeiden."},
     {"vr.frameGen", "Frame-Generierung"},
     {"vr.frameGenHint", "Zwischenbilder für flüssigere Bewegung"},
     {"vr.tracking", "Tracking"},
@@ -1300,6 +1348,10 @@ const Entry kDe[] = {
     {"general.playSound", "PC-Ton im Headset abspielen"},
     {"general.volume", "Lautstärke"},
     {"general.micVolume", "Mikrofonlautstärke"},
+    {"general.micNoise", "Mikrofon-Rauschunterdrückung"},
+    {"general.micNoiseOff", "Aus"},
+    {"general.micNoiseLight", "Leicht"},
+    {"general.micNoiseStrong", "Stark"},
     {"general.useMic", "Headset-Mikrofon verwenden"},
     {"general.micOnPc", "Am PC ist es {mic}"},
     {"general.micPermission", "Erlaube RinCast den Mikrofonzugriff in {where}"},
@@ -1348,16 +1400,21 @@ const Entry kDe[] = {
     {"help.action3", "Scrollen"},
     {"help.input4", "Stick drücken"},
     {"help.action4", "Mittelklick"},
-    {"help.input5", "Zieh die Leiste unter einem Fenster"},
+    {"help.input5", "Griff-Taste auf Fenster oder Leiste halten (Stick hoch/runter: Abstand, links/rechts: Größe; Dock zieht Bildschirme mit)"},
     {"help.action5", "Fenster verschieben"},
-    {"help.input6", "Zieh die Enden der Leiste"},
+    {"help.input6", "Griff-Taste an den Leistenenden (oder Hand-Pinch)"},
     {"help.action6", "Fenstergröße ändern"},
-    {"help.input7", "Linke Menütaste"},
-    {"help.action7", "Dock zeigen oder verbergen"},
-    {"help.input8", "Im Spiel: linke Menütaste zweimal, oder A und B halten"},
-    {"help.action8", "RinCasts Menü öffnen"},
+    {"help.input7", "Linke X-Taste, oder Dock-Tastaturtaste"},
+    {"help.action7", "Tastatur zeigen/verbergen"},
+    {"help.input8", "Linke Menütaste kurz drücken"},
+    {"help.action8", "Dock zeigen oder verbergen"},
+    {"help.input9", "System-Zentrieren, linkes Menü (0,5 s) oder rechten Stick (0,6 s) halten"},
+    {"help.action9", "Im Blickfeld zentrieren (auch liegend)"},
+    {"help.input10", "Im Spiel: linke Menütaste halten (0,6 s), oder A und B halten"},
+    {"help.action10", "RinCasts Menü öffnen"},
     {"help.license", "Frei und quelloffen unter der MIT-Lizenz. Lizenzen der Bestandteile stehen in THIRD_PARTY_NOTICES.md, in jeder Veröffentlichung. Keine Verbindung zu Meta, Valve oder Virtual Desktop."},
     {"dock.steamvr", "SteamVR"},
+    {"dock.stopSteamvr", "SteamVR beenden"},
     {"dock.keyboard", "Tastatur"},
     {"dock.menu", "Menü"},
     {"a11y.backspace", "Rücktaste"},
@@ -1378,7 +1435,7 @@ const Entry kDe[] = {
     {"stage.decode", "Dekodierung"},
     {"stage.nextFrame", "Warten auf VSync"},
     {"stage.compositor", "Compositor"},
-    {"notice.menuHint", "Für RinCasts Menü im Spiel: linke Menütaste doppelt drücken oder A und B halten."},
+    {"notice.menuHint", "Für RinCasts Menü im Spiel: linke Menütaste halten oder A und B halten."},
     {"notice.disconnected", "Getrennt"},
     {"notice.cantShow", "Dein PC sendet das Spiel, aber dieses Headset kann es nicht zeigen. Probier H.264 oder eine niedrigere VR-Qualität in den Einstellungen."},
     {"notice.vrError", "VR konnte auf deinem PC nicht starten. Prüfe, ob SteamVR dort aufgeht."},
@@ -1397,6 +1454,7 @@ const Entry kDe[] = {
     {"notice.pcEndedSession", "Der PC hat das Streaming beendet."},
     {"notice.pcRefused", "Der PC hat die Verbindung nicht erlaubt."},
     {"notice.connectionLost", "Verbindung verloren."},
+    {"notice.networkUnavailable", "Netzwerk nicht verfügbar"},
     {"launch.takeTime", "Das kann eine Minute dauern."},
     {"vrOverlay.hidePerf", "Performance verbergen"},
     {"vrOverlay.showPerf", "Performance zeigen"},
@@ -1416,27 +1474,27 @@ const Entry kEs[] = {
     {"nav.vrQuality", "Calidad VR"},
     {"nav.desktop", "Escritorio"},
     {"nav.environment", "Entorno"},
-    {"nav.controllers", "Controllers"},
-    {"ctrl.title", "Thumbstick deadzone"},
-    {"ctrl.subtitle", "Release both sticks and drag the slider until the inner ring covers any drift."},
-    {"ctrl.leftStick", "Left stick"},
-    {"ctrl.rightStick", "Right stick"},
-    {"ctrl.noStick", "No stick"},
-    {"ctrl.centered", "Centered"},
-    {"ctrl.filtered", "Drift filtered"},
-    {"ctrl.active", "Active"},
-    {"ctrl.raw", "Raw"},
-    {"ctrl.output", "Out"},
-    {"ctrl.linkBoth", "Link left & right sticks"},
-    {"ctrl.autoCalibrate", "Auto-calibrate"},
-    {"ctrl.calibrating", "Calibrating"},
-    {"ctrl.calibrationDone", "Deadzone calibrated"},
-    {"ctrl.calibrationFailed", "Calibration failed - release and keep the sticks still"},
-    {"ctrl.calibrationUnavailable", "No compatible thumbstick is connected"},
-    {"ctrl.reset", "Reset"},
-    {"ctrl.deadzoneBoth", "Deadzone (both sticks)"},
-    {"ctrl.deadzoneLeft", "Left stick deadzone"},
-    {"ctrl.deadzoneRight", "Right stick deadzone"},
+    {"nav.controllers", "Mandos"},
+    {"ctrl.title", "Zona muerta del stick"},
+    {"ctrl.subtitle", "Suelta ambos sticks y arrastra el control hasta que el anillo interior cubra cualquier deriva."},
+    {"ctrl.leftStick", "Stick izquierdo"},
+    {"ctrl.rightStick", "Stick derecho"},
+    {"ctrl.noStick", "Sin stick"},
+    {"ctrl.centered", "Centrado"},
+    {"ctrl.filtered", "Deriva filtrada"},
+    {"ctrl.active", "Activo"},
+    {"ctrl.raw", "Bruto"},
+    {"ctrl.output", "Salida"},
+    {"ctrl.linkBoth", "Vincular sticks izquierdo y derecho"},
+    {"ctrl.autoCalibrate", "Calibrar automáticamente"},
+    {"ctrl.calibrating", "Calibrando"},
+    {"ctrl.calibrationDone", "Zona muerta calibrada"},
+    {"ctrl.calibrationFailed", "Error de calibración: suelta y mantén quietos los sticks"},
+    {"ctrl.calibrationUnavailable", "No hay ningún stick compatible conectado"},
+    {"ctrl.reset", "Restablecer"},
+    {"ctrl.deadzoneBoth", "Zona muerta (ambos sticks)"},
+    {"ctrl.deadzoneLeft", "Zona muerta del stick izquierdo"},
+    {"ctrl.deadzoneRight", "Zona muerta del stick derecho"},
     {"nav.general", "General"},
     {"nav.account", "Cuenta"},
     {"nav.help", "Ayuda"},
@@ -1496,6 +1554,7 @@ const Entry kEs[] = {
     {"computers.waitingPc", "Esperando a tu PC"},
     {"computers.reconnecting", "Reconectando"},
     {"computers.connectingTo", "Conectando con {name}"},
+    {"computers.connectingToEllipsis", "Conectando con {name}…"},
     {"computers.approvalHint", "En el PC, elige Permitir una vez o Permitir siempre."},
     {"computers.reconnectingText", "Se perdió la conexión. Reintentando."},
     {"computers.couldntConnect", "No se pudo conectar"},
@@ -1559,6 +1618,9 @@ const Entry kEs[] = {
     {"vr.sharpen", "Nitidez (CAS)"},
     {"vr.vibrance", "Intensidad de color"},
     {"vr.darkGamma", "Sombras profundas"},
+    {"vr.upscaleRedundantWarn", "La resolución ya es >= 100 %; el escalado añade latencia con poco beneficio."},
+    {"vr.sharpenOverlapWarn", "El escalado ya enfoca los bordes; usar 15 %–20 % de CAS evita el sobreenfoque."},
+    {"vr.darkBandingWarn", "Activa HEVC/AV1 + 10 bits para evitar bandas de color en escenas oscuras."},
     {"vr.frameGen", "Generación de fotogramas"},
     {"vr.frameGenHint", "Interpolar fotogramas para fluidez"},
     {"vr.tracking", "Seguimiento"},
@@ -1648,6 +1710,10 @@ const Entry kEs[] = {
     {"general.playSound", "Reproducir el sonido del PC en el casco"},
     {"general.volume", "Volumen"},
     {"general.micVolume", "Volumen del micrófono"},
+    {"general.micNoise", "Supresión de ruido del micrófono"},
+    {"general.micNoiseOff", "Desactivado"},
+    {"general.micNoiseLight", "Ligero"},
+    {"general.micNoiseStrong", "Fuerte"},
     {"general.useMic", "Usar el micrófono del casco"},
     {"general.micOnPc", "En el PC es {mic}"},
     {"general.micPermission", "Permite el acceso al micrófono a RinCast en {where}"},
@@ -1696,16 +1762,21 @@ const Entry kEs[] = {
     {"help.action3", "Desplazar"},
     {"help.input4", "Pulsa el stick"},
     {"help.action4", "Clic central"},
-    {"help.input5", "Arrastra la barra bajo una ventana"},
+    {"help.input5", "Mantén Agarre (Grip) en la ventana o barra (stick arriba/abajo: distancia, izq./der.: tamaño; arrastrar dock mueve pantallas)"},
     {"help.action5", "Mover la ventana"},
-    {"help.input6", "Arrastra los extremos de la barra"},
+    {"help.input6", "Mantén Agarre en los extremos de la barra (o pellizco)"},
     {"help.action6", "Redimensionar la ventana"},
-    {"help.input7", "Botón de menú izquierdo"},
-    {"help.action7", "Mostrar u ocultar el dock"},
-    {"help.input8", "En un juego: menú izquierdo dos veces, o mantén A y B"},
-    {"help.action8", "Abrir el menú de RinCast"},
+    {"help.input7", "Botón X izquierdo, o botón del dock"},
+    {"help.action7", "Mostrar u ocultar teclado"},
+    {"help.input8", "Pulsa brevemente menú izquierdo"},
+    {"help.action8", "Mostrar u ocultar el dock"},
+    {"help.input9", "Mantén recentrar del sistema, menú izq. (0,5 s) o stick der. (0,6 s)"},
+    {"help.action9", "Centrar a tu vista (tumbado)"},
+    {"help.input10", "En un juego: mantén menú izquierdo (0,6 s), o mantén A y B"},
+    {"help.action10", "Abrir el menú de RinCast"},
     {"help.license", "Libre y de código abierto bajo licencia MIT. Las licencias de sus partes están en THIRD_PARTY_NOTICES.md, en cada versión. Sin afiliación con Meta, Valve ni Virtual Desktop."},
     {"dock.steamvr", "SteamVR"},
+    {"dock.stopSteamvr", "Cerrar SteamVR"},
     {"dock.keyboard", "Teclado"},
     {"dock.menu", "Menú"},
     {"a11y.backspace", "Retroceso"},
@@ -1726,7 +1797,7 @@ const Entry kEs[] = {
     {"stage.decode", "Decodificación"},
     {"stage.nextFrame", "Espera de vsync"},
     {"stage.compositor", "Compositor"},
-    {"notice.menuHint", "Para el menú de RinCast en un juego: pulsa dos veces el botón de menú izquierdo o mantén A y B."},
+    {"notice.menuHint", "Para el menú de RinCast en un juego: mantén el botón de menú izquierdo o mantén A y B."},
     {"notice.disconnected", "Desconectado"},
     {"notice.cantShow", "Tu PC envía el juego, pero este casco no puede mostrarlo. Prueba H.264 o una calidad VR más baja en Ajustes."},
     {"notice.vrError", "VR no pudo iniciarse en tu PC. Comprueba que SteamVR abra allí."},
@@ -1745,6 +1816,7 @@ const Entry kEs[] = {
     {"notice.pcEndedSession", "El PC ha finalizado la transmisión."},
     {"notice.pcRefused", "El PC no permitió la conexión."},
     {"notice.connectionLost", "Conexión perdida."},
+    {"notice.networkUnavailable", "Red no disponible"},
     {"launch.takeTime", "Esto puede tardar un minuto."},
     {"vrOverlay.hidePerf", "Ocultar rendimiento"},
     {"vrOverlay.showPerf", "Mostrar rendimiento"},
@@ -1764,27 +1836,27 @@ const Entry kFr[] = {
     {"nav.vrQuality", "Qualité VR"},
     {"nav.desktop", "Bureau"},
     {"nav.environment", "Environnement"},
-    {"nav.controllers", "Controllers"},
-    {"ctrl.title", "Thumbstick deadzone"},
-    {"ctrl.subtitle", "Release both sticks and drag the slider until the inner ring covers any drift."},
-    {"ctrl.leftStick", "Left stick"},
-    {"ctrl.rightStick", "Right stick"},
-    {"ctrl.noStick", "No stick"},
-    {"ctrl.centered", "Centered"},
-    {"ctrl.filtered", "Drift filtered"},
-    {"ctrl.active", "Active"},
-    {"ctrl.raw", "Raw"},
-    {"ctrl.output", "Out"},
-    {"ctrl.linkBoth", "Link left & right sticks"},
-    {"ctrl.autoCalibrate", "Auto-calibrate"},
-    {"ctrl.calibrating", "Calibrating"},
-    {"ctrl.calibrationDone", "Deadzone calibrated"},
-    {"ctrl.calibrationFailed", "Calibration failed - release and keep the sticks still"},
-    {"ctrl.calibrationUnavailable", "No compatible thumbstick is connected"},
-    {"ctrl.reset", "Reset"},
-    {"ctrl.deadzoneBoth", "Deadzone (both sticks)"},
-    {"ctrl.deadzoneLeft", "Left stick deadzone"},
-    {"ctrl.deadzoneRight", "Right stick deadzone"},
+    {"nav.controllers", "Manettes"},
+    {"ctrl.title", "Zone morte des sticks"},
+    {"ctrl.subtitle", "Relâchez les deux sticks et faites glisser le curseur jusqu'à ce que l'anneau intérieur couvre toute dérive."},
+    {"ctrl.leftStick", "Stick gauche"},
+    {"ctrl.rightStick", "Stick droit"},
+    {"ctrl.noStick", "Aucun stick"},
+    {"ctrl.centered", "Centré"},
+    {"ctrl.filtered", "Dérive filtrée"},
+    {"ctrl.active", "Actif"},
+    {"ctrl.raw", "Brut"},
+    {"ctrl.output", "Sortie"},
+    {"ctrl.linkBoth", "Lier les sticks gauche et droit"},
+    {"ctrl.autoCalibrate", "Calibrage auto"},
+    {"ctrl.calibrating", "Calibrage"},
+    {"ctrl.calibrationDone", "Zone morte calibrée"},
+    {"ctrl.calibrationFailed", "Échec du calibrage : relâchez et laissez les sticks immobiles"},
+    {"ctrl.calibrationUnavailable", "Aucun stick compatible connecté"},
+    {"ctrl.reset", "Réinitialiser"},
+    {"ctrl.deadzoneBoth", "Zone morte (deux sticks)"},
+    {"ctrl.deadzoneLeft", "Zone morte du stick gauche"},
+    {"ctrl.deadzoneRight", "Zone morte du stick droit"},
     {"nav.general", "Général"},
     {"nav.account", "Compte"},
     {"nav.help", "Aide"},
@@ -1844,6 +1916,7 @@ const Entry kFr[] = {
     {"computers.waitingPc", "En attente de votre PC"},
     {"computers.reconnecting", "Reconnexion"},
     {"computers.connectingTo", "Connexion à {name}"},
+    {"computers.connectingToEllipsis", "Connexion à {name}…"},
     {"computers.approvalHint", "Sur le PC, choisissez Autoriser une fois ou Toujours autoriser."},
     {"computers.reconnectingText", "La connexion a été perdue. Nouvel essai."},
     {"computers.couldntConnect", "Connexion impossible"},
@@ -1907,6 +1980,9 @@ const Entry kFr[] = {
     {"vr.sharpen", "Netteté (CAS)"},
     {"vr.vibrance", "Éclat des couleurs"},
     {"vr.darkGamma", "Ombres profondes"},
+    {"vr.upscaleRedundantWarn", "La résolution est déjà >= 100 % ; l'upscaling ajoute de la latence pour un gain limité."},
+    {"vr.sharpenOverlapWarn", "L'upscaling accentue déjà les contours ; 15 %–20 % de CAS évite la suraccentuation."},
+    {"vr.darkBandingWarn", "Activez HEVC/AV1 + 10 bits pour éviter les bandes de couleur dans les scènes sombres."},
     {"vr.frameGen", "Génération d'images"},
     {"vr.frameGenHint", "Générer des images pour la fluidité"},
     {"vr.tracking", "Suivi"},
@@ -1996,6 +2072,10 @@ const Entry kFr[] = {
     {"general.playSound", "Jouer le son du PC dans le casque"},
     {"general.volume", "Volume"},
     {"general.micVolume", "Volume du micro"},
+    {"general.micNoise", "Suppression du bruit du micro"},
+    {"general.micNoiseOff", "Désactivé"},
+    {"general.micNoiseLight", "Léger"},
+    {"general.micNoiseStrong", "Fort"},
     {"general.useMic", "Utiliser le micro du casque"},
     {"general.micOnPc", "Sur le PC, c'est {mic}"},
     {"general.micPermission", "Autorisez l'accès au micro pour RinCast dans {where}"},
@@ -2044,16 +2124,21 @@ const Entry kFr[] = {
     {"help.action3", "Défiler"},
     {"help.input4", "Appuyez sur le stick"},
     {"help.action4", "Clic milieu"},
-    {"help.input5", "Faites glisser la barre sous une fenêtre"},
+    {"help.input5", "Maintenez Grip sur une fenêtre ou sa barre (stick haut/bas : distance, gauche/droite : taille ; déplacer le dock bouge les écrans)"},
     {"help.action5", "Déplacer la fenêtre"},
-    {"help.input6", "Faites glisser les extrémités de la barre"},
+    {"help.input6", "Maintenez Grip aux extrémités de la barre (ou pincez)"},
     {"help.action6", "Redimensionner la fenêtre"},
-    {"help.input7", "Bouton menu gauche"},
-    {"help.action7", "Afficher ou masquer le dock"},
-    {"help.input8", "Dans un jeu : menu gauche deux fois, ou maintenez A et B"},
-    {"help.action8", "Ouvrir le menu de RinCast"},
+    {"help.input7", "Bouton X gauche, ou bouton du dock"},
+    {"help.action7", "Afficher/masquer le clavier"},
+    {"help.input8", "Appui court sur menu gauche"},
+    {"help.action8", "Afficher ou masquer le dock"},
+    {"help.input9", "Maintenez recentrage système, menu gauche (0,5 s) ou stick droit (0,6 s)"},
+    {"help.action9", "Recentrer dans la vue (allongé)"},
+    {"help.input10", "Dans un jeu : maintenez menu gauche (0,6 s), ou maintenez A et B"},
+    {"help.action10", "Ouvrir le menu de RinCast"},
     {"help.license", "Libre et open source sous licence MIT. Les licences des composants sont dans THIRD_PARTY_NOTICES.md, dans chaque version. Sans affiliation avec Meta, Valve ou Virtual Desktop."},
     {"dock.steamvr", "SteamVR"},
+    {"dock.stopSteamvr", "Fermer SteamVR"},
     {"dock.keyboard", "Clavier"},
     {"dock.menu", "Menu"},
     {"a11y.backspace", "Retour arrière"},
@@ -2074,7 +2159,7 @@ const Entry kFr[] = {
     {"stage.decode", "Décodage"},
     {"stage.nextFrame", "Attente vsync"},
     {"stage.compositor", "Compositeur"},
-    {"notice.menuHint", "Pour le menu de RinCast en jeu : appuyez deux fois sur le bouton menu gauche, ou maintenez A et B."},
+    {"notice.menuHint", "Pour le menu de RinCast en jeu : maintenez le bouton menu gauche, ou maintenez A et B."},
     {"notice.disconnected", "Déconnecté"},
     {"notice.cantShow", "Votre PC envoie le jeu, mais ce casque ne peut pas l'afficher. Essayez H.264 ou une qualité VR plus basse dans Paramètres."},
     {"notice.vrError", "La VR n'a pas pu démarrer sur votre PC. Vérifiez que SteamVR s'y ouvre."},
@@ -2093,6 +2178,7 @@ const Entry kFr[] = {
     {"notice.pcEndedSession", "Le PC a mis fin au streaming."},
     {"notice.pcRefused", "Le PC n'a pas autorisé la connexion."},
     {"notice.connectionLost", "Connexion perdue."},
+    {"notice.networkUnavailable", "Réseau indisponible"},
     {"launch.takeTime", "Cela peut prendre une minute."},
     {"vrOverlay.hidePerf", "Masquer les performances"},
     {"vrOverlay.showPerf", "Afficher les performances"},
@@ -2112,27 +2198,27 @@ const Entry kJa[] = {
     {"nav.vrQuality", "VR 画質"},
     {"nav.desktop", "デスクトップ"},
     {"nav.environment", "環境"},
-    {"nav.controllers", "Controllers"},
-    {"ctrl.title", "Thumbstick deadzone"},
-    {"ctrl.subtitle", "Release both sticks and drag the slider until the inner ring covers any drift."},
-    {"ctrl.leftStick", "Left stick"},
-    {"ctrl.rightStick", "Right stick"},
-    {"ctrl.noStick", "No stick"},
-    {"ctrl.centered", "Centered"},
-    {"ctrl.filtered", "Drift filtered"},
-    {"ctrl.active", "Active"},
-    {"ctrl.raw", "Raw"},
-    {"ctrl.output", "Out"},
-    {"ctrl.linkBoth", "Link left & right sticks"},
-    {"ctrl.autoCalibrate", "Auto-calibrate"},
-    {"ctrl.calibrating", "Calibrating"},
-    {"ctrl.calibrationDone", "Deadzone calibrated"},
-    {"ctrl.calibrationFailed", "Calibration failed - release and keep the sticks still"},
-    {"ctrl.calibrationUnavailable", "No compatible thumbstick is connected"},
-    {"ctrl.reset", "Reset"},
-    {"ctrl.deadzoneBoth", "Deadzone (both sticks)"},
-    {"ctrl.deadzoneLeft", "Left stick deadzone"},
-    {"ctrl.deadzoneRight", "Right stick deadzone"},
+    {"nav.controllers", "コントローラー"},
+    {"ctrl.title", "スティックのデッドゾーン"},
+    {"ctrl.subtitle", "両方のスティックから手を離し、内側の円がドリフトを覆うまでスライダーを調整してください。"},
+    {"ctrl.leftStick", "左スティック"},
+    {"ctrl.rightStick", "右スティック"},
+    {"ctrl.noStick", "スティックなし"},
+    {"ctrl.centered", "中央"},
+    {"ctrl.filtered", "ドリフト補正中"},
+    {"ctrl.active", "出力中"},
+    {"ctrl.raw", "入力"},
+    {"ctrl.output", "出力"},
+    {"ctrl.linkBoth", "左右スティックを連動"},
+    {"ctrl.autoCalibrate", "自動キャリブレーション"},
+    {"ctrl.calibrating", "キャリブレーション中"},
+    {"ctrl.calibrationDone", "デッドゾーンを調整しました"},
+    {"ctrl.calibrationFailed", "調整に失敗しました。スティックから手を離して静止させてください"},
+    {"ctrl.calibrationUnavailable", "対応するスティックが接続されていません"},
+    {"ctrl.reset", "リセット"},
+    {"ctrl.deadzoneBoth", "デッドゾーン（左右共通）"},
+    {"ctrl.deadzoneLeft", "左スティックのデッドゾーン"},
+    {"ctrl.deadzoneRight", "右スティックのデッドゾーン"},
     {"nav.general", "一般"},
     {"nav.account", "アカウント"},
     {"nav.help", "ヘルプ"},
@@ -2192,6 +2278,7 @@ const Entry kJa[] = {
     {"computers.waitingPc", "PC の応答を待っています"},
     {"computers.reconnecting", "再接続中"},
     {"computers.connectingTo", "{name} に接続中"},
+    {"computers.connectingToEllipsis", "{name} に接続中…"},
     {"computers.approvalHint", "PC 側で「今回のみ許可」か「常に許可」を選んでください。"},
     {"computers.reconnectingText", "接続が切れました。再試行しています。"},
     {"computers.couldntConnect", "接続できませんでした"},
@@ -2255,6 +2342,9 @@ const Entry kJa[] = {
     {"vr.sharpen", "シャープネス (CAS)"},
     {"vr.vibrance", "彩度強調"},
     {"vr.darkGamma", "暗部を深く"},
+    {"vr.upscaleRedundantWarn", "解像度はすでに 100% 以上です。アップスケーリングはレイテンシを増やし効果が限定的です。"},
+    {"vr.sharpenOverlapWarn", "アップスケーリングで輪郭はすでに強調されます。過剰なシャープ化を防ぐため CAS は 15%–20% が目安です。"},
+    {"vr.darkBandingWarn", "暗い場面でのバンディングを防ぐには、HEVC/AV1 と 10 ビット色深度を有効にしてください。"},
     {"vr.frameGen", "フレーム生成"},
     {"vr.frameGenHint", "低 FPS 時に補間して滑らかに"},
     {"vr.tracking", "トラッキング"},
@@ -2344,6 +2434,10 @@ const Entry kJa[] = {
     {"general.playSound", "PC のサウンドをヘッドセットで再生"},
     {"general.volume", "音量"},
     {"general.micVolume", "マイクの音量"},
+    {"general.micNoise", "マイクノイズ抑制"},
+    {"general.micNoiseOff", "オフ"},
+    {"general.micNoiseLight", "弱"},
+    {"general.micNoiseStrong", "強"},
     {"general.useMic", "ヘッドセットのマイクを使用"},
     {"general.micOnPc", "PC 側では {mic} を使用"},
     {"general.micPermission", "{where}で RinCast にマイクへのアクセスを許可してください"},
@@ -2392,16 +2486,21 @@ const Entry kJa[] = {
     {"help.action3", "スクロール"},
     {"help.input4", "スティックを押す"},
     {"help.action4", "中央クリック"},
-    {"help.input5", "ウィンドウ下のバーをドラッグ"},
+    {"help.input5", "グリップでウィンドウやバーを掴む（スティック上下で距離・左右でサイズ変更、ドック移動で画面も連動、ハンド時はピンチ）"},
     {"help.action5", "ウィンドウを移動"},
-    {"help.input6", "バーの端をドラッグ"},
+    {"help.input6", "グリップでバーの端をドラッグ（ハンド時はピンチ）"},
     {"help.action6", "ウィンドウのサイズを変更"},
-    {"help.input7", "左のメニューボタン"},
-    {"help.action7", "ドックの表示/非表示"},
-    {"help.input8", "ゲーム中:左メニューを 2 回、または A と B を長押し"},
-    {"help.action8", "RinCast のメニューを開く"},
+    {"help.input7", "左の X ボタン、またはドックのボタン"},
+    {"help.action7", "キーボードの表示/非表示"},
+    {"help.input8", "左のメニューボタンを短押し"},
+    {"help.action8", "ドックの表示/非表示"},
+    {"help.input9", "システムのリセンター、左メニュー（0.5 秒）、または右スティック（0.6 秒）長押し"},
+    {"help.action9", "現在の視界へ中央配置（寝転び対応）"},
+    {"help.input10", "ゲーム中:左メニューを長押し（0.6 秒）、または A と B を長押し"},
+    {"help.action10", "RinCast のメニューを開く"},
     {"help.license", "MIT ライセンスのフリーオープンソースです。使用コンポーネントのライセンスは各リリースの THIRD_PARTY_NOTICES.md を参照。Meta、Valve、Virtual Desktop とは提携していません。"},
     {"dock.steamvr", "SteamVR"},
+    {"dock.stopSteamvr", "SteamVR を終了"},
     {"dock.keyboard", "キーボード"},
     {"dock.menu", "メニュー"},
     {"a11y.backspace", "バックスペース"},
@@ -2422,7 +2521,7 @@ const Entry kJa[] = {
     {"stage.decode", "デコード"},
     {"stage.nextFrame", "垂直同期待機"},
     {"stage.compositor", "コンポジター"},
-    {"notice.menuHint", "ゲーム中の RinCast メニュー:左メニューボタンを 2 回押すか、A と B を長押し。"},
+    {"notice.menuHint", "ゲーム中の RinCast メニュー:左メニューボタンを長押しするか、A と B を長押し。"},
     {"notice.disconnected", "切断されました"},
     {"notice.cantShow", "PC はゲームを送信していますが、このヘッドセットでは表示できません。H.264 か設定で低い VR 画質をお試しください。"},
     {"notice.vrError", "PC で VR を開始できませんでした。SteamVR が起動するか確認してください。"},
@@ -2441,6 +2540,7 @@ const Entry kJa[] = {
     {"notice.pcEndedSession", "PC がストリーミングを終了しました。"},
     {"notice.pcRefused", "PC は接続を許可しませんでした。"},
     {"notice.connectionLost", "接続が切断されました。"},
+    {"notice.networkUnavailable", "ネットワークを利用できません"},
     {"launch.takeTime", "これには 1 分ほどかかることがあります。"},
     {"vrOverlay.hidePerf", "パフォーマンスを隠す"},
     {"vrOverlay.showPerf", "パフォーマンスを表示"},
@@ -2466,38 +2566,85 @@ const Lang kLangs[] = {
     {"ja", kJa, std::size(kJa)},
 };
 
-std::unordered_map<std::string, const char*> g_active;
+std::unordered_map<std::string_view, const char*> g_active;
 std::string g_code = "en";
 
-// Maps a BCP 47 tag onto a language we have, or "" when none matches.
+std::string_view TrimAscii(std::string_view s) {
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.remove_prefix(1);
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.remove_suffix(1);
+    return s;
+}
+
+bool EqualsIgnoreAsciiCase(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); i++) {
+        if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i])))
+            return false;
+    }
+    return true;
+}
+
+// Maps a BCP 47 or POSIX locale tag onto a language we have, or "" when none matches.
 std::string Normalize(const std::string& tag) {
+    std::string_view sv = TrimAscii(tag);
+    // Strip POSIX encoding/modifier suffixes (e.g. "ja_JP.UTF-8", "de_DE@euro").
+    const size_t suffix = sv.find_first_of(".@");
+    if (suffix != std::string_view::npos) sv = sv.substr(0, suffix);
+    if (sv.empty()) return "";
+
     std::string lower;
-    for (char c : tag) lower += char(std::tolower(static_cast<unsigned char>(c)));
-    if (lower.rfind("zh", 0) == 0) {
-        const bool traditional = lower.find("hant") != std::string::npos || lower.find("-tw") != std::string::npos ||
-                                 lower.find("-hk") != std::string::npos || lower.find("-mo") != std::string::npos;
-        return traditional ? "zh-TW" : "zh-CN";
+    lower.reserve(sv.size());
+    for (char c : sv) {
+        const char lc = char(std::tolower(static_cast<unsigned char>(c)));
+        lower += (lc == '_') ? '-' : lc;
+    }
+
+    const size_t firstSep = lower.find('-');
+    const std::string_view base = firstSep == std::string::npos
+                                      ? std::string_view(lower)
+                                      : std::string_view(lower).substr(0, firstSep);
+    if (base == "zh") {
+        bool hasHans = false;
+        bool hasTraditional = false;
+        size_t pos = firstSep == std::string::npos ? lower.size() : firstSep + 1;
+        while (pos < lower.size()) {
+            const size_t next = lower.find('-', pos);
+            std::string_view sub = next == std::string_view::npos
+                                       ? std::string_view(lower).substr(pos)
+                                       : std::string_view(lower).substr(pos, next - pos);
+            if (!sub.empty() && sub.front() == '#') sub.remove_prefix(1);  // Android "#Hant" / "#Hans"
+            if (sub == "hans") hasHans = true;
+            else if (sub == "hant" || sub == "tw" || sub == "hk" || sub == "mo") hasTraditional = true;
+            if (next == std::string::npos) break;
+            pos = next + 1;
+        }
+        return (!hasHans && hasTraditional) ? "zh-TW" : "zh-CN";
     }
     for (const Lang& l : kLangs)
-        if (lower == l.code) return l.code;
-    const std::string base = lower.substr(0, lower.find('-'));
+        if (EqualsIgnoreAsciiCase(lower, l.code)) return l.code;
     for (const Lang& l : kLangs)
-        if (base == l.code) return l.code;
+        if (EqualsIgnoreAsciiCase(base, l.code)) return l.code;
     return "";
 }
 
 void BuildActive(const Lang& lang) {
     g_active.clear();
+    g_active.reserve(kLangs[0].count);
     for (size_t i = 0; i < kLangs[0].count; i++) g_active[kLangs[0].entries[i].key] = kLangs[0].entries[i].value;
     if (lang.entries != kLangs[0].entries)
         for (size_t i = 0; i < lang.count; i++) g_active[lang.entries[i].key] = lang.entries[i].value;
     g_code = lang.code;
 }
 
+void EnsureActive() {
+    if (g_active.empty()) BuildActive(kLangs[0]);
+}
+
 }  // namespace
 
 void SetLanguage(const std::string& choice, const std::string& systemLocale) {
-    std::string code = choice == "auto" ? Normalize(systemLocale) : Normalize(choice);
+    const std::string_view trimmed = TrimAscii(choice);
+    std::string code = EqualsIgnoreAsciiCase(trimmed, "auto") ? Normalize(systemLocale) : Normalize(choice);
     if (code.empty()) code = "en";
     for (const Lang& l : kLangs)
         if (l.code == code) {
@@ -2518,17 +2665,52 @@ const LanguageChoice* LanguageChoices(size_t& count) {
 }
 
 const char* Tr(const char* key) {
-    const auto it = g_active.find(key);
+    if (!key) return "";
+    EnsureActive();
+    const auto it = g_active.find(std::string_view(key));
     return it != g_active.end() ? it->second : key;
 }
 
 std::string Trf(const char* key, std::initializer_list<std::pair<const char*, std::string>> params) {
-    std::string s = Tr(key);
-    for (const auto& p : params) {
-        const std::string needle = std::string("{") + p.first + "}";
-        for (size_t pos; (pos = s.find(needle)) != std::string::npos;) s.replace(pos, needle.size(), p.second);
+    if (!key) return {};
+    const std::string_view tmpl(Tr(key));
+    if (params.size() == 0) return std::string(tmpl);
+    std::string out;
+    out.reserve(tmpl.size());
+    size_t pos = 0;
+    while (pos < tmpl.size()) {
+        const size_t open = tmpl.find('{', pos);
+        if (open == std::string_view::npos) {
+            out.append(tmpl.data() + pos, tmpl.size() - pos);
+            break;
+        }
+        out.append(tmpl.data() + pos, open - pos);
+        const size_t close = tmpl.find('}', open + 1);
+        if (close == std::string_view::npos) {
+            out.append(tmpl.data() + open, tmpl.size() - open);
+            break;
+        }
+        const size_t nested = tmpl.find('{', open + 1);
+        if (nested != std::string_view::npos && nested < close) {
+            out.append(tmpl.data() + open, nested - open);
+            pos = nested;
+            continue;
+        }
+        const std::string_view name = tmpl.substr(open + 1, close - open - 1);
+        bool replaced = false;
+        if (!name.empty()) {
+            for (const auto& p : params) {
+                if (p.first && name == std::string_view(p.first)) {
+                    out.append(p.second);
+                    replaced = true;
+                    break;
+                }
+            }
+        }
+        if (!replaced) out.append(tmpl.data() + open, close - open + 1);
+        pos = close + 1;
     }
-    return s;
+    return out;
 }
 
 }  // namespace rv

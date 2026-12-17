@@ -8,8 +8,10 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "../settings.h"
 #include "rc/settings_bounds.h"
@@ -23,7 +25,36 @@ namespace rcs {
 
 // Moved verbatim from client_session.cpp's anonymous namespace so both the
 // session and the offline sweep share one definition.
-inline uint32_t Align(uint32_t v, uint32_t a) { return std::max(a, (v + a / 2) / a * a); }
+inline uint32_t Align(uint32_t v, uint32_t a) {
+    if (a == 0) return v;
+    const uint64_t rounded = (uint64_t(v) + uint64_t(a) / 2) / a * a;
+    const uint64_t clamped = std::max<uint64_t>(a, rounded);
+    return clamped > UINT32_MAX ? (UINT32_MAX / a * a) : static_cast<uint32_t>(clamped);
+}
+
+// Single source of truth for VR stream refresh rate resolution:
+// 1. Plausible requested rate: use it if supported (or list empty), else supportedRates.back().
+// 2. Unset/invalid requested rate: prefer the device's real enumerated rate (supportedRates.back()).
+// 3. Only when both are unavailable, fall back to a safe non-zero default (72 Hz).
+inline float ResolveVrRefreshRate(float requested, const std::vector<float>& supportedRates,
+                                  float fallback = 72.0f) {
+    auto lastPlausible = [&]() -> float {
+        for (auto it = supportedRates.rbegin(); it != supportedRates.rend(); ++it) {
+            if (rc::PlausibleRefreshRate(*it)) return *it;
+        }
+        return 0.0f;
+    };
+    if (rc::PlausibleRefreshRate(requested)) {
+        if (supportedRates.empty() ||
+            std::find(supportedRates.begin(), supportedRates.end(), requested) != supportedRates.end())
+            return requested;
+        const float best = lastPlausible();
+        return best > 0.0f ? best : requested;
+    }
+    const float best = lastPlausible();
+    if (best > 0.0f) return best;
+    return rc::PlausibleRefreshRate(fallback) ? fallback : 72.0f;
+}
 
 inline float QualityScale(const std::string& q) {
     if (q == "low") return 0.6f;
@@ -82,8 +113,12 @@ inline VrStreamBuild BuildVrStreamConfig(const Settings& pc, const ClientStreamS
     cfg.tenBit = st.tenBit && codec != rc::VideoCodec::H264;
     cfg.eyeWidth = eyeWidth;
     cfg.eyeHeight = eyeHeight;
-    cfg.fps = fps;
-    cfg.bitrateKbps = uint32_t(rcs::EffectiveVrBitrate(pc.vrBitrateMbps, st.vrBitrateMbps, pc.pcBitrateWins) * 1000);
+    cfg.fps = rc::PlausibleRefreshRate(fps) ? fps : 72.0f;
+    const double rawKbps =
+        static_cast<double>(rcs::EffectiveVrBitrate(pc.vrBitrateMbps, st.vrBitrateMbps, pc.pcBitrateWins)) * 1000.0;
+    cfg.bitrateKbps = std::isfinite(rawKbps)
+                          ? static_cast<uint32_t>(std::clamp(rawKbps, 0.0, static_cast<double>(UINT32_MAX)))
+                          : 0u;
     if (slowPath) cfg.bitrateKbps = std::min<uint32_t>(cfg.bitrateKbps, 60000);
     cfg.fecPercent = slowPath ? std::max(pc.fecPercent, 12) : pc.fecPercent;
     // PLAN-pacing-fix WP2b: the legacy "pace = true" made the pacer follow the guard's
@@ -133,7 +168,8 @@ inline VrStreamBuild BuildVrStreamConfig(const Settings& pc, const ClientStreamS
     // feeds the foveation metadata, the coded-size hint and the log, so the headset
     // can never undo foveation with a different density than the encoder used.
     // Start from the plain (un-foveated) base; the foveated block overrides it.
-    uint32_t codedEyeW = rc::ScaledEncodeSize(cfg.eyeWidth * 2, cfg.encodeScale) / 2;
+    const uint32_t fullEyeW = cfg.eyeWidth <= UINT32_MAX / 2 ? cfg.eyeWidth * 2 : UINT32_MAX;
+    uint32_t codedEyeW = rc::ScaledEncodeSize(fullEyeW, cfg.encodeScale) / 2;
     uint32_t codedEyeH = rc::ScaledEncodeSize(cfg.eyeHeight, cfg.encodeScale);
     const bool externalEyes = pc.externalEyeTracking;
     // Task 4.2 fix: the foveation switches (headset gaze toggle / PC foveated-encoding
@@ -145,11 +181,13 @@ inline VrStreamBuild BuildVrStreamConfig(const Settings& pc, const ClientStreamS
     const bool effectiveEyesTracked = st.eyesTracked || externalEyes;
     if (effectiveFoveate) {
         const float defaultFovea = effectiveEyesTracked ? Foveator::kFoveaSize : Foveator::kFixedFoveaSize;
-        const float reqFovea = st.foveaSize > 0.01f ? st.foveaSize : pc.foveaSize;
-        cfg.foveaSize = reqFovea > 0.05f ? reqFovea : defaultFovea;
+        const float reqFovea = (std::isfinite(st.foveaSize) && st.foveaSize > 0.01f) ? st.foveaSize : pc.foveaSize;
+        const bool manualFovea = std::isfinite(reqFovea) && reqFovea > 0.05f && reqFovea <= 1.0f;
+        cfg.foveaSize = manualFovea ? reqFovea : defaultFovea;
         // A86b: foveation no longer follows a (now invisible) rung; apply profile floor only on Auto.
-        if (reqFovea <= 0.05f) cfg.foveaSize = QualityProfileFoveaFor(cfg.foveaSize);
-        const float reqPeriphery = st.foveaPeriphery > 0.01f ? st.foveaPeriphery : pc.foveaPeriphery;
+        if (!manualFovea) cfg.foveaSize = QualityProfileFoveaFor(cfg.foveaSize);
+        const float reqPeriphery =
+            (std::isfinite(st.foveaPeriphery) && st.foveaPeriphery > 0.01f) ? st.foveaPeriphery : pc.foveaPeriphery;
         const float autoPeriphery = Foveator::AutoPeriphery(cfg.foveaSize, cfg.fps, maxFpsAtMaxRes);
         // Task 4.2c review fix: Auto solves the periphery density from the decode budget
         // (2D area via per-axis sqrt, 0.8 headroom - AutoPeriphery). A manual slider is
@@ -159,8 +197,12 @@ inline VrStreamBuild BuildVrStreamConfig(const Settings& pc, const ClientStreamS
         // foveated encoding. The buffer never drops below the center's own 1:1 share by
         // construction (frac = foveaSize + (1-foveaSize)*periphery >= foveaSize), so the
         // extreme-demo mode stays decode-friendly without touching the center.
-        const float periphery = std::clamp(reqPeriphery > 0.05f ? reqPeriphery : autoPeriphery,
-                                           rc::bounds::kFoveaPeripheryMin, rc::bounds::kFoveaPeripheryMax);
+        const float chosenPeriphery =
+            (std::isfinite(reqPeriphery) && reqPeriphery > 0.05f) ? reqPeriphery : autoPeriphery;
+        const float periphery = std::isfinite(chosenPeriphery)
+                                    ? std::clamp(chosenPeriphery, rc::bounds::kFoveaPeripheryMin,
+                                                 rc::bounds::kFoveaPeripheryMax)
+                                    : rc::bounds::kFoveaPeripheryMin;
         cfg.encodeScale = 1.0f;
         cfg.foveaPeriphery = periphery;
         cfg.foveatedEyeWidth = Foveator::EncodedSize(cfg.eyeWidth, cfg.foveaSize, periphery);
@@ -195,13 +237,14 @@ inline VrStreamBuild BuildVrStreamConfigGuarded(const Settings& pc, const Client
                                                 const EncoderCaps& enc, const ClientCaps& dec) {
     VrStreamBuild out = BuildVrStreamConfig(pc, st, codec, slowPath, match, autoscalePct, eyeWidth, eyeHeight, fps,
                                             dec.maxFpsAtMaxRes);
-    const uint32_t fullWidth = out.codedEyeWidth * 2;  // the side-by-side frame the encoder is asked for
-    if (out.cfg.codec == rc::VideoCodec::H264 && fullWidth > 4096 && enc.hevc && dec.hevc &&
-        (!st.tenBit || (enc.hevc10 && dec.hevc10))) {
+    const uint64_t fullWidth64 = uint64_t(out.codedEyeWidth) * 2;  // the side-by-side frame the encoder is asked for
+    if (out.cfg.codec == rc::VideoCodec::H264 && fullWidth64 > 4096 && enc.hevc && dec.hevc) {
         out = BuildVrStreamConfig(pc, st, rc::VideoCodec::HEVC, slowPath, match, autoscalePct, eyeWidth, eyeHeight, fps,
                                   dec.maxFpsAtMaxRes);
+        if (!enc.hevc10 || !dec.hevc10) out.cfg.tenBit = false;
         out.h264WidthFallback = true;
-        out.h264RejectedWidth = fullWidth;
+        out.h264RejectedWidth =
+            fullWidth64 > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(fullWidth64);
     }
     return out;
 }
@@ -210,6 +253,7 @@ inline VrStreamBuild BuildVrStreamConfigGuarded(const Settings& pc, const Client
 // refresh; clamped. Moved verbatim from ClientSession::StartDesktop.
 inline float ResolveDesktopFps(const Settings& pc, const ClientStreamSettings& st) {
     float fps = st.desktopFps > 0 ? float(st.desktopFps) : (pc.desktopFps > 0 ? float(pc.desktopFps) : st.refreshRate);
+    if (!std::isfinite(fps)) fps = 60.f;
     return std::clamp(fps, 30.f, 120.f);
 }
 
@@ -221,22 +265,35 @@ inline DesktopStreamConfig BuildDesktopStreamConfig(const Settings& pc, const Cl
                                                     rc::VideoCodec codec, bool slowPath, bool vrInFlight,
                                                     const MonitorInfo& mon, double totalPixels, int monitorCount,
                                                     const ClientCaps& caps) {
-    const int totalMbps = st.desktopBitrateMbps > 0 ? st.desktopBitrateMbps : pc.desktopBitrateMbps;
-    const uint32_t maxW = std::min<uint32_t>(caps.maxDecodeWidth, codec == rc::VideoCodec::H264 ? 4096 : 8192);
-    const uint32_t maxH = std::min<uint32_t>(caps.maxDecodeHeight, codec == rc::VideoCodec::H264 ? 4096 : 8192);
+    const int totalMbps = std::max(0, st.desktopBitrateMbps > 0 ? st.desktopBitrateMbps : pc.desktopBitrateMbps);
+    const uint32_t codecMaxDim = codec == rc::VideoCodec::H264 ? 4096u : 8192u;
+    const uint32_t maxW = caps.maxDecodeWidth > 0 ? std::min<uint32_t>(caps.maxDecodeWidth, codecMaxDim) : codecMaxDim;
+    const uint32_t maxH = caps.maxDecodeHeight > 0 ? std::min<uint32_t>(caps.maxDecodeHeight, codecMaxDim) : codecMaxDim;
+    const uint32_t maxEvenW = std::max<uint32_t>(2u, maxW & ~1u);
+    const uint32_t maxEvenH = std::max<uint32_t>(2u, maxH & ~1u);
     DesktopStreamConfig cfg;
     cfg.cheapEncode = vrInFlight;  // VR in flight: the desktop skips two-pass
     cfg.codec = codec;
     cfg.tenBit = st.tenBit && codec != rc::VideoCodec::H264;
-    double w = mon.width, h = mon.height;
+    const double w = mon.width > 0 ? double(mon.width) : 2.0;
+    const double h = mon.height > 0 ? double(mon.height) : 2.0;
     double scale = 1.0;
     if (pc.desktopMaxHeight > 0 && h > pc.desktopMaxHeight) scale = pc.desktopMaxHeight / h;
-    scale = std::min({scale, maxW / w, maxH / h});
-    cfg.width = Align(uint32_t(w * scale), 2);
-    cfg.height = Align(uint32_t(h * scale), 2);
+    scale = std::min({scale, double(maxEvenW) / w, double(maxEvenH) / h});
+    if (!std::isfinite(scale) || scale < 0.0) scale = 0.0;
+    const double scaledW = std::clamp(w * scale, 0.0, double(maxEvenW));
+    const double scaledH = std::clamp(h * scale, 0.0, double(maxEvenH));
+    cfg.width = std::min<uint32_t>(Align(static_cast<uint32_t>(scaledW), 2), maxEvenW);
+    cfg.height = std::min<uint32_t>(Align(static_cast<uint32_t>(scaledH), 2), maxEvenH);
     cfg.fps = ResolveDesktopFps(pc, st);
-    cfg.bitrateKbps = uint32_t(totalMbps * 1000.0 * (double(mon.width) * mon.height / totalPixels));
-    cfg.bitrateKbps = std::max<uint32_t>(cfg.bitrateKbps, 5000);
+    const uint32_t safeMonitorCount = monitorCount > 0 ? static_cast<uint32_t>(monitorCount) : 1u;
+    const double pixelShare = (std::isfinite(totalPixels) && totalPixels > 0.0 && mon.width > 0 && mon.height > 0)
+                                  ? (double(mon.width) * double(mon.height) / totalPixels)
+                                  : (1.0 / double(safeMonitorCount));
+    const double rawBitrateKbps = double(totalMbps) * 1000.0 * pixelShare;
+    cfg.bitrateKbps = std::isfinite(rawBitrateKbps)
+                          ? static_cast<uint32_t>(std::clamp(rawBitrateKbps, 5000.0, double(UINT32_MAX)))
+                          : 5000u;
     // Internet paths lose packets and have no retransmissions: recover more of them locally.
     cfg.fecPercent = slowPath ? std::max(pc.fecPercent, 12) : pc.fecPercent;
     // The desktop stream keeps the legacy pacing for now (PLAN-pacing-fix §7).
@@ -248,7 +305,7 @@ inline DesktopStreamConfig BuildDesktopStreamConfig(const Settings& pc, const Cl
     // Over the internet the upload is often far below the LAN bitrate: start low and
     // let the bitrate control find what the path carries, instead of filling queues.
     if (slowPath)
-        cfg.startBitrateKbps = std::min<uint32_t>(cfg.bitrateKbps, std::max<uint32_t>(3000, 8000 / uint32_t(monitorCount)));
+        cfg.startBitrateKbps = std::min<uint32_t>(cfg.bitrateKbps, std::max<uint32_t>(3000u, 8000u / safeMonitorCount));
     return cfg;
 }
 
@@ -291,3 +348,4 @@ inline rc::AutoTuneInput BuildAutoTuneInput(const Settings& pc, const ClientStre
 }
 
 }  // namespace rcs
+

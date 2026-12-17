@@ -109,6 +109,12 @@ void VideoDecoder::Submit(uint32_t frameIndex, bool keyframe, bool recovery, std
                                                  bitstream.size())
                                      .c_str());
     }
+    if (keyframe && !m_queue.empty() && m_queue.back().frameIndex >= frameIndex) {
+        m_queue.clear();
+    }
+    if (keyframe && !m_infos.empty() && m_infos.rbegin()->first >= int64_t(frameIndex)) {
+        m_infos.clear();
+    }
     DecodedFrameInfo info;
     info.frameIndex = frameIndex;
     info.metadata = std::move(metadata);
@@ -133,3 +139,4 @@ double VideoDecoder::AverageDecodeMs() {
 }
 
 }  // namespace rv
+

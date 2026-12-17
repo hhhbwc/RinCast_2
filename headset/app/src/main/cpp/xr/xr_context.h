@@ -117,7 +117,9 @@ class XrContext : public IXrBackend {
     // Dynamic CPU/GPU performance level (sustained low in Home/desktop, sustained high in VR load).
     void SetPerformanceLevels(bool high = false);
     bool PassthroughActive() const override { return m_passthroughActive; }
-    bool HasPassthroughLayer() const { return m_passthroughActive && m_passthroughLayer != XR_NULL_HANDLE; }
+    bool HasPassthroughLayer() const {
+        return m_passthroughActive && m_passthroughLayer != XR_NULL_HANDLE && !m_passthroughFallbackAlpha;
+    }
 
     XrInstance Instance() const { return m_instance; }
     XrSession Session() const { return m_session; }
@@ -187,7 +189,7 @@ class XrContext : public IXrBackend {
     bool m_rateLoweredBySystem = false;  // the headset moved the display off the rate asked for (heat)
     bool m_cylinder = false;
     // Linux: the runtime takes the GL ES context under XR_KHR_opengl_enable (no ES extension).
-    bool m_glNotEs = false;
+    [[maybe_unused]] bool m_glNotEs = false;
     bool m_layerSettings = false;
     bool m_handTracking = false;
     bool m_velocitiesFromPoses = false;
@@ -198,6 +200,9 @@ class XrContext : public IXrBackend {
     // Runtimes without XR_FB_passthrough (Android XR) show the cameras behind a frame submitted
     // with the alpha-blend environment mode instead.
     bool m_alphaBlend = false;
+    bool m_alphaBlendSupported = false;
+    bool m_passthroughFallbackAlpha = false;
+    XrEnvironmentBlendMode m_defaultBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
 
     PFN_xrConvertTimespecTimeToTimeKHR m_fromTimespec = nullptr;
     PFN_xrConvertTimeToTimespecTimeKHR m_toTimespec = nullptr;

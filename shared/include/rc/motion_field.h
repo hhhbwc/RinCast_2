@@ -29,10 +29,60 @@ inline float MotionFieldExtent(uint32_t cells, uint32_t blockSize) {
     return float(cells) * float(blockSize);
 }
 
+// Side-by-side stereo grid width is always even: each eye owns floor((width / 2) / blockSize)
+// columns so no block straddles the eye boundary and CPU/GPU eye-seam isolation stays active.
+inline uint32_t StereoMotionGridWidth(uint32_t frameWidth, uint32_t blockSize) {
+    if (blockSize == 0) return 0;
+    const uint32_t eyeGridW = (frameWidth / 2) / blockSize;
+    return eyeGridW * 2;
+}
+
 // Picture UV to normalized motion-texture coordinates; GL maps texel centers itself.
 inline float MotionFieldUvScale(uint32_t cells, uint32_t blockSize, uint32_t outputPixels) {
     const float extent = MotionFieldExtent(cells, blockSize);
     return extent > 0.f && outputPixels ? float(outputPixels) / extent : 0.f;
+}
+
+// Encodes a signed motion cell [-127, 127] into biased GL_RG8 [1, 255] with 0 -> 128.
+// Avoids GL_RG8_SNORM linear-filtering/UBWC quirks on Adreno 650 while keeping exact zero
+// and affine GL_LINEAR interpolation: (raw * 255.0 - 128.0) / 127.0.
+inline uint8_t EncodeMotionUnormByte(int8_t v) {
+    return uint8_t(std::clamp<int>(v, -127, 127) + 128);
+}
+
+// Skip heavy GPU motion estimation when encoding is severely backed up, so 6 compute
+// passes do not worsen a GPU stall into stale-flush storms.
+//
+// The threshold needs HYSTERESIS. A single line flips whenever the encode average straddles
+// it, and that average is a fast EMA (vr_stream.cpp:1226, 7/8 weight): measured 2026-12-09
+// at 72 Hz the encode sat at p50 24.9 / p95 27.6 ms against a 20.8 ms line and the field
+// count alternated between 0 and 45 frame by frame. Every flip also costs the caller a
+// ResetPrevious() (the motion chain restarts), so the churn is not only wasted GPU work -
+// it throws the field away on each frame that lands on the wrong side.
+//
+// `skipping` carries the previous decision: entering takes 1.5x the frame period, leaving
+// only 1.2x. Frame generation is the optional feature and the encoder is not, so a machine
+// that cannot hold 1.2x without motion estimation stays in skip - that is the correct
+// outcome rather than a lock-up, and the user's frameGeneration switch is the way out.
+// Budget GPU motion pressure against the actual rate the game submits frames, capped at the
+// display refresh rate and floored at min(15, configFps). Otherwise a heavy 30 fps VR scene on
+// a 120 Hz headset (33.3 ms submit period, 16 ms encode wait, 0 drops) gets judged against the
+// 8.33 ms display period and skips motion on 99%+ of frames - the exact frames that need it.
+inline double EffectiveMotionPressureFps(double configFps, double gameFps) {
+    if (!(configFps > 0.0)) return 0.0;
+    if (!(gameFps > 0.0)) return configFps;
+    return std::clamp(gameFps, std::min(15.0, configFps), configFps);
+}
+
+inline bool ShouldSkipMotionForGpuPressure(int64_t encodeAvgNs, double fps, bool& skipping) {
+    if (encodeAvgNs <= 0 || !(fps > 0.0)) {
+        skipping = false;
+        return false;
+    }
+    const double periodNs = 1e9 / fps;
+    const double ns = double(encodeAvgNs);
+    skipping = skipping ? ns > periodNs * 1.2 : ns > periodNs * 1.5;
+    return skipping;
 }
 
 // A18 (TASK-MOTION-HYSTERESIS-2026-11-22): block matching is at its worst on static text -
@@ -148,30 +198,112 @@ inline MotionGate JudgeMotionField(std::vector<int8_t>& grid, int w, int h) {
             g.coherent++;
     }
     const size_t required = std::max<size_t>({size_t(2), blocks / 100, size_t(g.moving) / 2});
-    if (g.global == 0 || size_t(g.coherent) < required || size_t(g.spread) > size_t(g.moving) / 2 ||
-        size_t(aligned) < size_t(g.moving) * 3 / 5)
-        return g;
-
-    const auto eligible = [&](size_t block) {
-        const int x = grid[block * 2], y = grid[block * 2 + 1];
-        if ((!x && !y) || mag(x - gx) + mag(y - gy) > tolerance) return false;
-        return x * gx + y * gy > 0;
-    };
-    std::vector<uint8_t> seen(blocks, 0);
-    std::vector<size_t> pending;
-    pending.reserve(g.coherent);
     const size_t minPatch = std::max<size_t>(4, blocks / 500);
+    const bool splitEyes = (w & 1) == 0;
+    const int mid = w / 2;
+    const bool globalCandidate =
+        g.global > 0 && size_t(g.coherent) >= required && size_t(g.spread) <= size_t(g.moving) / 2 &&
+        size_t(aligned) >= size_t(g.moving) * 3 / 5;
+    if (globalCandidate) {
+        const auto eligible = [&](size_t block) {
+            const int x = grid[block * 2], y = grid[block * 2 + 1];
+            if ((!x && !y) || mag(x - gx) + mag(y - gy) > tolerance) return false;
+            return x * gx + y * gy > 0;
+        };
+        std::vector<uint8_t> seen(blocks, 0);
+        std::vector<size_t> pending;
+        pending.reserve(g.coherent);
+        size_t supported = 0;
+        for (size_t start = 0; start < blocks && supported < required; start++) {
+            if (seen[start] || !eligible(start)) continue;
+            size_t component = 0;
+            pending.push_back(start);
+            seen[start] = 1;
+            while (!pending.empty()) {
+                const size_t at = pending.back();
+                pending.pop_back();
+                component++;
+                const int x = int(at % size_t(w)), y = int(at / size_t(w));
+                const size_t neighbours[4] = {
+                    x > 0 ? at - 1 : blocks,
+                    x + 1 < w ? at + 1 : blocks,
+                    y > 0 ? at - size_t(w) : blocks,
+                    y + 1 < h ? at + size_t(w) : blocks,
+                };
+                for (size_t next : neighbours) {
+                    if (next == blocks || seen[next] || !eligible(next)) continue;
+                    if (splitEyes && ((next == at + 1 && x + 1 == mid) ||
+                                      (next == at - 1 && x == mid))) continue;
+                    seen[next] = 1;
+                    pending.push_back(next);
+                }
+            }
+            if (component >= minPatch) supported += component;
+        }
+        g.worth = supported >= required;
+        if (g.worth) {
+            for (size_t block = 0; block < blocks; block++) {
+                if (!eligible(block)) grid[block * 2] = grid[block * 2 + 1] = 0;
+            }
+            return g;
+        }
+    }
+
+    // Multi-region / 3D radial locomotion fallback (e.g. walking forward/backward where left/right
+    // and top/bottom expand radially with zero global median, or multiple independently moving
+    // objects). Requires strict 2D local smoothness (max(|dvx|, |dvy|) <= 1 and positive dot with
+    // >= 4 of 8 same-eye neighbours) so alternating-sign noise and isolated speckles cannot pass,
+    // and only keeps blocks inside connected smooth patches >= minPatch whose total >= required.
+    std::vector<uint8_t> smooth(blocks, 0);
+    size_t smoothCount = 0;
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) {
+            const size_t b = size_t(y) * size_t(w) + size_t(x);
+            const int vx = grid[b * 2], vy = grid[b * 2 + 1];
+            if (!vx && !vy) continue;
+            const int x0 = splitEyes && x >= mid ? mid : 0;
+            const int x1 = splitEyes && x < mid ? mid : w;
+            int agree = 0;
+            for (int dy = -1; dy <= 1 && agree < 4; dy++) {
+                const int ny = y + dy;
+                if (ny < 0 || ny >= h) continue;
+                for (int dx = -1; dx <= 1; dx++) {
+                    if (!dx && !dy) continue;
+                    const int nx = x + dx;
+                    if (nx < x0 || nx >= x1) continue;
+                    const size_t nb = size_t(ny) * size_t(w) + size_t(nx);
+                    const int nvx = grid[nb * 2], nvy = grid[nb * 2 + 1];
+                    if (!nvx && !nvy) continue;
+                    if (vx * nvx + vy * nvy <= 0) continue;
+                    if (mag(vx - nvx) <= 1 && mag(vy - nvy) <= 1) agree++;
+                }
+            }
+            if (agree >= 4) {
+                smooth[b] = 1;
+                smoothCount++;
+            }
+        }
+    }
+    if (smoothCount < required) return g;
+
+    std::vector<uint8_t> seen(blocks, 0);
+    std::vector<uint8_t> kept(blocks, 0);
+    std::vector<size_t> pending;
+    std::vector<size_t> compBlocks;
+    pending.reserve(smoothCount);
+    compBlocks.reserve(smoothCount);
     size_t supported = 0;
-    for (size_t start = 0; start < blocks && supported < required; start++) {
-        if (seen[start] || !eligible(start)) continue;
-        size_t component = 0;
+    for (size_t start = 0; start < blocks; start++) {
+        if (seen[start] || !smooth[start]) continue;
+        compBlocks.clear();
         pending.push_back(start);
         seen[start] = 1;
         while (!pending.empty()) {
             const size_t at = pending.back();
             pending.pop_back();
-            component++;
+            compBlocks.push_back(at);
             const int x = int(at % size_t(w)), y = int(at / size_t(w));
+            const int vx = grid[at * 2], vy = grid[at * 2 + 1];
             const size_t neighbours[4] = {
                 x > 0 ? at - 1 : blocks,
                 x + 1 < w ? at + 1 : blocks,
@@ -179,19 +311,23 @@ inline MotionGate JudgeMotionField(std::vector<int8_t>& grid, int w, int h) {
                 y + 1 < h ? at + size_t(w) : blocks,
             };
             for (size_t next : neighbours) {
-                if (next == blocks || seen[next] || !eligible(next)) continue;
-                if (!(w & 1) && ((next == at + 1 && x + 1 == w / 2) ||
-                                (next == at - 1 && x == w / 2))) continue;
+                if (next == blocks || seen[next] || !smooth[next]) continue;
+                if (splitEyes && ((next == at + 1 && x + 1 == mid) || (next == at - 1 && x == mid))) continue;
+                const int nvx = grid[next * 2], nvy = grid[next * 2 + 1];
+                if (vx * nvx + vy * nvy <= 0 || mag(vx - nvx) > 1 || mag(vy - nvy) > 1) continue;
                 seen[next] = 1;
                 pending.push_back(next);
             }
         }
-        if (component >= minPatch) supported += component;
+        if (compBlocks.size() >= minPatch) {
+            supported += compBlocks.size();
+            for (size_t b : compBlocks) kept[b] = 1;
+        }
     }
     g.worth = supported >= required;
     if (g.worth) {
         for (size_t block = 0; block < blocks; block++) {
-            if (!eligible(block)) grid[block * 2] = grid[block * 2 + 1] = 0;
+            if (!kept[block]) grid[block * 2] = grid[block * 2 + 1] = 0;
         }
     }
     return g;
@@ -199,10 +335,11 @@ inline MotionGate JudgeMotionField(std::vector<int8_t>& grid, int w, int h) {
 
 // JudgeMotionField only clears outlying blocks when it ACCEPTS the field (worth == true). A
 // rejected field therefore still carries every scattered block matching invented, and a forced
-// cadence uploads it. Dropping blocks with no local agreement keeps real moving objects (a 2x2
-// patch already has three agreeing neighbours) and turns the rest into a still field, which the
-// shader then repeats instead of tearing. Eyes never support each other: the side-by-side frame
-// splits at w/2, the same seam JudgeMotionField's connected-component walk refuses to cross.
+// cadence uploads it. Requiring at least 4 agreeing 8-neighbours kills isolated 2x2 block-matching
+// noise patches (at most 3 neighbours each) while keeping 3x3+ real moving objects intact, and
+// clamping surviving components to kRejectedMaxUnits prevents any rogue block from jumping 40+ px.
+// Eyes never support each other: the side-by-side frame splits at w/2, the same seam
+// JudgeMotionField's connected-component walk refuses to cross.
 inline void FilterMotionFieldLocalConsensus(std::vector<int8_t>& grid, int w, int h) {
     // Same guards as JudgeMotionField: this runs on header-supplied geometry, so the
     // multiplication must not be able to wrap before the size comparison.
@@ -210,6 +347,7 @@ inline void FilterMotionFieldLocalConsensus(std::vector<int8_t>& grid, int w, in
     const size_t blocks = size_t(w) * size_t(h);
     if (blocks > std::numeric_limits<size_t>::max() / 2) return;
     if (grid.size() < blocks * 2) return;
+    constexpr int kRejectedMaxUnits = 4;  // ~16 px max per axis on a rejected field
     std::vector<int8_t> cleaned(blocks * 2, 0);  // never read and write the same buffer
     const bool splitEyes = (w & 1) == 0;
     const int mid = w / 2;
@@ -221,7 +359,7 @@ inline void FilterMotionFieldLocalConsensus(std::vector<int8_t>& grid, int w, in
             const int x0 = splitEyes && x >= mid ? mid : 0;
             const int x1 = splitEyes && x < mid ? mid : w;
             int agree = 0;
-            for (int dy = -1; dy <= 1 && agree < 3; dy++) {
+            for (int dy = -1; dy <= 1 && agree < 4; dy++) {
                 const int ny = y + dy;
                 if (ny < 0 || ny >= h) continue;
                 for (int dx = -1; dx <= 1; dx++) {
@@ -235,9 +373,9 @@ inline void FilterMotionFieldLocalConsensus(std::vector<int8_t>& grid, int w, in
                     if (std::abs(nvx - vx) + std::abs(nvy - vy) <= 2) agree++;
                 }
             }
-            if (agree >= 3) {
-                cleaned[at] = int8_t(vx);
-                cleaned[at + 1] = int8_t(vy);
+            if (agree >= 4) {
+                cleaned[at] = int8_t(std::clamp(vx, -kRejectedMaxUnits, kRejectedMaxUnits));
+                cleaned[at + 1] = int8_t(std::clamp(vy, -kRejectedMaxUnits, kRejectedMaxUnits));
             }
         }
     }

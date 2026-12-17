@@ -56,8 +56,8 @@ void PruneOldHmdLogs(const std::filesystem::path& logsDir, size_t keep = 20) {
     for (const auto& entry : std::filesystem::directory_iterator(logsDir, ec)) {
         if (ec) break;
         if (!entry.is_regular_file(ec)) continue;
-        const std::string name = entry.path().filename().string();
-        if (name.rfind("hmd-", 0) == 0 && name.size() > 8 && name.ends_with(".log")) {
+        const std::wstring name = entry.path().filename().wstring();
+        if (name.rfind(L"hmd-", 0) == 0 && name.size() > 8 && name.ends_with(L".log")) {
             auto mtime = entry.last_write_time(ec);
             if (!ec) files.emplace_back(mtime, entry.path());
         }
@@ -69,6 +69,8 @@ void PruneOldHmdLogs(const std::filesystem::path& logsDir, size_t keep = 20) {
 
 void FileLogSink(rc::LogLevel level, const char* message) {
     static const char* names[] = {"DEBUG", "INFO ", "WARN ", "ERROR"};
+    const char* text = message ? message : "";
+    const int idx = std::clamp(int(level), 0, 3);
     if (g_recordLogs.load(std::memory_order_relaxed)) {
         const auto now = std::chrono::system_clock::now();
         const std::time_t t = std::chrono::system_clock::to_time_t(now);
@@ -77,19 +79,37 @@ void FileLogSink(rc::LogLevel level, const char* message) {
         char ts[32];
         std::strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tm);
         std::lock_guard lock(g_logFileMutex);
-        if (!g_logFile.is_open()) OpenStreamerLogLocked(false);
-        if (g_logFile) g_logFile << ts << " " << names[int(level)] << " " << message << "\n" << std::flush;
+        if (g_recordLogs.load(std::memory_order_relaxed)) {
+            if (!g_logFile.is_open()) OpenStreamerLogLocked(false);
+            if (g_logFile) g_logFile << ts << " " << names[idx] << " " << text << "\n" << std::flush;
+        }
     }
-    OutputDebugStringA(message);
+    OutputDebugStringA(text);
     OutputDebugStringA("\n");
+}
+
+std::wstring CurrentExePath() {
+    wchar_t exe[MAX_PATH];
+    const DWORD len = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) return {};
+    return std::wstring(exe, len);
+}
+
+json FirewallStatusToJson(const firewall::Status& fw) {
+    return {{"otherNetworksOpen", fw.otherNetworksOpen},
+            {"publicInUse", fw.publicInUse},
+            {"publicAllowed", fw.publicAllowed},
+            {"publicUnguarded", fw.publicUnguarded},
+            {"usbAdapter", fw.usbAdapter},
+            {"usbOpen", fw.usbOpen}};
 }
 
 bool SetStartWithWindows(bool enable) {
     const wchar_t* key = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
     if (enable) {
-        wchar_t exe[MAX_PATH];
-        GetModuleFileNameW(nullptr, exe, MAX_PATH);
-        return RegWriteString(HKEY_CURRENT_USER, key, L"RinCast Streamer", L"\"" + std::wstring(exe) + L"\" --minimized");
+        const std::wstring exe = CurrentExePath();
+        if (exe.empty()) return false;
+        return RegWriteString(HKEY_CURRENT_USER, key, L"RinCast Streamer", L"\"" + exe + L"\" --minimized");
     }
     RegDeleteValue(HKEY_CURRENT_USER, key, L"RinCast Streamer");  // already gone is fine
     return true;
@@ -133,8 +153,11 @@ bool App::Init() {
     auto adapter = PreferredAdapter();
     m_gpu = DescribeAdapter(adapter.Get());
     if (m_bridge.Device()) m_caps = ProbeEncoderCaps(m_bridge.Device(), m_gpu.vendorId);
-    RC_LOGI("GPU: %s, encoder %s (H.264 %d, HEVC %d, AV1 %d, 10-bit HEVC %d)", m_gpu.name.c_str(),
-            m_caps.backend.c_str(), m_caps.h264, m_caps.hevc, m_caps.av1, m_caps.hevc10);
+    RC_LOGI("GPU: %s (vendor=0x%04X, luid=%08lx:%08lx, vram=%lluMB), encoder %s (H.264 %d, HEVC %d, AV1 %d, 10-bit HEVC %d)",
+            m_gpu.name.c_str(), unsigned(m_gpu.vendorId), static_cast<unsigned long>(m_gpu.luid.HighPart),
+            static_cast<unsigned long>(m_gpu.luid.LowPart),
+            static_cast<unsigned long long>(m_gpu.dedicatedVram) / (1024ull * 1024ull), m_caps.backend.c_str(),
+            m_caps.h264, m_caps.hevc, m_caps.av1, m_caps.hevc10);
 
     m_bridge.SetHapticHandler([this](const rcvr::HapticEvent& e) {
         if (auto s = m_server.ActiveSession()) {
@@ -163,6 +186,19 @@ bool App::Init() {
     if (!m_server.Start()) {
         RC_LOGE("Could not open the stream socket");
         m_bridge.Stop();
+        std::vector<AsyncTask> toJoin;
+        {
+            std::lock_guard lock(m_asyncMutex);
+            m_shuttingDown = true;
+            toJoin.swap(m_asyncThreads);
+        }
+        for (auto& task : toJoin) {
+            if (task.thread.joinable()) task.thread.join();
+        }
+        timeEndPeriod(1);
+        g_recordLogs.store(false, std::memory_order_relaxed);
+        rc::SetLogSink(nullptr);
+        CloseStreamerLog();
         return false;
     }
     m_oscEye.SetCallback([this](const rc::GazePayload& g) {
@@ -182,55 +218,80 @@ bool App::Init() {
 }
 
 void App::Shutdown() {
-    // Restore Windows default audio devices first so a tight service-stop timeout
-    // never leaves the PC stranded on virtual streaming endpoints.
-    audio::RestoreDefaults();
     std::vector<AsyncTask> toJoin;
     {
         std::lock_guard lock(m_asyncMutex);
+        if (m_shuttingDown) return;
         m_shuttingDown = true;
         toJoin.swap(m_asyncThreads);
     }
+    {
+        std::lock_guard lock(m_uiMutex);
+        m_uiSink = nullptr;
+    }
+    // Restore Windows default audio devices first so a tight service-stop timeout
+    // never leaves the PC stranded on virtual streaming endpoints.
+    audio::RestoreDefaults();
     m_oscEye.Stop();
     m_cloud.Stop();
-    m_bridge.Stop();
+    // Stop active sessions (and their VrStream threads) before unmapping VrBridgeHost
+    // shared memory and closing FrameEvent, so no VR thread dereferences unmapped memory.
     m_server.Stop();
+    m_bridge.Stop();
     for (auto& task : toJoin) {
         if (task.thread.joinable()) task.thread.join();
     }
+    m_sleepPrevented = false;
     SetThreadExecutionState(ES_CONTINUOUS);
     timeEndPeriod(1);
+    steamvr::StopForcedDriverWatch();
     RC_LOGI("RinCast Streamer stopped");
+    g_recordLogs.store(false, std::memory_order_relaxed);
+    rc::SetLogSink(nullptr);
+    CloseStreamerLog();
 }
 
 void App::RunAsync(std::function<void()> fn) {
-    std::vector<std::thread> finished;
-    {
-        std::lock_guard lock(m_asyncMutex);
-        if (m_shuttingDown) return;
-        for (auto it = m_asyncThreads.begin(); it != m_asyncThreads.end();) {
-            if (it->done->load(std::memory_order_acquire)) {
-                finished.push_back(std::move(it->thread));
-                it = m_asyncThreads.erase(it);
-            } else {
-                ++it;
+    struct JoinGuard {
+        std::vector<std::thread> threads;
+        ~JoinGuard() {
+            for (auto& t : threads) {
+                if (t.joinable()) t.join();
             }
         }
-        auto done = std::make_shared<std::atomic<bool>>(false);
-        m_asyncThreads.push_back(AsyncTask{
-            std::thread([fn = std::move(fn), done] {
-                struct DoneGuard {
-                    std::shared_ptr<std::atomic<bool>> flag;
-                    ~DoneGuard() { flag->store(true, std::memory_order_release); }
-                } guard{done};
-                ScopedCoInit com;
-                fn();
-            }),
-            done,
-        });
+    } finished;
+    std::lock_guard lock(m_asyncMutex);
+    if (m_shuttingDown) return;
+    for (auto it = m_asyncThreads.begin(); it != m_asyncThreads.end();) {
+        if (it->done->load(std::memory_order_acquire)) {
+            finished.threads.push_back(std::move(it->thread));
+            it = m_asyncThreads.erase(it);
+        } else {
+            ++it;
+        }
     }
-    for (auto& t : finished) {
-        if (t.joinable()) t.join();
+    try {
+        auto done = std::make_shared<std::atomic<bool>>(false);
+        m_asyncThreads.reserve(m_asyncThreads.size() + 1);
+        std::thread worker([fn = std::move(fn), done] {
+            struct DoneGuard {
+                std::shared_ptr<std::atomic<bool>> flag;
+                ~DoneGuard() { flag->store(true, std::memory_order_release); }
+            } guard{done};
+            ScopedCoInit com;
+            try {
+                fn();
+            } catch (const std::exception& e) {
+                RC_LOGW("Async task failed: %s", e.what());
+            } catch (...) {
+                RC_LOGW("Async task failed: unknown exception");
+            }
+        });
+        m_asyncThreads.push_back(AsyncTask{std::move(worker), std::move(done)});
+    } catch (const std::exception& e) {
+        RC_LOGW("Failed to start async task: %s", e.what());
+    } catch (...) {
+        RC_LOGW("Failed to start async task: unknown exception");
     }
 }
 
@@ -382,28 +443,28 @@ json App::StateJson() {
 void App::CheckFirewall() {
     if (m_firewallChecking.exchange(true)) return;
     RunAsync([this] {
-        wchar_t exe[MAX_PATH];
-        GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        struct CheckingGuard {
+            std::atomic<bool>& flag;
+            ~CheckingGuard() { flag.store(false, std::memory_order_release); }
+        } guard{m_firewallChecking};
+        const std::wstring exe = CurrentExePath();
+        if (exe.empty()) return;
         const firewall::Status now = firewall::Query(exe);
-        const json before = FirewallJson();
+        json before;
+        json after;
         {
             std::lock_guard lock(m_firewallMutex);
+            before = FirewallStatusToJson(m_firewall);
             m_firewall = now;
+            after = FirewallStatusToJson(m_firewall);
         }
-        m_firewallChecking = false;
-        const json after = FirewallJson();
         if (after != before) PushUi({{"type", "firewall"}, {"firewall", after}});
     });
 }
 
 json App::FirewallJson() {
     std::lock_guard lock(m_firewallMutex);
-    return {{"otherNetworksOpen", m_firewall.otherNetworksOpen},
-            {"publicInUse", m_firewall.publicInUse},
-            {"publicAllowed", m_firewall.publicAllowed},
-            {"publicUnguarded", m_firewall.publicUnguarded},
-            {"usbAdapter", m_firewall.usbAdapter},
-            {"usbOpen", m_firewall.usbOpen}};
+    return FirewallStatusToJson(m_firewall);
 }
 
 void App::Tick() {
@@ -430,10 +491,17 @@ void App::Tick() {
         }
         PushUi({{"type", "approvalEnded"}});
     }
+    bool wantPreventSleep = false;
     if (auto session = m_server.ActiveSession()) {
         PushUi({{"type", "stats"}, {"session", session->StatusJson()}});
-        if (SettingsStore::Get().Snapshot().preventSleep)
-            SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
+        wantPreventSleep = SettingsStore::Get().Snapshot().preventSleep;
+    }
+    if (wantPreventSleep) {
+        SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
+        m_sleepPrevented = true;
+    } else if (m_sleepPrevented) {
+        SetThreadExecutionState(ES_CONTINUOUS);
+        m_sleepPrevented = false;
     }
     const OscEyeStatus osc = m_oscEye.Status();
     if (osc.enabled) {
@@ -454,12 +522,16 @@ void App::Tick() {
 
 std::string App::ApplySettingSideEffects(const json& changed) {
     std::string error;
-    if (!m_supervised && changed.contains("startWithWindows") &&
-        !SetStartWithWindows(changed["startWithWindows"].get<bool>())) {
-        error = "Windows didn't accept this change.";
-        if (!SettingsStore::Get().Update([](Settings& s) { s.startWithWindows = !s.startWithWindows; })) {
-            RC_LOGW("Failed to roll back startWithWindows setting");
-            return "Windows didn't accept this change, and the setting could not be restored.";
+    if (!m_supervised && changed.contains("startWithWindows") && changed["startWithWindows"].is_boolean()) {
+        const bool requested = changed["startWithWindows"].get<bool>();
+        if (!SetStartWithWindows(requested)) {
+            error = "Windows didn't accept this change.";
+            if (!SettingsStore::Get().Update([requested](Settings& s) {
+                    if (s.startWithWindows == requested) s.startWithWindows = !requested;
+                })) {
+                RC_LOGW("Failed to roll back startWithWindows setting");
+                return "Windows didn't accept this change, and the setting could not be restored.";
+            }
         }
     }
     if (changed.contains("pcName") || changed.contains("allowRemote") || changed.contains("cloudUrl")) m_cloud.Wake();
@@ -502,8 +574,11 @@ void App::HandleUiMessage(const std::string& text) {
     } catch (...) {
         return;
     }
-    const std::string type = m.value("type", "");
-    const std::string requestId = m.value("requestId", "");
+    if (!m.is_object()) return;
+    const std::string type =
+        (m.contains("type") && m["type"].is_string()) ? m["type"].get<std::string>() : "";
+    const std::string requestId =
+        (m.contains("requestId") && m["requestId"].is_string()) ? m["requestId"].get<std::string>() : "";
     auto reply = [this, requestId](json payload) {
         payload["type"] = "reply";
         payload["requestId"] = requestId;
@@ -580,27 +655,31 @@ void App::HandleUiMessage(const std::string& text) {
         reply({{"ok", true}});
     } else if (type == "signIn" || type == "register") {
         const std::string email = m.value("email", ""), password = m.value("password", ""), name = m.value("name", "");
-        RunAsync([=, this] {
+        RunAsync([this, reply, type, email, password, name] {
             const std::string err =
                 type == "signIn" ? m_cloud.SignIn(email, password) : m_cloud.Register(name, email, password);
             reply({{"ok", err.empty()}, {"error", err}, {"cloud", m_cloud.StatusJson()}});
         });
     } else if (type == "signOut") {
-        RunAsync([=, this] {
+        RunAsync([this, reply] {
             m_cloud.SignOut();
             reply({{"ok", true}, {"cloud", m_cloud.StatusJson()}});
         });
     } else if (type == "approveCode") {
         const std::string code = m.value("code", "");
-        RunAsync([=, this] {
+        RunAsync([this, reply, code] {
             const std::string err = m_cloud.ApproveHeadsetCode(code);
             reply({{"ok", err.empty()}, {"error", err}});
         });
     } else if (type == "registerSteamVrDriver") {
-        RunAsync([=] { reply({{"ok", steamvr::RegisterDriver()}}); });
+        RunAsync([reply] { reply({{"ok", steamvr::RegisterDriver()}}); });
     } else if (type == "setOpenXrRuntime") {
         const std::string runtime = m.value("runtime", "steamvr");
-        RunAsync([=] {
+        if (runtime != "rincast" && runtime != "steamvr") {
+            reply({{"ok", false}, {"error", "Unsupported OpenXR runtime"}});
+            return;
+        }
+        RunAsync([reply, runtime] {
             std::string previous;
             if (!SettingsStore::Get().Update([&](Settings& s) {
                     previous = s.openxrRuntime;
@@ -621,9 +700,12 @@ void App::HandleUiMessage(const std::string& text) {
         });
     } else if (type == "setFirewall") {
         const bool allowPublic = m.value("allowPublic", false);
-        RunAsync([=] {
-            wchar_t exe[MAX_PATH];
-            GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        RunAsync([this, reply, allowPublic] {
+            const std::wstring exe = CurrentExePath();
+            if (exe.empty()) {
+                reply({{"ok", false}});
+                return;
+            }
             firewall::Set(exe, allowPublic);
             // What counts is what Windows says now, not what was asked for.
             const firewall::Status now = firewall::Query(exe);
@@ -639,9 +721,12 @@ void App::HandleUiMessage(const std::string& text) {
             std::lock_guard lock(m_firewallMutex);
             adapter = m_firewall.usbAdapter;
         }
-        RunAsync([=] {
-            wchar_t exe[MAX_PATH];
-            GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        RunAsync([this, reply, adapter] {
+            const std::wstring exe = CurrentExePath();
+            if (exe.empty()) {
+                reply({{"ok", false}});
+                return;
+            }
             firewall::AllowUsbAdapter(exe, adapter);
             const firewall::Status now = firewall::Query(exe);
             {

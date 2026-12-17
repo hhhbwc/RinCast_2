@@ -18,7 +18,7 @@ std::string ToString(JNIEnv* env, jstring s) {
     if (!s) return {};
     const char* chars = env->GetStringUTFChars(s, nullptr);
     std::string out(chars ? chars : "");
-    env->ReleaseStringUTFChars(s, chars);
+    if (chars) env->ReleaseStringUTFChars(s, chars);
     env->DeleteLocalRef(s);
     return out;
 }
@@ -53,8 +53,11 @@ std::string CallString(const char* method) {
 
 JniScope::JniScope() {
     if (g_vm && g_vm->GetEnv(reinterpret_cast<void**>(&m_env), JNI_VERSION_1_6) == JNI_EDETACHED) {
-        g_vm->AttachCurrentThread(&m_env, nullptr);
-        m_attached = true;
+        if (g_vm->AttachCurrentThread(&m_env, nullptr) == JNI_OK) {
+            m_attached = true;
+        } else {
+            m_env = nullptr;
+        }
     }
     if (m_env && m_env->ExceptionCheck()) {
         m_env->ExceptionClear();

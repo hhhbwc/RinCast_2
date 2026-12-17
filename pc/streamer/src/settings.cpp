@@ -59,6 +59,7 @@ json Settings::ToJson(bool forUi) const {
         {"desktopFps", desktopFps},
         {"streamAudio", streamAudio},
         {"micPassthrough", micPassthrough},
+        {"micNoiseSuppression", micNoiseSuppression},
         {"switchDefaultAudio", switchDefaultAudio},
         {"playOnPcToo", playOnPcToo},
         {"audioDevices", audioDevices},
@@ -127,6 +128,11 @@ bool ValidSyncedSettingValue(const char* key, const json& value) {
     if (name == rc::synced::kTenBit || name == rc::synced::kAdaptiveBitrate || name == "gazeFoveation" ||
         name == "streamAudio" || name == "micPassthrough")
         return value.is_boolean();
+    if (name == "micNoiseSuppression") {
+        if (!value.is_number_integer()) return false;
+        const int64_t v = value.get<int64_t>();
+        return v >= 0 && v <= 2;
+    }
     if (name == rc::synced::kDesktopFps) {
         if (!value.is_number_integer()) return false;
         const double v = value.get<double>();
@@ -241,6 +247,7 @@ void Settings::FromJson(const json& j) {
     get("desktopFps", desktopFps);
     get("streamAudio", streamAudio);
     get("micPassthrough", micPassthrough);
+    get("micNoiseSuppression", micNoiseSuppression);
     get("switchDefaultAudio", switchDefaultAudio);
     get("playOnPcToo", playOnPcToo);
     get("audioDevices", audioDevices);
@@ -352,6 +359,7 @@ void Settings::FromJson(const json& j) {
         foveaPeriphery = std::clamp(foveaPeriphery, rc::bounds::kFoveaPeripheryMin, rc::bounds::kFoveaPeripheryMax);
     else if (foveaPeriphery < 0.0f)
         foveaPeriphery = 0.0f;
+    micNoiseSuppression = std::clamp(micNoiseSuppression, 0, 2);
     streamProfile = std::clamp(streamProfile, 0, 2);
     // 0 = follow the profile; otherwise clamp to the supported range.
     encodeScalePct = encodeScalePct > 0 ? std::clamp(encodeScalePct, 50, 100) : 0;

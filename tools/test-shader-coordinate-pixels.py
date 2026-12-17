@@ -87,19 +87,23 @@ ONE_HALF_SEAM_BOUNDS = """    float eyeMin = cropMin.x + eye * uHalfTexel.x;
 NO_MID_GUARD_BOUNDS = """    float eyeMin = cropMin.x + eye * 1.5 * uHalfTexel.x;
     float eyeMax = cropMax.x - (1.0 - eye) * 1.5 * uHalfTexel.x;
     sampleUv.x = clamp(sampleUv.x, eyeMin, eyeMax);"""
+FIXED_MOTION_UFIELD = "    vec2 motionUv = vec2(eye * 0.5 + (uv.x - eye * 0.5) * uField.x, uv.y * uField.y);"
+GLOBAL_MOTION_UFIELD = "    vec2 motionUv = uv * uField;"
 
 
 def compact_glsl(body: str) -> str:
     return re.sub(r"\s+", "", body)
 
 
-def extract_shaders() -> tuple[str, str, str, str, str, str]:
+def extract_shaders() -> tuple[str, str, str, str, str, str, str]:
     text = SOURCE.read_text(encoding="utf-8")
     raw = {name: body for name, body in re.findall(r'static const char\* (\w+) = R"\((.*?)\)";', text, re.S)}
-    for name in ("kBlitVs", "kFoveateFs", "kSgsrMathFs", "kGsrFs", "kBlitExtFs", "kBlitExtGsrFs", "kExternalMovedFs"):
+    for name in ("kBlitVs", "kFoveateFs", "kSgsrMathFs", "kGsrFs", "kBlitExtFs",
+                 "kBlitExtGsrFs", "kExternalMovedFs", "kCas2DFs", "kKeptMovedFs"):
         if name not in raw:
             raise RuntimeError(f"missing shader {name}")
     foveate = raw.get("kColorGradeFs", "") + raw.get("kCasExtFs", "") + raw["kFoveateFs"]
+    kept_moved = raw.get("kColorGradeFs", "") + raw["kCas2DFs"] + raw["kKeptMovedFs"]
     return (
         raw["kBlitVs"],
         foveate,
@@ -107,10 +111,11 @@ def extract_shaders() -> tuple[str, str, str, str, str, str]:
         raw.get("kColorGradeFs", "") + raw["kFoveateFs"] + raw["kSgsrMathFs"] + raw["kBlitExtGsrFs"],
         raw["kExternalMovedFs"],
         raw["kBlitExtFs"],
+        kept_moved,
     )
 
 
-def apply_mutations(gsr: str, external: str, mutations: list[str]) -> tuple[str, str]:
+def apply_mutations(gsr: str, external: str, kept: str, mutations: list[str]) -> tuple[str, str, str]:
     for mutation in mutations:
         if mutation == "gsr-old":
             if compact_glsl(FIXED_GSR_HELPER) not in compact_glsl(gsr):
@@ -140,9 +145,17 @@ def apply_mutations(gsr: str, external: str, mutations: list[str]) -> tuple[str,
             if compact_glsl(FIXED_EXTERNAL_BOUNDS) not in compact_glsl(external):
                 raise RuntimeError("external-no-mid-guard mutation requires the fixed crop bounds")
             external = external.replace(FIXED_EXTERNAL_BOUNDS, NO_MID_GUARD_BOUNDS)
+        elif mutation == "external-global-ufield":
+            if compact_glsl(FIXED_MOTION_UFIELD) not in compact_glsl(external):
+                raise RuntimeError("external-global-ufield mutation requires per-eye motionUv")
+            external = external.replace(FIXED_MOTION_UFIELD, GLOBAL_MOTION_UFIELD)
+        elif mutation == "kept-global-ufield":
+            if compact_glsl(FIXED_MOTION_UFIELD) not in compact_glsl(kept):
+                raise RuntimeError("kept-global-ufield mutation requires per-eye motionUv")
+            kept = kept.replace(FIXED_MOTION_UFIELD, GLOBAL_MOTION_UFIELD)
         else:
             raise RuntimeError(f"unknown mutation {mutation}")
-    return gsr, external
+    return gsr, external, kept
 
 
 def desktop_vertex(raw: str) -> str:
@@ -150,7 +163,7 @@ def desktop_vertex(raw: str) -> str:
 
 
 def desktop_fragment(raw: str, external: bool) -> str:
-    body = re.sub(r"^\s*precision\s+(?:lowp|mediump|highp)\s+float\s*;\s*$", "", raw, flags=re.M)
+    body = re.sub(r"^\s*precision\s+(?:lowp|mediump|highp)\s+(?:float|int)\s*;\s*$", "", raw, flags=re.M)
     body = re.sub(r"\b(?:lowp|mediump|highp)\s+", "", body)
     if external:
         body = body.replace("samplerExternalOES", "sampler2D")
@@ -354,6 +367,24 @@ class GlRunner:
         error = self.gl("glGetError", ctypes.c_uint)()
         if error:
             raise RuntimeError(f"OpenGL texture upload error 0x{error:x}")
+        return texture.value
+
+    def texture_rg8(self, width: int, height: int, data: np.ndarray) -> int:
+        rg = np.ascontiguousarray(data, dtype=np.uint8)
+        texture = ctypes.c_uint()
+        self.gl("glGenTextures", None, ctypes.c_int, ctypes.POINTER(ctypes.c_uint))(1, ctypes.byref(texture))
+        error = self.gl("glGetError", ctypes.c_uint)()
+        if error:
+            raise RuntimeError(f"OpenGL RG8 texture generation error 0x{error:x}")
+        self.gl("glBindTexture", None, ctypes.c_uint, ctypes.c_uint)(0x0DE1, texture.value)
+        for name, value in ((0x2801, 0x2601), (0x2800, 0x2601), (0x2802, 0x812F), (0x2803, 0x812F)):
+            self.gl("glTexParameteri", None, ctypes.c_uint, ctypes.c_uint, ctypes.c_int)(0x0DE1, name, value)
+        self.gl("glTexImage2D", None, ctypes.c_uint, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                ctypes.c_int, ctypes.c_uint, ctypes.c_uint, ctypes.c_void_p)(
+            0x0DE1, 0, 0x822B, width, height, 0, 0x8227, 0x1401, rg.ctypes.data)
+        error = self.gl("glGetError", ctypes.c_uint)()
+        if error:
+            raise RuntimeError(f"OpenGL RG8 texture upload error 0x{error:x}")
         return texture.value
 
     def render(self, program: int, width: int, height: int, textures: list[tuple[int, int]]) -> np.ndarray:
@@ -703,8 +734,68 @@ def reference_blit_ext_gsr(texture: np.ndarray, crop: tuple[float, float, float,
     return output
 
 
+def encode_motion_rg8(motion: np.ndarray) -> np.ndarray:
+    encoded = motion.copy()
+    encoded[:, :, :2] = np.clip((motion[:, :, :2] * 127.0 + 128.0) / 255.0, 0.0, 1.0)
+    return encoded
+
+
+def encode_motion_rg8_u8(motion_int8: np.ndarray) -> np.ndarray:
+    clamped = np.clip(np.asarray(motion_int8, dtype=np.int32), -127, 127)
+    return np.ascontiguousarray(clamped + 128, dtype=np.uint8)
+
+
+def decode_motion_rg8_u8(encoded_u8: np.ndarray) -> np.ndarray:
+    raw = encoded_u8.astype(np.float32) / 255.0
+    decoded = np.zeros((encoded_u8.shape[0], encoded_u8.shape[1], 4), dtype=np.float32)
+    decoded[:, :, :2] = (raw[:, :, :2] * 255.0 - 128.0) / 127.0
+    decoded[:, :, 3] = 1.0
+    return decoded
+
+
+def smoothstep(edge0: float, edge1: float, x: float) -> float:
+    t = clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+def sample_motion_delta(motion: np.ndarray, raw_motion_uv: tuple[float, float], eye: int,
+                        scale: tuple[float, float] = (1.0, 1.0)) -> tuple[float, float]:
+    mh, mw = motion.shape[:2]
+    m_half_x = 0.5 / mw
+    m_half_y = 0.5 / mh
+    m_step_x = 2.0 * m_half_x
+    m_step_y = 2.0 * m_half_y
+    m_lo_x = eye * 0.5 + m_half_x
+    m_hi_x = 0.5 + eye * 0.5 - m_half_x
+    m_lo_y = m_half_y
+    m_hi_y = 1.0 - m_half_y
+    mu = (clamp(raw_motion_uv[0], m_lo_x, m_hi_x), clamp(raw_motion_uv[1], m_lo_y, m_hi_y))
+    m = sample_bilinear(motion, *mu)[:2]
+    m_l = sample_bilinear(motion, clamp(mu[0] - m_step_x, m_lo_x, m_hi_x), mu[1])[:2]
+    m_r = sample_bilinear(motion, clamp(mu[0] + m_step_x, m_lo_x, m_hi_x), mu[1])[:2]
+    m_u = sample_bilinear(motion, mu[0], clamp(mu[1] - m_step_y, m_lo_y, m_hi_y))[:2]
+    m_d = sample_bilinear(motion, mu[0], clamp(mu[1] + m_step_y, m_lo_y, m_hi_y))[:2]
+    jump = max(
+        math.hypot(float(m_r[0] - m[0]), float(m_r[1] - m[1])),
+        math.hypot(float(m_l[0] - m[0]), float(m_l[1] - m[1])),
+        math.hypot(float(m_d[0] - m[0]), float(m_d[1] - m[1])),
+        math.hypot(float(m_u[0] - m[0]), float(m_u[1] - m[1])),
+    )
+    damp = 1.0 - smoothstep(0.016, 0.040, jump)
+    dx = float(m[0]) * damp * scale[0]
+    dy = float(m[1]) * damp * scale[1]
+    d_len = math.hypot(dx, dy)
+    if d_len > 0.025:
+        k = 0.025 / d_len
+        dx *= k
+        dy *= k
+    return (dx, dy)
+
+
 def reference_external(texture: np.ndarray, crop: tuple[float, float, float, float],
-                       out_width: int, out_height: int, motion: np.ndarray) -> np.ndarray:
+                       out_width: int, out_height: int, motion: np.ndarray,
+                       field_scale: tuple[float, float] = (1.0, 1.0),
+                       scale: tuple[float, float] = (1.0, 1.0)) -> np.ndarray:
     height, width = texture.shape[:2]
     half_x = 0.5 / width
     output = np.empty((out_height, out_width, 4), dtype=np.float32)
@@ -713,10 +804,10 @@ def reference_external(texture: np.ndarray, crop: tuple[float, float, float, flo
             v_uv = ((x + 0.5) / out_width, (y + 0.5) / out_height)
             uv = (v_uv[0], 1.0 - v_uv[1])
             eye = 1 if v_uv[0] >= 0.5 else 0
-            motion_uv = (clamp(uv[0], eye * 0.5 + 0.25, 0.5 + eye * 0.5 - 0.25),
-                         clamp(uv[1], 0.25, 0.75))
-            movement = sample_bilinear(motion, *motion_uv)
-            uv = (uv[0] - movement[0], uv[1] - movement[1])
+            raw_mx = eye * 0.5 + (uv[0] - eye * 0.5) * field_scale[0]
+            raw_my = uv[1] * field_scale[1]
+            dx, dy = sample_motion_delta(motion, (raw_mx, raw_my), eye, scale)
+            uv = (uv[0] - dx, uv[1] - dy)
             uv = (clamp(uv[0], eye * 0.5, 0.5 + eye * 0.5), clamp(uv[1], 0.0, 1.0))
             sample = (crop[0] + uv[0] * crop[2], crop[1] + uv[1] * crop[3])
             crop_min = crop[0] + eye * 0.5 * crop[2]
@@ -727,6 +818,29 @@ def reference_external(texture: np.ndarray, crop: tuple[float, float, float, flo
             sample = (clamp(sample[0], min(eye_min, eye_mid), max(eye_max, eye_mid)),
                       clamp(sample[1], crop[1], crop[1] + crop[3]))
             output[y, x] = [*sample_bilinear(texture, *sample)[:3], 1.0]
+    return output
+
+
+def reference_kept_moved(texture: np.ndarray, out_width: int, out_height: int,
+                         motion: np.ndarray,
+                         field_scale: tuple[float, float] = (1.0, 1.0),
+                         scale: tuple[float, float] = (1.0, 1.0)) -> np.ndarray:
+    height, width = texture.shape[:2]
+    half_x = 0.5 / width
+    half_y = 0.5 / height
+    output = np.empty((out_height, out_width, 4), dtype=np.float32)
+    for y in range(out_height):
+        for x in range(out_width):
+            v_uv = ((x + 0.5) / out_width, (y + 0.5) / out_height)
+            uv = (v_uv[0], 1.0 - v_uv[1])
+            eye = 1 if v_uv[0] >= 0.5 else 0
+            raw_mx = eye * 0.5 + (uv[0] - eye * 0.5) * field_scale[0]
+            raw_my = uv[1] * field_scale[1]
+            dx, dy = sample_motion_delta(motion, (raw_mx, raw_my), eye, scale)
+            uv = (uv[0] - dx, uv[1] - dy)
+            uv = (clamp(uv[0], eye * 0.5 + half_x, 0.5 + eye * 0.5 - half_x),
+                  clamp(uv[1], half_y, 1.0 - half_y))
+            output[y, x] = [*sample_bilinear(texture, uv[0], 1.0 - uv[1])[:3], 1.0]
     return output
 
 
@@ -798,6 +912,38 @@ def external_seam_motion() -> np.ndarray:
     return motion
 
 
+def kept_texture(gradient: bool, width: int = 512, height: int = 16) -> np.ndarray:
+    half = width // 2
+    texture = np.zeros((height, width, 4), dtype=np.float32)
+    if not gradient:
+        texture[:, :half] = (1.0, 0.0, 0.0, 1.0)
+        texture[:, half:] = (0.0, 0.0, 1.0, 1.0)
+        return texture
+    for x in range(width):
+        eye_x = (x if x < half else x - half) / float(half)
+        # 4-cycle piecewise-linear triangle wave inside each eye so small right-eye UV shifts
+        # produce large, unambiguous pixel deltas while keeping bilinear interpolation exact.
+        phase = (eye_x * 4.0) % 1.0
+        wave = 2.0 * phase if phase < 0.5 else 2.0 * (1.0 - phase)
+        if x < half:
+            texture[:, x] = (1.0, wave, 0.0, 1.0)
+        else:
+            texture[:, x] = (0.0, wave, 1.0, 1.0)
+    return texture
+
+
+def varying_per_eye_motion(width: int = 16, height: int = 4) -> np.ndarray:
+    half = width // 2
+    motion = np.zeros((height, width, 4), dtype=np.float32)
+    for x in range(half):
+        t = x / max(1, half - 1)
+        # Step per cell <= 0.0057 < 0.008 so edge-jump damping stays 1.0 inside each eye.
+        motion[:, x, 0] = -0.020 + 0.035 * t
+        motion[:, half + x, 0] = -0.020 + 0.040 * t
+    motion[:, :, 3] = 1.0
+    return motion
+
+
 def compare(name: str, actual: np.ndarray, expected: np.ndarray, tolerance: float,
             solid_eyes: bool, out_dir: Path) -> dict:
     finite = bool(np.isfinite(actual).all())
@@ -840,19 +986,21 @@ def main() -> int:
     parser.add_argument("--mutate", action="append", default=[],
                         choices=["gsr-old", "gsr-wrong-taps", "gsr-old-column",
                                  "external-old", "external-no-seam",
-                                 "external-one-half-seam", "external-no-mid-guard"])
+                                 "external-one-half-seam", "external-no-mid-guard",
+                                 "external-global-ufield", "kept-global-ufield"])
     parser.add_argument("--label", default="current")
     parser.add_argument("--out", type=Path, default=ROOT / "build/evidence/shader-pixels")
     args = parser.parse_args()
     out_dir = args.out.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
-    vertex_raw, foveate_raw, gsr_raw, blit_ext_gsr_raw, external_raw, blit_ext_raw = extract_shaders()
-    gsr_raw, external_raw = apply_mutations(gsr_raw, external_raw, args.mutate)
+    vertex_raw, foveate_raw, gsr_raw, blit_ext_gsr_raw, external_raw, blit_ext_raw, kept_moved_raw = extract_shaders()
+    gsr_raw, external_raw, kept_moved_raw = apply_mutations(gsr_raw, external_raw, kept_moved_raw, args.mutate)
     vertex = desktop_vertex(vertex_raw)
     gsr_fragment = desktop_fragment(gsr_raw, False)
     blit_ext_gsr_fragment = desktop_fragment(blit_ext_gsr_raw, True)
     external_fragment = desktop_fragment(foveate_raw + external_raw, True)
     blit_ext_fragment = desktop_fragment(foveate_raw + blit_ext_raw, True)
+    kept_moved_fragment = desktop_fragment(kept_moved_raw, False)
     context = WglContext()
     runner = GlRunner(context)
     results = []
@@ -861,6 +1009,7 @@ def main() -> int:
         blit_ext_gsr_program = runner.compile(vertex, blit_ext_gsr_fragment)
         external_program = runner.compile(vertex, external_fragment)
         blit_ext_program = runner.compile(vertex, blit_ext_fragment)
+        kept_moved_program = runner.compile(vertex, kept_moved_fragment)
         runner.set4f(gsr_program, "uRect", (0.0, 0.0, 1.0, 1.0))
         runner.set1f(gsr_program, "uSharpen", 0.5)
         runner.set1f(gsr_program, "uVibrance", 0.0)
@@ -884,7 +1033,7 @@ def main() -> int:
         rounding_result = check_gather_rounding(gsr_raw)
         results.append(rounding_result)
         motion = np.zeros((2, 2, 4), dtype=np.float32)
-        motion_texture = runner.texture(2, 2, motion)
+        motion_texture = runner.texture(2, 2, encode_motion_rg8(motion))
         runner.set4f(external_program, "uRect", (0.0, 0.0, 1.0, 1.0))
         runner.set1i(external_program, "uFoveated", 0)
         runner.set1i(external_program, "uTex", 0)
@@ -903,7 +1052,7 @@ def main() -> int:
             results.append(compare(name, actual, expected, 0.005, not gradient, out_dir))
         texture, crop = external_texture(False)
         motion = external_seam_motion()
-        motion_texture = runner.texture(2, 2, motion)
+        motion_texture = runner.texture(2, 2, encode_motion_rg8(motion))
         gpu_texture = runner.texture(texture.shape[1], texture.shape[0], texture)
         runner.set4f(external_program, "uCrop", crop)
         runner.set2f(external_program, "uHalfTexel", 0.5 / texture.shape[1], 0.5 / texture.shape[0])
@@ -917,7 +1066,7 @@ def main() -> int:
         # 1.5 half-texel fix removes it.  Isolation check catches cross-eye bleed.
         texture, crop = external_single_sided_texture()
         motion = external_seam_motion()
-        motion_texture = runner.texture(2, 2, motion)
+        motion_texture = runner.texture(2, 2, encode_motion_rg8(motion))
         gpu_texture = runner.texture(texture.shape[1], texture.shape[0], texture)
         runner.set4f(external_program, "uCrop", crop)
         runner.set2f(external_program, "uHalfTexel", 0.5 / texture.shape[1], 0.5 / texture.shape[0])
@@ -925,6 +1074,80 @@ def main() -> int:
         actual = runner.render(external_program, 512, 8, [(0, gpu_texture), (1, motion_texture)])
         expected = reference_external(texture, crop, 512, 8, motion)
         results.append(compare(name, actual, expected, 0.005, True, out_dir))
+
+        # uField < 1.0 fixtures for kExternalMovedFs (PICO 4 5120/5376 + 0.85/0.90):
+        # verify both cross-eye isolation and right-eye per-eye motionUv = 0.5 + (uv.x - 0.5) * uField.x.
+        ufield_cases = (
+            ("pico4", (5120.0 / 5376.0, 2560.0 / 2688.0)),
+            ("085x090", (0.85, 0.90)),
+        )
+        grad_kept = kept_texture(True, 512, 16)
+        solid_kept = kept_texture(False, 512, 16)
+        gpu_grad_ext = runner.texture(grad_kept.shape[1], grad_kept.shape[0], grad_kept)
+        gpu_solid_ext = runner.texture(solid_kept.shape[1], solid_kept.shape[0], solid_kept)
+        var_motion = varying_per_eye_motion(16, 4)
+        gpu_var_motion = runner.texture(var_motion.shape[1], var_motion.shape[0], encode_motion_rg8(var_motion))
+        seam_motion = external_seam_motion()
+        gpu_seam_motion = runner.texture(seam_motion.shape[1], seam_motion.shape[0], encode_motion_rg8(seam_motion))
+        full_crop = (0.0, 0.0, 1.0, 1.0)
+        runner.set4f(external_program, "uCrop", full_crop)
+        runner.set2f(external_program, "uHalfTexel", 0.5 / grad_kept.shape[1], 0.5 / grad_kept.shape[0])
+        runner.set2f(external_program, "uScale", 1.0, 1.0)
+        for tag, fscale in ufield_cases:
+            runner.set2f(external_program, "uField", fscale[0], fscale[1])
+            runner.set2f(external_program, "uMotionHalfTexel", 0.5 / seam_motion.shape[1], 0.5 / seam_motion.shape[0])
+            actual = runner.render(external_program, 512, 8, [(0, gpu_solid_ext), (1, gpu_seam_motion)])
+            expected = reference_external(solid_kept, full_crop, 512, 8, seam_motion, fscale)
+            results.append(compare(f"{args.label}-external-ufield-{tag}-solid", actual, expected, 0.005, True, out_dir))
+            runner.set2f(external_program, "uMotionHalfTexel", 0.5 / var_motion.shape[1], 0.5 / var_motion.shape[0])
+            actual = runner.render(external_program, 512, 8, [(0, gpu_grad_ext), (1, gpu_var_motion)])
+            expected = reference_external(grad_kept, full_crop, 512, 8, var_motion, fscale)
+            results.append(compare(f"{args.label}-external-ufield-{tag}-gradient", actual, expected, 0.005, False, out_dir))
+
+        # kKeptMovedFs: WGL compile + pixel render (uField=1.0, uField<1.0, and cross-eye isolation)
+        runner.set4f(kept_moved_program, "uRect", (0.0, 0.0, 1.0, 1.0))
+        runner.set1i(kept_moved_program, "uTex", 0)
+        runner.set1i(kept_moved_program, "uMotion", 1)
+        runner.set1f(kept_moved_program, "uSharpen", 0.0)
+        runner.set1f(kept_moved_program, "uVibrance", 0.0)
+        runner.set1f(kept_moved_program, "uDarkGamma", 0.0)
+        runner.set2f(kept_moved_program, "uInvTexSize", 1.0 / grad_kept.shape[1], 1.0 / grad_kept.shape[0])
+        runner.set2f(kept_moved_program, "uHalfTexel", 0.5 / grad_kept.shape[1], 0.5 / grad_kept.shape[0])
+        runner.set2f(kept_moved_program, "uScale", 1.0, 1.0)
+        for tag, fscale in (("100", (1.0, 1.0)), *ufield_cases):
+            runner.set2f(kept_moved_program, "uField", fscale[0], fscale[1])
+            runner.set2f(kept_moved_program, "uMotionHalfTexel", 0.5 / seam_motion.shape[1], 0.5 / seam_motion.shape[0])
+            actual = runner.render(kept_moved_program, 512, 8, [(0, gpu_solid_ext), (1, gpu_seam_motion)])
+            expected = reference_kept_moved(solid_kept, 512, 8, seam_motion, fscale)
+            results.append(compare(f"{args.label}-kept-moved-ufield-{tag}-solid", actual, expected, 0.005, True, out_dir))
+            runner.set2f(kept_moved_program, "uMotionHalfTexel", 0.5 / var_motion.shape[1], 0.5 / var_motion.shape[0])
+            actual = runner.render(kept_moved_program, 512, 8, [(0, gpu_grad_ext), (1, gpu_var_motion)])
+            expected = reference_kept_moved(grad_kept, 512, 8, var_motion, fscale)
+            results.append(compare(f"{args.label}-kept-moved-ufield-{tag}-gradient", actual, expected, 0.005, False, out_dir))
+
+        # Explicit signed GL_RG8 (GL_UNSIGNED_BYTE) round-trip proof on both kKeptMovedFs and kExternalMovedFs:
+        # verifies exact zero at byte 128 (128/255), symmetric negative/positive shift, and no sign-flip/overflow.
+        rg8_scale = (0.02, 0.02)
+        runner.set2f(kept_moved_program, "uField", 1.0, 1.0)
+        runner.set2f(kept_moved_program, "uMotionHalfTexel", 0.25, 0.25)
+        runner.set2f(kept_moved_program, "uScale", rg8_scale[0], rg8_scale[1])
+        runner.set2f(external_program, "uField", 1.0, 1.0)
+        runner.set2f(external_program, "uMotionHalfTexel", 0.25, 0.25)
+        runner.set2f(external_program, "uScale", rg8_scale[0], rg8_scale[1])
+        runner.set4f(external_program, "uCrop", full_crop)
+        for tag, vx in (("neg127", -127), ("neg10", -10), ("zero", 0), ("pos10", 10), ("pos127", 127)):
+            raw_i8 = np.zeros((2, 2, 2), dtype=np.int32)
+            raw_i8[:, :, 0] = vx
+            rg8_bytes = encode_motion_rg8_u8(raw_i8)
+            gpu_rg8 = runner.texture_rg8(2, 2, rg8_bytes)
+            decoded_m = decode_motion_rg8_u8(rg8_bytes)
+            tol = 1e-4 if vx == 0 else 0.005
+            actual_kept = runner.render(kept_moved_program, 256, 8, [(0, gpu_grad_ext), (1, gpu_rg8)])
+            expected_kept = reference_kept_moved(grad_kept, 256, 8, decoded_m, (1.0, 1.0), rg8_scale)
+            results.append(compare(f"{args.label}-kept-rg8-{tag}", actual_kept, expected_kept, tol, False, out_dir))
+            actual_ext = runner.render(external_program, 256, 8, [(0, gpu_grad_ext), (1, gpu_rg8)])
+            expected_ext = reference_external(grad_kept, full_crop, 256, 8, decoded_m, (1.0, 1.0), rg8_scale)
+            results.append(compare(f"{args.label}-external-rg8-{tag}", actual_ext, expected_ext, tol, False, out_dir))
 
         # kBlitExtGsrFs: single-pass OES 12-tap Lanczos2 + eye-seam isolation + foveated-only sharpening
         runner.set4f(blit_ext_gsr_program, "uRect", (0.0, 0.0, 1.0, 1.0))

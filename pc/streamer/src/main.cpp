@@ -149,6 +149,7 @@ void InitWebView(HWND hwnd) {
         nullptr, userData.c_str(), nullptr,
         Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
             [hwnd](HRESULT hr, ICoreWebView2Environment* env) -> HRESULT {
+                if (g_quitting || !IsWindow(hwnd)) return S_OK;
                 if (FAILED(hr) || !env) {
                     MessageBoxW(hwnd, ShellStrings().webview2Body, L"RinCast Streamer", MB_ICONERROR);
                     return S_OK;
@@ -157,27 +158,36 @@ void InitWebView(HWND hwnd) {
                     hwnd, Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
                               [hwnd](HRESULT hr, ICoreWebView2Controller* controller) -> HRESULT {
                                   if (FAILED(hr) || !controller) return S_OK;
+                                  if (g_quitting || !IsWindow(hwnd)) {
+                                      controller->Close();
+                                      return S_OK;
+                                  }
                                   g_controller = controller;
-                                  g_controller->get_CoreWebView2(&g_webview);
+                                  if (FAILED(g_controller->get_CoreWebView2(&g_webview)) || !g_webview) {
+                                      g_controller->Close();
+                                      g_controller.Reset();
+                                      return S_OK;
+                                  }
 
                                   ComPtr<ICoreWebView2Controller2> c2;
                                   if (SUCCEEDED(g_controller.As(&c2))) {
                                       c2->put_DefaultBackgroundColor(COREWEBVIEW2_COLOR{255, 0, 0, 0});
                                   }
                                   ComPtr<ICoreWebView2Settings> settings;
-                                  g_webview->get_Settings(&settings);
-                                  settings->put_AreDevToolsEnabled(
+                                  if (SUCCEEDED(g_webview->get_Settings(&settings)) && settings) {
+                                      settings->put_AreDevToolsEnabled(
 #ifdef NDEBUG
-                                      FALSE
+                                          FALSE
 #else
-                                      TRUE
+                                          TRUE
 #endif
-                                  );
-                                  settings->put_AreDefaultContextMenusEnabled(FALSE);
-                                  settings->put_IsStatusBarEnabled(FALSE);
-                                  settings->put_IsZoomControlEnabled(FALSE);
-                                  ComPtr<ICoreWebView2Settings3> s3;
-                                  if (SUCCEEDED(settings.As(&s3))) s3->put_AreBrowserAcceleratorKeysEnabled(FALSE);
+                                      );
+                                      settings->put_AreDefaultContextMenusEnabled(FALSE);
+                                      settings->put_IsStatusBarEnabled(FALSE);
+                                      settings->put_IsZoomControlEnabled(FALSE);
+                                      ComPtr<ICoreWebView2Settings3> s3;
+                                      if (SUCCEEDED(settings.As(&s3))) s3->put_AreBrowserAcceleratorKeysEnabled(FALSE);
+                                  }
 
                                   ComPtr<ICoreWebView2_3> wv3;
                                   if (SUCCEEDED(g_webview.As(&wv3))) {
@@ -342,6 +352,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             App::Get().SetUiSink(nullptr);
             g_controller.Reset();
             g_webview.Reset();
+            g_hwnd = nullptr;
             PostQuitMessage(0);
             return 0;
         }
@@ -453,6 +464,7 @@ static int RunStreamer(HINSTANCE instance, PWSTR cmdLine) {
     }
     HANDLE singleton = CreateMutexW(nullptr, TRUE, L"Local\\RinCast.Streamer.Singleton");
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        if (singleton) CloseHandle(singleton);
         if (!minimized) {
             if (HWND existing = FindWindowW(kWindowClass, nullptr)) PostMessageW(existing, WM_APP_SHOW, 0, 0);
         }
@@ -471,6 +483,8 @@ static int RunStreamer(HINSTANCE instance, PWSTR cmdLine) {
     if (!App::Get().Init()) {
         input::ShutdownCaptureHost();
         if (!supervisedByService) MessageBoxW(nullptr, ShellStrings().netFail, L"RinCast Streamer", MB_ICONERROR);
+        CoUninitialize();
+        if (singleton) CloseHandle(singleton);
         return 1;
     }
 
@@ -495,6 +509,14 @@ static int RunStreamer(HINSTANCE instance, PWSTR cmdLine) {
     g_hwnd = CreateWindowExW(0, kWindowClass, L"RinCast Streamer", WS_OVERLAPPEDWINDOW,
                              work.left + (work.right - work.left - w) / 2,
                              work.top + (work.bottom - work.top - h) / 2, w, h, nullptr, nullptr, instance, nullptr);
+    if (!g_hwnd) {
+        RC_LOGE("CreateWindowExW failed: %lu", GetLastError());
+        App::Get().Shutdown();
+        input::ShutdownCaptureHost();
+        CoUninitialize();
+        if (singleton) CloseHandle(singleton);
+        return 1;
+    }
 
     App::Get().SetUiSink([](const std::string& json) {
         if (!g_hwnd) return;

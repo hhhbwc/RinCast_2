@@ -1,6 +1,9 @@
 // Android XR (Samsung Galaxy XR): its controllers answer to the Touch profile, and hand tracking,
 // most people's main input there, is a permission the user grants at run time.
 #include "../headset.h"
+
+#include <cstring>
+
 #include "rc/platform.h"
 
 namespace rv {
@@ -10,6 +13,11 @@ namespace {
 class AndroidXrHeadset : public Headset {
    public:
     const char* Family() const override { return "Android XR"; }
+    const char* SettingsName() const override {
+        static constexpr const char* kKey = "device.androidxr.settings";
+        const char* localized = Tr(kKey);
+        return (localized && std::strcmp(localized, kKey) != 0) ? localized : "Android XR settings";
+    }
 
     // The Galaxy XR, the one Android XR headset so far.
     bool PanelSize(uint32_t& width, uint32_t& height) const override {

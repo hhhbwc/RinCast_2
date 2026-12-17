@@ -21,16 +21,40 @@ enum : uint16_t {
     VK_PLAY = 0xB3,
 };
 
+constexpr size_t kMaxSwipePts = 2048;
+constexpr size_t kMaxTrailPts = 512;
+
+bool ParseInt(const std::string& s, size_t offset, int& out) {
+    if (offset >= s.size()) return false;
+    size_t i = offset;
+    bool neg = false;
+    if (s[i] == '-') {
+        neg = true;
+        ++i;
+    } else if (s[i] == '+') {
+        ++i;
+    }
+    if (i >= s.size()) return false;
+    int64_t val = 0;
+    for (; i < s.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c < '0' || c > '9') return false;
+        val = val * 10 + (c - '0');
+        if (val > 1000000000LL) return false;
+    }
+    out = static_cast<int>(neg ? -val : val);
+    return true;
+}
+
 uint16_t Named(const std::string& a) {
     static const std::map<std::string, uint16_t> m = {
         {"back", VK_BACK}, {"enter", VK_ENTER}, {"space", VK_SPACE}, {"tab", VK_TAB}, {"esc", VK_ESC}, {"del", VK_DEL},
         {"left", VK_LEFT}, {"right", VK_RIGHT}, {"up", VK_UP}, {"down", VK_DOWN}, {"ins", VK_INS}, {"home", VK_HOME},
         {"end", VK_END}, {"pgup", VK_PGUP}, {"pgdn", VK_PGDN}, {"prtsc", VK_PRTSC}, {"scrlk", VK_SCRLK}, {"pause", VK_PAUSE}};
     if (auto it = m.find(a); it != m.end()) return it->second;
-    if (a.size() >= 2 && a.size() <= 3 && a[0] == 'f' &&
-        std::all_of(a.begin() + 1, a.end(), [](unsigned char c) { return std::isdigit(c) != 0; })) {
-        const int n = std::stoi(a.substr(1));
-        if (n >= 1 && n <= 24) return uint16_t(VK_F1 + n - 1);
+    if (a.size() >= 2 && a.size() <= 3 && a[0] == 'f') {
+        int n = 0;
+        if (ParseInt(a, 1, n) && n >= 1 && n <= 24) return uint16_t(VK_F1 + n - 1);
     }
     return 0;
 }
@@ -57,6 +81,36 @@ bool StartsWith(const std::string& s, const char* p) { return s.rfind(p, 0) == 0
 
 Color Rgb(const Data::Rgba& c, float a = -1) { return {c[0] / 255.f, c[1] / 255.f, c[2] / 255.f, a >= 0 ? a : c[3] / 255.f}; }
 
+struct LayoutSig {
+    std::string layout, page, lang, fmt, bar, bottom, theme, lgroup;
+    bool words = false, directVk = false, swipe = false, curved = false, panel = false;
+    int lpage = 0, ecat = 0, epage = 0, etone = 0;
+    size_t efavSize = 0, erecentSize = 0;
+    uint64_t emojiListVersion = 0;
+
+    bool operator==(const LayoutSig& o) const {
+        return words == o.words && directVk == o.directVk && swipe == o.swipe && curved == o.curved &&
+               panel == o.panel && lpage == o.lpage && ecat == o.ecat && epage == o.epage && etone == o.etone &&
+               efavSize == o.efavSize && erecentSize == o.erecentSize && emojiListVersion == o.emojiListVersion &&
+               layout == o.layout && page == o.page && lang == o.lang && fmt == o.fmt && bar == o.bar &&
+               bottom == o.bottom && theme == o.theme && lgroup == o.lgroup;
+    }
+    bool operator!=(const LayoutSig& o) const { return !(*this == o); }
+};
+
+struct KbRuntimeCache {
+    const Keyboard* owner = nullptr;
+    bool hasCapsKey = false;
+    bool palReady = false;
+    bool hasOutline = false;
+    Color colKey, colMod, colBar, colOn, colGo, colRec, colAccent, colText, colSub, colOutline;
+    LayoutSig sig;
+    bool sigValid = false;
+    size_t previewN[2] = {0, 0};
+};
+
+KbRuntimeCache g_kbCache;
+
 }  // namespace
 
 const std::vector<std::string>& Keyboard::ThemeNames() { return Data::Get().ThemeOrder(); }
@@ -69,12 +123,15 @@ bool Keyboard::Init(const Assets& assets, Output out) {
     m_clicks.Load(assets);
     LoadImages(assets);
     ConfChanged();
+    Layout();
+    WarmSwipe();
     return true;
 }
 
 void Keyboard::ConfChanged() {
     Data& d = Data::Get();
     if (!d.HasLang(m_conf.lang)) m_conf.lang = "en-US";
+    m_conf.scale = std::clamp(std::isfinite(m_conf.scale) ? m_conf.scale : d.scale, 0.25f, 2.0f);
     m_st.layout = m_conf.layout;
     m_st.lang = m_conf.lang;
     m_st.fmt = m_conf.fmt;
@@ -85,6 +142,7 @@ void Keyboard::ConfChanged() {
     m_st.curved = m_conf.curved;
     m_st.panel = m_conf.panel;
     m_st.etone = m_conf.tone;
+    ++m_emojiListVersion;
     m_layoutKey.clear();
 }
 
@@ -100,18 +158,29 @@ void Keyboard::Save() {
     if (m_out.saved) m_out.saved();
 }
 
-void Keyboard::ReleaseDirectShift() {
-    if (!m_directShiftDown) return;
-    if (m_out.key) m_out.key(VK_SHIFT, false);
-    m_directShiftDown = false;
+void Keyboard::ClearComposition() {
+    m_romajiBuf.clear();
+    m_units.clear();
+    m_composed.clear();
+    m_curWord.clear();
+    m_wordMode = "type";
+    m_lastSwipe.clear();
+    m_previewWord.clear();
+    m_wordList.clear();
+    m_wordSel = -1;
+    m_wordsDue = false;
+    m_autoSpace = false;
+    m_afterLetter = false;
 }
 
 void Keyboard::CancelSlot(int sl) {
+    if (sl < 0 || sl >= 2) return;
     Slot& s = m_slots[sl];
     s.hover = s.held = s.ehold = s.flick = -1;
     s.eholdDone = false;
     s.pressedUntil = 0.0f;
     s.swipe.reset();
+    if (g_kbCache.owner == this) g_kbCache.previewN[sl] = 0;
 }
 
 void Keyboard::SetVisible(bool visible) {
@@ -120,11 +189,10 @@ void Keyboard::SetVisible(bool visible) {
     m_clicks.SetOpen(visible && m_conf.sound != "off");
     if (!visible) {
         for (int s = 0; s < 2; s++) CancelSlot(s);
-        ReleaseDirectShift();
         kb::ResetTransientMods(m_st.caps, m_st.locks, m_st.shift, m_st.ctrl, m_st.altm, m_st.meta, m_st.fn, m_shiftTyped);
         m_repeat.reset();
         m_shiftLock.reset();
-        m_previewWord.clear();
+        ClearComposition();
     }
 }
 
@@ -133,10 +201,10 @@ void Keyboard::SetDirectVk(bool on) {
     m_directVk = on;
     m_layoutKey.clear();
     for (int s = 0; s < 2; s++) CancelSlot(s);
-    ReleaseDirectShift();
     kb::ResetTransientMods(m_st.caps, m_st.locks, m_st.shift, m_st.ctrl, m_st.altm, m_st.meta, m_st.fn, m_shiftTyped);
     m_repeat.reset();
     m_shiftLock.reset();
+    ClearComposition();
 }
 
 bool Keyboard::DirectVkActive() const {
@@ -145,22 +213,59 @@ bool Keyboard::DirectVkActive() const {
     return !lang.romaji && lang.ime.empty();
 }
 
-Pose Keyboard::PlaceInFront(const Pose& head) const {
+Pose Keyboard::PlaceInFront(const Pose& head, const Pose* below, float belowHeightM, float gapM) const {
     const Data& d = Data::Get();
     Vec3 fwd = head.Forward();
-    fwd.y = 0;
+    // The same hysteresis state the dock and the other panels read. A plain > 0.25f test here
+    // used to disagree with them inside the [0.25, 0.40] deadband, which put the keyboard and
+    // the dock in two different frames: they overlapped and faced each other at odd angles.
+    const bool steep = UpdateSteepHysteresis(std::fabs(fwd.y), SharedPlaceSteep());
+    if (!steep) fwd.y = 0;
     fwd = Normalize(fwd);
+    const Vec3 up = steep ? Normalize(head.orientation.Rotate({0, 1, 0})) : Vec3{0, 1, 0};
     Pose p;
-    p.position = head.position + fwd * d.distance;
-    p.position.y -= d.drop;
-    // upright and facing you, then turned to face the eyes from below and leaning back a little
-    // more, like a laptop's keyboard (BetterFrame's tilt)
-    const Quat upright = WindowManager::FaceTowards(p.position, {head.position.x, p.position.y, head.position.z});
-    const float lean = std::atan2(d.drop, d.distance) + d.tilt * kPi / 180;
-    // the way that leans its top away: the top edge (+y) moves away from the eyes
-    const Quat a = upright * Quat::AxisAngle({1, 0, 0}, lean), b = upright * Quat::AxisAngle({1, 0, 0}, -lean);
-    const Vec3 away = Normalize(Vec3{fwd.x, 0, fwd.z});
-    p.orientation = Dot(a.Rotate({0, 1, 0}), away) > Dot(b.Rotate({0, 1, 0}), away) ? a : b;
+    p.position = head.position + fwd * d.distance - up * d.drop;
+    auto orientForPos = [&](const Vec3& pos) {
+        if (steep) {
+            // Reclining or lying down: face the eyes with head-aligned up, then lean top away.
+            const Quat facing = WindowManager::FaceTowards(pos, head.position, &head.orientation);
+            const float lean = d.tilt * kPi / 180;
+            const Quat a = facing * Quat::AxisAngle({1, 0, 0}, lean), b = facing * Quat::AxisAngle({1, 0, 0}, -lean);
+            return Dot(a.Rotate({0, 1, 0}), fwd) > Dot(b.Rotate({0, 1, 0}), fwd) ? a : b;
+        }
+        // upright and facing you, then turned to face the eyes from below and leaning back slightly
+        const Quat upright = WindowManager::FaceTowards(pos, {head.position.x, pos.y, head.position.z});
+        const float actualDrop = std::max(0.f, head.position.y - pos.y);
+        const float horizDist = std::max(0.1f, Length(Vec3{pos.x - head.position.x, 0, pos.z - head.position.z}));
+        const float lean = std::atan2(actualDrop, horizDist) + d.tilt * kPi / 180;
+        // the way that leans its top away: the top edge (+y) moves away from the eyes
+        const Quat a = upright * Quat::AxisAngle({1, 0, 0}, lean), b = upright * Quat::AxisAngle({1, 0, 0}, -lean);
+        const Vec3 away = Normalize(Vec3{fwd.x, 0, fwd.z});
+        return Dot(a.Rotate({0, 1, 0}), away) > Dot(b.Rotate({0, 1, 0}), away) ? a : b;
+    };
+    p.orientation = orientForPos(p.position);
+    if (!below) return p;
+    // Stay clear of the panel above: push the keyboard down along `up` until its top edge is at
+    // least `gapM` under that panel's bottom edge, measured from the eye. Solved in closed form
+    // rather than nudged, so it holds whatever the keyboard's size or the other panel's height.
+    const float kbHeightM = m_widthM * (m_W > 0 ? m_H / m_W : 0.4375f);
+    const Vec3 topEdge = p.position + p.orientation.Rotate({0, 1, 0}) * (kbHeightM * 0.5f);
+    const Vec3 otherBottom = below->position - below->orientation.Rotate({0, 1, 0}) * (belowHeightM * 0.5f);
+    const Vec3 toTop = topEdge - head.position;
+    const Vec3 toOther = otherBottom - head.position;
+    // Angles below the eye's horizontal-forward line, in the placement frame.
+    const float kbFwd = Dot(toTop, fwd), kbUp = Dot(toTop, up);
+    const float otherFwd = Dot(toOther, fwd), otherUp = Dot(toOther, up);
+    if (kbFwd <= 1e-4f || otherFwd <= 1e-4f) return p;  // behind or beside the eye: nothing to solve
+    const float otherAngle = std::atan2(-otherUp, otherFwd);
+    const float wantAngle = otherAngle + std::atan2(gapM, std::max(otherFwd, 1e-3f));
+    const float haveAngle = std::atan2(-kbUp, kbFwd);
+    if (haveAngle >= wantAngle || wantAngle >= kPi * 0.48f) return p;
+    // Moving down by delta raises the angle to atan2(-(kbUp - delta), kbFwd).
+    const float delta = kbUp + kbFwd * std::tan(wantAngle);
+    if (!(delta > 0.f) || !std::isfinite(delta)) return p;
+    p.position = p.position - up * delta;
+    p.orientation = orientForPos(p.position);
     return p;
 }
 
@@ -174,8 +279,8 @@ void Keyboard::LoadImages(const Assets& assets) {
     if (assets.Read("keyboard/icons.png", file)) {
         std::vector<uint8_t> px = DecodeImage(file, 4, w, h);
         // White icons: the clear pixels white too, so they don't darken the edges when scaled
-        for (size_t i = 0; i < px.size(); i += 4) px[i] = px[i + 1] = px[i + 2] = px[i + 3] ? px[i] : 255;
-        if (!px.empty()) UploadImageTexture(px.data(), w, h, 4, true, true, m_icons);
+        for (size_t i = 0; i + 3 < px.size(); i += 4) px[i] = px[i + 1] = px[i + 2] = px[i + 3] ? px[i] : 255;
+        if (w > 0 && h > 0 && px.size() >= size_t(w) * size_t(h) * 4) UploadImageTexture(px.data(), w, h, 4, true, true, m_icons);
     }
     try {
         const auto j = nlohmann::json::parse(assets.ReadText("keyboard/icons.json"));
@@ -198,9 +303,11 @@ void Keyboard::LoadEmoji() {
     if (!m_assets->Read("keyboard/emoji-color.jpg", color) || !m_assets->Read("keyboard/emoji-alpha.png", alpha)) return;
     std::vector<uint8_t> px = DecodeImage(color, 4, w, h);
     const std::vector<uint8_t> a = DecodeImage(alpha, 1, aw, ah);
-    if (px.empty() || a.size() != size_t(w) * h) return;
+    if (w <= 0 || h <= 0 || aw != w || ah != h) return;
+    const size_t n = size_t(w) * size_t(h);
+    if (px.size() < n * 4 || a.size() < n) return;
     // The colour was saved on black: back to its own colour where it shows
-    for (size_t i = 0, n = size_t(w) * h; i < n; i++) {
+    for (size_t i = 0; i < n; i++) {
         const int al = a[i];
         uint8_t* p = &px[i * 4];
         for (int c = 0; c < 3; c++) p[c] = al ? uint8_t(std::min(255, p[c] * 255 / al)) : 0;
@@ -229,9 +336,25 @@ Color Keyboard::Pal(const char* name, float alpha) const {
 
 void Keyboard::Layout() {
     const Data& d = Data::Get();
-    if (m_palFor != m_conf.theme) {
+    if (g_kbCache.owner != this) {
+        g_kbCache = {};
+        g_kbCache.owner = this;
+    }
+    if (m_palFor != m_conf.theme || !g_kbCache.palReady) {
         m_pal = d.Theme(m_conf.theme);
         m_palFor = m_conf.theme;
+        g_kbCache.colKey = Pal("key");
+        g_kbCache.colMod = Pal("mod");
+        g_kbCache.colBar = Pal("bar");
+        g_kbCache.colOn = Pal("on");
+        g_kbCache.colGo = Pal("go");
+        g_kbCache.colRec = Pal("rec");
+        g_kbCache.colAccent = Pal("accent");
+        g_kbCache.colText = Pal("text");
+        g_kbCache.colSub = Pal("sub");
+        g_kbCache.hasOutline = m_pal.count("outline") != 0;
+        g_kbCache.colOutline = g_kbCache.hasOutline ? Pal("outline") : Color{0, 0, 0, 0};
+        g_kbCache.palReady = true;
     }
     m_st.barpos = m_conf.bar;
     m_st.bottomrow = m_conf.bottom;
@@ -246,6 +369,13 @@ void Keyboard::Layout() {
     m_margin = m_upx * 0.2f;
     const std::vector<Row> abc = d.RowsFor(m_st.layout, "abc", m_st.lang, m_st.fmt, m_st);
     const int refRows = int(abc.size());
+    g_kbCache.hasCapsKey = false;
+    for (const Row& r : abc)
+        for (const Key& k : r)
+            if (k.act == "caps") {
+                g_kbCache.hasCapsKey = true;
+                break;
+            }
     const std::vector<Row> rows = m_st.page == "abc" ? abc : d.RowsFor(m_st.layout, m_st.page, m_st.lang, m_st.fmt, m_st);
     const float barH = m_uph * 0.6f;
     const bool showWords = m_st.words && !DirectVkActive();
@@ -332,14 +462,18 @@ void Keyboard::Layout() {
         for (const Item& it : m_items) take(it);
         take(m_grab);
         take(m_resize);
+        take(m_rotate);
         if (stripH > 0) take({Key{}, m_gx0, m_stripY0, m_gx1, m_stripY1});
         m_panel = {std::max(1.f, x0 - pad), std::max(m_top + 1, yy0 - pad), std::min(m_W - 2, x1 + pad),
                    std::min(m_H - 2, y1 + pad * 0.6f)};
+    } else {
+        m_panel = {};
     }
 }
 
 void Keyboard::SizeWindow(Window& w) {
     const int cw = int(m_W), ch = int(std::ceil(m_H));
+    if (cw <= 0 || ch <= 0 || !(m_upx > 0.f)) return;
     // the resize corner sets the scale; the layout sets the rest
     const Data& d = Data::Get();
     const auto& pitch = m_st.layout == "minimal" ? d.pitchMinimal : m_st.layout == "advanced" ? d.pitchAdvanced : d.pitchFull;
@@ -400,9 +534,10 @@ float Keyboard::FitFont(UiRenderer& R, const std::string& text, float px, float 
 
 void Keyboard::DrawIcon(UiRenderer& R, const std::string& kind, float cx, float cy, float s, const Color& c) {
     auto it = m_iconCells.find(kind);
-    if (it == m_iconCells.end() || !m_icons.id) return;
+    if (it == m_iconCells.end() || !m_icons.id || m_iconsW <= 0 || m_iconsH <= 0) return;
     s = std::floor(s);
     const auto& [x, y, w, h] = it->second;
+    if (w <= 0 || h <= 0) return;
     R.ImageRegion(m_icons.id, {std::round(cx - s / 2), std::round(cy - s / 2), s, s * h / w}, x / m_iconsW, y / m_iconsH,
                   (x + w) / m_iconsW, (y + h) / m_iconsH, c);
 }
@@ -410,11 +545,15 @@ void Keyboard::DrawIcon(UiRenderer& R, const std::string& kind, float cx, float 
 void Keyboard::DrawEmoji(UiRenderer& R, const std::string& e, float cx, float cy, float size) {
     if (!m_emojiLoaded) LoadEmoji();
     auto it = m_emojiCells.find(e);
-    if (it == m_emojiCells.end() || !m_emoji.id) {
+    if (it == m_emojiCells.end() || !m_emoji.id || m_emojiW <= 0 || m_emojiH <= 0) {
         DrawText(R, e, cx, cy, size * 0.8f, Pal("text"));  // no picture: as text, like BetterFrame without the font
         return;
     }
     const auto& [x, y, w, h] = it->second;
+    if (w <= 0 || h <= 0) {
+        DrawText(R, e, cx, cy, size * 0.8f, Pal("text"));
+        return;
+    }
     const float sc = size / std::max(w, h);
     const float dw = std::max(1.f, std::round(w * sc)), dh = std::max(1.f, std::round(h * sc));
     R.ImageRegion(m_emoji.id, {std::floor(cx - dw / 2), std::floor(cy - dh / 2), dw, dh}, x / m_emojiW, y / m_emojiH,
@@ -467,13 +606,15 @@ void Keyboard::Draw(UiRenderer& R, float now) {
     const Item& g = m_grab;
     R.RectFill({g.x0, g.y0, g.W(), g.H()}, Pal("grab"), g.H() / 2);
     // the corner handles: resize (bottom right) and tilt (bottom left)
-    for (const Item* h : {&m_resize, &m_rotate}) {
-        auto it = m_iconCells.find(h == &m_resize ? "resize" : "rotate");
-        if (it == m_iconCells.end()) continue;
-        const float s = h->W() / m_handleBox, m = m_handleMargin * s;
-        const auto& [x, y, w, hh] = it->second;
-        R.ImageRegion(m_icons.id, {h->x0 - m, h->y0 - m, h->W() + 2 * m, h->H() + 2 * m}, x / m_iconsW, y / m_iconsH,
-                      (x + w) / m_iconsW, (y + hh) / m_iconsH, Pal("grab"));
+    if (m_icons.id && m_iconsW > 0 && m_iconsH > 0 && m_handleBox > 0) {
+        for (const Item* h : {&m_resize, &m_rotate}) {
+            auto it = m_iconCells.find(h == &m_resize ? "resize" : "rotate");
+            if (it == m_iconCells.end()) continue;
+            const float s = h->W() / m_handleBox, m = m_handleMargin * s;
+            const auto& [x, y, w, hh] = it->second;
+            R.ImageRegion(m_icons.id, {h->x0 - m, h->y0 - m, h->W() + 2 * m, h->H() + 2 * m}, x / m_iconsW, y / m_iconsH,
+                          (x + w) / m_iconsW, (y + hh) / m_iconsH, Pal("grab"));
+        }
     }
     if (m_stripY1 > m_stripY0)  // the word bar
         R.RectFill({m_gx0, m_stripY0, m_gx1 - m_gx0, m_stripY1 - m_stripY0}, Pal("strip"), (m_stripY1 - m_stripY0) * 0.35f);
@@ -486,11 +627,20 @@ void Keyboard::DrawKeys(UiRenderer& R) {
     const bool up = m_st.shift != m_st.caps;
     const int alt = m_st.alt;
     const auto& layer = LayerMap();
+    const bool cacheOk = g_kbCache.owner == this && g_kbCache.palReady;
     // (Shift stands in for Caps Lock only on a layout with no Caps key of its own, like Minimal)
-    bool layCaps = false;
-    for (const Row& r : d.RowsFor(m_st.layout, "abc", m_st.lang, m_st.fmt, m_st))
-        for (const Key& k : r) layCaps = layCaps || k.act == "caps";
-    const bool capsOnShift = m_st.caps && !layCaps;
+    const bool capsOnShift = m_st.caps && !(g_kbCache.owner == this && g_kbCache.hasCapsKey);
+    const Color colKey = cacheOk ? g_kbCache.colKey : Pal("key");
+    const Color colMod = cacheOk ? g_kbCache.colMod : Pal("mod");
+    const Color colBar = cacheOk ? g_kbCache.colBar : Pal("bar");
+    const Color colOn = cacheOk ? g_kbCache.colOn : Pal("on");
+    const Color colGo = cacheOk ? g_kbCache.colGo : Pal("go");
+    const Color colRec = cacheOk ? g_kbCache.colRec : Pal("rec");
+    const Color colAccent = cacheOk ? g_kbCache.colAccent : Pal("accent");
+    const Color colText = cacheOk ? g_kbCache.colText : Pal("text");
+    const Color colSub = cacheOk ? g_kbCache.colSub : Pal("sub");
+    const bool hasOutline = cacheOk ? g_kbCache.hasOutline : (m_pal.count("outline") != 0);
+    const Color colOutline = cacheOk ? g_kbCache.colOutline : (hasOutline ? Pal("outline") : Color{0, 0, 0, 0});
     for (const Item& it : m_items) {
         const Key& k = it.k;
         if (k.ghost) continue;
@@ -502,16 +652,21 @@ void Keyboard::DrawKeys(UiRenderer& R) {
                          (k.act == "super" && m_st.meta) || (k.act == "numlock" && m_st.numlock) || (k.altkey && alt >= 0);
         const bool fnOn = m_st.fn && d.HasFn(k.act);
         const bool accented = (k.ch && layer.count(*k.ch)) || fnOn;
-        const char* fill = k.rec ? "rec" : k.bar && k.on ? "on" : k.bar ? "bar" : k.go ? "go" : lit ? "on" : accented ? "accent"
-                           : k.mod ? "mod" : "key";
-        const Color fc = Pal(fill);
+        const Color fc = k.rec ? colRec
+                         : (k.bar && k.on) ? colOn
+                         : k.bar ? colBar
+                         : k.go ? colGo
+                         : lit ? colOn
+                         : accented ? colAccent
+                         : k.mod ? colMod
+                                 : colKey;
         const Rect box{x0, y0, x1 - x0, y1 - y0};
-        if (m_pal.count("outline")) R.RectBorder(box, fc, h * 0.2f, Pal("outline"), std::max(1.f, std::floor(h * 0.04f)));
+        if (hasOutline) R.RectBorder(box, fc, h * 0.2f, colOutline, std::max(1.f, std::floor(h * 0.04f)));
         else R.RectFill(box, fc, h * 0.2f);
         if (m_st.locks.count(k.act) || (k.act == "caps" && m_st.caps) || (k.act == "shift" && capsOnShift)) {
             // locked on (a double tap): a short bar along the bottom, like a laptop's Caps Lock light
             const float pad = h * 0.22f, by = y1 - h * 0.13f;
-            R.RectFill({x0 + pad, by - h * 0.03f, x1 - x0 - 2 * pad, h * 0.06f}, Pal("text"), h * 0.03f);
+            R.RectFill({x0 + pad, by - h * 0.03f, x1 - x0 - 2 * pad, h * 0.06f}, colText, h * 0.03f);
         }
         std::string label = k.label, sub;
         if (k.ch) {
@@ -533,14 +688,14 @@ void Keyboard::DrawKeys(UiRenderer& R) {
         if (!k.np.empty() && !m_st.numlock) label = k.nplabel.empty() ? k.label : k.nplabel;
         if (k.act == "shift" && capsOnShift && !lang.kana) label = "Caps";
         const float cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
-        const Color text = Pal("text");
+        const Color& text = colText;
         if (fnOn) {  // Fn is on: what this key does now
             const std::string name = d.FnName(k.act);
             DrawText(R, name, cx, cy, FitFont(R, name, h * 0.3f, (x1 - x0) * 0.86f), text);
         } else if (k.emoji) {
             DrawEmoji(R, k.label, cx, cy, h * (k.bar ? 0.7f : 0.74f));
         } else if (!k.icon.empty() && k.off && (k.icon == "left" || k.icon == "right")) {
-            DrawIcon(R, k.icon, cx, cy, h * 0.5f, Pal("sub"));  // a page arrow with nowhere to go: dimmed
+            DrawIcon(R, k.icon, cx, cy, h * 0.5f, colSub);  // a page arrow with nowhere to go: dimmed
         } else if (!k.icon.empty()) {
             static const std::map<std::string, float> sizes = {
                 {"mic", 0.72f}, {"sound", 0.64f}, {"panel", 0.74f}, {"globe", 0.64f}, {"preview", 0.68f}, {"words", 0.66f},
@@ -557,7 +712,7 @@ void Keyboard::DrawKeys(UiRenderer& R) {
         } else if (k.bar && !k.sample.empty()) {  // the layout picker: its name, and its first letters underneath
             DrawText(R, label, cx, cy - h * 0.14f, FitFont(R, label, h * 0.34f, (x1 - x0) - h * 0.35f), text);
             DrawText(R, k.sample, cx, cy + h * 0.24f, FitFont(R, k.sample, h * 0.2f, (x1 - x0) * 0.8f),
-                     k.on ? Color(205 / 255.f, 222 / 255.f, 240 / 255.f, 1) : Pal("sub"));
+                     k.on ? Color(205 / 255.f, 222 / 255.f, 240 / 255.f, 1) : colSub);
         } else if (k.bar) {
             const float px = k.fitlabel ? FitFont(R, label, h * 0.4f, (x1 - x0) - h * 0.35f) : m_barPx;
             DrawText(R, label, cx, cy, px, text);
@@ -566,11 +721,11 @@ void Keyboard::DrawKeys(UiRenderer& R) {
         } else if (k.center) {
             DrawText(R, label, cx, cy, FitFont(R, label, h * 0.32f, (x1 - x0) * 0.84f), text);
         } else {
-            if (!sub.empty()) DrawText(R, sub, cx, cy - h * 0.22f, h * 0.19f, Pal("sub"));
+            if (!sub.empty()) DrawText(R, sub, cx, cy - h * 0.22f, h * 0.19f, colSub);
             DrawText(R, label, cx, cy + h * (sub.empty() ? 0.03f : 0.12f), FitFont(R, label, h * (sub.empty() ? 0.35f : 0.3f), (x1 - x0) * 0.86f),
                      text);
         }
-        if (k.fav && !fnOn) {  // one of your favorites: a small star in its corner
+        if (k.fav && !fnOn && m_icons.id && m_iconsW > 0 && m_iconsH > 0) {  // one of your favorites: a small star in its corner
             auto st = m_iconCells.find("star");
             if (st != m_iconCells.end()) {
                 const float r = h * 0.1f, s = r / 0.48f, sx = x1 - h * 0.17f, sy = y0 + h * 0.17f;
@@ -587,10 +742,12 @@ void Keyboard::DrawOverlays(UiRenderer& R, float now) {
     // the swipe line: a glowing stroke fading toward its tail, the last moment of the swipe only
     for (Slot& s : m_slots) {
         if (!s.swipe || s.swipe->held || s.swipe->pts.size() < 2 || !DrawSwipe(*s.swipe)) continue;
-        std::vector<Pt> pts = s.swipe->trail;
+        const auto& pts = s.swipe->trail;
+        if (pts.size() < 2) continue;
         const auto& tt = s.swipe->trailT;
-        size_t cut = pts.size() >= 2 ? pts.size() - 2 : 0;
-        for (size_t i = 0; i < tt.size(); i++)
+        const size_t tCount = std::min(pts.size(), tt.size());
+        size_t cut = pts.size() - 2;
+        for (size_t i = 0; i < tCount; i++)
             if (now - tt[i] < 0.35f) {
                 cut = i;
                 break;
@@ -601,14 +758,15 @@ void Keyboard::DrawOverlays(UiRenderer& R, float now) {
             got += std::hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y);
             i--;
         }
-        cut = std::min(cut, i);
-        pts.erase(pts.begin(), pts.begin() + std::min(cut, pts.size() - 2));
-        const size_t n = pts.size();
-        for (size_t j = 0; j + 1 < n; j++) {
-            const float f = float(j + 1) / float(n - 1), v = 0.9f * std::pow(f, 1.5f);
+        const size_t start = std::min(std::min(cut, i), pts.size() - 2);
+        const size_t count = pts.size() - start;
+        for (size_t j = start; j + 1 < pts.size(); j++) {
+            const float f = float(j - start + 1) / float(count - 1), v = 0.9f * std::pow(f, 1.5f);
             if (v < 6 / 255.f) continue;
             const Pt a = pts[j], b = pts[j + 1];
-            const int steps = std::max(1, int(std::hypot(b.x - a.x, b.y - a.y) / 3));
+            const float segLen = std::hypot(b.x - a.x, b.y - a.y);
+            if (!std::isfinite(segLen)) continue;
+            const int steps = std::clamp(int(segLen / 5.f), 1, 128);
             for (int k = 0; k <= steps; k++) {
                 const float x = a.x + (b.x - a.x) * k / steps, y = a.y + (b.y - a.y) * k / steps;
                 R.Circle(x, y, 7, Color(90 / 255.f, 160 / 255.f, 1, v * 0.12f));
@@ -623,6 +781,7 @@ void Keyboard::DrawOverlays(UiRenderer& R, float now) {
             while (size > H * 0.25f && R.Measure(text, std::floor(size), Face::Keys) > cw * 0.9f) size *= 0.9f;
             while (Length(text) > 2 && R.Measure(text, std::floor(size), Face::Keys) > cw * 0.9f) {
                 auto cs = Chars(text);
+                if (cs.size() <= 2) break;
                 cs.resize(cs.size() - 2);
                 text.clear();
                 for (auto& c2 : cs) text += c2;
@@ -631,10 +790,12 @@ void Keyboard::DrawOverlays(UiRenderer& R, float now) {
             DrawText(R, text, cx, cy, size, c);
         };
         bool swiping = false;
-        for (Slot& s : m_slots) swiping = swiping || (s.swipe && s.swipe->pts.size() > 1 && RealSwipe(*s.swipe));
+        for (Slot& s : m_slots)
+            swiping = swiping || (s.swipe && !s.swipe->held && s.swipe->pts.size() > 1 && RealSwipe(*s.swipe));
         if (swiping) {
             if (!m_previewWord.empty()) {
-                const float w = R.Measure(m_previewWord, std::floor(H * 0.5f), Face::Keys) + H * 0.9f, cx = m_gx0 + tw / 2;
+                const float w = std::min(tw * 0.7f, R.Measure(m_previewWord, std::floor(H * 0.5f), Face::Keys) + H * 0.9f);
+                const float cx = m_gx0 + tw / 2;
                 R.RectFill({cx - w / 2, m_stripY0 + H * 0.12f, w, H * 0.76f}, Pal("accent"), H * 0.38f);
                 put(m_previewWord, cx, tw * 0.6f, Pal("text"), H * 0.5f);
             }
@@ -691,7 +852,7 @@ void Keyboard::DrawOverlays(UiRenderer& R, float now) {
             Data::Rgba kc = m_pal.count("key") ? m_pal.at("key") : Data::Rgba{42, 55, 69, 255};
             const Color bg(std::min(255, kc[0] + 22) / 255.f, std::min(255, kc[1] + 22) / 255.f, std::min(255, kc[2] + 22) / 255.f, 1);
             auto tc = m_iconCells.find("tail");
-            if (tc != m_iconCells.end()) {
+            if (tc != m_iconCells.end() && m_icons.id && m_iconsW > 0 && m_iconsH > 0) {
                 const auto& [ix, iy, iw, ih] = tc->second;
                 const float tw = tail * 2.2f;
                 R.ImageRegion(m_icons.id, {cx - tw / 2, byy + body - pad - 1, tw, bh - (body - pad - 1) - 1}, ix / m_iconsW,
@@ -745,21 +906,29 @@ void Keyboard::Build(UiRenderer& R, Window& w, float now) {
 }
 
 void Keyboard::Size(Window& w) {
-    const std::string key = m_st.layout + "|" + m_st.page + "|" + m_st.lang + "|" + m_st.fmt + "|" + m_conf.bar + "|" +
-                            m_conf.bottom + "|" + m_conf.theme + "|" + std::to_string(m_st.words) + "|" +
-                            std::to_string(DirectVkActive()) + "|" +
-                            m_st.lgroup + std::to_string(m_st.lpage) + "|" + std::to_string(m_st.ecat) + "|" + std::to_string(m_st.epage) + "|" + std::to_string(m_st.etone) +
-                            "|" + std::to_string(m_st.efav.size()) + std::to_string(m_st.erecent.size()) + "|" +
-                            std::to_string(m_st.swipe) + std::to_string(m_st.curved) + std::to_string(m_st.panel);
-    if (key != m_layoutKey) {
+    const bool directVk = DirectVkActive();
+    const bool sameOwner = g_kbCache.owner == this && g_kbCache.sigValid && !m_layoutKey.empty();
+    const LayoutSig& prev = g_kbCache.sig;
+    const bool unchanged =
+        sameOwner && prev.words == m_st.words && prev.directVk == directVk && prev.swipe == m_st.swipe &&
+        prev.curved == m_st.curved && prev.panel == m_st.panel && prev.lpage == m_st.lpage && prev.ecat == m_st.ecat &&
+        prev.epage == m_st.epage && prev.etone == m_st.etone && prev.efavSize == m_st.efav.size() &&
+        prev.erecentSize == m_st.erecent.size() && prev.emojiListVersion == m_emojiListVersion &&
+        prev.layout == m_st.layout && prev.page == m_st.page && prev.lang == m_st.lang && prev.fmt == m_st.fmt &&
+        prev.bar == m_conf.bar && prev.bottom == m_conf.bottom && prev.theme == m_conf.theme &&
+        prev.lgroup == m_st.lgroup;
+    if (!unchanged) {
         // a new layout: no key is held across it
         for (int sl = 0; sl < 2; sl++) CancelSlot(sl);
-        ReleaseDirectShift();
         kb::ResetTransientMods(m_st.caps, m_st.locks, m_st.shift, m_st.ctrl, m_st.altm, m_st.meta, m_st.fn, m_shiftTyped);
         m_repeat.reset();
         m_shiftLock.reset();
         Layout();
-        m_layoutKey = key;
+        g_kbCache.sig = {m_st.layout, m_st.page, m_st.lang, m_st.fmt, m_conf.bar, m_conf.bottom, m_conf.theme,
+                         m_st.lgroup, m_st.words, directVk, m_st.swipe, m_st.curved, m_st.panel, m_st.lpage,
+                         m_st.ecat, m_st.epage, m_st.etone, m_st.efav.size(), m_st.erecent.size(), m_emojiListVersion};
+        g_kbCache.sigValid = true;
+        m_layoutKey = "1";
     }
     SizeWindow(w);
 }
@@ -773,11 +942,13 @@ int Keyboard::ItemAt(float x, float y) const {
 }
 
 void Keyboard::Input(const PointerState* hands, float now) {
+    if (!hands) return;
     for (int sl = 0; sl < 2; sl++) {
         const PointerState& p = hands[sl];
         Slot& s = m_slots[sl];
-        const int h = p.hovering ? ItemAt(p.pos.x, p.pos.y) : -1;
-        if (p.hovering && !p.pressed) {
+        const bool posFinite = std::isfinite(p.pos.x) && std::isfinite(p.pos.y);
+        const int h = (p.hovering && posFinite) ? ItemAt(p.pos.x, p.pos.y) : -1;
+        if (p.hovering && !p.pressed && posFinite) {
             if (s.flick >= 0 && s.flick < int(m_items.size())) {  // flicking: where the ray goes picks the kana
                 const Item& it = m_items[s.flick];
                 const float dx = p.pos.x - s.flickAt.x, dy = p.pos.y - s.flickAt.y;
@@ -787,11 +958,22 @@ void Keyboard::Input(const PointerState* hands, float now) {
                 s.flickDir = dir;
             } else if (s.swipe) {  // swiping: follow the ray
                 Swipe& sw = *s.swipe;
-                sw.pts.push_back({p.pos.x, p.pos.y});
-                const Pt last = sw.trail.back();  // a steadied copy for drawing: no hand-shake zigzag
-                sw.trail.push_back({last.x + (p.pos.x - last.x) * 0.45f, last.y + (p.pos.y - last.y) * 0.45f});
+                const Pt cur{p.pos.x, p.pos.y};
+                if (sw.pts.empty() ||
+                    (sw.pts.size() < kMaxSwipePts && std::hypot(cur.x - sw.pts.back().x, cur.y - sw.pts.back().y) >= 1.0f)) {
+                    sw.pts.push_back(cur);
+                }
+                const Pt last = sw.trail.empty() ? cur : sw.trail.back();  // a steadied copy for drawing: no hand-shake zigzag
+                sw.trail.push_back({last.x + (cur.x - last.x) * 0.45f, last.y + (cur.y - last.y) * 0.45f});
                 sw.trailT.push_back(now);
-                if (h >= 0 && m_items[h].k.ch && std::find(sw.keys.begin(), sw.keys.end(), h) == sw.keys.end()) sw.keys.push_back(h);
+                if (sw.trail.size() > kMaxTrailPts && sw.trail.size() == sw.trailT.size()) {
+                    const size_t drop = sw.trail.size() - (kMaxTrailPts / 2);
+                    sw.trail.erase(sw.trail.begin(), sw.trail.begin() + ptrdiff_t(drop));
+                    sw.trailT.erase(sw.trailT.begin(), sw.trailT.begin() + ptrdiff_t(drop));
+                }
+                if (h >= 0 && h < int(m_items.size()) && m_items[h].k.ch &&
+                    std::find(sw.keys.begin(), sw.keys.end(), h) == sw.keys.end())
+                    sw.keys.push_back(h);
                 s.hover = h;
             } else {
                 s.hover = h;
@@ -808,15 +990,17 @@ void Keyboard::Input(const PointerState* hands, float now) {
 }
 
 void Keyboard::Pressed(int sl, int h, float now) {
+    if (sl < 0 || sl >= 2) return;
     Slot& s = m_slots[sl];
     if (s.swipe || s.ehold >= 0 || s.flick >= 0) Release(sl, now);  // the last press never let go: finish it first
     if (m_repeat && m_repeat->slot != sl) {
         // a new key pressed: the old one stops repeating, like a real keyboard
         const int o = m_repeat->slot;
-        if (m_slots[o].swipe && !m_slots[o].swipe->held) m_repeat.reset();
-        else Release(o, now);
+        if (o >= 0 && o < 2 && m_slots[o].swipe && !m_slots[o].swipe->held) m_repeat.reset();
+        else if (o >= 0 && o < 2) Release(o, now);
+        else m_repeat.reset();
     }
-    if (h < 0) return;
+    if (h < 0 || h >= int(m_items.size())) return;
     const Key k = m_items[h].k;
     s.hover = s.held = h;
     s.pressedUntil = now + 0.09f;
@@ -841,6 +1025,7 @@ void Keyboard::Pressed(int sl, int h, float now) {
         sw->caps = m_st.caps;
         sw->after = m_afterLetter;
         s.swipe = std::move(sw);
+        if (g_kbCache.owner == this) g_kbCache.previewN[sl] = 0;
         Sound(false);
         // held still on this one letter a little longer than usual (0.6 s): that's holding the key
         const std::string text = RepeatText(k);
@@ -863,6 +1048,7 @@ void Keyboard::Pressed(int sl, int h, float now) {
 }
 
 void Keyboard::Release(int sl, float now) {
+    if (sl < 0 || sl >= 2) return;
     Slot& s = m_slots[sl];
     if (s.ehold >= 0 && !s.eholdDone && s.ehold < int(m_items.size())) {  // an emoji tapped (not held): it types now
         const Key k = m_items[s.ehold].k;
@@ -871,11 +1057,7 @@ void Keyboard::Release(int sl, float now) {
     }
     s.ehold = -1;
     if (s.held >= 0 && s.held < int(m_items.size()) && m_items[s.held].k.act == "shift") {
-        if (m_directShiftDown) {
-            ReleaseDirectShift();
-            m_shiftTyped = false;
-            m_st.shift = false;
-        } else if (m_shiftTyped) {
+        if (m_shiftTyped) {
             // let go of a Shift held while typing: it turns off, like a real keyboard
             m_shiftTyped = false;
             m_st.shift = false;
@@ -885,10 +1067,15 @@ void Keyboard::Release(int sl, float now) {
     if (s.flick >= 0) FinishFlick(sl);
     if (s.swipe) FinishSwipe(sl, now);
     if (m_repeat && m_repeat->slot == sl) m_repeat.reset();
+    if (m_shiftLock && m_shiftLock->slot == sl) m_shiftLock.reset();
 }
 
 void Keyboard::Timers(float now) {
     Repeat* r = m_repeat.get();
+    if (r && (r->slot < 0 || r->slot >= 2)) {
+        m_repeat.reset();
+        r = nullptr;
+    }
     Swipe* sw = r ? m_slots[r->slot].swipe.get() : nullptr;
     if (sw && !sw->held && RealSwipe(*sw)) {
         m_repeat.reset();  // it turned into a swipe: no repeating
@@ -901,12 +1088,15 @@ void Keyboard::Timers(float now) {
     if (r && now >= r->next) {  // hold a key to repeat it
         if (sw) sw->held = true;  // held still on one letter: that's repeating, not a swipe
         const Slot& s = m_slots[r->slot];
-        if (s.held == r->item && s.hover == r->item && r->item < int(m_items.size())) {
+        if (r->item >= 0 && r->item < int(m_items.size()) && s.held == r->item && s.hover == r->item) {
             const Key k = m_items[r->item].k;
             if (!r->fn.empty()) {
-                const uint16_t vk = uint16_t(std::stoi(r->fn));
-                m_out.key(vk, true);
-                m_out.key(vk, false);
+                int vkInt = 0;
+                if (ParseInt(r->fn, 0, vkInt) && vkInt > 0 && vkInt <= 0xFFFF && m_out.key) {
+                    const uint16_t vk = uint16_t(vkInt);
+                    m_out.key(vk, true);
+                    m_out.key(vk, false);
+                }
             } else if (!r->text.empty() && m_conf.hold == "shift") {
                 // held: the capital (or the key's other character) instead, once
                 std::string alt = HeldVariant(k, r->text);
@@ -935,7 +1125,7 @@ void Keyboard::Timers(float now) {
             } else {
                 Press(k, true);
             }
-            if (m_repeat && r && r->next <= now) r->next = now + 0.05f;
+            if (m_repeat && m_repeat->next <= now) m_repeat->next = now + 0.05f;
         } else {
             m_repeat.reset();
         }
@@ -956,6 +1146,7 @@ void Keyboard::Timers(float now) {
             favs.erase(it);
         }
         m_st.efav = favs;
+        ++m_emojiListVersion;
         Save();
         Sound(true);
         Flash(added ? "Added to Favorites" : "Removed from Favorites", 1.5f);
@@ -963,25 +1154,10 @@ void Keyboard::Timers(float now) {
     if (m_shiftLock && now >= m_shiftLock->at) {
         const ShiftLock sl = *m_shiftLock;
         m_shiftLock.reset();
-        if (m_slots[sl.slot].held == sl.item && m_slots[sl.slot].hover == sl.item && m_st.shift && !m_st.caps && !m_shiftTyped) {
+        if (sl.slot >= 0 && sl.slot < 2 && sl.item >= 0 && m_slots[sl.slot].held == sl.item &&
+            m_slots[sl.slot].hover == sl.item && m_st.shift && !m_st.caps && !m_shiftTyped) {
             m_st.caps = true;  // Shift held: Caps Lock
             m_st.shift = false;
-            ReleaseDirectShift();
-        }
-    }
-    // A held Shift must be released if the finger is gone (tracking loss, layout swap, focus loss).
-    if (m_directShiftDown) {
-        bool stillHeld = false;
-        for (const Slot& s : m_slots) {
-            if (s.held >= 0 && s.held < int(m_items.size()) && m_items[s.held].k.act == "shift") {
-                stillHeld = true;
-                break;
-            }
-        }
-        if (!stillHeld) {
-            ReleaseDirectShift();
-            m_st.shift = false;
-            m_shiftTyped = false;
         }
     }
 }
@@ -1034,8 +1210,9 @@ std::string Keyboard::HeldVariant(const Key& k, const std::string& typed) const 
 
 std::string Keyboard::RepeatText(const Key& k) const {
     if (DirectVkActive()) return "";
+    if (!k.np.empty() && !m_st.numlock) return "";
     const Lang& lang = Data::Get().Language(m_st.lang);
-    if (m_st.ctrl || m_st.altm || lang.romaji || !lang.ime.empty()) return "";  // (a held key presses again instead)
+    if (m_st.ctrl || m_st.altm || m_st.meta || m_st.fn || lang.romaji || !lang.ime.empty()) return "";  // (a held key presses again instead)
     return CharFor(k);
 }
 
@@ -1059,7 +1236,10 @@ void Keyboard::ModsUsed() {
     if (!m_st.locks.count("ctrl")) m_st.ctrl = false;
     if (!m_st.locks.count("alt-mod")) m_st.altm = false;
     if (!m_st.locks.count("super")) m_st.meta = false;
-    if (!m_st.caps) m_st.shift = false;
+    if (m_st.shift && !m_st.caps) {
+        if (ShiftHeld()) m_shiftTyped = true;
+        else m_st.shift = false;
+    }
 }
 
 bool Keyboard::ShiftHeld() const {
@@ -1078,26 +1258,29 @@ void Keyboard::Sound(bool big) {
 }
 
 void Keyboard::Tap(uint16_t vk, bool withMods, bool withShift) {
-    std::vector<uint16_t> mods;
+    if (!m_out.key || vk == 0) return;
+    uint16_t mods[4];
+    int modCount = 0;
     if (withMods) {
-        if (m_st.ctrl) mods.push_back(VK_CTRL);
-        if (m_st.altm) mods.push_back(VK_ALT);
-        if (m_st.meta) mods.push_back(VK_WIN);
+        if (m_st.ctrl) mods[modCount++] = VK_CTRL;
+        if (m_st.altm) mods[modCount++] = VK_ALT;
+        if (m_st.meta) mods[modCount++] = VK_WIN;
     }
-    if (withShift && m_st.shift && !m_directShiftDown) mods.push_back(VK_SHIFT);
-    for (uint16_t m : mods) m_out.key(m, true);
+    if (withShift && m_st.shift) mods[modCount++] = VK_SHIFT;
+    for (int i = 0; i < modCount; i++) m_out.key(mods[i], true);
     m_out.key(vk, true);
     m_out.key(vk, false);
-    for (auto it = mods.rbegin(); it != mods.rend(); ++it) m_out.key(*it, false);
+    for (int i = modCount - 1; i >= 0; i--) m_out.key(mods[i], false);
 }
 
 void Keyboard::Combo(std::initializer_list<uint16_t> keys) {
+    if (!m_out.key) return;
     for (uint16_t k : keys) m_out.key(k, true);
     for (auto it = std::rbegin(keys); it != std::rend(keys); ++it) m_out.key(*it, false);
 }
 
 void Keyboard::TypeText(const std::string& s) {
-    if (!s.empty()) m_out.text(s);
+    if (!s.empty() && m_out.text) m_out.text(s);
 }
 
 void Keyboard::ReplaceTyped(size_t n, const std::string& text) {
@@ -1116,18 +1299,30 @@ void Keyboard::Press(const Key& k, bool quiet) {
     if (!lang.ime.empty() && ComposePress(k)) return;
     if (!DirectVkActive() && !StartsWith(k.act, "sugg:")) {
         NoteWord(k);
-        if (m_autoSpace) {
+        const bool keepAutoSpace = k.act == "shift" || k.act == "caps" || k.act == "p123" || k.act == "psym" ||
+                                   k.act == "abc" || k.act == "alt" || k.act == "panel" || k.act == "curve" ||
+                                   k.act == "swipe";
+        if (m_autoSpace && !keepAutoSpace) {
             m_autoSpace = false;
-            const std::string c = (k.ch || k.sym || k.ins) ? CharFor(k) : "";
-            if (!c.empty() && std::string(".,!?;:").find(c) != std::string::npos && c.size() == 1) {  // "word." not "word ."
+            const std::string c = (!mods && (k.np.empty() || m_st.numlock) && (k.ch || k.sym || k.ins)) ? CharFor(k) : "";
+            if (c.size() == 1 && std::string(".,!?;:").find(c) != std::string::npos) {  // "word." not "word ."
                 Tap(VK_BACK, false, false);
                 TypeText(c + " ");
+                m_afterLetter = false;
+                if (m_st.shift) {
+                    if (ShiftHeld()) m_shiftTyped = true;
+                    else m_st.shift = false;
+                }
                 return;
             }
         }
     }
     if (!k.np.empty() && !m_st.numlock) {  // the numpad with Num Lock off: 7 Home, 8 up, ...
-        if (const uint16_t vk = NumpadKey(k.np)) Tap(vk, true, false);
+        if (const uint16_t vk = NumpadKey(k.np)) {
+            m_afterLetter = false;
+            Tap(vk, true, true);
+            ModsUsed();
+        }
         return;
     }
     if (m_st.fn && d.HasFn(k.act)) {  // Fn + key: Home / End / PgUp / PgDn / volume / media / Insert
@@ -1135,11 +1330,14 @@ void Keyboard::Press(const Key& k, bool quiet) {
         ModsUsed();
         return;
     }
-    if (m_st.fn && m_st.layout == "minimal" && k.ch && k.ch->size() == 1 && isdigit(static_cast<unsigned char>((*k.ch)[0]))) {
-        const int n = (*k.ch)[0] - '0';  // Fn + a number on Minimal: F1 to F10
-        Tap(uint16_t(VK_F1 + (n ? n : 10) - 1), true, true);
-        ModsUsed();
-        return;
+    if (m_st.fn && m_st.layout == "minimal") {
+        const std::string* digitKey = k.ch ? &*k.ch : k.ins ? &*k.ins : k.sym ? &(*k.sym)[0] : nullptr;
+        if (digitKey && digitKey->size() == 1 && (*digitKey)[0] >= '0' && (*digitKey)[0] <= '9') {
+            const int n = (*digitKey)[0] - '0';  // Fn + a number on Minimal: F1 to F10
+            Tap(uint16_t(VK_F1 + (n ? n : 10) - 1), true, true);
+            ModsUsed();
+            return;
+        }
     }
     if (k.ch || k.sym || k.ins) {
         const std::string c = CharFor(k);
@@ -1154,9 +1352,7 @@ void Keyboard::Press(const Key& k, bool quiet) {
                 if (n) ReplaceTyped(n, kana);
                 TypeText(d.JaPunct(c));
             }
-        } else if (mods && c.size() == 1 && isalnum(static_cast<unsigned char>(c[0]))) {
-            Tap(uint16_t(toupper(static_cast<unsigned char>(c[0]))), true, true);  // Ctrl + letter: a shortcut
-        } else if (DirectVkActive() && c.size() == 1) {
+        } else if ((mods || DirectVkActive()) && c.size() == 1) {
             uint16_t vk = 0;
             bool needShift = false;
             const char ch = c[0];
@@ -1164,7 +1360,7 @@ void Keyboard::Press(const Key& k, bool quiet) {
                 vk = uint16_t('A' + (ch - 'a'));
             } else if (ch >= 'A' && ch <= 'Z') {
                 vk = uint16_t(ch);
-                needShift = true;
+                needShift = !mods;
             } else if (ch >= '0' && ch <= '9') {
                 vk = uint16_t(ch);
             } else if (ch == ' ') {
@@ -1185,10 +1381,10 @@ void Keyboard::Press(const Key& k, bool quiet) {
                 }
             }
             if (vk) {
-                const bool pulseShift = needShift && !m_directShiftDown;
-                if (pulseShift && m_out.key) m_out.key(VK_SHIFT, true);
+                const bool pressShift = needShift || (mods && m_st.shift);
+                if (pressShift && m_out.key) m_out.key(VK_SHIFT, true);
                 Tap(vk, true, false);
-                if (pulseShift && m_out.key) m_out.key(VK_SHIFT, false);
+                if (pressShift && m_out.key) m_out.key(VK_SHIFT, false);
             } else {
                 TypeText(c);
             }
@@ -1203,6 +1399,8 @@ void Keyboard::Press(const Key& k, bool quiet) {
             rec.erase(std::remove(rec.begin(), rec.end(), c), rec.end());
             rec.insert(rec.begin(), c);
             if (rec.size() > 30) rec.resize(30);
+            m_st.erecent = rec;  // the grid reads m_st, so without this the version bump below re-lays out an identical grid
+            ++m_emojiListVersion;
             Save();
         }
     } else {
@@ -1220,7 +1418,10 @@ void Keyboard::Press(const Key& k, bool quiet) {
         if (const uint16_t vk = Named(a)) {
             m_afterLetter = false;
             Tap(vk, true, a != "space");
-            if (m_st.shift && a != "space" && !m_st.locks.count("shift")) m_st.shift = false;  // (Shift is for one key)
+            if (m_st.shift && a != "space") {
+                if (ShiftHeld()) m_shiftTyped = true;
+                else m_st.shift = false;
+            }
         } else if (a == "shift") {  // tap twice quickly for Caps Lock
             m_shiftTyped = false;
             if (m_st.caps) {
@@ -1242,7 +1443,8 @@ void Keyboard::Press(const Key& k, bool quiet) {
             Save();
             if (m_st.swipe && SwipeLang().empty()) Flash("Swipe typing isn't available for " + lang.name + " yet");
         } else if (StartsWith(a, "sugg:")) {
-            PickSuggestion(std::stoi(a.substr(5)));
+            int idx = -1;
+            if (ParseInt(a, 5, idx)) PickSuggestion(idx);
             return;
         } else if (a == "dakuten" || a == "small" || a == "flickmod") {  // change the kana just typed: か → が
             const std::string n = a == "dakuten" ? d.Dakuten(m_lastChar) : a == "small" ? d.Small(m_lastChar) : d.FlickMod(m_lastChar);
@@ -1265,16 +1467,19 @@ void Keyboard::Press(const Key& k, bool quiet) {
             m_st.lang = a.substr(5);
             m_st.page = "abc";
             m_st.alt = -1;
-            m_romajiBuf.clear();
-            m_units.clear();
-            m_composed.clear();
+            ClearComposition();
             Save();
         } else if (StartsWith(a, "lgroup:")) {
             m_st.lgroup = a.substr(7);
         } else if (a == "lback") {
             m_st.lgroup.clear();
         } else if (StartsWith(a, "lpage:")) {
-            m_st.lpage = std::max(0, m_st.lpage + std::stoi(a.substr(6)));
+            int delta = 0;
+            if (ParseInt(a, 6, delta)) {
+                const int perPage = std::max(1, Data::kLangCols * Data::kLangRows);
+                const int maxPage = std::max(0, (int(d.Groups().size()) - 1) / perPage);
+                m_st.lpage = std::clamp(m_st.lpage + delta, 0, maxPage);
+            }
         } else if (StartsWith(a, "fmt:")) {
             m_st.fmt = a.substr(4);
             m_st.page = "abc";
@@ -1302,12 +1507,19 @@ void Keyboard::Press(const Key& k, bool quiet) {
             // Recent first once it has a row's worth, then Favorites if you have any, otherwise the faces
             m_st.ecat = int(m_st.erecent.size()) >= (m_st.layout == "minimal" ? 10 : 14) ? 0 : !m_st.efav.empty() ? Data::kFavTab : 1;
         } else if (StartsWith(a, "ecat:")) {
-            m_st.ecat = std::stoi(a.substr(5));
-            m_st.epage = 0;
-            m_st.erecent = m_conf.recent;
-            m_st.efav = m_conf.fav;
+            int cat = 0;
+            if (ParseInt(a, 5, cat)) {
+                m_st.ecat = cat;
+                m_st.epage = 0;
+                m_st.erecent = m_conf.recent;
+                m_st.efav = m_conf.fav;
+            }
         } else if (StartsWith(a, "epage:")) {
-            m_st.epage = std::max(0, std::min(m_st.epage, d.EmojiPages() - 1) + std::stoi(a.substr(6)));
+            int delta = 0;
+            if (ParseInt(a, 6, delta)) {
+                const int maxPage = std::max(0, d.EmojiPages() - 1);
+                m_st.epage = std::clamp(m_st.epage + delta, 0, maxPage);
+            }
         } else if (a == "curve") {
             m_st.curved = !m_st.curved;
             Save();
@@ -1345,6 +1557,7 @@ void Keyboard::Press(const Key& k, bool quiet) {
 // ---------------------------------------------------------------------------------------
 
 std::pair<size_t, std::string> Keyboard::RomajiFeed(const std::string& c) {
+    if (c.empty()) return {0, ""};
     const auto& kana = Data::Get().Romaji();
     static std::set<std::string> prefixes;
     if (prefixes.empty()) {
@@ -1363,7 +1576,8 @@ std::pair<size_t, std::string> Keyboard::RomajiFeed(const std::string& c) {
         if (kana.count(b) && !longer) {
             out += kana.at(b);
             m_romajiBuf.clear();
-        } else if ((b.size() >= 2 && b[0] == b[1] && std::string("aiueon").find(b[0]) == std::string::npos && isalpha(b[0])) ||
+        } else if ((b.size() >= 2 && b[0] == b[1] && std::string("aiueon").find(b[0]) == std::string::npos &&
+                    std::isalpha(static_cast<unsigned char>(b[0]))) ||
                    b.rfind("tch", 0) == 0) {
             out += "っ";  // double consonant: small tsu
             m_romajiBuf = b.substr(1);
@@ -1423,8 +1637,8 @@ std::string Keyboard::Compose() const {
         std::string out, cho, jung, jong;
         auto flush = [&] {
             const int ci = index(t.cho, cho), ji = index(t.jung, jung), ki = index(t.jong, jong);
-            if (!cho.empty() && !jung.empty() && ci >= 0 && ji >= 0 && ki >= 0) {
-                const uint32_t cp = 0xAC00 + (ci * 21 + ji) * 28 + ki;
+            if (!cho.empty() && !jung.empty() && ci >= 0 && ci < 19 && ji >= 0 && ji < 21 && ki >= 0 && ki < 28) {
+                const uint32_t cp = 0xAC00u + uint32_t((ci * 21 + ji) * 28 + ki);
                 out += {char(0xE0 | (cp >> 12)), char(0x80 | ((cp >> 6) & 0x3F)), char(0x80 | (cp & 0x3F))};
             } else {
                 out += cho + jung + jong;
@@ -1436,7 +1650,7 @@ std::string Keyboard::Compose() const {
         std::map<std::string, std::pair<std::string, std::string>> split;
         for (const auto& [ab, v] : t.cc) {
             const auto cs = Chars(ab);
-            split[v] = {cs[0], cs[1]};
+            if (cs.size() >= 2) split[v] = {cs[0], cs[1]};
         }
         for (const std::string& c : m_units) {
             if (index(t.jung, c) >= 0) {  // a vowel
@@ -1548,10 +1762,12 @@ std::string Keyboard::Compose() const {
             if (((low[start] == "u" && start > 0 && low[start - 1] == "q") || (low[start] == "i" && start > 0 && low[start - 1] == "g")) &&
                 end > start)
                 start++;
-            static const std::string special = "ăâêôơư";
+            auto isSpecialVowel = [](const std::string& s) {
+                return s == "ă" || s == "â" || s == "ê" || s == "ô" || s == "ơ" || s == "ư";
+            };
             int at = -1;
             for (int p = start; p <= end; p++)
-                if (special.find(low[p]) != std::string::npos) at = p;
+                if (isSpecialVowel(low[p])) at = p;
             if (at < 0) {
                 std::string cl;
                 for (int p = start; p <= end; p++) cl += low[p];
@@ -1560,8 +1776,10 @@ std::string Keyboard::Compose() const {
                 else if (end - start == 1) at = (cl == "oa" || cl == "oe" || cl == "uy") ? start + 1 : start;
                 else at = start + 1;
             }
-            const std::string t = d.ViTone(out[at], tone);
-            if (!t.empty()) out[at] = t;
+            if (at >= 0 && at < int(out.size())) {
+                const std::string t = d.ViTone(out[at], tone);
+                if (!t.empty()) out[at] = t;
+            }
         }
     }
     std::string word;
@@ -1608,7 +1826,9 @@ std::string Keyboard::SwipeLang() const {
     const Lang& lang = Data::Get().Language(m_st.lang);
     if (lang.kana || lang.romaji || !lang.ime.empty()) return "";
     const std::string code = lang.code.substr(0, lang.code.find('-'));
-    return m_decoder && m_decoder->Available(code) ? code : "";
+    if (!m_decoder) return "";
+    std::lock_guard<std::mutex> l(m_decoder->Lock());
+    return m_decoder->Available(code) ? code : "";
 }
 
 bool Keyboard::SwipeReady(const Key& k) const {
@@ -1668,8 +1888,25 @@ std::map<std::string, Pt> Keyboard::SwipeKeys(float* kw) const {
     return keys;
 }
 
+void Keyboard::WarmSwipe() {
+    // Warming parses the whole word list into a resident index (~10 MB for en), so
+    // skip it when the user has swipe typing off. ConfChanged() has already copied
+    // m_conf.swipe into m_st by the time Init() gets here.
+    if (!m_decoder || !m_st.swipe) return;
+    const std::string lang2 = SwipeLang();
+    if (!lang2.empty()) {
+        const auto keys = SwipeKeys(nullptr);
+        m_decoder->Warm(lang2, keys);
+    }
+    if (lang2 != "en") {
+        m_decoder->Warm("en", {});
+    }
+}
+
 void Keyboard::FinishSwipe(int sl, float now) {
+    if (sl < 0 || sl >= 2) return;
     std::unique_ptr<Swipe> sw = std::move(m_slots[sl].swipe);
+    if (g_kbCache.owner == this) g_kbCache.previewN[sl] = 0;
     if (!sw || sw->held) return;  // (a held, repeating letter: already typed)
     float kw = 60;
     const auto keys = SwipeKeys(&kw);
@@ -1685,23 +1922,30 @@ void Keyboard::FinishSwipe(int sl, float now) {
         }
         return;
     }
-    const std::string lang2 = SwipeLang();
-    if (lang2.empty()) {
+    const Data& d = Data::Get();
+    const Lang& lang = d.Language(m_st.lang);
+    const bool langSupportsSwipe = !lang.kana && !lang.romaji && lang.ime.empty();
+    const std::string code = langSupportsSwipe ? lang.code.substr(0, lang.code.find('-')) : "";
+    if (!m_decoder || code.empty()) {
         if (hasStart) Press(start, true);
         return;
     }
+    bool avail = false;
     std::vector<std::string> words;
     {
         std::lock_guard<std::mutex> l(m_decoder->Lock());
-        words = m_decoder->Decode(lang2, sw->pts, keys, kw);
+        avail = m_decoder->Available(code);
+        if (avail) words = m_decoder->Decode(code, sw->pts, keys, kw);
+    }
+    if (!avail) {
+        if (hasStart) Press(start, true);
+        return;
     }
     m_previewWord.clear();
     if (words.empty()) {
         Flash("Didn't catch that word");
         return;
     }
-    const Data& d = Data::Get();
-    const Lang& lang = d.Language(m_st.lang);
     for (std::string& w : words) {  // Shift / Caps Lock apply to swiped words too
         if (sw->caps) {
             w = d.UpperWord(w, lang);
@@ -1737,10 +1981,12 @@ void Keyboard::PickSuggestion(int i) {
         m_lastSwipe = w + " ";
         m_wordSel = i;
         m_autoSpace = true;
+        m_afterLetter = false;
     } else {  // finish the word being typed with this one
         ReplaceTyped(Length(m_curWord), w + " ");
         m_lastSwipe = w + " ";
         m_autoSpace = true;
+        m_afterLetter = false;
         m_wordList.clear();
         m_curWord.clear();
     }
@@ -1769,70 +2015,93 @@ void Keyboard::NoteWord(const Key& k) {
 }
 
 void Keyboard::UpdateWords(float now) {
-    if (!m_st.words || DirectVkActive()) return;
+    if (!m_st.words || DirectVkActive() || !m_decoder) return;
     Swipe* sw = nullptr;
-    for (Slot& s : m_slots)
-        if (s.swipe) sw = s.swipe.get();
-    const bool swiping = sw && sw->pts.size() > 1 && RealSwipe(*sw);
-    if (swiping) {  // the word the swipe is spelling, as it goes
-        if (now - m_previewT > 0.12f && sw->pts.size() != m_previewN) {
-            const std::string lang2 = SwipeLang();
-            if (!lang2.empty()) {
-                float kw;
+    int swSlot = -1;
+    for (int sl = 0; sl < 2; sl++) {
+        Swipe* cand = m_slots[sl].swipe.get();
+        if (cand && !cand->held && cand->pts.size() > 1 && RealSwipe(*cand)) {
+            sw = cand;
+            swSlot = sl;
+        }
+    }
+    if (sw && swSlot >= 0) {  // the word the swipe is spelling, as it goes
+        const size_t lastPreviewN = g_kbCache.owner == this ? g_kbCache.previewN[swSlot] : 0;
+        if ((now < m_previewT || now - m_previewT > 0.12f) && sw->pts.size() != lastPreviewN) {
+            const Data& d = Data::Get();
+            const Lang& lang = d.Language(m_st.lang);
+            if (!lang.kana && !lang.romaji && lang.ime.empty()) {
+                const std::string code = lang.code.substr(0, lang.code.find('-'));
+                float kw = 60.f;
                 const auto keys = SwipeKeys(&kw);
-                m_previewT = now;
-                m_previewN = sw->pts.size();
-                std::vector<std::string> ws;
-                {
-                    std::lock_guard<std::mutex> l(m_decoder->Lock());
-                    ws = m_decoder->Decode(lang2, sw->pts, keys, kw, 1);
+                std::unique_lock<std::mutex> tryLock(m_decoder->Lock(), std::try_to_lock);
+                if (tryLock.owns_lock()) {
+                    const bool avail = m_decoder->Available(code);
+                    if (avail) {
+                        m_previewT = now;
+                        if (g_kbCache.owner == this) g_kbCache.previewN[swSlot] = sw->pts.size();
+                        const std::vector<std::string> ws = m_decoder->Decode(code, sw->pts, keys, kw, 1);
+                        tryLock.unlock();
+                        std::string w = ws.empty() ? "" : ws[0];
+                        if (!w.empty() && sw->caps) w = d.UpperWord(w, lang);
+                        else if (!w.empty() && sw->shift) {
+                            kb::UppercaseFirstCharSafe(w, [&](const std::string& s) { return Chars(s); },
+                                                       [&](const std::string& c) { return d.Upper(c, lang); });
+                        }
+                        m_previewWord = w;
+                    }
                 }
-                std::string w = ws.empty() ? "" : ws[0];
-                const Data& d = Data::Get();
-                const Lang& lang = d.Language(m_st.lang);
-                if (!w.empty() && sw->caps) w = d.UpperWord(w, lang);
-                else if (!w.empty() && sw->shift) {
-                    kb::UppercaseFirstCharSafe(w, [&](const std::string& s) { return Chars(s); },
-                                               [&](const std::string& c) { return d.Upper(c, lang); });
-                }
-                m_previewWord = w;
             }
         }
     } else {
         m_previewWord.clear();
+        if (g_kbCache.owner == this) g_kbCache.previewN[0] = g_kbCache.previewN[1] = 0;
     }
     if (m_wordsDue && m_wordMode == "type") {
-        m_wordsDue = false;
-        const std::string lang2 = SwipeLang();
+        if (m_curWord.empty()) {
+            m_wordsDue = false;
+            m_wordList.clear();
+            return;
+        }
+        const Data& d = Data::Get();
+        const Lang& lang = d.Language(m_st.lang);
+        if (lang.kana || lang.romaji || !lang.ime.empty()) {
+            m_wordsDue = false;
+            m_wordList = {m_curWord};
+            return;
+        }
+        const std::string code = lang.code.substr(0, lang.code.find('-'));
+        const std::string low = d.LowerWord(m_curWord);
+        const bool allUpper = Length(m_curWord) > 1 && d.UpperWord(m_curWord, lang) == m_curWord && low != m_curWord;
+        const auto curCs = Chars(m_curWord);
+        const std::string first = curCs.empty() ? std::string{} : curCs[0];
+        const bool firstUpper = !first.empty() && d.LowerWord(first) != first;
+        std::vector<std::string> rawComps;
+        {
+            std::unique_lock<std::mutex> tryLock(m_decoder->Lock(), std::try_to_lock);
+            if (!tryLock.owns_lock()) return;  // retry next frame instead of stalling the VR render thread
+            m_wordsDue = false;
+            if (m_decoder->Available(code)) rawComps = m_decoder->Completions(code, low, 2);
+        }
         std::vector<std::string> comps;
-        if (!lang2.empty() && !m_curWord.empty()) {
-            const Data& d = Data::Get();
-            const Lang& lang = d.Language(m_st.lang);
-            const std::string low = d.LowerWord(m_curWord);
-            const bool allUpper = Length(m_curWord) > 1 && d.UpperWord(m_curWord, lang) == m_curWord && low != m_curWord;
-            const auto curCs = Chars(m_curWord);
-            const std::string first = curCs.empty() ? std::string{} : curCs[0];
-            const bool firstUpper = !first.empty() && d.LowerWord(first) != first;
-            for (std::string w : m_decoder->Completions(lang2, low, 2)) {
-                if (allUpper) {
-                    w = d.UpperWord(w, lang);
-                } else if (firstUpper) {
-                    kb::UppercaseFirstCharSafe(w, [&](const std::string& s) { return Chars(s); },
-                                               [&](const std::string& c) { return d.Upper(c, lang); });
-                }
-                if (w != m_curWord && std::find(comps.begin(), comps.end(), w) == comps.end()) comps.push_back(w);
+        for (std::string w : rawComps) {
+            if (allUpper) {
+                w = d.UpperWord(w, lang);
+            } else if (firstUpper) {
+                kb::UppercaseFirstCharSafe(w, [&](const std::string& s) { return Chars(s); },
+                                           [&](const std::string& c) { return d.Upper(c, lang); });
             }
-            if (comps.size() > 2) comps.resize(2);
+            if (w != m_curWord && std::find(comps.begin(), comps.end(), w) == comps.end()) comps.push_back(w);
         }
+        if (comps.size() > 2) comps.resize(2);
         m_wordList.clear();
-        if (!m_curWord.empty()) {
-            m_wordList.push_back(m_curWord);
-            m_wordList.insert(m_wordList.end(), comps.begin(), comps.end());
-        }
+        m_wordList.push_back(m_curWord);
+        m_wordList.insert(m_wordList.end(), comps.begin(), comps.end());
     }
 }
 
 void Keyboard::FinishFlick(int sl) {
+    if (sl < 0 || sl >= 2) return;
     Slot& s = m_slots[sl];
     const int item = s.flick;
     s.flick = -1;
@@ -1846,3 +2115,4 @@ void Keyboard::FinishFlick(int sl) {
 }
 
 }  // namespace rv::kb
+

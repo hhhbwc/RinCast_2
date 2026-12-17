@@ -3,7 +3,9 @@
 #ifdef __ANDROID__
 #include <android/log.h>
 #include <android_native_app_glue.h>
+#include <sys/resource.h>
 #include <sys/system_properties.h>
+#include <unistd.h>
 #else
 #include <unistd.h>
 
@@ -17,6 +19,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 
 #include "../platform/jni_bridge.h"
 #include "../xr/thumbstick_deadzone.h"
@@ -106,12 +109,14 @@ void App::Run() {
     m_android->activity->vm->AttachCurrentThread(&env, nullptr);
     m_android->userData = this;
     m_android->onAppCmd = OnAppCmd;
+    bool finishRequested = false;
     Init();
     while (!m_exit) {
         HandleAndroidEvents();
         if (m_exit) break;
         if (!m_xr.PollEvents()) {
             ANativeActivity_finish(m_android->activity);
+            finishRequested = true;
             m_exit = true;
             break;
         }
@@ -132,6 +137,8 @@ void App::Run() {
         Frame();
     }
     Shutdown();
+    if (!finishRequested && m_android && m_android->activity && !m_android->destroyRequested)
+        ANativeActivity_finish(m_android->activity);
     m_android->activity->vm->DetachCurrentThread();
 }
 
@@ -213,6 +220,7 @@ void App::Init() {
         !m_xr.StartSession(m_headset->PreferStageSpace() || m_settings.fixedPlaySpace, m_headset->VelocitiesFromPoses())) {
         RC_LOGE("OpenXR initialization failed");
         m_exit = true;
+        m_xr.Shutdown();
         return;
     }
     RC_LOGI("Headset family: %s", m_headset->Family());
@@ -238,6 +246,12 @@ void App::Init() {
                          hasR("adreno 73") || hasR("adreno 74") || hasR("adreno 75") || hasR("adreno 8") ||
                          hasR("immortalis-g7") || hasR("immortalis-g9");
     m_gpuTier = lowGpu ? "Low" : highGpu ? "High" : "Mid";
+    const char* rawGlVersion = reinterpret_cast<const char*>(glGetString(GL_VERSION));
+    RC_LOGI("Device summary: manufacturer='%s' model='%s' device='%s' sdk=%s abi=%s board='%s' gpuTier=%s gl='%s' / '%s'",
+            SystemProperty("ro.product.manufacturer").c_str(), SystemProperty("ro.product.model").c_str(),
+            SystemProperty("ro.product.device").c_str(), SystemProperty("ro.build.version.sdk").c_str(),
+            SystemProperty("ro.product.cpu.abi").c_str(), platform.c_str(), m_gpuTier.c_str(),
+            renderer.c_str(), rawGlVersion ? rawGlVersion : "(null)");
 
     if (firstRun) {
         if (lowGpu) {
@@ -283,7 +297,7 @@ void App::Init() {
     kbOut.recenter = [this] {  // back to its spot in front of you, level again
         if (Window* w = m_windows.Find("keyboard")) {
             w->roll = 0;
-            w->pose = m_keyboard.PlaceInFront(m_head);
+            w->pose = PlaceKeyboard();
         }
     };
     kbOut.saved = [this] {
@@ -347,9 +361,21 @@ void App::Shutdown() {
     m_audio.Stop();
     m_mic.Stop();
     m_scene.ClearExternal();
+    m_scene.ClearKept();
     m_decoders.clear();
+    for (auto& g : m_games) g.image.Destroy();
+    m_games.clear();
+    for (auto& [k, t] : m_envThumbnails) t.Destroy();
+    m_envThumbnails.clear();
+    if (m_vrTimer) {
+        glDeleteQueries(1, &m_vrTimer);
+        m_vrTimer = 0;
+    }
+    m_vrTimerChecked = m_vrTimerRunning = m_vrTimerPending = false;
     for (auto& [id, sc] : m_monitorLayers) m_xr.DestroySwapchain(sc);
+    m_monitorLayers.clear();
     for (auto& [id, sc] : m_uiLayers) m_xr.DestroySwapchain(sc);
+    m_uiLayers.clear();
     m_xr.DestroySwapchain(m_vrSwapchain);
     for (auto& sc : m_vrEyeSwapchains) m_xr.DestroySwapchain(sc);
     m_vrSplitEyes = false;
@@ -393,7 +419,8 @@ bool App::SaveSettings() {
 static json SyncedSettingsSnapshot(const HeadsetSettings& s) {
     return {{"codec", s.codec},            {"tenBit", s.tenBit},             {"adaptiveBitrate", s.adaptiveBitrate},
             {"desktopFps", s.desktopFps},  {"gazeFoveation", s.gazeFoveation}, {"foveaSize", s.foveaSize},
-            {"foveaPeriphery", s.foveaPeriphery}, {"streamAudio", s.streamAudio}, {"micPassthrough", s.micPassthrough}};
+            {"foveaPeriphery", s.foveaPeriphery}, {"streamAudio", s.streamAudio}, {"micPassthrough", s.micPassthrough},
+            {"micNoiseSuppression", std::clamp(s.micNoiseSuppression, 0, 2)}};
 }
 
 void App::RestoreSettingsSyncState() {
@@ -475,7 +502,8 @@ bool App::ApplyPcSettings(const json& info, bool persist) {
     const json emptySettings = json::object();
     const json& s = settings == info.end() ? emptySettings : *settings;
     static constexpr const char* kKeys[] = {"codec", "tenBit", "adaptiveBitrate", "desktopFps", "gazeFoveation",
-                                            "foveaSize", "foveaPeriphery", "streamAudio", "micPassthrough"};
+                                            "foveaSize", "foveaPeriphery", "streamAudio", "micPassthrough",
+                                            "micNoiseSuppression"};
     const auto recognized = [&](const std::string& key) {
         return std::find(std::begin(kKeys), std::end(kKeys), key) != std::end(kKeys);
     };
@@ -488,6 +516,12 @@ bool App::ApplyPcSettings(const json& info, bool persist) {
         if (key == "tenBit" || key == "adaptiveBitrate" || key == "gazeFoveation" || key == "streamAudio" ||
             key == "micPassthrough")
             return value.is_boolean();
+        if (key == "micNoiseSuppression")
+        {
+            if (!value.is_number_integer()) return false;
+            const int v = value.get<int>();
+            return v >= 0 && v <= 2;
+        }
         if (key == "desktopFps") {
             if (!value.is_number_integer()) return false;
             const double fps = value.get<double>();
@@ -569,6 +603,7 @@ bool App::ApplyPcSettings(const json& info, bool persist) {
     }
     if (accepted.contains("streamAudio")) m_settings.streamAudio = accepted["streamAudio"].get<bool>();
     if (accepted.contains("micPassthrough")) m_settings.micPassthrough = accepted["micPassthrough"].get<bool>();
+    if (accepted.contains("micNoiseSuppression")) m_settings.micNoiseSuppression = std::clamp(accepted["micNoiseSuppression"].get<int>(), 0, 2);
     if (revisions != info.end() && revisions->is_object()) {
         for (auto it = accepted.begin(); it != accepted.end(); ++it) {
             if (!recognized(it.key())) continue;
@@ -606,6 +641,7 @@ void App::ApplyAudioRuntimeFromSettings() {
         m_audio.Stop();
     }
     m_audio.SetVolume(m_settings.volume);
+    m_mic.SetNoiseSuppression(std::clamp(m_settings.micNoiseSuppression, 0, 2));
     m_mic.SetGain(m_settings.micVolume);
     if (m_settings.micPassthrough && connected && !m_micReleased && !m_mic.Running())
         m_mic.Start([this](const uint8_t* d, size_t n) { m_client.SendAudio(d, n); });
@@ -630,7 +666,13 @@ void App::ApplyStreamSettings() {
     // ROUND18 L8-TELEM: the rate the display actually runs at with this config (0: could not read).
     RC_LOGI("Stream config: %.0f Hz asked, %.0f Hz on the display", m_settings.refreshRate, m_xr.RefreshRate());
     ApplyAudioRuntimeFromSettings();
-    // A new rate gets its own chance before the PC is told the display is elsewhere.
+    // Only clear transient codec fallbacks when the user actually changed codec or bit depth.
+    std::lock_guard lock(m_decoderMutex);
+    if (previousSnapshot.value("codec", std::string()) != m_settings.codec ||
+        previousSnapshot.value("tenBit", false) != m_settings.tenBit) {
+        m_runtimeCodecFallback.clear();
+        m_decoderFailStreak.clear();
+    }
     m_displayHzForPc = 0;
     m_displayOffSince = -1;
     if (m_client.GetState() == StreamClient::State::Connected)
@@ -648,6 +690,10 @@ json App::SettingsUpdateForPc() {
 
 json App::StreamSettingsForPc() {
     json s = m_settings.StreamSettingsJson();
+    if (!m_runtimeCodecFallback.empty()) {
+        s["codec"] = m_runtimeCodecFallback;
+        if (m_runtimeCodecFallback == "h264") s["tenBit"] = false;
+    }
     if (m_displayHzForPc > 0) s["refreshRate"] = m_displayHzForPc;
     // Without eye tracking, foveated encoding keeps a larger square fixed at the lens centre.
     s["eyesTracked"] = GazeSupported();
@@ -664,8 +710,9 @@ json App::StreamSettingsForPc() {
 // shown, or some twice. Tell the PC what the display really runs at, and the setting again
 // once the display gets there.
 void App::FollowDisplayRate() {
-    // Without the extension, or when it can't be read, the rate isn't known: leave the setting.
-    if (m_time < m_displayCheckAt || !m_xr.Running() || !m_xr.HasExtension(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME)) return;
+    // When the rate can't be read (hz <= 0), leave the setting; otherwise follow either the
+    // extension-reported rate or the measured display period (plain OpenXR / compat mode).
+    if (m_time < m_displayCheckAt || !m_xr.Running()) return;
     m_displayCheckAt = m_time + 1.f;
     const float hz = m_xr.RefreshRate();
     if (hz <= 0) return;
@@ -751,6 +798,8 @@ void App::ConnectLan(const DiscoveredPc& pc) {
         std::lock_guard lock(m_netMutex);
         ++m_cloudConnectionGeneration;
     }
+    RC_LOGI("Connect requested: path=%s target='%s' addr=%s",
+            pc.viaUsb ? "USB" : (pc.viaVpn ? "VPN" : "LAN"), pc.name.c_str(), pc.address.ToString().c_str());
     m_client.Connect(t, HelloJson(m_xr, *m_headset, StreamSettingsForPc(), g_haveFrame ? &g_lastFrame : nullptr));
     EnterMode(Mode::Connecting);
 }
@@ -802,6 +851,7 @@ void App::ConnectCloud(const CloudPc& pc) {
         RC_LOGW("Cloud connection aborted: settings persistence failed");
         return;
     }
+    RC_LOGI("Connect requested: path=Cloud target='%s'", pc.name.c_str());
     m_haveLast = true;
     m_lastIsCloud = true;
     m_lastCloud = pc;
@@ -846,13 +896,29 @@ void App::DisconnectNow() {
         std::lock_guard lock(m_netMutex);
         ++m_cloudConnectionGeneration;
     }
+    {
+        std::lock_guard lock(m_poseMutex);
+        m_heldPose.reset();
+    }
+    m_poseHoldNs = 0;
+    m_poseWaitNs = 0;
+    m_poseWaitLowNs = 0;
+    m_poseWaitAtNs = 0;
+    {
+        std::lock_guard lock(m_trackingSentMutex);
+        m_trackingSent.clear();
+    }
     m_client.Disconnect();
     m_audio.Stop();
     m_mic.Stop();
     Platform::SetStreamingLocks(false);
     {
-        std::lock_guard lock(m_decoderMutex);
-        m_decoders.clear();
+        std::map<uint8_t, std::shared_ptr<VideoDecoder>> oldDecoders;
+        {
+            std::lock_guard lock(m_decoderMutex);
+            oldDecoders.swap(m_decoders);
+            m_refChainBroken.clear();
+        }
     }
     m_scene.ClearExternal();
     m_scene.ClearKept();
@@ -881,19 +947,42 @@ void App::DisconnectNow() {
     m_serverInfo = json::object();
     // The diagnosis short code lives and dies with the session's server.info (the line above).
     m_client.SetDiagnosis("");
+    for (auto& g : m_games) g.image.Destroy();
     m_games.clear();
     m_monitorsLaidOut = false;
-    m_decoderRetryNs.clear();
+    {
+        std::lock_guard lock(m_decoderMutex);
+        m_decoderRetryNs.clear();
+        m_decoderFailStreak.clear();
+    }
+    m_runtimeCodecFallback.clear();
     m_motionFrameNs = 0;
     m_motionIntervalSmoothNs = 0;
     m_motionConsistent = false;
     m_vrLatchedDisplayNs = 0;
+    m_sticksHeld = 0.f;
+    m_sticksChord = false;
+    m_r3Held = 0.f;
+    m_r3Recentered = false;
+    for (auto& hs : m_handState) {
+        hs.stickClickDown = false;
+        hs.stickClickHeld = 0.f;
+    }
     EnterMode(Mode::Home);
 }
 
 void App::LaunchSteamVr() {
     m_client.SendControl({{"type", rc::msg::kLaunchSteamVr}});
     EnterMode(Mode::LaunchingVr);
+}
+
+void App::StopSteamVr() {
+    // Only meaningful while the desktop is up and SteamVR is already running - the dock offers
+    // it exactly then. The PC closes SteamVR and tells us through kVrState; we do not guess the
+    // state here, because the PC is the one that knows whether the process really went away.
+    if (m_client.GetState() != StreamClient::State::Connected) return;
+    m_client.SendControl({{"type", rc::msg::kStopSteamVr}});
+    RC_LOGI("Asked the PC to close SteamVR");
 }
 
 void App::LaunchGame(const std::string& id) {
@@ -916,9 +1005,23 @@ void App::ExitVr(bool byUser) {
     EnterMode(Mode::Desktop);
 }
 
+Pose App::PlaceKeyboard() {
+    // The dock is what the keyboard has to stay under: without this the two covered each
+    // other whenever either was resized, and the keyboard had to be dragged out of the way
+    // before it could be typed on.
+    const Window* dock = m_windows.Find("dock");
+    if (!dock || !dock->visible) return m_keyboard.PlaceInFront(m_head);
+    return m_keyboard.PlaceInFront(m_head, &dock->pose, dock->HeightM(), 0.05f);
+}
+
 void App::Recenter() {
     LayoutMonitors(true);
     LayoutHome(true);
+    if (Window* kb = m_windows.Find("keyboard"); kb && kb->visible) {
+        kb->roll = 0;
+        kb->pose = PlaceKeyboard();
+        m_placed.insert("keyboard");
+    }
     if (Window* stats = m_windows.Find("stats"); stats && stats->visible) {
         stats->pose = WindowManager::PlaceInFront(m_head, 1.1f, 38.f, 0.18f, 0);
         m_placed.insert("stats");
@@ -948,8 +1051,19 @@ void App::UpdateScreenShape(float previousDistance) {
 void App::RetryConnection() {
     if (!m_haveLast) return;
     m_problem.clear();
-    if (m_lastIsCloud) ConnectCloud(m_lastCloud);
-    else ConnectLan(m_lastLan);
+    if (m_lastIsCloud) {
+        ConnectCloud(m_lastCloud);
+        return;
+    }
+    if (!m_lastLan.serverId.empty()) {
+        for (const auto& pc : m_discovery.List()) {
+            if (pc.serverId == m_lastLan.serverId) {
+                m_lastLan = pc;
+                break;
+            }
+        }
+    }
+    ConnectLan(m_lastLan);
 }
 
 // A connection that dropped by itself gets a few chances before the user has to act.
@@ -1007,6 +1121,8 @@ const Texture& App::EnvironmentThumbnail(const std::string& key) {
     auto it = m_envThumbnails.find(key);
     if (it != m_envThumbnails.end()) return it->second;
     Texture& t = m_envThumbnails[key];
+    // Passthrough intentionally has no preview asset (tile renders plain).
+    if (key == "passthrough") return t;
     std::vector<uint8_t> bytes;
     if (m_assets.Read(("ui/env-" + key + ".png").c_str(), bytes)) LoadImageTexture(bytes, 4, true, true, t);
     return t;
@@ -1047,22 +1163,45 @@ bool App::IsVisible(const std::string& id) {
     return w && w->visible;
 }
 
+void App::ToggleWindow(const std::string& id) {
+    Window* w = m_windows.Find(id);
+    if (!w) return;
+    if (w->visible && (id == "dock" || id == "home" || id == "keyboard")) {
+        const Vec3 toWin = Normalize(w->pose.position - m_head.position);
+        if (Dot(toWin, m_head.Forward()) < 0.55f) {
+            w->visible = false;
+            ToggleWindow(id, true);
+            return;
+        }
+    }
+    ToggleWindow(id, !w->visible);
+}
+
 void App::ToggleWindow(const std::string& id, bool show) {
     Window* w = m_windows.Find(id);
     if (!w) return;
     if (show && !w->visible) {
         // Re-open in front of the user if it's far behind them.
         const Vec3 toWin = Normalize(w->pose.position - m_head.position);
-        // Transient panels always open where the user is looking; the dock, stats and
-        // overlays keep their own slot so they never stack on top of each other.
-        const bool transient = id == "home" || id == "keyboard" || id == "vr-overlay" || id == "notices" || id == "launch";
+        // Transient panels (including the dock) always open directly in the user's current view
+        // so summoning them while reclining or lying down always puts them in front of the eyes.
+        const bool transient = id == "home" || id == "dock" || id == "keyboard" || id == "vr-overlay" ||
+                               id == "notices" || id == "launch";
         if (transient || !m_placed.count(id) || Dot(toWin, m_head.Forward()) < 0.3f) {
             if (id == "keyboard") {
+                // Under the dock wherever the dock is now - summoning the keyboard must not
+                // drag the dock out of where the user put it.
                 w->roll = 0;
-                w->pose = m_keyboard.PlaceInFront(m_head);
+                w->pose = PlaceKeyboard();
             }
-            else if (id == "dock")
-                w->pose = WindowManager::PlaceInFront(m_head, 0.9f, 0, -0.50f, 0);
+            else if (id == "dock") {
+                w->pose = WindowManager::PlaceInFront(m_head, 1.35f, 0, -0.58f, 0);
+                // The keyboard hangs under the dock, so it follows it.
+                if (Window* kb = m_windows.Find("keyboard"); kb && kb->visible) {
+                    kb->roll = 0;
+                    kb->pose = PlaceKeyboard();
+                }
+            }
             else if (id == "stats")
                 w->pose = WindowManager::PlaceInFront(m_head, 1.1f, 38.f, 0.18f, 0);
             else if (id == "notices")
@@ -1071,8 +1210,29 @@ void App::ToggleWindow(const std::string& id, bool show) {
                 w->pose = WindowManager::PlaceInFront(m_head, 1.0f, 0, -0.18f, 0);
             else if (id == "vr-overlay")
                 w->pose = WindowManager::PlaceInFront(m_head, 0.95f, 0, -0.12f, 0);
-            else
-                w->pose = WindowManager::PlaceInFront(m_head, 1.3f, 0, -0.05f, 0);
+            else {
+                float menuDist = 1.45f;
+                float menuHeight = -0.05f;
+                if (id == "home") {
+                    float nearestMonitorFront = 10.f;
+                    for (const auto& [mid, ds] : m_desktopStreams) {
+                        const Window* mw = m_windows.Find("monitor-" + std::to_string(mid));
+                        if (!mw || !mw->visible) continue;
+                        const float centerDist = Length(mw->pose.position - m_head.position);
+                        float curveBulge = 0.f;
+                        if (mw->curveRadius > 0.05f) {
+                            const float halfAng = std::min(0.5f * mw->widthM / mw->curveRadius, kPi * 0.49f);
+                            curveBulge = mw->curveRadius * (1.f - std::cos(halfAng));
+                        }
+                        nearestMonitorFront = std::min(nearestMonitorFront, centerDist - curveBulge);
+                    }
+                    if (nearestMonitorFront < 9.f) {
+                        menuDist = std::min(menuDist, std::max(0.95f, nearestMonitorFront - 0.25f));
+                        menuHeight = -0.32f;
+                    }
+                }
+                w->pose = WindowManager::PlaceInFront(m_head, menuDist, 0, menuHeight, 0);
+            }
             m_placed.insert(id);
             w->appear = 0;
         }
@@ -1124,6 +1284,13 @@ void App::EnterMode(Mode m) {
             m_arrival = 0;
             m_vrIdleTracker.Reset();
             if (prev == Mode::Vr || prev == Mode::LaunchingVr) {
+                {
+                    std::lock_guard lock(m_decoderMutex);
+                    uint32_t desktopSkipped = 0;
+                    for (const auto& [id, dec] : m_decoders)
+                        if (dec && id != rc::kVrStreamId) desktopSkipped += dec->SkippedFrames();
+                    m_statsSkippedPrev = desktopSkipped;
+                }
                 m_client.SendControl({{"type", rc::msg::kStartDesktop}});
             }
             ShowMonitors(m_monitorsVisible);
@@ -1148,6 +1315,8 @@ void App::EnterMode(Mode m) {
             m_motionConsistent = false;
             m_motionFrameNs = 0;
             m_motionIntervalSmoothNs = 0;
+            m_linkPolicy = {};
+            m_linkPolicyTicks = 0;
             m_genQuota = {};
             m_genQuotaAnnounced = false;
             m_vrIdleTracker.Reset();
@@ -1160,8 +1329,20 @@ void App::EnterMode(Mode m) {
             // the bandwidth is the game's. Leaving VR starts the desktop again.
             m_client.SendControl({{"type", rc::msg::kStopDesktop}});
             {
-                std::lock_guard lock(m_decoderMutex);
-                for (const auto& [id, d] : m_desktopStreams) m_decoders.erase(id);
+                std::vector<std::shared_ptr<VideoDecoder>> oldDecoders;
+                {
+                    std::lock_guard lock(m_decoderMutex);
+                    for (const auto& [id, d] : m_desktopStreams) {
+                        auto it = m_decoders.find(id);
+                        if (it != m_decoders.end()) {
+                            oldDecoders.push_back(std::move(it->second));
+                            m_decoders.erase(it);
+                        }
+                    }
+                    auto vrIt = m_decoders.find(rc::kVrStreamId);
+                    m_statsSkippedPrev =
+                        (vrIt != m_decoders.end() && vrIt->second) ? vrIt->second->SkippedFrames() : 0;
+                }
             }
             m_client.SendControl({{"type", rc::msg::kStartVr}});
             ToggleWindow("launch", true);
@@ -1383,13 +1564,79 @@ void App::UpdateMode(float dt) {
 // Network
 // ---------------------------------------------------------------------------
 
+static std::string JsonString(const json& j, const char* key, const std::string& def = {}) {
+    if (!j.is_object()) return def;
+    const auto it = j.find(key);
+    return (it != j.end() && it->is_string()) ? it->get<std::string>() : def;
+}
+
+static int JsonInt(const json& j, const char* key, int def = 0) {
+    if (!j.is_object()) return def;
+    const auto it = j.find(key);
+    return (it != j.end() && it->is_number_integer()) ? it->get<int>() : def;
+}
+
+static int64_t JsonInt64(const json& j, const char* key, int64_t def = 0) {
+    if (!j.is_object()) return def;
+    const auto it = j.find(key);
+    return (it != j.end() && it->is_number_integer()) ? it->get<int64_t>() : def;
+}
+
+static float JsonFloat(const json& j, const char* key, float def = 0.f) {
+    if (!j.is_object()) return def;
+    const auto it = j.find(key);
+    return (it != j.end() && it->is_number()) ? it->get<float>() : def;
+}
+
+static double JsonDouble(const json& j, const char* key, double def = 0.0) {
+    if (!j.is_object()) return def;
+    const auto it = j.find(key);
+    return (it != j.end() && it->is_number()) ? it->get<double>() : def;
+}
+
+static bool JsonBool(const json& j, const char* key, bool def = false) {
+    if (!j.is_object()) return def;
+    const auto it = j.find(key);
+    return (it != j.end() && it->is_boolean()) ? it->get<bool>() : def;
+}
+
+static uint8_t JsonUint8(const json& j, const char* key, uint8_t def = 0) {
+    if (!j.is_object()) return def;
+    const auto it = j.find(key);
+    if (it == j.end() || !it->is_number_integer()) return def;
+    if (it->is_number_unsigned()) {
+        const auto v = it->get<uint64_t>();
+        return v <= 255u ? static_cast<uint8_t>(v) : def;
+    }
+    const auto v = it->get<int64_t>();
+    return (v >= 0 && v <= 255) ? static_cast<uint8_t>(v) : def;
+}
+
+static bool JsonOptionalInt(const json& j, const char* key) {
+    const auto it = j.find(key);
+    return it == j.end() || it->is_number_integer();
+}
+
+static bool JsonOptionalNumber(const json& j, const char* key) {
+    const auto it = j.find(key);
+    return it == j.end() || it->is_number();
+}
+
 void App::ProcessNetwork() {
     std::vector<json> queue;
     {
         std::lock_guard lock(m_netMutex);
         queue.swap(m_controlQueue);
     }
-    for (const auto& m : queue) HandleControl(m);
+    for (const auto& m : queue) {
+        try {
+            HandleControl(m);
+        } catch (const std::exception& e) {
+            RC_LOGW("Ignoring malformed control message: %s", e.what());
+        } catch (...) {
+            RC_LOGW("Ignoring malformed control message: unknown exception");
+        }
+    }
     // Drip the headset log to the PC while a session is up (rc::msg::kHmdLog).
     const int64_t now = rc::NowNs();
     if (m_hmdLogNextPumpNs != 0 && now >= m_hmdLogNextPumpNs &&
@@ -1440,11 +1687,13 @@ void App::PumpHmdLog() {
             }
         }
     }
-    const auto drainLive = [this]() {
-        if (!m_hmdLogFile) return;
+    const auto drainLive = [this](int maxChunks) -> bool {
+        if (!m_hmdLogFile) return false;
         std::clearerr(m_hmdLogFile);
         char buf[8192];
         size_t n;
+        int chunks = 0;
+        bool more = false;
         while ((n = std::fread(buf, 1, sizeof(buf), m_hmdLogFile)) > 0) {
             const bool atEof = n < sizeof(buf);
             // Not at EOF: stop on a character boundary and seek the carried bytes back
@@ -1455,14 +1704,20 @@ void App::PumpHmdLog() {
             m_hmdLogOffset += take;
             if (take < n) {
                 std::fseek(m_hmdLogFile, -long(n - take), SEEK_CUR);
+                more = true;
+                break;
+            }
+            if (++chunks >= maxChunks && !atEof) {
+                more = true;
                 break;
             }
         }
         std::clearerr(m_hmdLogFile);
+        return more;
     };
     const uint32_t curGen = rv::FileLogGeneration();
     if (m_hmdLogFile && curGen != m_hmdLogGen) {
-        drainLive();
+        drainLive(8);
         std::fclose(m_hmdLogFile);
         m_hmdLogFile = nullptr;
         m_hmdLogOffset = 0;
@@ -1476,7 +1731,7 @@ void App::PumpHmdLog() {
         m_hmdLogGen = curGen;
         if (m_hmdLogOffset > 0) std::fseek(m_hmdLogFile, long(m_hmdLogOffset), SEEK_SET);
     }
-    drainLive();
+    if (drainLive(4)) m_hmdLogNextPumpNs = rc::NowNs() + rc::MsToNs(250);
 }
 
 void App::StopHmdLogPump() {
@@ -1504,63 +1759,76 @@ static bool DecodeImage(const std::string& b64, Texture& out) {
 }
 
 void App::HandleControl(const json& m) {
-    const std::string type = m.value("type", "");
+    if (!m.is_object()) return;
+    const std::string type = JsonString(m, "type");
     if (type == "_cloudTokens") {
-        m_settings.cloudRefreshToken = m.value("refresh", "");
-        m_settings.cloudUserName = m.value("name", "");
+        m_settings.cloudRefreshToken = JsonString(m, "refresh");
+        m_settings.cloudUserName = JsonString(m, "name");
         SaveSettings();
     } else if (type == "_connectFailed") {
         if (!m.contains("generation") || !m["generation"].is_number_unsigned() ||
             m["generation"].get<uint64_t>() != m_cloudConnectionGeneration)
             return;
-        m_problem = m.value("error", Tr("computers.couldntConnect"));
+        m_problem = JsonString(m, "error", Tr("computers.couldntConnect"));
+        std::string safeErr = m_problem;
+        if (const size_t qPos = safeErr.find('?'); qPos != std::string::npos) safeErr.erase(qPos);
+        RC_LOGW("Connect failed (path=Cloud): %s", safeErr.c_str());
         EnterMode(Mode::Home);
     } else if (type == "_cloudTarget") {
         if (!m.contains("generation") || !m["generation"].is_number_unsigned() ||
             m["generation"].get<uint64_t>() != m_cloudConnectionGeneration)
             return;
         ConnectTarget t;
-        t.name = m.value("name", "");
-        t.cloudSession = m.value("session", "");
-        t.connectSecret = m.value("secret", "");
-        t.sessionToken = m.value("token", "");
+        t.name = JsonString(m, "name");
+        t.cloudSession = JsonString(m, "session");
+        t.connectSecret = JsonString(m, "secret");
+        t.sessionToken = JsonString(m, "token");
         auto endpoints = [](const json& list, std::vector<rc::NetAddress>& out) {
             for (const auto& e : list) {
                 rc::NetAddress a;
                 if (e.is_string() && rc::NetAddress::ParseEndpoint(e.get<std::string>(), a)) out.push_back(a);
             }
         };
-        endpoints(m.value("rendezvous", json::array()), t.rendezvous);
-        endpoints(m.value("locals", json::array()), t.pcLocalAddrs);
-        if (!PrepareSettingsSyncForPc(m.value("serverId", std::string()))) {
+        if (const auto it = m.find("rendezvous"); it != m.end() && it->is_array()) endpoints(*it, t.rendezvous);
+        if (const auto it = m.find("locals"); it != m.end() && it->is_array()) endpoints(*it, t.pcLocalAddrs);
+        if (!PrepareSettingsSyncForPc(JsonString(m, "serverId"))) {
             RC_LOGW("Cloud target rejected: settings sync preparation failed");
             return;
         }
         m_client.Connect(t, HelloJson(m_xr, *m_headset, StreamSettingsForPc(), g_haveFrame ? &g_lastFrame : nullptr));
     } else if (type == "_haptic") {
-        m_input.Vibrate(m.value("hand", 0), m.value("amplitude", 0.f), std::max(0.02f, m.value("duration", 0.05f)),
-                        m.value("frequency", 0.f) > 0 ? m.value("frequency", 0.f) : XR_FREQUENCY_UNSPECIFIED);
+        const float freq = JsonFloat(m, "frequency", 0.f);
+        m_input.Vibrate(JsonInt(m, "hand", 0), JsonFloat(m, "amplitude", 0.f),
+                        std::max(0.02f, JsonFloat(m, "duration", 0.05f)),
+                        freq > 0 ? freq : XR_FREQUENCY_UNSPECIFIED);
     } else if (type == rc::msg::kServerInfo) {
         if (!ApplyServerInfo(m)) return;
     } else if (type == rc::msg::kMonitors) {
         m_monitors.clear();
-        for (const auto& mon : m.value("monitors", json::array()))
-            m_monitors.push_back({mon.value("id", ""), mon.value("name", ""), mon.value("index", 0),
-                                  mon.value("width", 0), mon.value("height", 0), mon.value("primary", false)});
+        if (const auto it = m.find("monitors"); it != m.end() && it->is_array()) {
+            for (const auto& mon : *it) {
+                if (!mon.is_object()) continue;
+                m_monitors.push_back({JsonString(mon, "id"), JsonString(mon, "name"), JsonInt(mon, "index", 0),
+                                      JsonInt(mon, "width", 0), JsonInt(mon, "height", 0), JsonBool(mon, "primary", false)});
+            }
+        }
     } else if (type == rc::msg::kStreamConfig) {
-        if (m.value("kind", "") == "desktop")
-            ConfigureDesktopStreams(m.value("streams", json::array()));
-        else if (!m.value("streams", json::array()).empty())
-            ConfigureVrStream(m["streams"][0]);
+        const auto streamsIt = m.find("streams");
+        const json emptyArr = json::array();
+        const json& streams = (streamsIt != m.end() && streamsIt->is_array()) ? *streamsIt : emptyArr;
+        if (JsonString(m, "kind") == "desktop")
+            ConfigureDesktopStreams(streams);
+        else if (!streams.empty() && streams[0].is_object())
+            ConfigureVrStream(streams[0]);
     } else if (type == rc::msg::kVrState) {
         const bool wasActive = m_vrState == "launching" || m_vrState == "running";
-        m_vrState = m.value("state", "idle");
-        m_vrProducer = m.value("producer", "");
-        m_vrApp = m.value("app", "");
+        m_vrState = JsonString(m, "state", "idle");
+        m_vrProducer = JsonString(m, "producer");
+        m_vrApp = JsonString(m, "app");
         if (m.contains("error")) {
-            std::string err = m.value("error", "");
+            std::string err = JsonString(m, "error");
             if (m.contains("errorKey")) {
-                const std::string ek = m.value("errorKey", "");
+                const std::string ek = JsonString(m, "errorKey");
                 const char* tr = Tr(ek.c_str());
                 if (tr != ek) err = tr;
             } else if (err == "SteamVR did not start. Check SteamVR on your PC.") {
@@ -1586,33 +1854,38 @@ void App::HandleControl(const json& m) {
     } else if (type == rc::msg::kGames) {
         m_gamesAnswered = true;
         std::vector<GameInfo> games;
-        for (const auto& g : m.value("games", json::array())) {
-            GameInfo gi;
-            gi.id = g.value("id", "");
-            gi.name = g.value("name", "");
-            gi.hasImage = g.value("hasImage", false);
-            for (auto& old : m_games)
-                if (old.id == gi.id && old.image.id) {
-                    gi.image = old.image;
-                    gi.imageRequested = true;
-                    old.image = {};
-                }
-            games.push_back(std::move(gi));
+        if (const auto it = m.find("games"); it != m.end() && it->is_array()) {
+            for (const auto& g : *it) {
+                if (!g.is_object()) continue;
+                GameInfo gi;
+                gi.id = JsonString(g, "id");
+                gi.name = JsonString(g, "name");
+                gi.hasImage = JsonBool(g, "hasImage", false);
+                for (auto& old : m_games)
+                    if (old.id == gi.id && old.image.id) {
+                        gi.image = old.image;
+                        gi.imageRequested = true;
+                        old.image = {};
+                    }
+                games.push_back(std::move(gi));
+            }
         }
         for (auto& old : m_games) old.image.Destroy();
         m_games = std::move(games);
     } else if (type == "games.image") {
+        const std::string gameId = JsonString(m, "id");
+        const std::string imgData = JsonString(m, "data");
         for (auto& g : m_games)
-            if (g.id == m.value("id", "") && !g.image.id) DecodeImage(m.value("data", ""), g.image);
+            if (g.id == gameId && !g.image.id) DecodeImage(imgData, g.image);
     } else if (type == rc::msg::kServerStats) {
         m_serverStats = m;
     } else if (type == rc::msg::kVrPoseWait) {
         OnPoseWait(m);
     } else if (type == rc::msg::kNotice) {
-        std::string text = m.value("text", "");
-        const std::string action = m.value("action", "");
+        std::string text = JsonString(m, "text");
+        const std::string action = JsonString(m, "action");
         if (m.contains("key")) {
-            const std::string key = m.value("key", "");
+            const std::string key = JsonString(m, "key");
             const char* tr = Tr(key.c_str());
             if (tr != key) text = tr;
         } else if (action == "vr.restartSteamVR" || text == "Restart SteamVR to use the new resolution.") {
@@ -1635,7 +1908,7 @@ void App::HandleControl(const json& m) {
                    text == "This PC has the headset's mouse and keyboard turned off. You can still watch.") {
             text = Tr("notice.inputDisabled");
         }
-        PostNotice(text, m.value("level", "info"), action);
+        PostNotice(text, JsonString(m, "level", "info"), action);
     }
 }
 
@@ -1696,6 +1969,7 @@ void App::RecoverFailedDecoders() {
     struct FailedDecoder {
         uint8_t id;
         std::shared_ptr<VideoDecoder> decoder;
+        int streak;
     };
     std::vector<FailedDecoder> failed;
     const int64_t now = rc::NowNs();
@@ -1706,11 +1980,26 @@ void App::RecoverFailedDecoders() {
             auto& retryAt = m_decoderRetryNs[id];
             if (retryAt && now < retryAt) continue;
             retryAt = now + 5'000'000'000LL;
-            failed.push_back({id, decoder});
+            const int streak = ++m_decoderFailStreak[id];
+            failed.push_back({id, decoder, streak});
         }
     }
     for (const auto& entry : failed) {
         const uint8_t id = entry.id;
+        const int streak = entry.streak;
+        if (entry.decoder->DecodedFrames() == 0 || streak >= 2) {
+            if (const char* fallback = NextFallbackCodecName(int(entry.decoder->Codec()))) {
+                if (m_runtimeCodecFallback != fallback) {
+                    m_runtimeCodecFallback = fallback;
+                    RC_LOGW("Decoder stream %u failed on codec %d (decoded=%u streak=%d); requesting PC fallback to %s",
+                            id, int(entry.decoder->Codec()), entry.decoder->DecodedFrames(), streak, fallback);
+                    if (m_client.GetState() == StreamClient::State::Connected) {
+                        const json fallbackUpdate = SettingsUpdateForPc();
+                        m_client.SendControl(fallbackUpdate);
+                    }
+                }
+            }
+        }
         RC_LOGW("Decoder stream %u failed; rebuilding it and requesting a keyframe", id);
         auto replacement = std::make_unique<VideoDecoder>();
         if (id == rc::kVrStreamId) {
@@ -1758,14 +2047,15 @@ void App::RecoverFailedDecoders() {
 void App::ConfigureDesktopStreams(const json& streams) {
     std::map<uint8_t, DesktopStreamInfo> next;
     for (const auto& s : streams) {
+        if (!s.is_object()) continue;
         DesktopStreamInfo d;
-        d.streamId = s.value("streamId", uint8_t(1));
-        d.monitorId = s.value("monitorId", "");
-        d.name = s.value("name", "");
-        d.width = s.value("width", 1920);
-        d.height = s.value("height", 1080);
-        d.codec = rc::VideoCodec(s.value("codec", 1));
-        d.fps = s.value("fps", 60.f);
+        d.streamId = JsonUint8(s, "streamId", uint8_t(1));
+        d.monitorId = JsonString(s, "monitorId");
+        d.name = JsonString(s, "name");
+        d.width = std::max(1, JsonInt(s, "width", 1920));
+        d.height = std::max(1, JsonInt(s, "height", 1080));
+        d.codec = rc::VideoCodec(JsonInt(s, "codec", 1));
+        d.fps = JsonFloat(s, "fps", 60.f);
         next[d.streamId] = d;
     }
     // A new stream counts its frames from the start and can't continue the old one's picture,
@@ -1774,9 +2064,16 @@ void App::ConfigureDesktopStreams(const json& streams) {
         auto dec = std::make_unique<VideoDecoder>();
         dec->Init(d.codec, d.width, d.height, d.fps);
         {
-            std::lock_guard lock(m_decoderMutex);
-            m_decoders[id] = std::move(dec);
-            m_decoderRetryNs.erase(id);
+            std::shared_ptr<VideoDecoder> oldDec;
+            {
+                std::lock_guard lock(m_decoderMutex);
+                auto& slot = m_decoders[id];
+                oldDec = std::move(slot);
+                slot = std::move(dec);
+                m_decoderRetryNs.erase(id);
+                m_decoderFailStreak.erase(id);
+                m_refChainBroken.erase(id);
+            }
         }
         m_client.ResetStream(id);
         if (m_monitorLayers.count(id)) {
@@ -1793,8 +2090,17 @@ void App::ConfigureDesktopStreams(const json& streams) {
     for (auto& [id, d] : m_desktopStreams) {
         if (!next.count(id)) {
             m_windows.Remove("monitor-" + std::to_string(id));
-            std::lock_guard lock(m_decoderMutex);
-            m_decoders.erase(id);
+            std::shared_ptr<VideoDecoder> oldDec;
+            {
+                std::lock_guard lock(m_decoderMutex);
+                auto it = m_decoders.find(id);
+                if (it != m_decoders.end()) {
+                    oldDec = std::move(it->second);
+                    m_decoders.erase(it);
+                }
+                m_refChainBroken.erase(id);
+            }
+            oldDec.reset();
             if (m_monitorLayers.count(id)) {
                 m_monitorFresh[id] = false;
                 if (m_xr.DestroySwapchain(m_monitorLayers[id])) m_monitorLayers.erase(id);
@@ -1813,9 +2119,65 @@ void App::ConfigureDesktopStreams(const json& streams) {
 }
 
 void App::ConfigureVrStream(const json& s) {
-    const int eyeW = s.value("eyeWidth", 0), eyeH = s.value("eyeHeight", 0);
-    const auto codec = rc::VideoCodec(s.value("codec", 1));
+    if (!s.is_object()) return;
+    const int eyeW = JsonInt(s, "eyeWidth", 0), eyeH = JsonInt(s, "eyeHeight", 0);
     if (eyeW <= 0 || eyeH <= 0) return;
+    if (!JsonOptionalInt(s, "codec") || !JsonOptionalNumber(s, "fps")) {
+        RC_LOGW("Ignoring malformed VR stream config");
+        return;
+    }
+    const auto codec = rc::VideoCodec(JsonInt(s, "codec", 1));
+    // Foveated: the frames come smaller, and are stretched back to eyeWidth x eyeHeight.
+    int codedW = eyeW, codedH = eyeH;
+    bool nextFoveated = false;
+    VideoFoveation nextFoveation = {};
+    int fovW = 0, fovH = 0;
+    const auto fovIt = s.find("foveation");
+    if (fovIt != s.end()) {
+        if (!fovIt->is_object() ||
+            !JsonOptionalInt(*fovIt, "eyeWidth") ||
+            !JsonOptionalInt(*fovIt, "eyeHeight") ||
+            !JsonOptionalNumber(*fovIt, "size")) {
+            RC_LOGW("Ignoring malformed VR stream config");
+            return;
+        }
+        const int fw = JsonInt(*fovIt, "eyeWidth", 0), fh = JsonInt(*fovIt, "eyeHeight", 0);
+        const float size = JsonFloat(*fovIt, "size", 0.f);
+        if (fw > 0 && fh > 0 && fw <= eyeW && fh <= eyeH && std::isfinite(size) && size > 0.05f && size < 0.99f &&
+            float(fw) >= float(eyeW) * size && float(fh) >= float(eyeH) * size) {
+            codedW = fw;
+            codedH = fh;
+            nextFoveated = true;
+            nextFoveation.size = size;
+            nextFoveation.density[0] = std::clamp((float(fw) / eyeW - size) / (1.f - size), 1e-3f, 1.f);
+            nextFoveation.density[1] = std::clamp((float(fh) / eyeH - size) / (1.f - size), 1e-3f, 1.f);
+            const float initX = rc::SnapFoveaOriginToEvenPixels((1.f - size) * 0.5f, size, nextFoveation.density[0], uint32_t(eyeW));
+            const float initY = rc::SnapFoveaOriginToEvenPixels((1.f - size) * 0.5f, size, nextFoveation.density[1], uint32_t(eyeH));
+            for (int eye = 0; eye < 2; eye++) {
+                nextFoveation.start[eye][0] = initX;
+                nextFoveation.start[eye][1] = initY;
+            }
+            fovW = fw;
+            fovH = fh;
+        }
+    }
+    // ROUND18 L2-FIX2: a plain (un-foveated) stream is also encoded below the render
+    // size now. Prefer the PC's reported per-eye coded size so the decoder matches the
+    // real frame; an old PC omits these keys, so fall back to the render size. Gated
+    // on !nextFoveated so a valid foveation block above keeps sole ownership.
+    if (!nextFoveated) {
+        if (!JsonOptionalInt(s, "codedWidth") || !JsonOptionalInt(s, "codedHeight")) {
+            RC_LOGW("Ignoring malformed VR stream config");
+            return;
+        }
+        const int cw = JsonInt(s, "codedWidth", 0), ch = JsonInt(s, "codedHeight", 0);
+        if (cw > 0 && ch > 0 && cw <= eyeW && ch <= eyeH) {
+            codedW = cw;
+            codedH = ch;
+        }
+    }
+    const float fallbackFps = m_xr.RefreshRate() > 0 ? m_xr.RefreshRate() : 72.f;
+    const float fps = JsonFloat(s, "fps", fallbackFps);
     m_vrEyeWidth = eyeW;
     m_vrEyeHeight = eyeH;
     m_vrCodec = codec;
@@ -1823,41 +2185,10 @@ void App::ConfigureVrStream(const json& s) {
     m_linkPolicyTicks = 0;
     m_genQuota = {};
     m_genQuotaAnnounced = false;
-    // Foveated: the frames come smaller, and are stretched back to eyeWidth x eyeHeight.
-    int codedW = eyeW, codedH = eyeH;
-    const json f = s.value("foveation", json());
-    m_vrFoveated = false;
-    if (f.is_object()) {
-        const int fw = f.value("eyeWidth", 0), fh = f.value("eyeHeight", 0);
-        const float size = f.value("size", 0.f);
-        if (fw > 0 && fh > 0 && fw <= eyeW && fh <= eyeH && std::isfinite(size) && size > 0.05f && size < 0.99f &&
-            float(fw) >= float(eyeW) * size && float(fh) >= float(eyeH) * size) {
-            codedW = fw;
-            codedH = fh;
-            m_vrFoveated = true;
-            m_vrFoveation = {};
-            m_vrFoveation.size = size;
-            m_vrFoveation.density[0] = std::clamp((float(fw) / eyeW - size) / (1.f - size), 1e-3f, 1.f);
-            m_vrFoveation.density[1] = std::clamp((float(fh) / eyeH - size) / (1.f - size), 1e-3f, 1.f);
-            const float initX = rc::SnapFoveaOriginToEvenPixels((1.f - size) * 0.5f, size, m_vrFoveation.density[0], uint32_t(eyeW));
-            const float initY = rc::SnapFoveaOriginToEvenPixels((1.f - size) * 0.5f, size, m_vrFoveation.density[1], uint32_t(eyeH));
-            for (int eye = 0; eye < 2; eye++) {
-                m_vrFoveation.start[eye][0] = initX;
-                m_vrFoveation.start[eye][1] = initY;
-            }
-            RC_LOGI("VR stream: foveated, %dx%d per eye shown at %dx%d", fw, fh, eyeW, eyeH);
-        }
-    }
-    // ROUND18 L2-FIX2: a plain (un-foveated) stream is also encoded below the render
-    // size now. Prefer the PC's reported per-eye coded size so the decoder matches the
-    // real frame; an old PC omits these keys, so fall back to the render size. Gated
-    // on !m_vrFoveated so a valid foveation block above keeps sole ownership.
-    if (!m_vrFoveated) {
-        const int cw = s.value("codedWidth", 0), ch = s.value("codedHeight", 0);
-        if (cw > 0 && ch > 0 && cw <= eyeW && ch <= eyeH) {
-            codedW = cw;
-            codedH = ch;
-        }
+    m_vrFoveated = nextFoveated;
+    if (nextFoveated) {
+        m_vrFoveation = nextFoveation;
+        RC_LOGI("VR stream: foveated, %dx%d per eye shown at %dx%d", fovW, fovH, eyeW, eyeH);
     }
     auto dec = std::make_unique<VideoDecoder>();
     // R3: per-frame decode costs feed the diagnostics quantiles (set before Init starts the threads).
@@ -1867,11 +2198,18 @@ void App::ConfigureVrStream(const json& s) {
         m_decSamples.Push(float(ms));
         m_client.FeedDecodeSample(ms);
     });
-    dec->Init(codec, codedW * 2, codedH, s.value("fps", 72.f));  // ROUND18 L4 fallback
+    dec->Init(codec, codedW * 2, codedH, fps);  // ROUND18 L4 fallback
     {
-        std::lock_guard lock(m_decoderMutex);
-        m_decoders[rc::kVrStreamId] = std::move(dec);
-        m_decoderRetryNs.erase(rc::kVrStreamId);
+        std::shared_ptr<VideoDecoder> oldDec;
+        {
+            std::lock_guard lock(m_decoderMutex);
+            auto& slot = m_decoders[rc::kVrStreamId];
+            oldDec = std::move(slot);
+            slot = std::move(dec);
+            m_decoderRetryNs.erase(rc::kVrStreamId);
+            m_decoderFailStreak.erase(rc::kVrStreamId);
+            m_refChainBroken.erase(rc::kVrStreamId);
+        }
     }
     m_scene.ClearExternal();
     m_scene.ClearKept();
@@ -1971,7 +2309,26 @@ void App::CreateVrSwapchain() {
 
 void App::LayoutHome(bool force) {
     Window* home = m_windows.Find("home");
-    if (home && (force || home->appear < 0.01f)) home->pose = WindowManager::PlaceInFront(m_head, 1.3f, 0, -0.05f);
+    if (!home || (!force && home->appear >= 0.01f)) return;
+    float menuDist = 1.45f;
+    float menuHeight = -0.05f;
+    float nearestMonitorFront = 10.f;
+    for (const auto& [mid, ds] : m_desktopStreams) {
+        const Window* mw = m_windows.Find("monitor-" + std::to_string(mid));
+        if (!mw || !mw->visible) continue;
+        const float centerDist = Length(mw->pose.position - m_head.position);
+        float curveBulge = 0.f;
+        if (mw->curveRadius > 0.05f) {
+            const float halfAng = std::min(0.5f * mw->widthM / mw->curveRadius, kPi * 0.49f);
+            curveBulge = mw->curveRadius * (1.f - std::cos(halfAng));
+        }
+        nearestMonitorFront = std::min(nearestMonitorFront, centerDist - curveBulge);
+    }
+    if (nearestMonitorFront < 9.f) {
+        menuDist = std::min(menuDist, std::max(0.95f, nearestMonitorFront - 0.25f));
+        menuHeight = -0.32f;
+    }
+    home->pose = WindowManager::PlaceInFront(m_head, menuDist, 0, menuHeight);
 }
 
 void App::LayoutMonitors(bool force) {
@@ -1980,8 +2337,9 @@ void App::LayoutMonitors(bool force) {
     std::vector<uint8_t> order;
     for (auto& [id, d] : m_desktopStreams) order.push_back(id);
     const float distance = m_settings.screenDistance;
-    const float width = 1.45f * distance / 1.35f;
+    const float width = 1.32f * distance / 1.35f;
     const float gapM = 0.10f;
+    const float monitorHeightOffset = 0.06f * distance;
     // A portrait monitor is a landscape one turned on its side: as tall as the others are
     // wide, not as wide (that made a 16:10 one 2.3 m tall).
     std::vector<float> widths(order.size(), width);
@@ -2000,11 +2358,16 @@ void App::LayoutMonitors(bool force) {
 #else
         w->layerBacked = m_settings.sharpLayers && (w->curveRadius == 0 || m_xr.CylinderLayers());
 #endif
-        w->pose = WindowManager::PlaceInFront(m_head, distance, yaws[i], 0.05f);
+        w->pose = WindowManager::PlaceInFront(m_head, distance, yaws[i], monitorHeightOffset);
     }
     if (Window* dock = m_windows.Find("dock")) {
-        dock->pose = WindowManager::PlaceInFront(m_head, 0.9f, 0, -0.50f, 0);
+        dock->pose = WindowManager::PlaceInFront(m_head, 1.35f, 0, -0.58f, 0);
         m_placed.insert("dock");
+        // The keyboard hangs under the dock, so it follows it.
+        if (Window* kb = m_windows.Find("keyboard"); kb && kb->visible) {
+            kb->roll = 0;
+            kb->pose = PlaceKeyboard();
+        }
     }
 }
 
@@ -2116,14 +2479,14 @@ void App::Frame() {
     const bool uiLayer = true;
 #else
     const bool vrClear = m_mode == Mode::Vr && m_vrHasFrame && !m_vrOverlay && m_warp <= 0.001f && !anyWindow;
-    const bool uiLayer = !(vrClear && (!statsShown || statsLayer));
+    const bool uiLayer = !(vrClear && (!statsShown || m_statsLayerActive));
 #endif
     m_xr.SetPerformanceLevels(m_mode == Mode::Vr && (uiLayer || m_vrHasFrame));
     m_keyboard.SetVisible(IsVisible("keyboard"));
     m_keyboard.SetDirectVk(m_client.GetState() == StreamClient::State::Connected && m_mode == Mode::Desktop);
     if (Window* kbw = m_windows.Find("keyboard"); kbw && kbw->visible) m_keyboard.Size(*kbw);
     m_windows.RenderCanvases(dt, m_time);
-    UpdateUiLayers();
+    if (anyWindow || statsShown || !m_uiLayers.empty()) UpdateUiLayers();
 #ifdef RINCAST_PICO_LEGACY
     m_lateLatchNs = rc::NowNs();
     LatchVideo(frame, true);
@@ -2238,6 +2601,7 @@ void App::LogVrTiming(const FrameState& frame, int64_t wokeNs) {
         m_generationDiag.ResetWindow();
         m_generationDiag.last = {};
         m_latchDiag.ResetWindow();
+        m_gpuSyncDiag.ResetWindow();
         m_zeroSampleCount = 0;
         m_motionPackets = m_motionPacketFailures = 0;
         m_motionFailureCounts[0] = m_motionFailureCounts[1] = m_motionFailureCounts[2] = m_motionFailureCounts[3] = 0;
@@ -2290,7 +2654,9 @@ void App::LogVrTiming(const FrameState& frame, int64_t wokeNs) {
         const double flowSecs = double(now - flowWindowStartNs) / 1e9;
         const double shownFps = flowSecs > 0 ? double(m_flowShown) / flowSecs : 0.0;
         double streamFps = 0;
-        if (m_serverStats.contains("vr")) streamFps = m_serverStats["vr"].value("fps", 0.0);
+        if (const auto vrIt = m_serverStats.find("vr"); vrIt != m_serverStats.end()) {
+            streamFps = JsonDouble(*vrIt, "fps", 0.0);
+        }
         const auto& stats = m_generationWindow;
         const uint32_t rejected = stats.attempts - stats.generated;
         const auto reason = [&](rc::GenerationRejectReason r) { return stats.rejected[size_t(r)]; };
@@ -2343,6 +2709,21 @@ void App::LogVrTiming(const FrameState& frame, int64_t wokeNs) {
                 static_cast<unsigned long long>(m_lastMotionFailureHeader.previousTimestampNs),
                 m_lastMotionFailureHeader.gridWidth, m_lastMotionFailureHeader.gridHeight,
                 m_lastMotionFailureHeader.blockSize);
+        // Separate line again: the two above keep their fields and order untouched.  "already-complete"
+        // is the runtime's implicit sync having been enough on its own; "blocked" is this build holding
+        // the hand-back until the draws really finished; the tail is how much later the right eye lands
+        // than the left in the split path.
+        if (m_gpuSyncDiag.releases > 0) {
+            const auto& sync = m_gpuSyncDiag;
+            RC_LOGI("VR swapchain GPU sync: releases %u, already-complete %u, blocked %u, timed-out %u, fence-failed %u; "
+                    "wait mean %.2f ms, max %.2f ms over %u blocked; right-eye tail after left complete mean %.2f ms, "
+                    "max %.2f ms over %u samples",
+                    sync.releases, sync.alreadyComplete, sync.blocked, sync.timedOut, sync.fenceFailed,
+                    sync.blocked ? double(sync.waitNsTotal) / double(sync.blocked) / 1e6 : 0.0,
+                    double(sync.waitNsMax) / 1e6, sync.blocked,
+                    sync.skewSamples ? double(sync.skewNsTotal) / double(sync.skewSamples) / 1e6 : 0.0,
+                    double(sync.skewNsMax) / 1e6, sync.skewSamples);
+        }
         // Separate line: fields/order of the two lines above are untouched.  Only in a
         // zero-generation window.  mB=0 means "no motion field" and ALONE cannot separate
         // mailbox miss / PC oversize rollback / PC motion disabled — correlate ts (the
@@ -2368,6 +2749,7 @@ void App::LogVrTiming(const FrameState& frame, int64_t wokeNs) {
         m_generationWindow.Reset();
         m_generationDiag.ResetWindow();
         m_latchDiag.ResetWindow();
+        m_gpuSyncDiag.ResetWindow();
         m_zeroSampleCount = 0;
         m_motionPackets = m_motionPacketFailures = 0;
         m_motionFailureCounts[0] = m_motionFailureCounts[1] = m_motionFailureCounts[2] = m_motionFailureCounts[3] = 0;
@@ -2541,30 +2923,48 @@ void App::UpdateInput(const FrameState& frame, float dt) {
         const HandInput& in = m_input.Hand(h);
         auto& r = m_rays[h];
         const bool was = r.triggerDown;
+        const bool wasGrip = r.gripDown;
         r.valid = uiActive && in.active && in.aimValid;
+        r.isHand = in.isHand;
         r.origin = in.aim.position;
+        r.orientation = in.aim.orientation;
+        r.hasOrientation = true;
         // Steady the pointer when it's nearly still (more so for tracked hands), without
         // lag when it really moves.
         {
             const Vec3 target = in.aim.Forward();
             Vec3& smooth = m_smoothDir[h];
+            if (!std::isfinite(smooth.x) || !std::isfinite(smooth.y) || !std::isfinite(smooth.z)) smooth = target;
             const Vec3 delta = target - smooth;
             const float moved = std::sqrt(delta.x * delta.x + delta.y * delta.y + delta.z * delta.z);
-            const float follow = std::clamp((in.isHand ? 0.12f : 0.3f) + moved * (in.isHand ? 18.f : 40.f), 0.f, 1.f);
+            const float baseFollow = std::clamp((in.isHand ? 0.12f : 0.3f) + moved * (in.isHand ? 18.f : 40.f), 0.f, 1.f);
+            const float follow = baseFollow >= 1.f ? 1.f : (1.f - std::pow(1.f - baseFollow, dt * 72.f));
             smooth = r.valid ? smooth + delta * follow : target;
             const float len = std::sqrt(smooth.x * smooth.x + smooth.y * smooth.y + smooth.z * smooth.z);
-            r.dir = len > 0.001f ? smooth * (1.f / len) : target;
+            r.dir = (std::isfinite(len) && len > 0.001f) ? smooth * (1.f / len) : target;
         }
         r.triggerDown = was ? in.trigger > 0.35f : in.trigger > 0.65f;
         r.triggerPressed = r.triggerDown && !was;
         r.triggerReleased = !r.triggerDown && was;
+        if (in.isHand) {
+            r.gripDown = r.triggerDown;
+            r.gripPressed = r.triggerPressed;
+            r.gripReleased = r.triggerReleased;
+        } else {
+            r.gripDown = wasGrip ? in.squeeze > 0.35f : in.squeeze > 0.65f;
+            r.gripPressed = r.gripDown && !wasGrip;
+            r.gripReleased = !r.gripDown && wasGrip;
+        }
         const Vec2 uiStick = ApplyThumbstickDeadzone(in.thumbstick, m_settings.StickDeadzone(h));
         const float uiMag = static_cast<float>(StickMagnitude(uiStick));
         r.scroll = uiStick.y * SmoothStep(0.12f, 0.20f, uiMag) * m_settings.scrollSpeed;
         r.push = uiStick.y;
+        r.resize = uiStick.x;
 
         // Left menu: in VR mode, long-press (0.6 s) opens RinCast's overlay so short/double
         // presses pass cleanly to SteamVR without hijacking SteamVR's menu button.
+        // In Desktop mode, long-press (0.5 s) recenters all screens/dock/keyboard into the
+        // current view (including reclining/lying down), while short-press toggles the dock.
         if (m_mode == Mode::Vr) {
             if (in.menu) {
                 m_handState[h].menuHeld += dt;
@@ -2576,13 +2976,18 @@ void App::UpdateInput(const FrameState& frame, float dt) {
                 m_handState[h].menuHeld = 0;
                 m_handState[h].menuLongFired = false;
             }
-        } else {
-            m_handState[h].menuHeld = 0;
-            m_handState[h].menuLongFired = false;
-            if (in.menu && !m_handState[h].menu) {
-                int64_t now = rc::NowNs();
-                const bool twice = now - m_lastMenuPressNs < 450'000'000LL;
-                if (m_mode == Mode::Desktop) {
+        } else if (m_mode == Mode::Desktop) {
+            if (in.menu) {
+                m_handState[h].menuHeld += dt;
+                if (!m_handState[h].menuLongFired && m_handState[h].menuHeld >= 0.5f) {
+                    m_handState[h].menuLongFired = true;
+                    Recenter();
+                    if (m_settings.haptics) m_input.Vibrate(h, 0.35f, 0.04f);
+                }
+            } else {
+                if (m_handState[h].menu && !m_handState[h].menuLongFired) {
+                    int64_t now = rc::NowNs();
+                    const bool twice = now - m_lastMenuPressNs < 450'000'000LL;
                     if (twice && VrRunning()) {
                         ToggleWindow("dock");  // undo the first press
                         ToggleWindow("vr-overlay", !IsVisible("vr-overlay"));
@@ -2590,27 +2995,44 @@ void App::UpdateInput(const FrameState& frame, float dt) {
                     } else {
                         ToggleWindow("dock");
                     }
-                } else {
-                    screens::ToggleMenu(*this);
+                    m_lastMenuPressNs = now;
                 }
-                m_lastMenuPressNs = now;
+                m_handState[h].menuHeld = 0;
+                m_handState[h].menuLongFired = false;
+            }
+        } else {
+            m_handState[h].menuHeld = 0;
+            m_handState[h].menuLongFired = false;
+            if (in.menu && !m_handState[h].menu) {
+                screens::ToggleMenu(*this);
+                m_lastMenuPressNs = rc::NowNs();
             }
         }
         m_handState[h].menu = in.menu;
     }
-    // Both grips held: the keyboard, without hunting for the dock's button first.
+    // Left X button: single press toggles the keyboard in Desktop mode.
     {
         const HandInput& left = m_input.Hand(0);
         const HandInput& right = m_input.Hand(1);
-        const bool both = left.active && right.active && left.squeeze > 0.7f && right.squeeze > 0.7f;
-        const float before = m_gripsHeld;
-        m_gripsHeld = both ? m_gripsHeld + dt : 0.f;
-        if (before < 0.5f && m_gripsHeld >= 0.5f && m_mode == Mode::Desktop) {
+        const bool leftXPressed = m_mode == Mode::Desktop && left.active && !left.isHand &&
+                                  left.primary && !left.secondary && !m_handState[0].primary;
+        if (leftXPressed) {
             if (m_settings.usePcKeyboard && m_client.GetState() == StreamClient::State::Connected) TogglePcKeyboard();
-            else ToggleWindow("keyboard", !IsVisible("keyboard"));
+            else ToggleWindow("keyboard");
+            if (m_settings.haptics) m_input.Vibrate(0, 0.25f, 0.02f);
         }
+        m_handState[0].primary = left.active && left.primary;
+        m_handState[1].primary = right.active && right.primary;
+        m_gripsHeld = 0.f;
         // L3 + R3 held 0.15 s: toggle performance stats overlay in VR or Desktop.
         const bool bothSticks = left.active && right.active && left.thumbstickClick && right.thumbstickClick;
+        if (bothSticks) {
+            m_sticksChord = true;
+            m_handState[1].stickClickDown = false;
+            m_handState[1].stickClickHeld = 0.f;
+        } else if (!left.thumbstickClick && !right.thumbstickClick) {
+            m_sticksChord = false;
+        }
         const float prevSticks = m_sticksHeld;
         m_sticksHeld = bothSticks ? m_sticksHeld + dt : 0.f;
         if (prevSticks < 0.15f && m_sticksHeld >= 0.15f && (m_mode == Mode::Vr || m_mode == Mode::Desktop)) {
@@ -2620,10 +3042,16 @@ void App::UpdateInput(const FrameState& frame, float dt) {
         }
         // Desktop mode: long-press R3 (0.6 s) to recenter screens.
         const bool r3Only = m_mode == Mode::Desktop && right.active && right.thumbstickClick &&
-                            !(left.active && left.thumbstickClick);
+                            !(left.active && left.thumbstickClick) && !m_sticksChord;
         const float prevR3 = m_r3Held;
         m_r3Held = r3Only ? m_r3Held + dt : 0.f;
-        if (prevR3 < 0.6f && m_r3Held >= 0.6f) Recenter();
+        if (prevR3 < 0.6f && m_r3Held >= 0.6f) {
+            m_r3Recentered = true;
+            m_handState[1].stickClickDown = false;
+            m_handState[1].stickClickHeld = 0.f;
+            Recenter();
+        }
+        if (!right.thumbstickClick) m_r3Recentered = false;
     }
     // One-handed route to the same menu for the right hand: hold A and B.
     {
@@ -2642,10 +3070,87 @@ void App::UpdateInput(const FrameState& frame, float dt) {
         }
     }
 
+    {
+        struct RayDiagState {
+            bool initialized = false;
+            int mode = -1;
+            bool focused = false;
+            bool uiActive = false;
+            bool desktopInput = false;
+            bool dragging = false;
+            bool rayValid[2] = {false, false};
+            bool handActive[2] = {false, false};
+            bool aimValid[2] = {false, false};
+            bool isHand[2] = {false, false};
+            bool operator!=(const RayDiagState& o) const {
+                return initialized != o.initialized || mode != o.mode || focused != o.focused ||
+                       uiActive != o.uiActive || desktopInput != o.desktopInput || dragging != o.dragging ||
+                       rayValid[0] != o.rayValid[0] || rayValid[1] != o.rayValid[1] ||
+                       handActive[0] != o.handActive[0] || handActive[1] != o.handActive[1] ||
+                       aimValid[0] != o.aimValid[0] || aimValid[1] != o.aimValid[1] ||
+                       isHand[0] != o.isHand[0] || isHand[1] != o.isHand[1];
+            }
+        };
+        static RayDiagState s_rayDiag;
+        RayDiagState next{};
+        next.initialized = true;
+        next.mode = int(m_mode);
+        next.focused = m_xr.Focused();
+        next.uiActive = uiActive;
+        next.desktopInput = m_settings.desktopInput;
+        next.dragging = m_windows.Dragging();
+        for (int h = 0; h < 2; h++) {
+            const HandInput& in = m_input.Hand(h);
+            next.rayValid[h] = m_rays[h].valid;
+            next.handActive[h] = in.active;
+            next.aimValid[h] = in.aimValid;
+            next.isHand[h] = in.isHand;
+        }
+        if (s_rayDiag != next) {
+            RC_LOGI("Input rays: mode=%d focused=%d uiActive=%d desktopInput=%d drag=%d "
+                    "L(ray=%d act=%d aim=%d hand=%d) R(ray=%d act=%d aim=%d hand=%d)",
+                    next.mode, int(next.focused), int(next.uiActive), int(next.desktopInput), int(next.dragging),
+                    int(next.rayValid[0]), int(next.handActive[0]), int(next.aimValid[0]), int(next.isHand[0]),
+                    int(next.rayValid[1]), int(next.handActive[1]), int(next.aimValid[1]), int(next.isHand[1]));
+            s_rayDiag = next;
+        }
+    }
+
     const Window* prevDragged = m_windows.DraggedWindow();
+    const Window* dockBefore = m_windows.Find("dock");
+    const Pose prevDockPose = dockBefore ? dockBefore->pose : Pose{};
     m_windows.Update(m_rays, m_head, dt, m_time, m_hits);
+    const Window* nowDragged = m_windows.DraggedWindow();
+    if (m_mode == Mode::Desktop && nowDragged && nowDragged->id == "dock") {
+        if (!m_dockDragLink.active) {
+            m_dockDragLink.active = true;
+            m_dockDragLink.dockStartPose = prevDockPose;
+            m_dockDragLink.monitors.clear();
+            const Quat invStart = prevDockPose.orientation.Conjugate();
+            for (const auto& [id, d] : m_desktopStreams) {
+                Window* mw = m_windows.Find("monitor-" + std::to_string(id));
+                if (!mw || !mw->visible) continue;
+                DockDragLink::MonitorRel rel;
+                rel.id = mw->id;
+                rel.localPos = invStart.Rotate(mw->pose.position - prevDockPose.position);
+                rel.localRot = invStart * mw->pose.orientation;
+                m_dockDragLink.monitors.push_back(std::move(rel));
+            }
+        }
+        const Pose& curDockPose = nowDragged->pose;
+        for (const auto& rel : m_dockDragLink.monitors) {
+            if (Window* mw = m_windows.Find(rel.id); mw && mw->visible) {
+                mw->pose.position = curDockPose.position + curDockPose.orientation.Rotate(rel.localPos);
+                mw->pose.orientation = curDockPose.orientation * rel.localRot;
+            }
+        }
+    } else if (m_dockDragLink.active) {
+        m_dockDragLink.active = false;
+        m_dockDragLink.monitors.clear();
+    }
     if (prevDragged && !m_windows.Dragging() && m_mode == Mode::Desktop &&
-        prevDragged->id.rfind("monitor-", 0) == 0 && m_desktopStreams.size() >= 2) {
+        prevDragged->id.rfind("monitor-", 0) == 0 && m_desktopStreams.size() >= 2 &&
+        std::fabs(m_head.Forward().y) <= 0.25f) {
         // After manually dragging or resizing a desktop monitor, nudge overlapping neighbors
         // outward along the horizontal arc while keeping the user's edited monitor stationary.
         struct MonEntry {
@@ -2705,6 +3210,12 @@ void App::UpdateInput(const FrameState& frame, float dt) {
     rv::DesktopMouseButtonState* mouseStates[2] = {&m_handState[0], &m_handState[1]};
     if (m_mode != Mode::Desktop || m_windows.Dragging()) {
         rv::SyncDesktopMouseHands(mouseStates, m_lastMouseHand, -1, false, releaseButtonUp);
+        for (int h = 0; h < 2; h++) {
+            m_handState[h].secondaryHeld = 0.f;
+            m_handState[h].chord = false;
+        }
+        m_handState[1].stickClickDown = false;
+        m_handState[1].stickClickHeld = 0.f;
         return;
     }
     const int prevMouseHand = m_lastMouseHand;
@@ -2717,7 +3228,7 @@ void App::UpdateInput(const FrameState& frame, float dt) {
         const int prev = std::clamp(m_lastMouseHand, 0, 1);
         const int other = 1 - prev;
         const HandInput& otherIn = m_input.Hand(other);
-        const bool otherActing = m_rays[other].triggerDown || otherIn.primary || otherIn.secondary;
+        const bool otherActing = m_rays[other].triggerDown || otherIn.secondary || (other == 1 && otherIn.primary);
         if (hitsVideo(prev) && (!otherActing || !hitsVideo(other))) {
             mouseHand = prev;
         } else {
@@ -2729,9 +3240,20 @@ void App::UpdateInput(const FrameState& frame, float dt) {
     }
     rv::SyncDesktopMouseHands(mouseStates, prevMouseHand, mouseHand,
                               mouseHand >= 0 && m_input.Hand(mouseHand).isHand, releaseButtonUp);
+    for (int h = 0; h < 2; h++) {
+        if (h != mouseHand) {
+            m_handState[h].secondaryHeld = 0.f;
+            m_handState[h].chord = false;
+        }
+    }
+    if (mouseHand != 1) {
+        m_handState[1].stickClickDown = false;
+        m_handState[1].stickClickHeld = 0.f;
+    }
     if (mouseHand < 0) return;
     const WindowHit& hit = m_hits[mouseHand];
-    const int streamId = std::stoi(hit.window->id.substr(8));
+    if (hit.window->id.rfind("monitor-", 0) != 0) return;
+    const int streamId = std::atoi(hit.window->id.c_str() + 8);
     const HandInput& in = m_input.Hand(mouseHand);
     auto& st = m_handState[mouseHand];
     float sendU = hit.uv.x;
@@ -2799,7 +3321,28 @@ void App::UpdateInput(const FrameState& frame, float dt) {
         st.secondaryHeld = 0;
         if (!in.primary) st.chord = false;
     }
-    button(in.thumbstickClick, st.stickClick, 2);
+    if (mouseHand == 1) {
+        // Right R3 long-press (0.6 s) recenters screens; defer middle-click until release
+        // so recenter or L3+R3 stats chord never leaks a middle-click to Windows/browser tabs.
+        if (in.thumbstickClick) {
+            if (m_r3Recentered || m_sticksChord) {
+                st.stickClickDown = false;
+                st.stickClickHeld = 0.f;
+            } else {
+                st.stickClickDown = true;
+                st.stickClickHeld += dt;
+            }
+        } else {
+            if (st.stickClickDown && st.stickClickHeld < 0.6f && !m_r3Recentered && !m_sticksChord) {
+                button(true, st.stickClick, 2);
+                button(false, st.stickClick, 2);
+            }
+            st.stickClickDown = false;
+            st.stickClickHeld = 0.f;
+        }
+    } else {
+        button(in.thumbstickClick && !m_sticksChord, st.stickClick, 2);
+    }
     // Smooth scrolling: thumbstick -> wheel notches.
     const Vec2 deskStick = ApplyThumbstickDeadzone(in.thumbstick, m_settings.StickDeadzone(mouseHand));
     const float deskMag = static_cast<float>(StickMagnitude(deskStick));
@@ -2838,6 +3381,9 @@ static void PutGrip(Controller& c, const Pose& g, const Vec3& lin, const Vec3& a
 }
 
 void App::PoseThread() {
+#ifdef __ANDROID__
+    setpriority(PRIO_PROCESS, gettid(), -10);  // best effort: match StreamClient for low pose wakeup jitter
+#endif
     std::unique_lock lock(m_poseMutex);
     while (!m_poseThreadStop) {
         if (!m_heldPose) {
@@ -2879,9 +3425,9 @@ void App::SendPose(HeldPose& p) {
 // would arrive just in time; the 2% that waited least are kept 1 ms early, as Wi-Fi delays
 // some packets more than others, and one that misses leaves the game a pose a frame old.
 void App::OnPoseWait(const json& m) {
-    const int64_t period = m.value("periodNs", int64_t(0));
-    m_poseWaitNs = m.value("waitNs", int64_t(0));
-    m_poseWaitLowNs = m.value("lowNs", int64_t(0));
+    const int64_t period = JsonInt64(m, "periodNs", 0);
+    m_poseWaitNs = JsonInt64(m, "waitNs", 0);
+    m_poseWaitLowNs = JsonInt64(m, "lowNs", 0);
     m_poseWaitAtNs = rc::NowNs();
     if (!m_debugPoseHold || period <= 0) {
         m_poseHoldNs = 0;
@@ -2930,7 +3476,10 @@ void App::UpdateTracking(const FrameState& frame) {
             rc::HandJointsToBones(h, joints, bones.bones);
             m_client.SendHandSkeleton(bones);
         };
-        const bool playingWithHand = in.isHand && m_settings.handsInGames && m_mode == Mode::Vr && m_input.LocateHandJoints(h, target, joints);
+        const bool playingWithHand =
+            in.isHand && m_settings.handsInGames && m_mode == Mode::Vr &&
+            (m_input.LocateHandJoints(h, target, joints) ||
+             m_input.LocateHandJoints(h, frame.predictedDisplayTime, joints));
         // Only the fingers matter here: the bones are placed relative to the palm, so a slower
         // hand can't shake against the controller. The hand runs at about 30 Hz in this mode,
         // so don't ask it to predict as far ahead as the controller.
@@ -3026,7 +3575,7 @@ void App::UpdateTracking(const FrameState& frame) {
 }
 
 bool App::ReadGaze(XrTime time, rc::GazePayload& out) {
-    if (m_headset->GazeSupported(m_xr)) return m_headset->ReadGaze(m_xr, time, out);
+    if (m_headset->GazeSupported(m_xr) && m_headset->ReadGaze(m_xr, time, out)) return true;
     float d[3];
     if (!m_input.LocateGaze(time, d)) return false;
     // One gaze for both eyes: plenty to place the sharp square.
@@ -3071,7 +3620,12 @@ void App::ReadMotion(const std::vector<uint8_t>& metadata) {
     m_motionConsistent = false;
     m_motionFrameNs = 0;
     m_motionFailure = 0;
-    m_motionMetadataBytes = metadata.size();
+    // Only what follows the frame's own metadata is the motion packet. Counting the whole buffer
+    // made the log's motionMetadata field equal to metadata in every line, and made the zero-
+    // generation sample's "had a motion packet" flag true for the frames that carry none - which
+    // is exactly the case that sample exists to explain.
+    const size_t base = sizeof(rc::VrFrameMetadata) + (m_vrFoveated ? sizeof(rc::VrFoveationMetadata) : 0);
+    m_motionMetadataBytes = metadata.size() > base ? metadata.size() - base : 0;
     m_motionGateMoving = m_motionGateMean = m_motionGateSpread = m_motionGateFar = 0;
     m_motionGateCoherent = m_motionGateGlobal = 0;
     if (!m_settings.frameGeneration) return;
@@ -3119,6 +3673,68 @@ void App::ReadMotion(const std::vector<uint8_t>& metadata) {
     if (res.uploadMotion) m_scene.UploadMotion(m_motionGrid.data(), m_motionWidth, m_motionHeight);
 }
 
+// The legacy PVR backend's swapchains are single-buffered (ReleaseImage is a no-op) and it blocks
+// on a whole-frame fence inside EndFrame, before the timeWarp reads the images, so it needs no
+// fence of its own here.
+static GLsync MakeReleaseFence() {
+#ifdef RINCAST_PICO_LEGACY
+    return nullptr;
+#else
+    return glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+#endif
+}
+
+// The compositor may only get an image whose draws have completed; glFlush alone only promises
+// they were issued.  Mirrors the legacy PICO backend's fence discipline, but polls first so a
+// runtime whose implicit sync is already strict costs nothing and proves it in the log.
+void App::SyncGpuBeforeRelease(const GLsync* fences, int count) {
+#ifdef RINCAST_PICO_LEGACY
+    (void)fences;
+    (void)count;
+#else
+    auto& d = m_gpuSyncDiag;
+    ++d.releases;
+    for (int i = 0; i < count; ++i) {
+        if (!fences[i]) {
+            ++d.fenceFailed;
+            for (int j = 0; j < count; ++j)
+                if (fences[j]) glDeleteSync(fences[j]);
+            glFinish();
+            return;
+        }
+    }
+    bool pending[2] = {false, false};
+    for (int i = 0; i < count && i < 2; ++i)
+        pending[i] = glClientWaitSync(fences[i], GL_SYNC_FLUSH_COMMANDS_BIT, 0) == GL_TIMEOUT_EXPIRED;
+    if (!pending[0] && !pending[1]) {
+        ++d.alreadyComplete;
+        for (int i = 0; i < count; ++i) glDeleteSync(fences[i]);
+        return;
+    }
+    ++d.blocked;
+    const int64_t waitStartNs = rc::NowNs();
+    bool timedOut = false;
+    for (int i = 0; i < count; ++i) {
+        if (!pending[i]) continue;
+        if (glClientWaitSync(fences[i], GL_SYNC_FLUSH_COMMANDS_BIT, 50'000'000ULL) == GL_TIMEOUT_EXPIRED) timedOut = true;
+    }
+    const uint64_t waitedNs = uint64_t(rc::NowNs() - waitStartNs);
+    d.waitNsTotal += waitedNs;
+    if (waitedNs > d.waitNsMax) d.waitNsMax = waitedNs;
+    // Left already done, right still running: the wait is exactly how much later the right eye lands.
+    if (count == 2 && !pending[0] && pending[1]) {
+        ++d.skewSamples;
+        d.skewNsTotal += waitedNs;
+        if (waitedNs > d.skewNsMax) d.skewNsMax = waitedNs;
+    }
+    if (timedOut) {
+        ++d.timedOut;
+        glFinish();
+    }
+    for (int i = 0; i < count; ++i) glDeleteSync(fences[i]);
+#endif
+}
+
 // No new frame for this display: move the moving things on from the last picture. The layer
 // keeps the last frame's pose, so the compositor still turns it with the head.
 void App::GenerateFrame(const FrameState& frame) {
@@ -3148,8 +3764,12 @@ void App::GenerateFrame(const FrameState& frame) {
     in.force = rc::ShouldForceFrameGeneration(m_motionIntervalSmoothNs, m_motionFrameNs, in.displayNs);
     // Both DrawKeptMoved (un-upscaled m_gsrTexture) and DrawExternalMoved sample the
     // source-resolution VR picture, not the upscaled swapchain target.
-    const uint32_t pictureW = m_vrEyeWidth > 0 ? uint32_t(m_vrEyeWidth) * 2u : uint32_t(m_vrSwapchain.width);
-    const uint32_t pictureH = m_vrEyeHeight > 0 ? uint32_t(m_vrEyeHeight) : uint32_t(m_vrSwapchain.height);
+    const uint32_t pictureW = m_vrMeta.eyeWidth > 0 ? uint32_t(m_vrMeta.eyeWidth) * 2u
+                              : m_vrEyeWidth > 0    ? uint32_t(m_vrEyeWidth) * 2u
+                                                    : uint32_t(m_vrSwapchain.width);
+    const uint32_t pictureH = m_vrMeta.eyeHeight > 0 ? uint32_t(m_vrMeta.eyeHeight)
+                              : m_vrEyeHeight > 0    ? uint32_t(m_vrEyeHeight)
+                                                     : uint32_t(m_vrSwapchain.height);
     const float fieldU = rc::MotionFieldUvScale(m_motionWidth, m_motionBlock, pictureW);
     const float fieldV = rc::MotionFieldUvScale(m_motionHeight, m_motionBlock, pictureH);
     const rc::GenerationDecision decision = rc::DecideFrameGeneration(m_genQuota, in);
@@ -3197,6 +3817,7 @@ void App::GenerateFrame(const FrameState& frame) {
             }
         }
         bool drew = true;
+        GLsync eyeFence[2] = {nullptr, nullptr};
         for (int eye = 0; eye < 2; eye++) {
             const float u0 = eye * 0.5f, u1 = u0 + 0.5f;
             const int ew = m_vrEyeSwapchains[eye].width, eh = m_vrEyeSwapchains[eye].height;
@@ -3209,9 +3830,11 @@ void App::GenerateFrame(const FrameState& frame) {
                                                     u0, 0.f, u1, 1.f);
             }
             drew = drew && eyeDrew;
+            eyeFence[eye] = MakeReleaseFence();
         }
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         glFlush();
+        SyncGpuBeforeRelease(eyeFence, 2);
         bool released = true;
         for (int eye = 0; eye < 2; eye++) {
             released = m_xr.ReleaseImage(m_vrEyeSwapchains[eye]) && released;
@@ -3247,6 +3870,8 @@ void App::GenerateFrame(const FrameState& frame) {
     }
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glFlush();  // finish tiling & submit GPU draw before handing swapchain image back
+    const GLsync fence = MakeReleaseFence();
+    SyncGpuBeforeRelease(&fence, 1);
     const bool released = m_xr.ReleaseImage(m_vrSwapchain);
     if (!released) ++m_generationDiag.releaseFailed;
     if (!drew) ++m_generationDiag.drawFailed;
@@ -3263,37 +3888,97 @@ void App::GenerateFrame(const FrameState& frame) {
 }
 
 void App::LatchVideo(const FrameState& frame, bool late) {
+    // 1 Hz throttled poll of debug.rincast.* A/B switches (hot-toggleable via adb setprop).
+    static int64_t abLastPollNs = 0;
+    static float abLateLatchPollMs = 0.f;
+    static bool abKeepFrameOnMetaMiss = false;
+    if (const int64_t pollNowNs = rc::NowNs(); !abLastPollNs || pollNowNs - abLastPollNs >= 1'000'000'000LL) {
+        abLastPollNs = pollNowNs;
+        char value[92] = {};
+        DebugProperty("debug.rincast.late_latch_poll_ms", value);
+        float pollMs = 0.f;
+        if (value[0]) {
+            char* end = nullptr;
+            const float parsed = std::strtof(value, &end);
+            while (end && (*end == ' ' || *end == '\t')) ++end;
+            if (end && *end == '\0' && std::isfinite(parsed)) pollMs = std::clamp(parsed, 0.f, 4.f);
+        }
+        if (pollMs != abLateLatchPollMs) {
+            abLateLatchPollMs = pollMs;
+            RC_LOGI("debug.rincast.late_latch_poll_ms = %.1f: late-latch VR poll budget", pollMs);
+        }
+        value[0] = 0;
+        DebugProperty("debug.rincast.keep_frame_on_meta_miss", value);
+        const bool keep = value[0] == '1' && (value[1] == '\0' || value[1] == ' ' || value[1] == '\t');
+        if (keep != abKeepFrameOnMetaMiss) {
+            abKeepFrameOnMetaMiss = keep;
+            RC_LOGI("debug.rincast.keep_frame_on_meta_miss = %d: %s", int(keep),
+                    keep ? "retain previous VR frame on metadata miss" : "clear VR frame on metadata miss");
+        }
+    }
+
     // Latching waits for swapchain images and blits: keep the network thread out of that.
     // (Only this thread removes decoders, so the last reference still drops on the GL thread.)
-    std::map<uint8_t, std::shared_ptr<VideoDecoder>> decoders;
+    std::vector<std::pair<uint8_t, std::shared_ptr<VideoDecoder>>> decoders;
+    std::vector<uint8_t> needKeyframeStreams;
     {
         std::lock_guard lock(m_decoderMutex);
-        decoders = m_decoders;
+        if (late || m_decoders.size() > 1) decoders.reserve(m_decoders.size());
+        for (const auto& [id, dec] : m_decoders) {
+            if (dec && !dec->Failed() && dec->NeedsKeyframe()) {
+                m_refChainBroken[id] = true;
+                needKeyframeStreams.push_back(id);
+            }
+            // Taken early, a frame would only sit in its layer while the menus are drawn, and one
+            // decoded in that time would wait for the next display.
+            if (id == rc::kVrStreamId && !late) continue;
+            if (dec) decoders.emplace_back(id, dec);
+        }
     }
+    for (uint8_t id : needKeyframeStreams) {
+        if (!IsVisible("monitor-" + std::to_string(id)) && id != rc::kVrStreamId) continue;
+        m_client.RequestKeyframe(id);
+    }
+    bool anyLatched = false;
     for (auto& [id, dec] : decoders) {
         if (!dec) continue;
-        // Taken early, a frame would only sit in its layer while the menus are drawn, and one
-        // decoded in that time would wait for the next display.
-        if (id == rc::kVrStreamId && !late) continue;
         DecodedFrameInfo info;
-        if (!dec->Latch(info)) {
+        bool latched = dec->Latch(info);
+        if (!latched && id == rc::kVrStreamId && late && abLateLatchPollMs > 0.f) {
+            const int64_t maxBudgetNs = frame.period > 0 ? frame.period / 4 : 4'000'000LL;
+            const int64_t pollBudgetNs = std::min<int64_t>(int64_t(abLateLatchPollMs * 1e6f), maxBudgetNs);
+            const int64_t deadlineNs = rc::NowNs() + pollBudgetNs;
+            while (!latched && rc::NowNs() < deadlineNs) {
+                std::this_thread::sleep_for(std::chrono::microseconds(250));
+                latched = dec->Latch(info);
+            }
+        }
+        if (!latched) {
             if (id == rc::kVrStreamId) {
                 ++m_latchDiag.noImage;
                 m_behindSinceNs = 0;  // no picture to take: none waited behind one either
             }
             continue;
         }
+        anyLatched = true;
+        if (dec->DecodedFrames() >= 60) {
+            std::lock_guard lock(m_decoderMutex);
+            if (!m_decoderFailStreak.empty()) m_decoderFailStreak.erase(id);
+        }
         const int64_t latchNs = rc::NowNs();
         const auto texture = dec->Geometry();
         if (id == rc::kVrStreamId) {
             m_vrMetadataBytes = info.metadata.size();
-            m_vrLatchNs = latchNs;
             const bool haveMeta = info.metadata.size() >= sizeof(rc::VrFrameMetadata);
             const bool haveFoveation = !m_vrFoveated || info.metadata.size() >= sizeof(rc::VrFrameMetadata) + sizeof(rc::VrFoveationMetadata);
             if (!haveMeta || !haveFoveation) {
                 ++m_latchDiag.metadataMissing;
-                m_vrHasFrame = m_vrLatched = m_motionMoves = m_motionConsistent = false;
-                m_vrLatchNs = m_vrLatchedDisplayNs = 0;
+                if (abKeepFrameOnMetaMiss) {
+                    m_vrLatched = m_motionMoves = m_motionConsistent = false;
+                } else {
+                    m_vrHasFrame = m_vrLatched = m_motionMoves = m_motionConsistent = false;
+                    m_vrLatchNs = m_vrLatchedDisplayNs = 0;
+                }
                 if (m_settings.frameGeneration) {
                     ++m_motionPackets;
                     ++m_motionPacketFailures;
@@ -3302,6 +3987,7 @@ void App::LatchVideo(const FrameState& frame, bool late) {
                 }
                 continue;
             }
+            m_vrLatchNs = latchNs;
             rc::VrFrameMetadata nextMeta;
             std::memcpy(&nextMeta, info.metadata.data(), sizeof(nextMeta));
             rc::VrFoveationMetadata nextFoveation{};
@@ -3356,8 +4042,11 @@ void App::LatchVideo(const FrameState& frame, bool late) {
                 m_scene.SetFoveaDebug(m_forceFoveaDebug == 1 || (m_forceFoveaDebug == 2 && m_settings.foveaDebug));
                 wantKept = m_vrUpscaled && (m_settings.frameGeneration || !m_scene.FusedGsrReady());
                 if (wantKept) {
-                    keptOk = m_scene.KeepVideo(texture.texture, texture.crop, m_vrEyeWidth * 2, m_vrEyeHeight, foveation);
+                    keptOk = m_scene.KeepVideo(texture.texture, texture.crop, m_vrEyeWidth * 2, m_vrEyeHeight, foveation,
+                                               texture.width, texture.height);
                 }
+                if (!wantKept || !keptOk) m_scene.ClearKept();
+                GLsync eyeFence[2] = {nullptr, nullptr};
                 for (int eye = 0; eye < 2; eye++) {
                     const float u0 = eye * 0.5f, u1 = u0 + 0.5f;
                     const int ew = m_vrEyeSwapchains[eye].width, eh = m_vrEyeSwapchains[eye].height;
@@ -3380,10 +4069,12 @@ void App::LatchVideo(const FrameState& frame, bool late) {
                                              foveation, effectiveSharpen, effectiveVibrance, effectiveDarkGamma,
                                              texture.width, texture.height);
                     }
+                    eyeFence[eye] = MakeReleaseFence();
                 }
                 TimeVrDraw(false);
                 glBindFramebuffer(GL_FRAMEBUFFER, 0);
                 glFlush();
+                SyncGpuBeforeRelease(eyeFence, 2);
                 bool relOk = true;
                 for (int eye = 0; eye < 2; eye++) {
                     if (!m_xr.ReleaseImage(m_vrEyeSwapchains[eye])) relOk = false;
@@ -3440,7 +4131,8 @@ void App::LatchVideo(const FrameState& frame, bool late) {
                     m_scene.BlitExternalUpscaled(fbo, texture.texture, m_vrSwapchain.width, m_vrSwapchain.height,
                                                  texture.crop, texture.width, texture.height, foveation);
                 } else {
-                    keptOk = m_scene.KeepVideo(texture.texture, texture.crop, m_vrEyeWidth * 2, m_vrEyeHeight, foveation);
+                    keptOk = m_scene.KeepVideo(texture.texture, texture.crop, m_vrEyeWidth * 2, m_vrEyeHeight, foveation,
+                                               texture.width, texture.height);
                     if (keptOk) {
                         m_scene.DrawKeptUpscaled(fbo, m_vrSwapchain.width, m_vrSwapchain.height);
                     } else if (m_scene.FusedGsrReady()) {
@@ -3457,11 +4149,14 @@ void App::LatchVideo(const FrameState& frame, bool late) {
                                      1, 1, foveation, effectiveSharpen, effectiveVibrance, effectiveDarkGamma,
                                      texture.width, texture.height);
             }
+            if (!wantKept || !keptOk) m_scene.ClearKept();
             TimeVrDraw(false);
             // Unbind the VR swapchain FBO and flush the GPU draw before releasing ownership
             // to the OpenXR compositor so tiled GPUs (Adreno) cannot race on top/edge tiles.
             glBindFramebuffer(GL_FRAMEBUFFER, 0);
             glFlush();
+            const GLsync fence = MakeReleaseFence();
+            SyncGpuBeforeRelease(&fence, 1);
             if (!m_xr.ReleaseImage(m_vrSwapchain)) {
                 ++m_latchDiag.releaseFailed;
                 m_vrHasFrame = m_vrLatched = false;
@@ -3472,6 +4167,8 @@ void App::LatchVideo(const FrameState& frame, bool late) {
             if ((!m_vrUpscaled || (wantKept && !keptOk)) && m_settings.frameGeneration) {
                 const VideoFoveation* foveation = m_vrFoveated ? &m_vrFoveation : nullptr;
                 m_scene.RememberExternal(texture.texture, texture.width, texture.height, texture.crop, foveation);
+            } else if (!m_settings.frameGeneration || (wantKept && keptOk)) {
+                m_scene.ClearExternal();
             }
             const int64_t displayNs = m_xr.ToMonotonicNs(frame.predictedDisplayTime);
             const bool discontinuous = (m_vrFrameIndex != 0 && info.frameIndex != m_vrFrameIndex + 1);
@@ -3508,6 +4205,7 @@ void App::LatchVideo(const FrameState& frame, bool late) {
             // shown at this frame's display time; steer our prediction toward reality.
             const double errorMs = double(displayNs - int64_t(m_vrMeta.trackingTimestampNs)) / 1e6;
             if (std::fabs(errorMs) < 200) m_pipelineLatencyMs = std::clamp(m_pipelineLatencyMs + errorMs * 0.05, 15.0, 120.0);
+            m_audio.SetVideoPipelineLatencyMs(float(m_pipelineLatencyMs));  // A/V soft-sync hint (ignored unless enabled)
             int64_t sampledNs = 0;
             {
                 std::lock_guard lock(m_trackingSentMutex);
@@ -3578,7 +4276,9 @@ void App::LatchVideo(const FrameState& frame, bool late) {
                     w->videoReady = false;
                     const GLuint fbo = m_xr.AcquireImage(sc);
                     if (fbo) {
-                        m_scene.BlitExternal(fbo, texture.texture, sc.width, sc.height, texture.crop);
+                        m_scene.BlitExternalMono(fbo, texture.texture, sc.width, sc.height, texture.crop, texture.width, texture.height);
+                        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+                        glFlush();
                         if (m_xr.ReleaseImage(sc)) {
                             m_monitorFresh[id] = true;
                             w->videoReady = true;
@@ -3616,7 +4316,7 @@ void App::LatchVideo(const FrameState& frame, bool late) {
         }
         m_genStats.source += id == rc::kVrStreamId || m_mode != Mode::Vr ? 1 : 0;
     }
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    if (anyLatched) glBindFramebuffer(GL_FRAMEBUFFER, 0);
 
     // A22 (TASK-LATENCY-EMA): commit the display frame's one staged latency sample to the
     // panels' EMA - the same lerp VD's overlay uses (PerformanceOverlay.cs:386: alpha 0.02,
@@ -3631,9 +4331,10 @@ void App::LatchVideo(const FrameState& frame, bool late) {
         m_frameLatencyMs = -1;
     }
 
-    // Once per second: statistics for the overlay and the PC.
+    // Once per second: statistics for the overlay and the PC (late latch only so 1 Hz work
+    // never runs ahead of RenderEyes or delays the late latch).
     const int64_t now = rc::NowNs();
-    if (now - m_statsWindowStart > 1'000'000'000LL) {
+    if (late && now - m_statsWindowStart > 1'000'000'000LL) {
         const double secs = double(now - m_statsWindowStart) / 1e9;
         m_statsWindowStart = now;
 #ifndef NDEBUG  // probes are dev tools; release builds skip the files/ polling entirely
@@ -3732,15 +4433,16 @@ void App::LatchVideo(const FrameState& frame, bool late) {
         if (vr && m_xr.RefreshRate() > 0) {
             rc::LinkPolicyInput policyIn;
             policyIn.targetFps = m_xr.RefreshRate();
-            policyIn.gameFps = m_serverStats.contains("vr") ? float(m_serverStats["vr"].value("gameFps", 0.0)) : 0.f;
+            const auto vrStatsIt = m_serverStats.find("vr");
+            policyIn.gameFps = vrStatsIt != m_serverStats.end() ? float(JsonDouble(*vrStatsIt, "gameFps", 0.0)) : 0.f;
             policyIn.recvFps = float(m_stats.fps);
             policyIn.aer = false;  // reserved: no AER source on this build
             const rc::PaceMode pace = rc::UpdateLinkPolicy(m_linkPolicy, policyIn, now);
             if (++m_linkPolicyTicks % 5 == 0) {
                 double encFps = 0, dropped = 0;
-                if (m_serverStats.contains("vr")) {
-                    encFps = m_serverStats["vr"].value("encFps", 0.0);
-                    dropped = m_serverStats["vr"].value("droppedFps", 0.0);
+                if (vrStatsIt != m_serverStats.end()) {
+                    encFps = JsonDouble(*vrStatsIt, "encFps", 0.0);
+                    dropped = JsonDouble(*vrStatsIt, "droppedFps", 0.0);
                 }
                 RC_LOGI("Link policy: %s (%s), game %.0f/%.1f fps (raw/smoothed), shown %.1f, target %.0f Hz, "
                         "enc %.0f fps, dropped %.0f/s",
@@ -3771,25 +4473,29 @@ void App::LatchVideo(const FrameState& frame, bool late) {
             const double d = dec->AverageDecodeMs();
             const double slowest = dec->TakeMaxDecodeMs();
             if (id == rc::kVrStreamId) m_flowDecodeMaxMs = std::max(m_flowDecodeMaxMs, slowest);
-            m_client.ReportDecode(id, d, m_stats.latencyMs);
-            if ((id == rc::kVrStreamId) == vr) decode = std::max(decode, d);
+            if ((id == rc::kVrStreamId) == vr) {
+                m_client.ReportDecode(id, d, m_stats.latencyMs);
+                decode = std::max(decode, d);
+            }
         }
         m_stats.decodeMs = decode;
         // ROUND18 L5: stale decoded frames dropped in this 1 s window (output-side
         // protection, see VideoDecoder::HandOver / Latch). Counter is cumulative,
-        // so report the delta; a decoder swap can only lower it, guard against wrap.
+        // so report the delta; a decoder swap resets it, so take skippedNow directly.
         {
             uint32_t skippedNow = 0;
             for (auto& [id, dec] : decoders)
-                if (dec) skippedNow += dec->SkippedFrames();
-            m_statsDropStale = skippedNow >= m_statsSkippedPrev ? skippedNow - m_statsSkippedPrev : 0;
+                if (dec && (id == rc::kVrStreamId) == vr) skippedNow += dec->SkippedFrames();
+            m_statsDropStale = skippedNow >= m_statsSkippedPrev ? skippedNow - m_statsSkippedPrev : skippedNow;
             m_statsSkippedPrev = skippedNow;
         }
-        if (vr && m_serverStats.contains("vr")) {
-            m_stats.mbps = m_serverStats["vr"].value("mbps", 0.0);
-        } else if (m_serverStats.contains("desktop")) {
+        if (const auto vrIt = vr ? m_serverStats.find("vr") : m_serverStats.end(); vrIt != m_serverStats.end()) {
+            m_stats.mbps = JsonDouble(*vrIt, "mbps", 0.0);
+        } else if (const auto deskIt = m_serverStats.find("desktop"); deskIt != m_serverStats.end()) {
             double mbps = 0;
-            for (const auto& d : m_serverStats["desktop"]) mbps += d.value("mbps", 0.0);
+            if (deskIt->is_array()) {
+                for (const auto& d : *deskIt) mbps += JsonDouble(d, "mbps", 0.0);
+            }
             m_stats.mbps = mbps;
         }
         const char* names[] = {"H.264", "HEVC", "AV1"};
@@ -4065,6 +4771,8 @@ void App::RenderEyes(const FrameState& frame, float dt) {
     m_windows.SortForDrawing(frame.head.position);
     for (int eye = 0; eye < 2; eye++) {
         if (!m_xr.BindEye(eye)) continue;
+        glDisable(GL_SCISSOR_TEST);
+        glDepthMask(GL_TRUE);
         glClearColor(0, 0, 0, 0);
         glClearDepthf(1.f);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
@@ -4128,6 +4836,8 @@ void App::RenderEyes(const FrameState& frame, float dt) {
                 }
             }
         }
+        const GLenum depthAttachment = GL_DEPTH_ATTACHMENT;
+        glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &depthAttachment);
     }
     (void)dt;
 }
@@ -4142,7 +4852,7 @@ void App::UpdateStatsLayer(Window* stats, bool active, float dt) {
 #endif
     if (stats) stats->canvasLayer = active && m_statsLayer.handle;
     m_statsLayerActive = active && m_statsLayer.handle && m_statsDrawnNs;
-    if (!active) {
+    if (!active || !stats) {
         m_statsDrawnNs = 0;  // the next time, draw at once
         return;
     }
@@ -4294,8 +5004,17 @@ void App::BuildLayers(const FrameState& frame, bool hasEyeProjection) {
         int priority;
         const char* role;
     };
-    std::vector<LayerMeta> underlayMeta;
-    std::vector<LayerMeta> overlayMeta;
+    constexpr size_t kMaxLayerMeta = 64;
+    LayerMeta underlayMeta[kMaxLayerMeta];
+    LayerMeta overlayMeta[kMaxLayerMeta];
+    size_t underlayMetaCount = 0;
+    size_t overlayMetaCount = 0;
+    const auto pushUnderlayMeta = [&](const LayerMeta& m) {
+        if (underlayMetaCount < kMaxLayerMeta) underlayMeta[underlayMetaCount++] = m;
+    };
+    const auto pushOverlayMeta = [&](const LayerMeta& m) {
+        if (overlayMetaCount < kMaxLayerMeta) overlayMeta[overlayMetaCount++] = m;
+    };
 
     // VR stream: the PC frame with the exact pose it was rendered for; the Quest
     // compositor reprojects it to the current head pose.
@@ -4304,9 +5023,10 @@ void App::BuildLayers(const FrameState& frame, bool hasEyeProjection) {
             ? (m_mode == Mode::Vr && m_vrHasFrame && VrSwapchainReady() && !VrSwapchainAcquired())
             : (m_mode == Mode::Vr && m_vrHasFrame && m_vrSwapchain.handle && !m_vrSwapchain.imageAcquired);
     if (vrProjectable) {
-        const Pose head{{m_vrMeta.renderPose.orientation[0], m_vrMeta.renderPose.orientation[1],
-                         m_vrMeta.renderPose.orientation[2], m_vrMeta.renderPose.orientation[3]},
-                        {m_vrMeta.renderPose.position[0], m_vrMeta.renderPose.position[1], m_vrMeta.renderPose.position[2]}};
+        const Pose head = SanitizePose(
+            {{m_vrMeta.renderPose.orientation[0], m_vrMeta.renderPose.orientation[1],
+              m_vrMeta.renderPose.orientation[2], m_vrMeta.renderPose.orientation[3]},
+             {m_vrMeta.renderPose.position[0], m_vrMeta.renderPose.position[1], m_vrMeta.renderPose.position[2]}});
         const float ipd = m_vrMeta.ipd > 0.04f ? m_vrMeta.ipd : 0.063f;
         for (int eye = 0; eye < 2; eye++) {
             XrCompositionLayerProjectionView& v = m_vrViews[eye];
@@ -4333,7 +5053,7 @@ void App::BuildLayers(const FrameState& frame, bool hasEyeProjection) {
         // XR_COMPOSITION_LAYER_SETTINGS_NORMAL_SHARPENING_BIT_FB to preserve slider granularity
         // and avoid double-sharpening on Quest/FB runtimes.
         m_underlays.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&m_vrLayer));
-        underlayMeta.push_back({4, "projection"});
+        pushUnderlayMeta({4, "projection"});
     }
 
     if (m_statsLayerActive && m_statsLayer.handle && !m_statsLayer.imageAcquired) {
@@ -4357,7 +5077,7 @@ void App::BuildLayers(const FrameState& frame, bool hasEyeProjection) {
             q.size = {w->widthM, w->HeightM()};
             m_quadLayers.push_back(q);
             m_overlays.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&m_quadLayers.back()));
-            overlayMeta.push_back({1, "stats"});
+            pushOverlayMeta({1, "stats"});
         }
     }
 
@@ -4367,7 +5087,9 @@ void App::BuildLayers(const FrameState& frame, bool hasEyeProjection) {
     for (Window* w : m_windows.DrawOrder()) {
         if (w->kind == WindowKind::Ui) {
             const auto it = m_uiLayers.find(w->id);
-            if (!w->layerBacked || it == m_uiLayers.end() || !it->second.handle || it->second.imageAcquired) continue;
+            if (!w->layerBacked || (w->curveRadius > 0 && !m_xr.CylinderLayers()) || it == m_uiLayers.end() ||
+                !it->second.handle || it->second.imageAcquired)
+                continue;
             const void* next = nullptr;
             if (m_xr.LayerSettings()) {
                 XrCompositionLayerSettingsFB s{XR_TYPE_COMPOSITION_LAYER_SETTINGS_FB};
@@ -4408,10 +5130,10 @@ void App::BuildLayers(const FrameState& frame, bool hasEyeProjection) {
             const LayerMeta meta = (w->id == "keyboard") ? LayerMeta{3, "keyboard"} : LayerMeta{2, "ui"};
             if (w->layerOverlay) {
                 m_overlays.push_back(hdr);
-                overlayMeta.push_back(meta);
+                pushOverlayMeta(meta);
             } else {
                 m_underlays.push_back(hdr);
-                underlayMeta.push_back(meta);
+                pushUnderlayMeta(meta);
             }
             continue;
         }
@@ -4421,7 +5143,9 @@ void App::BuildLayers(const FrameState& frame, bool hasEyeProjection) {
             if (it == m_monitorLayers.end()) continue;
             const uint8_t id = it->first;
             XrSwapchainGl& sc = it->second;
-            if (!sc.handle || sc.imageAcquired || !w->layerBacked || !w->visible || w->appear < 0.98f || !m_monitorFresh[id]) continue;
+            if (!sc.handle || sc.imageAcquired || !w->layerBacked || (w->curveRadius > 0 && !m_xr.CylinderLayers()) ||
+                !w->visible || w->appear < 0.98f || !m_monitorFresh[id])
+                continue;
             const void* next = nullptr;
             if (m_xr.LayerSettings()) {
                 XrCompositionLayerSettingsFB s{XR_TYPE_COMPOSITION_LAYER_SETTINGS_FB};
@@ -4440,11 +5164,11 @@ void App::BuildLayers(const FrameState& frame, bool hasEyeProjection) {
                 // Cylinder centre sits `radius` in front of the window surface.
                 c.pose = ToXr({w->pose.orientation, w->pose.Transform({0, 0, w->curveRadius})});
                 c.radius = w->curveRadius;
-                c.centralAngle = w->widthM / w->curveRadius;
-                c.aspectRatio = w->widthM / w->HeightM();
+                c.centralAngle = std::clamp(w->widthM / w->curveRadius, 0.01f, 2.f * kPi - 0.01f);
+                c.aspectRatio = w->widthM / std::max(1e-4f, w->HeightM());
                 m_cylinderLayers.push_back(c);
                 m_underlays.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&m_cylinderLayers.back()));
-                underlayMeta.push_back({4, "monitor"});
+                pushUnderlayMeta({4, "monitor"});
             } else {
                 XrCompositionLayerQuad q{XR_TYPE_COMPOSITION_LAYER_QUAD};
                 q.next = next;
@@ -4456,7 +5180,7 @@ void App::BuildLayers(const FrameState& frame, bool hasEyeProjection) {
                 q.size = {w->widthM, w->HeightM()};
                 m_quadLayers.push_back(q);
                 m_underlays.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&m_quadLayers.back()));
-                underlayMeta.push_back({4, "monitor"});
+                pushUnderlayMeta({4, "monitor"});
             }
         }
     }
@@ -4466,7 +5190,7 @@ void App::BuildLayers(const FrameState& frame, bool hasEyeProjection) {
     // Match EndFrame's exact extra layer count: passthrough layer (when active with handle) + eye projection layer.
     const uint32_t maxLayers = m_xr.MaxLayerCount();
     const uint32_t reserved = (m_xr.HasPassthroughLayer() ? 1u : 0u) + (hasEyeProjection ? 1u : 0u);
-    if (maxLayers > reserved) {
+    if (maxLayers > reserved && underlayMetaCount == m_underlays.size() && overlayMetaCount == m_overlays.size()) {
         const size_t budget = size_t(maxLayers - reserved);
         std::string droppedRoles;
         size_t droppedCount = 0;
@@ -4474,14 +5198,14 @@ void App::BuildLayers(const FrameState& frame, bool hasEyeProjection) {
             int minPrio = 4;  // Never drop priority 4 (projection/monitor) if lower-priority layers exist.
             bool inOverlay = false;
             size_t dropIdx = SIZE_MAX;
-            for (size_t i = 0; i < overlayMeta.size(); ++i) {
+            for (size_t i = 0; i < overlayMetaCount; ++i) {
                 if (overlayMeta[i].priority < minPrio) {
                     minPrio = overlayMeta[i].priority;
                     inOverlay = true;
                     dropIdx = i;
                 }
             }
-            for (size_t i = 0; i < underlayMeta.size(); ++i) {
+            for (size_t i = 0; i < underlayMetaCount; ++i) {
                 if (underlayMeta[i].priority < minPrio) {
                     minPrio = underlayMeta[i].priority;
                     inOverlay = false;
@@ -4495,10 +5219,12 @@ void App::BuildLayers(const FrameState& frame, bool hasEyeProjection) {
             ++droppedCount;
             if (inOverlay) {
                 m_overlays.erase(m_overlays.begin() + ptrdiff_t(dropIdx));
-                overlayMeta.erase(overlayMeta.begin() + ptrdiff_t(dropIdx));
+                for (size_t j = dropIdx + 1; j < overlayMetaCount; ++j) overlayMeta[j - 1] = overlayMeta[j];
+                --overlayMetaCount;
             } else {
                 m_underlays.erase(m_underlays.begin() + ptrdiff_t(dropIdx));
-                underlayMeta.erase(underlayMeta.begin() + ptrdiff_t(dropIdx));
+                for (size_t j = dropIdx + 1; j < underlayMetaCount; ++j) underlayMeta[j - 1] = underlayMeta[j];
+                --underlayMetaCount;
             }
         }
         if (droppedCount > 0) {

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <numeric>
+#include <stdexcept>
 
 #include "nlohmann/json.hpp"
 #include "platform/assets.h"
@@ -16,8 +17,9 @@ std::vector<std::string> Chars(const std::string& s) {
     for (size_t i = 0; i < s.size();) {
         const unsigned char b = static_cast<unsigned char>(s[i]);
         const size_t n = b < 0x80 ? 1 : (b >> 5) == 6 ? 2 : (b >> 4) == 14 ? 3 : (b >> 3) == 30 ? 4 : 1;
-        out.push_back(s.substr(i, n));
-        i += n;
+        const size_t step = std::min(n, s.size() - i);
+        out.push_back(s.substr(i, step));
+        i += step;
     }
     return out;
 }
@@ -130,24 +132,41 @@ Row& Fit(Row& row, float U) {
 }
 
 std::optional<Pair> ReadPair(const json& j) {
-    if (!j.is_array() || j.size() != 2) return std::nullopt;
+    if (!j.is_array() || j.size() != 2 || !j[0].is_string() || !j[1].is_string()) return std::nullopt;
     return Pair{j[0].get<std::string>(), j[1].get<std::string>()};
+}
+Pair RequirePair(const json& j, const char* field) {
+    auto p = ReadPair(j);
+    if (!p) throw std::runtime_error(std::string("invalid pair for ") + field);
+    return *p;
 }
 std::optional<std::vector<Pair>> ReadPairs(const json& j) {
     if (!j.is_array()) return std::nullopt;
     std::vector<Pair> out;
-    for (const auto& p : j) out.push_back(*ReadPair(p));
+    out.reserve(j.size());
+    for (const auto& p : j) {
+        auto pair = ReadPair(p);
+        if (!pair) return std::nullopt;
+        out.push_back(std::move(*pair));
+    }
     return out;
+}
+std::vector<Pair> RequirePairs(const json& j, const char* field) {
+    auto ps = ReadPairs(j);
+    if (!ps) throw std::runtime_error(std::string("invalid pair list for ") + field);
+    return *ps;
 }
 LetterRow ReadRow(const json& j) {
     LetterRow r;
     if (j.is_string()) {
         for (const std::string& c : Chars(j.get<std::string>())) r.push_back({c, std::nullopt});
-    } else {
+    } else if (j.is_array()) {
         for (const auto& c : j) {
             if (c.is_string()) r.push_back({c.get<std::string>(), std::nullopt});
-            else r.push_back({"", ReadPair(c)});
+            else r.push_back({"", RequirePair(c, "rows[]")});
         }
+    } else {
+        throw std::runtime_error("invalid row entry");
     }
     return r;
 }
@@ -157,11 +176,6 @@ std::map<std::string, std::string> ReadMap(const json& j) {
         for (auto& [k, v] : j.items())
             if (v.is_string()) m[k] = v.get<std::string>();
     return m;
-}
-bool HasLatin(const LetterRow& r) {
-    for (const RowItem& c : r)
-        if (!c.pair && c.c.size() == 1 && c.c[0] >= 'a' && c.c[0] <= 'z') return true;
-    return false;
 }
 bool RowHasPair(const LetterRow& r, const Pair& p) {
     for (const RowItem& c : r)
@@ -177,101 +191,221 @@ Data& Data::Get() {
 }
 
 bool Data::Load(const Assets& assets) {
-    if (!m_langs.empty()) return true;  // (once)
+    if (!m_langs.empty()) return true;  // (once, only set after full load succeeds)
+    auto clearAll = [&] {
+        m_langs.clear();
+        m_byCode.clear();
+        m_groups.clear();
+        m_formats.clear();
+        m_formatOrder.clear();
+        m_ansi.clear();
+        m_isoKeys.clear();
+        m_topFill.clear();
+        m_kanaRows.clear();
+        m_flick.clear();
+        m_dakuten.clear();
+        m_small.clear();
+        m_flickMod.clear();
+        m_romaji.clear();
+        m_jaPunct.clear();
+        m_koShift.clear();
+        m_romajiHint.clear();
+        m_types.clear();
+        m_fn.clear();
+        m_hangul = {};
+        m_viTones.clear();
+        m_viVowels.clear();
+        m_themes.clear();
+        m_themeOrder.clear();
+        m_emojiCats.clear();
+        m_toned.clear();
+        m_upper.clear();
+        m_lower.clear();
+        m_base.clear();
+        m_marks.clear();
+        m_alpha.clear();
+        m_digit.clear();
+    };
     try {
         const json d = json::parse(assets.ReadText("keyboard/data.json"));
-        for (const auto& l : d["langs"]) {
+        const auto& langs = d.at("langs");
+        if (!langs.is_array() || langs.empty()) {
+            throw std::runtime_error("langs must be a non-empty array");
+        }
+        for (const auto& l : langs) {
             Lang L;
-            L.code = l["code"];
-            L.name = l["name"];
-            L.currency = l["currency"];
+            L.code = l.at("code");
+            L.name = l.at("name");
+            L.currency = l.at("currency");
             L.space = l.value("space", "");
-            L.ime = l["ime"].is_string() ? l["ime"].get<std::string>() : "";
-            L.labels = l["labels"].is_string() ? l["labels"].get<std::string>() : "";
-            L.fmtname = l["fmtname"].is_string() ? l["fmtname"].get<std::string>() : "";
-            L.native = l["native"];
-            L.pick = *ReadPair(l["pick"]);
-            for (const auto& r : l["rows"]) L.rows.push_back(ReadRow(r));
-            for (const auto& layer : l["layers"]) {
+            L.ime = l.at("ime").is_string() ? l.at("ime").get<std::string>() : "";
+            L.labels = l.at("labels").is_string() ? l.at("labels").get<std::string>() : "";
+            L.fmtname = l.at("fmtname").is_string() ? l.at("fmtname").get<std::string>() : "";
+            L.native = l.at("native");
+            L.pick = RequirePair(l.at("pick"), "langs[].pick");
+            const auto& langRows = l.at("rows");
+            if (!langRows.is_array()) throw std::runtime_error("langs[].rows must be an array");
+            for (const auto& r : langRows) L.rows.push_back(ReadRow(r));
+            const auto& layers = l.at("layers");
+            if (!layers.is_array()) throw std::runtime_error("langs[].layers must be an array");
+            for (const auto& layer : layers) {
                 L.layers.push_back(ReadMap(layer));
-                L.layerSample.push_back(layer.empty() ? "" : layer.begin().value().get<std::string>());
+                std::string sample;
+                if (layer.is_object() && !layer.empty() && layer.begin().value().is_string()) {
+                    sample = layer.begin().value().get<std::string>();
+                }
+                L.layerSample.push_back(std::move(sample));
             }
-            if (auto e = ReadPairs(l["extra"])) L.extra = *e;
-            L.numrow = ReadPairs(l["numrow"]);
-            L.after0 = ReadPairs(l["after0"]);
-            L.punct = ReadPairs(l["punct"]);
-            L.mini = ReadPairs(l["mini"]);
-            L.topleft = ReadPair(l["topleft"]);
-            L.shift = ReadMap(l["shift"]);
-            L.caseMap = ReadMap(l["case"]);
+            if (l.contains("extra") && !l["extra"].is_null()) L.extra = RequirePairs(l["extra"], "langs[].extra");
+            L.numrow = ReadPairs(l.at("numrow"));
+            L.after0 = ReadPairs(l.at("after0"));
+            L.punct = ReadPairs(l.at("punct"));
+            L.mini = ReadPairs(l.at("mini"));
+            L.topleft = ReadPair(l.at("topleft"));
+            L.shift = ReadMap(l.at("shift"));
+            L.caseMap = ReadMap(l.at("case"));
             L.romaji = l.value("romaji", false);
             L.kana = l.value("kana", false);
             L.flick = l.value("flick", false);
             L.rtl = l.value("rtl", false);
             L.reformat = l.value("reformat", false);
+            if ((!L.kana && !L.flick && L.rows.size() < 3) || (L.reformat && L.rows.size() < 3)) {
+                throw std::runtime_error("langs[].rows must have at least 3 rows for " + L.code);
+            }
             m_byCode[L.code] = m_langs.size();
             m_langs.push_back(std::move(L));
         }
-        for (const auto& g : d["groups"]) m_groups.push_back({g[0], g[1], g[2].get<std::vector<std::string>>()});
-        for (auto& [k, v] : d["formats"].items()) {
+        const auto& groups = d.at("groups");
+        if (!groups.is_array()) throw std::runtime_error("groups must be an array");
+        for (const auto& g : groups) {
+            if (!g.is_array() || g.size() < 3 || !g[0].is_string() || !g[1].is_string() || !g[2].is_array()) {
+                throw std::runtime_error("invalid groups entry");
+            }
+            auto codes = g[2].get<std::vector<std::string>>();
+            if (codes.empty()) throw std::runtime_error("groups entry must have at least one language code");
+            m_groups.push_back({g[0].get<std::string>(), g[1].get<std::string>(), std::move(codes)});
+        }
+        const auto& formats = d.at("formats");
+        if (!formats.is_object()) throw std::runtime_error("formats must be an object");
+        for (auto& [k, v] : formats.items()) {
+            if (!v.is_array() || v.size() < 2 || !v[0].is_string() || !v[1].is_array() || v[1].size() < 3) {
+                throw std::runtime_error("invalid formats entry for " + k);
+            }
             std::vector<LetterRow> rows;
             for (const auto& r : v[1]) rows.push_back(ReadRow(r));
-            m_formats[k] = {v[0].get<std::string>(), rows};
+            m_formats[k] = {v[0].get<std::string>(), std::move(rows)};
         }
-        m_formatOrder = d["format_order"].get<std::vector<std::string>>();
-        for (const auto& c : d["ansi"]) m_ansi.insert(c.get<std::string>());
-        for (auto& [k, v] : d["iso_keys"].items()) m_isoKeys[k] = {ReadPair(v[0]), *ReadPair(v[1])};
-        for (auto& [k, v] : d["top_fill"].items()) m_topFill[k] = *ReadPairs(v);
-        m_kanaRows = d["kana_rows"].get<std::vector<std::string>>();
-        for (const auto& r : d["flick"]) {
+        m_formatOrder = d.at("format_order").get<std::vector<std::string>>();
+        for (const auto& c : d.at("ansi")) m_ansi.insert(c.get<std::string>());
+        for (auto& [k, v] : d.at("iso_keys").items()) {
+            if (!v.is_array() || v.size() < 2) throw std::runtime_error("invalid iso_keys entry for " + k);
+            m_isoKeys[k] = {ReadPair(v[0]), RequirePair(v[1], "iso_keys[1]")};
+        }
+        for (auto& [k, v] : d.at("top_fill").items()) m_topFill[k] = RequirePairs(v, "top_fill");
+        m_kanaRows = d.at("kana_rows").get<std::vector<std::string>>();
+        if (m_kanaRows.size() < 5) {
+            throw std::runtime_error("kana_rows must have at least 5 rows");
+        }
+        const auto& flick = d.at("flick");
+        if (!flick.is_array()) throw std::runtime_error("flick must be an array");
+        for (const auto& r : flick) {
+            if (!r.is_array()) throw std::runtime_error("invalid flick row");
             std::vector<std::optional<std::string>> row;
-            for (const auto& f : r) row.push_back(f.is_string() ? std::optional<std::string>(f.get<std::string>()) : std::nullopt);
-            m_flick.push_back(row);
+            for (const auto& f : r) {
+                if (f.is_string()) {
+                    const std::string s = f.get<std::string>();
+                    if (s.empty()) throw std::runtime_error("empty flick entry");
+                    row.push_back(s);
+                } else {
+                    row.push_back(std::nullopt);
+                }
+            }
+            m_flick.push_back(std::move(row));
         }
-        m_dakuten = ReadMap(d["dakuten"]);
-        m_small = ReadMap(d["small"]);
-        m_flickMod = ReadMap(d["flick_mod"]);
-        m_romaji = ReadMap(d["romaji"]);
-        m_jaPunct = ReadMap(d["ja_punct"]);
-        m_koShift = ReadMap(d["ko_shift"]);
-        m_romajiHint = ReadMap(d["romaji_hint"]);
-        m_types = ReadMap(d["types"]);
-        m_fn = ReadMap(d["fn"]);
-        const auto& h = d["hangul"];
-        m_hangul.cho = Chars(h["cho"].get<std::string>());
-        m_hangul.jung = Chars(h["jung"].get<std::string>());
-        m_hangul.jong = h["jong"].get<std::vector<std::string>>();
-        m_hangul.vv = ReadMap(h["vv"]);
-        m_hangul.cc = ReadMap(h["cc"]);
-        for (auto& [v, tones] : d["vi_tones"].items()) m_viTones[v] = ReadMap(tones);
-        m_viVowels = d["vi_vowels"];
-        for (auto& [name, colors] : d["themes"].items())
-            for (auto& [k, v] : colors.items())
-                m_themes[name][k] = {v[0], v[1], v[2], v.size() > 3 ? v[3].get<int>() : 255};
-        m_themeOrder = d["theme_order"].get<std::vector<std::string>>();
-        for (const auto& c : d["emoji"]["cats"]) m_emojiCats.push_back({c[0], c[1], c[2].get<std::vector<std::string>>()});
-        for (auto& [k, v] : d["emoji"]["toned"].items()) m_toned[k] = v.get<std::vector<std::string>>();
-        const auto& ch = d["chars"];
-        m_upper = ReadMap(ch["upper"]);
-        m_lower = ReadMap(ch["lower"]);
-        m_base = ReadMap(ch["base"]);
-        for (const auto& c : ch["marks"]) m_marks.insert(c.get<std::string>());
-        for (const std::string& c : Chars(ch["alpha"].get<std::string>())) m_alpha.insert(c);
-        for (const std::string& c : Chars(ch["digit"].get<std::string>())) m_digit.insert(c);
-        const auto& def = d["defaults"];
-        pitchMinimal = {def["pitch_minimal"][0], def["pitch_minimal"][1]};
-        pitchFull = {def["pitch_full"][0], def["pitch_full"][1]};
-        pitchAdvanced = {def["pitch_advanced"][0], def["pitch_advanced"][1]};
-        scale = def["scale"];
-        distance = def["distance"];
-        drop = def["drop"];
-        tilt = def["tilt"];
+        m_dakuten = ReadMap(d.at("dakuten"));
+        m_small = ReadMap(d.at("small"));
+        m_flickMod = ReadMap(d.at("flick_mod"));
+        m_romaji = ReadMap(d.at("romaji"));
+        m_jaPunct = ReadMap(d.at("ja_punct"));
+        m_koShift = ReadMap(d.at("ko_shift"));
+        m_romajiHint = ReadMap(d.at("romaji_hint"));
+        m_types = ReadMap(d.at("types"));
+        m_fn = ReadMap(d.at("fn"));
+        const auto& h = d.at("hangul");
+        m_hangul.cho = Chars(h.at("cho").get<std::string>());
+        m_hangul.jung = Chars(h.at("jung").get<std::string>());
+        m_hangul.jong = h.at("jong").get<std::vector<std::string>>();
+        m_hangul.vv = ReadMap(h.at("vv"));
+        m_hangul.cc = ReadMap(h.at("cc"));
+        for (auto& [v, tones] : d.at("vi_tones").items()) m_viTones[v] = ReadMap(tones);
+        m_viVowels = d.at("vi_vowels");
+        const auto& themes = d.at("themes");
+        if (!themes.is_object()) throw std::runtime_error("themes must be an object");
+        for (auto& [name, colors] : themes.items()) {
+            if (!colors.is_object()) throw std::runtime_error("invalid theme entry for " + name);
+            for (auto& [k, v] : colors.items()) {
+                if (!v.is_array() || v.size() < 3 || !v[0].is_number() || !v[1].is_number() || !v[2].is_number() ||
+                    (v.size() > 3 && !v[3].is_number())) {
+                    throw std::runtime_error("invalid theme color for " + name + "." + k);
+                }
+                m_themes[name][k] = {v[0].get<int>(), v[1].get<int>(), v[2].get<int>(),
+                                     v.size() > 3 ? v[3].get<int>() : 255};
+            }
+        }
+        if (m_themes.find("steam") == m_themes.end()) {
+            throw std::runtime_error("missing required default theme 'steam'");
+        }
+        m_themeOrder = d.at("theme_order").get<std::vector<std::string>>();
+        const auto& emojiCats = d.at("emoji").at("cats");
+        if (!emojiCats.is_array()) throw std::runtime_error("emoji.cats must be an array");
+        for (const auto& c : emojiCats) {
+            if (!c.is_array() || c.size() < 3 || !c[0].is_string() || !c[1].is_string() || !c[2].is_array()) {
+                throw std::runtime_error("invalid emoji.cats entry");
+            }
+            m_emojiCats.push_back({c[0].get<std::string>(), c[1].get<std::string>(), c[2].get<std::vector<std::string>>()});
+        }
+        for (auto& [k, v] : d.at("emoji").at("toned").items()) m_toned[k] = v.get<std::vector<std::string>>();
+        const auto& ch = d.at("chars");
+        m_upper = ReadMap(ch.at("upper"));
+        m_lower = ReadMap(ch.at("lower"));
+        m_base = ReadMap(ch.at("base"));
+        for (const auto& c : ch.at("marks")) m_marks.insert(c.get<std::string>());
+        for (const std::string& c : Chars(ch.at("alpha").get<std::string>())) m_alpha.insert(c);
+        for (const std::string& c : Chars(ch.at("digit").get<std::string>())) m_digit.insert(c);
+        const auto& def = d.at("defaults");
+        if (!def.is_object()) throw std::runtime_error("defaults must be an object");
+        auto requirePitch = [&](const char* key) -> const json& {
+            const auto& p = def.at(key);
+            if (!p.is_array() || p.size() < 2 || !p[0].is_number() || !p[1].is_number()) {
+                throw std::runtime_error(std::string("invalid defaults.") + key);
+            }
+            return p;
+        };
+        const auto& pm = requirePitch("pitch_minimal");
+        const auto& pf = requirePitch("pitch_full");
+        const auto& pa = requirePitch("pitch_advanced");
+        pitchMinimal = {pm[0].get<float>(), pm[1].get<float>()};
+        pitchFull = {pf[0].get<float>(), pf[1].get<float>()};
+        pitchAdvanced = {pa[0].get<float>(), pa[1].get<float>()};
+        scale = def.at("scale");
+        distance = def.at("distance");
+        drop = def.at("drop");
+        tilt = def.at("tilt");
     } catch (const std::exception& e) {
+        clearAll();
         RC_LOGE("Keyboard: data.json: %s", e.what());
+        return false;
+    } catch (...) {
+        clearAll();
+        RC_LOGE("Keyboard: data.json: unknown error");
+        return false;
+    }
+    if (m_langs.empty()) {
+        clearAll();
         return false;
     }
     RC_LOGI("Keyboard: %zu languages", m_langs.size());
-    return !m_langs.empty();
+    return true;
 }
 
 const Lang& Data::Language(const std::string& code) const {
@@ -293,8 +427,10 @@ std::string Data::Upper(const std::string& c, const Lang& lang) const {
     const auto cs = Chars(c);
     if (cs.size() != 1) return c;  // (Python: never one letter into two, and a word's upper() is longer than 1)
     // Hiragana become katakana
-    if (c.size() == 3 && static_cast<unsigned char>(c[0]) == 0xE3) {
-        const uint32_t cp = ((c[0] & 0x0F) << 12) | ((c[1] & 0x3F) << 6) | (c[2] & 0x3F);
+    if (c.size() == 3 && static_cast<unsigned char>(c[0]) == 0xE3 &&
+        (static_cast<unsigned char>(c[1]) & 0xC0) == 0x80 &&
+        (static_cast<unsigned char>(c[2]) & 0xC0) == 0x80) {
+        const uint32_t cp = ((uint32_t(c[0]) & 0x0Fu) << 12) | ((uint32_t(c[1]) & 0x3Fu) << 6) | (uint32_t(c[2]) & 0x3Fu);
         if (cp >= 0x3041 && cp <= 0x3096) {
             const uint32_t k = cp + 0x60;
             return {char(0xE0 | (k >> 12)), char(0x80 | ((k >> 6) & 0x3F)), char(0x80 | (k & 0x3F))};
@@ -345,8 +481,12 @@ std::string Data::ViTone(const std::string& vowel, const std::string& tone) cons
 }
 
 const std::map<std::string, Data::Rgba>& Data::Theme(const std::string& name) const {
+    static const std::map<std::string, Data::Rgba> empty;
     auto it = m_themes.find(name);
-    return it == m_themes.end() ? m_themes.at("steam") : it->second;
+    if (it != m_themes.end()) return it->second;
+    auto def = m_themes.find("steam");
+    if (def != m_themes.end()) return def->second;
+    return m_themes.empty() ? empty : m_themes.begin()->second;
 }
 
 std::string Data::WithTone(const std::string& e, int tone) const {
@@ -362,7 +502,7 @@ std::string Data::WithTone(const std::string& e, int tone) const {
 std::vector<LetterRow> Data::LetterRows(const Lang& lang, const std::string& fmt) const {
     std::vector<LetterRow> rows = lang.rows;
     auto f = m_formats.find(fmt);
-    if (f != m_formats.end() && lang.reformat) {
+    if (f != m_formats.end() && lang.reformat && rows.size() >= 3 && f->second.second.size() >= 3) {
         std::vector<LetterRow> out;
         for (int i = 0; i < 3; i++) {
             LetterRow r = f->second.second[i];
@@ -384,6 +524,7 @@ std::vector<Row> Data::KanaRowsLayout() const {
         for (const std::string& c : Chars(r)) row.push_back(Letter(c));
         rows.push_back(row);
     }
+    while (rows.size() < 5) rows.emplace_back();
     rows[0].push_back(Icon(1, "back", "backspace"));
     rows[1].push_back(Mod("゛゜", 1, "dakuten", true));
     rows[2].push_back(Mod("小", 1, "small", true));
@@ -403,6 +544,7 @@ std::vector<Row> Data::FlickRows() const {
                 row.push_back(Mod("゛゜小", mid, "flickmod", true));
             } else {
                 const auto cs = Chars(*f);
+                if (cs.empty()) continue;
                 Key k = K(cs[0] != "、" ? cs[0] : "、。?!", mid);
                 k.isFlick = true;
                 k.flick = cs;
@@ -446,6 +588,7 @@ Row Data::BottomFull(const std::string& bottomrow) const {
 bool Data::IsIso(const Lang& lang) const { return !m_ansi.count(lang.code) && !lang.kana; }
 
 std::vector<Row> Data::IsoRows(const Lang& lang, const std::vector<LetterRow>& r, const Row& alt, const Row& extra) const {
+    if (r.size() < 3) return {};
     std::set<std::string> used;
     for (const auto& row : r)
         for (const RowItem& c : row) used.insert(c.First());
@@ -500,6 +643,7 @@ std::vector<Row> Data::LetterRowsLayout(const std::string& layout, const Lang& l
     if (lang.flick) return FlickRows();
     if (lang.kana) return KanaRowsLayout();
     const std::vector<LetterRow> r = LetterRows(lang, fmt);
+    if (r.size() < 3) return {};
     const LetterRow &r1 = r[0], &r2 = r[1], &r3 = r[2];
     Row alt;
     if (!lang.layers.empty()) {
@@ -667,7 +811,7 @@ std::vector<Row> Data::EmojiRows(const std::string& layout, float U, const State
     fav.on = cat == kFavTab;
     fav.emoji = true;
     fav.tip = "Favorites";
-    tabs.insert(tabs.begin() + 1, fav);
+    tabs.insert(tabs.begin() + std::min<size_t>(1, tabs.size()), fav);
     const int tone = st.etone;
     std::vector<std::string> all;
     if (cat == kFavTab) all = st.efav;
@@ -677,7 +821,7 @@ std::vector<Row> Data::EmojiRows(const std::string& layout, float U, const State
     const int nrows = layout == "minimal" ? 3 : 4;  // the same height as the letters
     const int per = cols * nrows;
     const int pages = std::max(1, (int(all.size()) + per - 1) / per);
-    const int pg = std::min(st.epage, pages - 1);
+    const int pg = std::max(0, std::min(st.epage, pages - 1));
     m_emojiPages = pages;
     std::vector<Row> grid;
     for (int r = 0; r < nrows; r++) {
@@ -747,9 +891,11 @@ std::vector<Row> Data::RowsFor(const std::string& layoutIn, const std::string& p
                 name = it->second.first;
                 rows = it->second.second;
             }
-            for (size_t i = 0; i < rows[0].size() && i < 6; i++) {
-                if (i) sample += " ";
-                sample += UpperWord(rows[0][i].First(), lang);
+            if (!rows.empty()) {
+                for (size_t i = 0; i < rows[0].size() && i < 6; i++) {
+                    if (i) sample += " ";
+                    sample += UpperWord(rows[0][i].First(), lang);
+                }
             }
             Key k = K(name, U / 4);
             k.bar = true;
@@ -815,7 +961,10 @@ std::vector<Row> Data::RowsFor(const std::string& layoutIn, const std::string& p
     const float s = 15.f / 11 * f;
     const Row bottom = {Mod("ABC", 1.6f * s, "abc"), Mod("Tab", 1.2f * s, "tab"), Space(5.6f * s), Enter(2.6f * s)};
     std::vector<Row> rows;
-    if (!mini) rows.push_back(LetterRowsLayout("full", lang, fmt, st.bottomrow)[0]);
+    if (!mini) {
+        const std::vector<Row> fullRows = LetterRowsLayout("full", lang, fmt, st.bottomrow);
+        if (!fullRows.empty()) rows.push_back(fullRows[0]);
+    }
     const std::string& cur = lang.currency;
     if (page == "123") {
         rows.push_back(Digits(cw));
@@ -866,3 +1015,4 @@ Row Data::BarItems(const State& st) const {
 }
 
 }  // namespace rv::kb
+

@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
+#include <cstddef>
 
 #include "pico/pico_extensions.h"
 #include "rc/platform.h"
@@ -17,9 +19,12 @@ namespace rv {
 
 std::string SystemProperty(const char* name) {
 #ifdef __ANDROID__
+    if (!name || name[0] == '\0') return {};
     char value[PROP_VALUE_MAX] = {};
-    __system_property_get(name, value);
-    return value;
+    const int len = __system_property_get(name, value);
+    if (len <= 0) return {};
+    const size_t safeLen = std::min(static_cast<size_t>(len), sizeof(value) - 1);
+    return std::string(value, safeLen);
 #else
     (void)name;
     return {};
@@ -29,6 +34,8 @@ std::string SystemProperty(const char* name) {
 std::vector<const char*> Headset::Extensions() {
     return {
         // Quest
+        "XR_FB_touch_controller_pro",
+        "XR_META_touch_controller_plus",
         XR_FB_BODY_TRACKING_EXTENSION_NAME,
         XR_META_BODY_TRACKING_FULL_BODY_EXTENSION_NAME,
         XR_META_BODY_TRACKING_FIDELITY_EXTENSION_NAME,
@@ -49,6 +56,9 @@ std::vector<const char*> Headset::Extensions() {
         "XR_YVR_controller_interaction",
         // Android XR
         kAndroidXrMarkerExtension,
+        // Standard cross-runtime controller & hand interaction profiles
+        "XR_KHR_generic_controller",
+        "XR_EXT_hand_interaction",
         // Any: where the eyes look, for foveated encoding
         XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME,
     };
@@ -67,6 +77,7 @@ std::vector<ControllerProfile> Headset::Controllers() const {
         {"/interaction_profiles/htc/vive_controller", nullptr, false, true},
         {"/interaction_profiles/valve/index_controller", nullptr, false, true},
         {"/interaction_profiles/microsoft/motion_controller", nullptr, false, false},
+        {"/interaction_profiles/khr/generic_controller", "XR_KHR_generic_controller", false, false},
     };
 }
 
@@ -79,7 +90,9 @@ std::unique_ptr<Headset> Headset::Create(XrContext& xr) {
     std::transform(runtime.begin(), runtime.end(), runtime.begin(), [](unsigned char c) { return char(std::tolower(c)); });
     const auto has = [&](const char* s) { return runtime.find(s) != std::string::npos; };
     if (has("oculus") || has("meta")) return CreateQuestHeadset();
-    if (has("pico") || has("bytedance") || xr.HasExtension(XR_BD_CONTROLLER_INTERACTION_EXTENSION_NAME)) return CreatePicoHeadset(xr);
+    if (has("pico") || has("bytedance") || xr.HasExtension(XR_BD_CONTROLLER_INTERACTION_EXTENSION_NAME) ||
+        xr.HasExtension(XR_BD_ULTRA_CONTROLLER_INTERACTION_EXTENSION_NAME))
+        return CreatePicoHeadset(xr);
     if (has("android") || xr.HasExtension(kAndroidXrMarkerExtension)) return CreateAndroidXrHeadset();
     if (has("htc") || has("vive") || xr.HasExtension(XR_HTC_VIVE_FOCUS3_CONTROLLER_INTERACTION_EXTENSION_NAME)) return CreateHtcHeadset();
     RC_LOGI("Unknown OpenXR runtime \"%s\": plain OpenXR only", xr.RuntimeName().c_str());
@@ -99,16 +112,23 @@ class PicoNeo2Headset final : public Headset {
     }
     bool GazeSupported(const PicoLegacyBackend& xr) const override { return xr.GazeSupported(); }
     bool ReadGaze(PicoLegacyBackend& xr, XrTime, rc::GazePayload& out) override {
+        out = {};
         if (!xr.GazeSupported()) return false;
         if (!xr.SetEyeTrackingEnabled(true)) return false;
         float dir[3]{};
         if (!xr.LocateGaze(dir)) return false;
-        out = {};
+        if (!std::isfinite(dir[0]) || !std::isfinite(dir[1]) || !std::isfinite(dir[2])) return false;
+        const float len2 = dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2];
+        if (!std::isfinite(len2) || len2 <= 1e-6f) return false;
+        const float invLen = 1.0f / std::sqrt(len2);
+        const float nx = dir[0] * invLen;
+        const float ny = dir[1] * invLen;
+        const float nz = dir[2] * invLen;
         out.flags = rc::kGazeLeftValid | rc::kGazeRightValid;
         for (int e = 0; e < 2; ++e) {
-            out.gaze[e][0] = dir[0];
-            out.gaze[e][1] = dir[1];
-            out.gaze[e][2] = dir[2];
+            out.gaze[e][0] = nx;
+            out.gaze[e][1] = ny;
+            out.gaze[e][2] = nz;
         }
         return true;
     }
@@ -131,3 +151,4 @@ std::unique_ptr<Headset> Headset::Create(PicoLegacyBackend&) {
 #endif
 
 }  // namespace rv
+

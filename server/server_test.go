@@ -98,26 +98,37 @@ func (e *testEnv) status(method, path, token string, body any) (int, http.Header
 	return res.StatusCode, res.Header, data
 }
 
-func (e *testEnv) call(method, path, token string, body any, wantStatus int) map[string]any {
-	e.t.Helper()
+func (e *testEnv) callRaw(method, path, token string, body any) (int, map[string]any, error) {
 	var buf bytes.Buffer
 	if body != nil {
 		_ = json.NewEncoder(&buf).Encode(body)
 	}
-	req, _ := http.NewRequest(method, e.srv.URL+"/api/v1"+path, &buf)
+	req, err := http.NewRequest(method, e.srv.URL+"/api/v1"+path, &buf)
+	if err != nil {
+		return 0, nil, err
+	}
 	req.Header.Set("Content-Type", "application/json")
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	res, err := http.DefaultClient.Do(req)
 	if err != nil {
-		e.t.Fatal(err)
+		return 0, nil, err
 	}
 	defer res.Body.Close()
 	var out map[string]any
 	_ = json.NewDecoder(res.Body).Decode(&out)
-	if res.StatusCode != wantStatus {
-		e.t.Fatalf("%s %s: status %d (want %d): %v", method, path, res.StatusCode, wantStatus, out)
+	return res.StatusCode, out, nil
+}
+
+func (e *testEnv) call(method, path, token string, body any, wantStatus int) map[string]any {
+	e.t.Helper()
+	status, out, err := e.callRaw(method, path, token, body)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	if status != wantStatus {
+		e.t.Fatalf("%s %s: status %d (want %d): %v", method, path, status, wantStatus, out)
 	}
 	return out
 }
@@ -188,11 +199,31 @@ func TestFullFlow(t *testing.T) {
 	}
 
 	// Connect: headset requests, PC receives the event via long-poll.
-	eventsCh := make(chan map[string]any, 1)
-	go func() { eventsCh <- e.call("GET", "/pcs/pc-1/events?wait=5", pcToken, nil, 200) }()
+	type pollRes struct {
+		status int
+		body   map[string]any
+		err    error
+	}
+	eventsCh := make(chan pollRes, 1)
+	go func() {
+		code, body, err := e.callRaw("GET", "/pcs/pc-1/events?wait=5", pcToken, nil)
+		eventsCh <- pollRes{status: code, body: body, err: err}
+	}()
 	time.Sleep(100 * time.Millisecond)
 	conn := e.call("POST", "/connect", headsetToken, map[string]any{"pcId": "pc-1"}, 200)
-	evs := (<-eventsCh)["events"].([]any)
+	var got pollRes
+	select {
+	case got = <-eventsCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for connect event")
+	}
+	if got.err != nil {
+		t.Fatalf("events poll failed: %v", got.err)
+	}
+	if got.status != 200 {
+		t.Fatalf("GET /pcs/pc-1/events?wait=5: status %d (want 200): %v", got.status, got.body)
+	}
+	evs := got.body["events"].([]any)
 	if len(evs) != 1 {
 		t.Fatalf("expected one event, got %v", evs)
 	}
@@ -333,6 +364,90 @@ func TestDeleteAccount(t *testing.T) {
 	// The email and the PC id are free again.
 	again := e.call("POST", "/auth/register", "", map[string]any{"email": "ana@example.com", "password": "hunter2hunter2"}, 201)
 	e.call("POST", "/pcs", again["accessToken"].(string), map[string]any{"id": "pc-1", "name": "Desk"}, 200)
+}
+
+// TestDeletePCUnlinksParkedWaiter covers the regression where handleDeletePC
+// retired the presence without pushing "unlinked": the parked PC saw an empty
+// batch, then a 404 it reads as "re-register", and put itself back into the
+// account it had just been removed from.
+func TestDeletePCUnlinksParkedWaiter(t *testing.T) {
+	e := newEnv(t)
+	reg := e.call("POST", "/auth/register", "", map[string]any{"email": "ana@example.com", "password": "hunter2hunter2", "deviceKind": "pc", "deviceId": "pc-1"}, 201)
+	pcToken := reg["accessToken"].(string)
+	e.call("POST", "/pcs", pcToken, map[string]any{"id": "pc-1", "name": "Desk"}, 200)
+	webLogin := e.call("POST", "/auth/login", "", map[string]any{"email": "ana@example.com", "password": "hunter2hunter2", "deviceKind": "web"}, 200)
+	webToken := webLogin["accessToken"].(string)
+
+	type pollRes struct {
+		status int
+		body   map[string]any
+		err    error
+	}
+	eventsCh := make(chan pollRes, 1)
+	go func() {
+		code, body, err := e.callRaw("GET", "/pcs/pc-1/events?wait=5", pcToken, nil)
+		eventsCh <- pollRes{status: code, body: body, err: err}
+	}()
+	time.Sleep(150 * time.Millisecond)
+	e.call("DELETE", "/pcs/pc-1", webToken, nil, 200)
+
+	var got pollRes
+	select {
+	case got = <-eventsCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for unlinked event")
+	}
+	if got.err != nil {
+		t.Fatalf("events poll failed: %v", got.err)
+	}
+	if got.status != 200 {
+		t.Fatalf("GET /pcs/pc-1/events?wait=5: status %d (want 200): %v", got.status, got.body)
+	}
+	evs, _ := got.body["events"].([]any)
+	if len(evs) != 1 || evs[0].(map[string]any)["type"] != "unlinked" {
+		t.Fatalf("parked waiter did not hear unlinked: %v", got.body)
+	}
+	if online, _, _ := e.hub.Online("pc-1"); online {
+		t.Fatal("deleted PC still marked online after parked waiter drained")
+	}
+}
+
+// TestDropPresenceWakesEveryWaiter: a buffered send would reach only one of the
+// waiters parked on the same PC and leave the rest on the hook until their
+// deadline.
+func TestDropPresenceWakesEveryWaiter(t *testing.T) {
+	e := newEnv(t)
+	reg := e.call("POST", "/auth/register", "", map[string]any{"email": "ana@example.com", "password": "hunter2hunter2", "deviceKind": "pc", "deviceId": "pc-1"}, 201)
+	e.call("POST", "/pcs", reg["accessToken"].(string), map[string]any{"id": "pc-1", "name": "Desk"}, 200)
+
+	const waiters = 3
+	results := make(chan []PCEvent, waiters)
+	for i := 0; i < waiters; i++ {
+		go func() { results <- e.hub.WaitEvents("pc-1", 5*time.Second, nil) }()
+	}
+	time.Sleep(150 * time.Millisecond)
+	e.hub.DropPresence("pc-1")
+	for i := 0; i < waiters; i++ {
+		select {
+		case evs := <-results:
+			if len(evs) != 0 {
+				t.Fatalf("waiter %d got %v, want empty", i, evs)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("waiter %d was never woken by DropPresence", i)
+		}
+	}
+}
+
+// TestDroppedPresenceLeavesNoStaleQueue: a PC re-registered under the same id
+// must not inherit the previous lifecycle's events.
+func TestDroppedPresenceLeavesNoStaleQueue(t *testing.T) {
+	e := newEnv(t)
+	e.hub.PushEvent("pc-1", PCEvent{Type: "connect", Data: map[string]any{"sessionId": "stale"}})
+	e.hub.DropPresence("pc-1")
+	if evs := e.hub.WaitEvents("pc-1", 0, nil); len(evs) != 0 {
+		t.Fatalf("re-registered PC inherited stale events: %v", evs)
+	}
 }
 
 func TestExportAccount(t *testing.T) {

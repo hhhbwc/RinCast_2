@@ -14,6 +14,7 @@
 
 #include "rc/audio_codec.h"
 #include "rc/connection.h"
+#include "rc/mic_redundancy.h"
 
 namespace rcs {
 
@@ -78,6 +79,8 @@ class MicPlayer {
     bool Start(const wchar_t* feedName, const wchar_t* micName);
     void Stop();
     void PushPacket(const uint8_t* payload, size_t size);  // AudioPacketHeader + opus
+    // Caches a MicToPcRedundancy copy so a lost original can be decoded, not concealed.
+    void PushRedundancy(const uint8_t* payload, size_t size);
     bool Available() const { return m_available; }
 
    private:
@@ -88,7 +91,14 @@ class MicPlayer {
     std::thread m_thread;
     std::atomic<bool> m_running{false};
     std::atomic<bool> m_available{false};
+    bool m_driftSmoothEnabled = false;  // smooth jitter drift correction, default off
     uint32_t m_lastSeq = 0;
+    // Application-layer mic redundancy: off unless RINCAST_MIC_REDUNDANCY is set.
+    bool m_redundancyEnabled = false;
+    rc::MicRedundancyCache m_redundancy;
+    std::atomic<uint64_t> m_redundancyRecovered{0};
+    std::atomic<uint64_t> m_redundancyPkts{0};
+    uint64_t m_lastUnderrunPrint = 0;  // JitterBuffer::UnderrunCount() at the last 10 s line
 };
 
 }  // namespace rcs

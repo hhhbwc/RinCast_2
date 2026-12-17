@@ -83,10 +83,22 @@ class Headset {
     virtual bool GazeSupported(const XrContext&) const { return false; }
     virtual bool ReadGaze(XrContext&, XrTime, rc::GazePayload&) { return false; }
     virtual void StopGaze() {}
-    virtual std::vector<std::string> GazePermissions() const { return {}; }
+    virtual std::vector<std::string> GazePermissions() const {
+#ifdef __ANDROID__
+        return {"android.permission.EYE_TRACKING_FINE"};
+#else
+        return {};
+#endif
+    }
 
-    // Asked for when the app starts: what basic input needs (Android XR's hand tracking).
-    virtual std::vector<std::string> StartupPermissions() const { return {}; }
+    // Asked for when the app starts: what basic input needs (standard Android OpenXR hand tracking).
+    virtual std::vector<std::string> StartupPermissions() const {
+#ifdef __ANDROID__
+        return {"android.permission.HAND_TRACKING"};
+#else
+        return {};
+#endif
+    }
     // Asked for the first time the feature is turned on.
     virtual std::vector<std::string> BodyPermissions() const { return {}; }
     virtual std::vector<std::string> FacePermissions() const { return {}; }

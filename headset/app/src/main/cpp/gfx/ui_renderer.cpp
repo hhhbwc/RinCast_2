@@ -1,5 +1,6 @@
 #include "ui_renderer.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 
@@ -14,11 +15,20 @@ Color Mix(const Color& a, const Color& b, float t) {
 }
 
 uint32_t NextCodepoint(const std::string& s, size_t& i) {
+    if (i >= s.size()) return 0;
     const unsigned char c = static_cast<unsigned char>(s[i++]);
     if (c < 0x80) return c;
-    int extra = c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : c >= 0xC0 ? 1 : 0;
-    uint32_t cp = c & (0x3F >> extra);
-    while (extra-- > 0 && i < s.size()) cp = (cp << 6) | (static_cast<unsigned char>(s[i++]) & 0x3F);
+    if (c < 0xC2 || c > 0xF4) return 0xFFFDu;
+    int extra = c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : 1;
+    uint32_t cp = c & (0x3Fu >> extra);
+    while (extra > 0) {
+        if (i >= s.size()) return 0xFFFDu;
+        const unsigned char cont = static_cast<unsigned char>(s[i]);
+        if ((cont & 0xC0u) != 0x80u) return 0xFFFDu;
+        i++;
+        cp = (cp << 6) | (cont & 0x3Fu);
+        extra--;
+    }
     return cp;
 }
 
@@ -27,38 +37,97 @@ uint32_t NextCodepoint(const std::string& s, size_t& i) {
 // ---------------------------------------------------------------------------
 
 bool Font::Load(Assets& assets) {
+    auto releaseTex = [](Texture& t) {
+        if (t.id) {
+            glDeleteTextures(1, &t.id);
+            t.id = 0;
+        }
+        t.width = 0;
+        t.height = 0;
+    };
+    auto resetAll = [&] {
+        releaseTex(m_text);
+        releaseTex(m_icons);
+        releaseTex(m_keys);
+        for (int f = 0; f < 3; f++) m_glyphs[f].clear();
+        for (int f = 0; f < 2; f++) m_kerning[f].clear();
+        m_iconMap.clear();
+    };
+    resetAll();
+
     std::vector<uint8_t> png;
-    if (!assets.Read("ui/text.png", png) || !LoadImageTexture(png, 1, false, true, m_text)) return false;
-    if (!assets.Read("ui/icons.png", png) || !LoadImageTexture(png, 1, false, true, m_icons)) return false;
+    if (!assets.Read("ui/text.png", png) || !LoadImageTexture(png, 1, false, true, m_text)) {
+        resetAll();
+        return false;
+    }
+    if (!assets.Read("ui/icons.png", png) || !LoadImageTexture(png, 1, false, true, m_icons)) {
+        resetAll();
+        return false;
+    }
     try {
         const auto text = nlohmann::json::parse(assets.ReadText("ui/text.json"));
         m_size = text.value("size", 56.f);
+        if (!std::isfinite(m_size) || m_size <= 0.f) m_size = 56.f;
+        m_keysSize = m_size;
         m_padding = text.value("padding", 8.f);
+        if (!text.contains("faces") || !text["faces"].is_array() || text["faces"].size() < 2) {
+            throw std::runtime_error("ui/text.json missing faces");
+        }
         for (int f = 0; f < 2; f++) {
             const auto& face = text["faces"][f];
             m_ascent[f] = face.value("ascent", m_size * 0.8f);
             m_descent[f] = face.value("descent", -m_size * 0.2f);
-            for (auto& [k, v] : face["kerning"].items()) m_kerning[f][uint32_t(std::stoul(k))] = v.get<float>();
+            if (face.contains("kerning") && face["kerning"].is_object()) {
+                for (auto& [k, v] : face["kerning"].items()) {
+                    if (v.is_number()) m_kerning[f][uint32_t(std::stoul(k))] = v.get<float>();
+                }
+            }
         }
-        for (auto& [k, v] : text["glyphs"].items()) {
-            const uint32_t key = uint32_t(std::stoul(k));
-            const int face = key >= 0x110000 ? 1 : 0;
-            m_glyphs[face][key % 0x110000] = {v[0], v[1], v[2], v[3], v[4], v[5], v[6]};
+        if (text.contains("glyphs") && text["glyphs"].is_object()) {
+            for (auto& [k, v] : text["glyphs"].items()) {
+                if (!v.is_array() || v.size() < 7) continue;
+                const uint32_t key = uint32_t(std::stoul(k));
+                const int face = key >= 0x110000 ? 1 : 0;
+                m_glyphs[face][key % 0x110000] = {v[0], v[1], v[2], v[3], v[4], v[5], v[6]};
+            }
         }
         // The keyboard's face, when it's there (a missing one falls back to Medium).
         if (assets.Read("keyboard/text.png", png) && LoadImageTexture(png, 1, false, true, m_keys)) {
-            const auto keys = nlohmann::json::parse(assets.ReadText("keyboard/text.json"));
-            m_keysSize = keys.value("size", 56.f);
-            m_ascent[2] = keys.value("ascent", m_keysSize);
-            m_descent[2] = keys.value("descent", -m_keysSize * 0.3f);
-            for (auto& [k, v] : keys["glyphs"].items())
-                m_glyphs[2][uint32_t(std::stoul(k))] = {v[0], v[1], v[2], v[3], v[4], v[5], v[6]};
+            try {
+                const auto keys = nlohmann::json::parse(assets.ReadText("keyboard/text.json"));
+                m_keysSize = keys.value("size", 56.f);
+                if (!std::isfinite(m_keysSize) || m_keysSize <= 0.f) m_keysSize = 56.f;
+                m_ascent[2] = keys.value("ascent", m_keysSize);
+                m_descent[2] = keys.value("descent", -m_keysSize * 0.3f);
+                if (keys.contains("glyphs") && keys["glyphs"].is_object()) {
+                    for (auto& [k, v] : keys["glyphs"].items()) {
+                        if (!v.is_array() || v.size() < 7) continue;
+                        m_glyphs[2][uint32_t(std::stoul(k))] = {v[0], v[1], v[2], v[3], v[4], v[5], v[6]};
+                    }
+                }
+                if (m_glyphs[2].empty()) {
+                    releaseTex(m_keys);
+                    m_keysSize = m_size;
+                }
+            } catch (const std::exception& e) {
+                RC_LOGE("Font metrics: %s", e.what());
+                releaseTex(m_keys);
+                m_glyphs[2].clear();
+                m_keysSize = m_size;
+            }
         }
         const auto icons = nlohmann::json::parse(assets.ReadText("ui/icons.json"));
         m_iconSize = icons.value("size", 64.f);
-        for (auto& [k, v] : icons["icons"].items()) m_iconMap[k] = {v[0], v[1], v[2], v[3], v[4], v[5], v[6]};
+        if (!std::isfinite(m_iconSize) || m_iconSize <= 0.f) m_iconSize = 64.f;
+        if (icons.contains("icons") && icons["icons"].is_object()) {
+            for (auto& [k, v] : icons["icons"].items()) {
+                if (!v.is_array() || v.size() < 7) continue;
+                m_iconMap[k] = {v[0], v[1], v[2], v[3], v[4], v[5], v[6]};
+            }
+        }
     } catch (const std::exception& e) {
         RC_LOGE("Font metrics: %s", e.what());
+        resetAll();
         return false;
     }
     return true;
@@ -66,7 +135,9 @@ bool Font::Load(Assets& assets) {
 
 const GlyphInfo* Font::Glyph(uint32_t cp, Face face) const {
     if (face == Face::Keys && m_glyphs[2].empty()) face = Face::Medium;
-    const auto& map = m_glyphs[int(face)];
+    const int fi = int(face);
+    if (fi < 0 || fi >= 3) return nullptr;
+    const auto& map = m_glyphs[fi];
     auto it = map.find(cp);
     if (it == map.end() && face == Face::Keys) return nullptr;  // (variation selectors and joiners: nothing)
     if (it == map.end()) it = map.find('?');
@@ -80,28 +151,44 @@ const GlyphInfo* Font::Icon(const std::string& name) const {
 
 float Font::Kerning(uint32_t a, uint32_t b, Face face) const {
     if (a > 0xFFFF || b > 0xFFFF) return 0;
-    const auto& map = m_kerning[int(face)];
-    auto it = map.find(a * 65536 + b);
+    if (face == Face::Keys) {
+        if (!m_glyphs[2].empty()) return 0;
+        face = Face::Medium;
+    }
+    const int fi = int(face);
+    if (fi < 0 || fi >= 2) return 0;
+    const auto& map = m_kerning[fi];
+    auto it = map.find((a << 16) | b);
     return it == map.end() ? 0 : it->second;
 }
 
 float Font::Ascent(float size, Face face) const {
     if (face == Face::Keys && m_glyphs[2].empty()) face = Face::Medium;
-    return m_ascent[int(face)] * size / BakeSize(face);
+    const int fi = int(face);
+    const float bakeSize = BakeSize(face);
+    if (fi < 0 || fi >= 3 || bakeSize <= 0.f) return 0.f;
+    return m_ascent[fi] * size / bakeSize;
 }
 
 float Font::Descent(float size, Face face) const {
     if (face == Face::Keys && m_glyphs[2].empty()) face = Face::Medium;
-    return m_descent[int(face)] * size / BakeSize(face);
+    const int fi = int(face);
+    const float bakeSize = BakeSize(face);
+    if (fi < 0 || fi >= 3 || bakeSize <= 0.f) return 0.f;
+    return m_descent[fi] * size / bakeSize;
 }
 
 float Font::Measure(const std::string& text, float size, Face face) const {
-    const float scale = size / BakeSize(face);
+    const float bakeSize = BakeSize(face);
+    if (bakeSize <= 0.f || size <= 0.f) return 0.f;
+    const float scale = size / bakeSize;
     float w = 0;
     uint32_t prev = 0;
     for (size_t i = 0; i < text.size();) {
         const uint32_t cp = NextCodepoint(text, i);
-        if (const GlyphInfo* g = Glyph(cp, face)) w += (g->advance + (prev ? Kerning(prev, cp, face) : 0)) * scale;
+        const GlyphInfo* g = Glyph(cp, face);
+        if (!g) continue;
+        w += (g->advance + (prev ? Kerning(prev, cp, face) : 0)) * scale;
         prev = cp;
     }
     return w;
@@ -143,7 +230,7 @@ void main() {
     float aa = max(fwidth(d), 0.0001) * 0.85;
     vec4 col;
     if (kind < 0.5) {                    // shape
-        vec4 fill = extra > 0.5 ? mix(vC0, vC1, clamp(vLocal.y / vSize.y, 0.0, 1.0)) : vC0;
+        vec4 fill = extra > 0.5 ? mix(vC0, vC1, clamp(vLocal.y / max(vSize.y, 0.0001), 0.0, 1.0)) : vC0;
         float a = clamp(0.5 - d / aa, 0.0, 1.0);
         if (border > 0.0) {
             float inner = clamp(0.5 - (d + border) / aa, 0.0, 1.0);
@@ -162,12 +249,13 @@ void main() {
         float a = clamp(0.5 - d / aa, 0.0, 1.0);
         col = vec4(t.rgb, t.a * a);
     } else if (kind < 4.5) {             // soft shadow
-        float a = 1.0 - smoothstep(-extra * 0.5, extra, d);
+        float e = max(extra, 0.0001);
+        float a = 1.0 - smoothstep(-e * 0.5, e, d);
         col = vec4(vC0.rgb, vC0.a * a * a);
     } else {                             // arc (spinner)
         float r = length(p);
         float ring = clamp(0.5 - (abs(r - (vSize.x * 0.5 - extra * 0.5)) - extra * 0.5) / max(fwidth(r), 0.0001), 0.0, 1.0);
-        float ang = atan(p.y, p.x);
+        float ang = (r > 0.0001) ? atan(p.y, p.x) : 0.0;
         float rel = mod(ang - vArc.x, 6.2831853);
         float inArc = rel <= vArc.y ? 1.0 : 0.0;
         float fade = rel / max(vArc.y, 0.001);
@@ -178,6 +266,14 @@ void main() {
 )";
 
 bool UiRenderer::Init(Assets& assets) {
+    if (m_vao) {
+        glDeleteVertexArrays(1, &m_vao);
+        m_vao = 0;
+    }
+    if (m_vbo) {
+        glDeleteBuffers(1, &m_vbo);
+        m_vbo = 0;
+    }
     if (!m_font.Load(assets)) {
         RC_LOGE("UI font atlases missing");
         return false;
@@ -205,17 +301,18 @@ bool UiRenderer::Init(Assets& assets) {
     glEnableVertexAttribArray(7);
     glVertexAttribPointer(7, 2, GL_FLOAT, GL_FALSE, stride, (void*)offsetof(Vertex, arc));
     glBindVertexArray(0);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
     return true;
 }
 
 void UiRenderer::Begin(int width, int height, float scale) {
-    m_scale = scale;
-    m_width = width;
-    m_height = height;
+    m_scale = (std::isfinite(scale) && scale > 0.f) ? scale : 1.f;
+    m_width = std::max(0, width);
+    m_height = std::max(0, height);
     m_vertices.clear();
     m_texture = 0;
     m_clips.clear();
-    glViewport(0, 0, width, height);
+    glViewport(0, 0, m_width, m_height);
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_CULL_FACE);
     glDisable(GL_SCISSOR_TEST);
@@ -237,6 +334,10 @@ void UiRenderer::SetTexture(GLuint tex) {
 
 void UiRenderer::Flush() {
     if (m_vertices.empty()) return;
+    if (m_width <= 0 || m_height <= 0 || m_vao == 0 || m_vbo == 0) {
+        m_vertices.clear();
+        return;
+    }
     m_program.Use();
     glUniform2f(m_program.Uniform("uViewport"), float(m_width), float(m_height));
     glActiveTexture(GL_TEXTURE0);
@@ -252,11 +353,14 @@ void UiRenderer::Flush() {
 
 // UI colours are authored in sRGB; panels render into sRGB targets (linear blending).
 static void ToLinear(const Color& c, float out[4]) {
-    auto f = [](float v) { return v <= 0.04045f ? v / 12.92f : std::pow((v + 0.055f) / 1.055f, 2.4f); };
+    auto f = [](float v) {
+        v = std::clamp(std::isfinite(v) ? v : 0.f, 0.f, 1.f);
+        return v <= 0.04045f ? v / 12.92f : std::pow((v + 0.055f) / 1.055f, 2.4f);
+    };
     out[0] = f(c.r);
     out[1] = f(c.g);
     out[2] = f(c.b);
-    out[3] = c.a;
+    out[3] = std::clamp(std::isfinite(c.a) ? c.a : 0.f, 0.f, 1.f);
 }
 
 void UiRenderer::Quad(const Rect& lr, float u0, float v0, float u1, float v1, float kind, const Color& c0,
@@ -315,14 +419,18 @@ void UiRenderer::Arc(float cx, float cy, float radius, float thickness, float st
 }
 
 void UiRenderer::Text(const std::string& text, float x, float y, float size, const Color& c, Face face, Align align) {
-    SetTexture(m_font.TextAtlas(face).id);
-    const float scale = size / m_font.BakeSize(face);
+    if (text.empty() || size <= 0.f || c.a <= 0.001f) return;
+    const Texture& atlas = m_font.TextAtlas(face);
+    const float bakeSize = m_font.BakeSize(face);
+    if (atlas.id == 0 || atlas.width <= 0 || atlas.height <= 0 || bakeSize <= 0.f) return;
+    SetTexture(atlas.id);
+    const float scale = size / bakeSize;
     if (align != Align::Left) {
         const float w = m_font.Measure(text, size, face);
         x -= align == Align::Center ? w / 2 : w;
     }
     const float baseline = y + m_font.Ascent(size, face);
-    const float aw = float(m_font.TextAtlas(face).width), ah = float(m_font.TextAtlas(face).height);
+    const float aw = float(atlas.width), ah = float(atlas.height);
     float pen = x;
     uint32_t prev = 0;
     for (size_t i = 0; i < text.size();) {
@@ -330,9 +438,13 @@ void UiRenderer::Text(const std::string& text, float x, float y, float size, con
         const GlyphInfo* g = m_font.Glyph(cp, face);
         if (!g) continue;
         if (prev) pen += m_font.Kerning(prev, cp, face) * scale;
-        if (g->w > 0) {
+        if (g->w > 0 && g->h > 0) {
             const Rect gr{pen + g->xoff * scale, baseline + g->yoff * scale, g->w * scale, g->h * scale};
-            Quad(gr, g->x / aw, g->y / ah, (g->x + g->w) / aw, (g->y + g->h) / ah, 1, c, c, 0, 0, 0);
+            const float u0 = std::clamp(g->x / aw, 0.f, 1.f);
+            const float v0 = std::clamp(g->y / ah, 0.f, 1.f);
+            const float u1 = std::clamp((g->x + g->w) / aw, 0.f, 1.f);
+            const float v1 = std::clamp((g->y + g->h) / ah, 0.f, 1.f);
+            Quad(gr, u0, v0, u1, v1, 1, c, c, 0, 0, 0);
         }
         pen += g->advance * scale;
         prev = cp;
@@ -340,16 +452,29 @@ void UiRenderer::Text(const std::string& text, float x, float y, float size, con
 }
 
 std::string UiRenderer::Ellipsize(const std::string& text, float maxWidth, float size, Face face) const {
+    if (text.empty()) return text;
+    if (maxWidth <= 0.f) return {};
+    const float bakeSize = m_font.BakeSize(face);
+    if (bakeSize <= 0.f || size <= 0.f) return text;
     if (m_font.Measure(text, size, face) <= maxWidth) return text;
-    std::string s = text;
-    while (!s.empty()) {
-        // Drop one UTF-8 code point from the end.
-        size_t cut = s.size() - 1;
-        while (cut > 0 && (static_cast<unsigned char>(s[cut]) & 0xC0) == 0x80) cut--;
-        s.resize(cut);
-        if (m_font.Measure(s + "…", size, face) <= maxWidth) return s + "…";
+    const float ellipsisW = m_font.Measure("…", size, face);
+    if (ellipsisW > maxWidth) return "…";
+    const float scale = size / bakeSize;
+    float w = 0.f;
+    uint32_t prev = 0;
+    size_t bestCut = 0;
+    for (size_t i = 0; i < text.size();) {
+        const uint32_t cp = NextCodepoint(text, i);
+        const GlyphInfo* g = m_font.Glyph(cp, face);
+        if (g) {
+            w += (g->advance + (prev ? m_font.Kerning(prev, cp, face) : 0.f)) * scale;
+            prev = cp;
+        }
+        const float withEllipsis = w + (prev ? m_font.Kerning(prev, 0x2026u, face) * scale : 0.f) + ellipsisW;
+        if (withEllipsis > maxWidth) break;
+        bestCut = i;
     }
-    return "…";
+    return text.substr(0, bestCut) + "…";
 }
 
 void UiRenderer::TextIn(const std::string& text, const Rect& r, float size, const Color& c, Face face, Align align) {
@@ -383,14 +508,18 @@ float UiRenderer::WrapText(const std::string& text, const Rect& r, float size, c
             i++;
             continue;
         }
-        // One word: up to the next space or newline, or a single CJK character.
+        // One word: up to the next space, newline, or CJK character, or a single CJK character.
         const size_t start = i;
         const uint32_t cp = NextCodepoint(text, i);
         const bool cjk = isCjk(cp);
         size_t end = i;
         if (!cjk) {
-            end = text.find_first_of(" \n", i);
-            if (end == std::string::npos) end = text.size();
+            while (end < text.size()) {
+                if (text[end] == ' ' || text[end] == '\n') break;
+                size_t probe = end;
+                if (isCjk(NextCodepoint(text, probe))) break;
+                end = probe;
+            }
             i = end;
         }
         const std::string word = text.substr(start, end - start);
@@ -408,30 +537,39 @@ float UiRenderer::WrapText(const std::string& text, const Rect& r, float size, c
 }
 
 void UiRenderer::Icon(const std::string& name, float cx, float cy, float size, const Color& c) {
+    if (size <= 0.f || c.a <= 0.001f) return;
     const GlyphInfo* g = m_font.Icon(name);
-    if (!g) return;
-    SetTexture(m_font.IconAtlas().id);
-    const float scale = size / m_font.IconBakeSize();
-    const float aw = float(m_font.IconAtlas().width), ah = float(m_font.IconAtlas().height);
+    if (!g || g->w <= 0.f || g->h <= 0.f) return;
+    const Texture& atlas = m_font.IconAtlas();
+    const float bakeSize = m_font.IconBakeSize();
+    if (atlas.id == 0 || atlas.width <= 0 || atlas.height <= 0 || bakeSize <= 0.f) return;
+    SetTexture(atlas.id);
+    const float scale = size / bakeSize;
+    const float aw = float(atlas.width), ah = float(atlas.height);
     // Icons are square glyphs; centre the SDF bitmap (which includes padding).
     const float w = g->w * scale, h = g->h * scale;
-    Quad({cx - w / 2, cy - h / 2, w, h}, g->x / aw, g->y / ah, (g->x + g->w) / aw, (g->y + g->h) / ah, 2, c, c, 0, 0,
-         0);
+    const float u0 = std::clamp(g->x / aw, 0.f, 1.f);
+    const float v0 = std::clamp(g->y / ah, 0.f, 1.f);
+    const float u1 = std::clamp((g->x + g->w) / aw, 0.f, 1.f);
+    const float v1 = std::clamp((g->y + g->h) / ah, 0.f, 1.f);
+    Quad({cx - w / 2, cy - h / 2, w, h}, u0, v0, u1, v1, 2, c, c, 0, 0, 0);
 }
 
 void UiRenderer::Image(GLuint texture, const Rect& r, float radius, const Color& tint) {
+    if (texture == 0 || r.w <= 0.f || r.h <= 0.f || tint.a <= 0.001f) return;
     SetTexture(texture);
     Quad(r, 0, 0, 1, 1, 3, tint, tint, radius, 0, 0);
 }
 
 void UiRenderer::ImageRegion(GLuint texture, const Rect& r, float u0, float v0, float u1, float v1, const Color& tint) {
+    if (texture == 0 || r.w <= 0.f || r.h <= 0.f || tint.a <= 0.001f) return;
     SetTexture(texture);
     Quad(r, u0, v0, u1, v1, 3, tint, tint, 0, 0, 0);
 }
 
 void UiRenderer::PushClip(const Rect& r) {
     Flush();
-    Rect c = r;
+    Rect c{r.x, r.y, std::max(0.f, r.w), std::max(0.f, r.h)};
     if (!m_clips.empty()) {
         const Rect& p = m_clips.back();
         const float x0 = std::max(c.x, p.x), y0 = std::max(c.y, p.y);
@@ -441,19 +579,32 @@ void UiRenderer::PushClip(const Rect& r) {
     m_clips.push_back(c);
     glEnable(GL_SCISSOR_TEST);
     const float s = m_scale;
-    glScissor(GLint(c.x * s), GLint(m_height - c.Bottom() * s), GLsizei(c.w * s), GLsizei(c.h * s));
+    const int x0 = int(std::floor(c.x * s));
+    const int x1 = int(std::ceil(c.Right() * s));
+    const int y0 = int(std::floor(float(m_height) - c.Bottom() * s));
+    const int y1 = int(std::ceil(float(m_height) - c.y * s));
+    glScissor(GLint(x0), GLint(y0), GLsizei(std::max(0, x1 - x0)), GLsizei(std::max(0, y1 - y0)));
 }
 
 void UiRenderer::PopClip() {
     Flush();
+    if (m_clips.empty()) {
+        glDisable(GL_SCISSOR_TEST);
+        return;
+    }
     m_clips.pop_back();
     if (m_clips.empty()) {
         glDisable(GL_SCISSOR_TEST);
     } else {
         const Rect& c = m_clips.back();
         const float s = m_scale;
-        glScissor(GLint(c.x * s), GLint(m_height - c.Bottom() * s), GLsizei(c.w * s), GLsizei(c.h * s));
+        const int x0 = int(std::floor(c.x * s));
+        const int x1 = int(std::ceil(c.Right() * s));
+        const int y0 = int(std::floor(float(m_height) - c.Bottom() * s));
+        const int y1 = int(std::ceil(float(m_height) - c.y * s));
+        glScissor(GLint(x0), GLint(y0), GLsizei(std::max(0, x1 - x0)), GLsizei(std::max(0, y1 - y0)));
     }
 }
 
 }  // namespace rv
+

@@ -1,6 +1,7 @@
 #include "gl.h"
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstring>
 
@@ -53,9 +54,17 @@ static GLuint Compile(GLenum type, const char* source, const char* name) {
 }
 
 bool Program::Build(const char* vertex, const char* fragment, const char* name) {
+    if (m_id) {
+        glDeleteProgram(m_id);
+        m_id = 0;
+    }
     const GLuint vs = Compile(GL_VERTEX_SHADER, vertex, name);
     const GLuint fs = Compile(GL_FRAGMENT_SHADER, fragment, name);
-    if (!vs || !fs) return false;
+    if (!vs || !fs) {
+        if (vs) glDeleteShader(vs);
+        if (fs) glDeleteShader(fs);
+        return false;
+    }
     m_id = glCreateProgram();
     glAttachShader(m_id, vs);
     glAttachShader(m_id, fs);
@@ -68,6 +77,8 @@ bool Program::Build(const char* vertex, const char* fragment, const char* name) 
         char log[2048];
         glGetProgramInfoLog(m_id, sizeof(log), nullptr, log);
         RC_LOGE("Program %s link failed: %s", name, log);
+        glDeleteProgram(m_id);
+        m_id = 0;
         return false;
     }
     return true;
@@ -98,6 +109,7 @@ static void SetSampling(GLenum target, bool mipmaps) {
 }
 
 bool LoadImageTexture(const std::vector<uint8_t>& file, int channels, bool srgb, bool mipmaps, Texture& out) {
+    if (file.empty() || file.size() > size_t(INT_MAX)) return false;
     int w = 0, h = 0, n = 0;
     stbi_uc* pixels = stbi_load_from_memory(file.data(), int(file.size()), &w, &h, &n, channels);
     if (!pixels) return false;
@@ -107,6 +119,7 @@ bool LoadImageTexture(const std::vector<uint8_t>& file, int channels, bool srgb,
 }
 
 std::vector<uint8_t> DecodeImage(const std::vector<uint8_t>& file, int channels, int& w, int& h) {
+    if (file.empty() || file.size() > size_t(INT_MAX)) return {};
     int n = 0;
     stbi_uc* pixels = stbi_load_from_memory(file.data(), int(file.size()), &w, &h, &n, channels);
     if (!pixels) return {};
@@ -161,7 +174,10 @@ bool RenderTarget::Create(int width, int height, GLenum colorFormat, bool withDe
     }
     const bool ok = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    if (!ok) RC_LOGE("Render target %dx%d incomplete", width, height);
+    if (!ok) {
+        RC_LOGE("Render target %dx%d incomplete", width, height);
+        Destroy();
+    }
     return ok;
 }
 

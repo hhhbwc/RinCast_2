@@ -8,6 +8,7 @@
 #include <dxgi1_6.h>
 #include <windows.h>
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -46,6 +47,7 @@ class RemoteDesktopCapture {
     ComPtr<ID3D11Texture2D> m_ringTex[ipc::kVideoRingSlots];
     ComPtr<IDXGIKeyedMutex> m_ringMutex[ipc::kVideoRingSlots];
     std::mutex m_ioMutex;
+    std::atomic<bool> m_cancelled{false};
     HANDLE m_pipe = INVALID_HANDLE_VALUE;
     HANDLE m_ioThread = nullptr;
     UINT m_outWidth = 0;

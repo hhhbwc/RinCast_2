@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <mutex>
 #include <utility>
 #include <thread>
@@ -64,24 +65,68 @@ inline uint32_t PaceBaseKbps(int pacingMode, uint32_t maxKbps, uint32_t targetKb
     return pacingMode == 3 ? std::min(maxKbps, targetKbps) : targetKbps;
 }
 
+// Converts an encoded-bitstream pacing base (kbps) into a wire pacing rate (kbps) that
+// covers fragment headers (~3%) plus active XOR FEC parity (1 / groupSize), preventing
+// pacing backlog runaway when FEC escalates to 8%-12%, while preserving the exact 1.08x
+// legacy multiplier at 0%-5% FEC.
+inline uint32_t PaceWireRateKbps(uint32_t paceBaseKbps, int fecPercent, double measuredOverhead = 0.0) {
+    const uint8_t group = rc::VideoFecGroupSize(fecPercent);
+    const double fecOverhead = group >= 2 ? (1.0 / double(group)) : 0.0;
+    const double structuralOverhead = 1.03 + fecOverhead;
+    const double overhead = (std::isfinite(measuredOverhead) && measuredOverhead > 1.0)
+                                ? std::max(structuralOverhead, measuredOverhead * 1.01)
+                                : structuralOverhead;
+    const double multiplier = std::clamp(std::max(1.08, overhead), 1.08, 1.35);
+    return uint32_t(double(paceBaseKbps) * multiplier + 0.5);
+}
+
+// Joint FEC + bitrate budget: reserves active XOR FEC parity (1 / groupSize) out of
+// wireBudgetKbps immediately when FEC escalates, avoiding 1 s WireCeiling lag and
+// covering congested (cap < max) and follow/slowPath modes where WireCeiling is inactive.
+inline uint32_t JointFecEncoderBudgetKbps(uint32_t wireBudgetKbps, int fecPercent) {
+    if (wireBudgetKbps == 0) return 0;
+    const uint8_t group = rc::VideoFecGroupSize(fecPercent);
+    if (group < 2) return wireBudgetKbps;
+    const double denom = 1.0 + (1.0 / double(group));
+    return std::max<uint32_t>(1000u, uint32_t(double(wireBudgetKbps) / denom + 0.5));
+}
+
+// Queue-aware pacing trim: gently trims pacing headroom (1.0 -> 0.92 across +4..+15 ms
+// excess queue above floor) to drain AP queues proactively. No-op when queue <= floor + 4 ms
+// or when queue telemetry is absent (< 0).
+inline double QueuePacingScale(double queueMs, double queueFloorMs) {
+    if (!std::isfinite(queueMs) || queueMs < 0.0) return 1.0;
+    const double floor = (std::isfinite(queueFloorMs) && queueFloorMs > 0.0) ? queueFloorMs : 0.0;
+    const double excess = queueMs - floor;
+    if (excess <= 4.0) return 1.0;
+    const double t = std::clamp((excess - 4.0) / 11.0, 0.0, 1.0);
+    return 1.0 - 0.08 * t;
+}
+
 class VideoSender {
    public:
     VideoSender(rc::Connection* connection, uint8_t streamId, rc::VideoCodec codec, uint32_t maxBitrateKbps,
                 int fecPercent, bool adaptive, rc::StreamProfile profile = rc::StreamProfile::Balanced);
     ~VideoSender();
 
-    // Sends one encoded frame with metadata.
-    void Send(const EncodedFrame& frame, const void* metadata, uint16_t metadataSize, uint8_t extraFlags,
+    // Sends one encoded frame with metadata. Returns false if dropped (>2048 fragments) or stopping.
+    bool Send(const EncodedFrame& frame, const void* metadata, uint16_t metadataSize, uint8_t extraFlags,
               double encodeMs) {
-        Send(frame, metadata, metadataSize, extraFlags, encodeMs, TakeRecovery());
+        return Send(frame, metadata, metadataSize, extraFlags, encodeMs, TakeRecovery());
     }
     // For sending on another thread than the encoding: whether the frame BeginFrame was just
     // called for answers a loss (kVideoRecovery). Take it right after encoding, pass it to Send.
     bool TakeRecovery() { return std::exchange(m_nextIsRecovery, false); }
-    void Send(const EncodedFrame& frame, const void* metadata, uint16_t metadataSize, uint8_t extraFlags,
+    bool Send(const EncodedFrame& frame, const void* metadata, uint16_t metadataSize, uint8_t extraFlags,
               double encodeMs, bool recovery);
 
     void RequestKeyframe() { m_keyframeRequested = true; }
+    void RequestStop() {
+        m_stopping.store(true, std::memory_order_release);
+        m_packetizer.RequestStop();
+    }
+    bool IsStopping() const { return m_stopping.load(std::memory_order_acquire); }
+    void NotifyOversizeKeyframe() { m_oversizeKeyframe.store(true, std::memory_order_relaxed); }
     // A26 (stale-frame flush): after dropping an expired frame, the sender wipes the
     // pacer's billing so the next frame leaves at once instead of repaying the
     // backlog's debt (rc/stale_flush.h). Send-thread only, same as Send.
@@ -92,6 +137,9 @@ class VideoSender {
     // is an existing relaxed counter. Both are race-free from any thread, no new lock.
     int64_t SendBacklogNs() const { return m_packetizer.SendBacklogNs(); }
     uint32_t BudgetOverruns() const { return m_packetizer.BudgetOverruns(); }
+    // Sticky boundary debt of the last burst-mode frame (video_transport.h): the wait the
+    // frame actually incurred, readable from any thread at any phase.
+    int64_t BoundaryDebtNs() const { return m_packetizer.LastBoundaryDebtNs(); }
     // True if the headset is waiting for a frame (keyframe or loss recovery), so one
     // should be encoded even if the picture didn't change.
     bool WantsFrame();
@@ -111,13 +159,21 @@ class VideoSender {
         // encoder target is the ceiling converted into encoded bytes. The cap is 0 in
         // the follow modes, so their behaviour is exactly as before.
         const uint32_t wire = m_wireCapKbps.load(std::memory_order_relaxed);
-        return wire && wire < base ? wire : base;
+        uint32_t effective = wire && wire < base ? wire : base;
+        if (m_jointFecBudget) {
+            const uint32_t joint = JointFecEncoderBudgetKbps(base, CurrentFecPercent());
+            if (joint < effective) effective = joint;
+        }
+        return effective;
     }
     void SetMaxBitrate(uint32_t kbps);
     // The preference behind the automatic-bitrate switch. Maps to the guard's
     // latency budget before the first frame; the UI can call it at runtime too.
     void SetProfile(rc::StreamProfile profile);
-    rc::StreamProfile Profile() const { return m_profile; }
+    rc::StreamProfile Profile() const {
+        std::lock_guard lock(m_guardMutex);
+        return m_profile;
+    }
     // 把每帧的包铺开在时间上发，而不是一口气打出去（局域网和互联网都用）：
     // Wi-Fi 的浅队列会被整帧突发打爆。必须在 Start 之前设好。
     void SetPacing(bool pace) { m_pace = pace; }
@@ -141,7 +197,12 @@ class VideoSender {
     const uint8_t m_streamId;
     const rc::VideoCodec m_codec;
     std::atomic<bool> m_keyframeRequested{true};
+    std::atomic<bool> m_oversizeKeyframe{false};
+    std::atomic<bool> m_stopping{false};
     std::atomic<uint32_t> m_targetKbps;
+    // Protects m_guard and m_profile across SetProfile/Send (sender thread) and OnFeedback
+    // (network receive thread). Leaf mutex: never acquire other locks while held.
+    mutable std::mutex m_guardMutex;
     // Fixed-bitrate guard (OnFeedback): holds the rate under what the path carries by
     // watching the queue the headset reports. Its law and the measurements behind it live
     // in rc/queue_guard.h; this class only owns the timing and the logging around it.
@@ -160,6 +221,8 @@ class VideoSender {
     double m_queueBaselineMs = -1;   // the device's own queue floor; network thread only
     std::atomic<uint32_t> m_maxKbps;  // read from two threads (feedback and send)
     bool m_adaptive;
+    bool m_jointFecBudget = false;
+    bool m_queuePacing = false;
     rc::StreamProfile m_profile = rc::StreamProfile::Balanced;
     std::atomic<bool> m_pace{false};
     std::atomic<int> m_pacingMode{0};
@@ -170,6 +233,7 @@ class VideoSender {
     // smoothed measurement, not a happens-before edge.
     std::atomic<double> m_lossAvg{0};
     uint32_t m_frameIndex = 0;
+    int64_t m_lastSendFailLogNs = 0;  // send thread only; throttles the frame-not-sent warning
 
     // R4.2: the 1 s wire-byte ceiling (burst mode only). The user's setting is a WIRE
     // ceiling, so the encoder has to be given the encoded equivalent; the conversion

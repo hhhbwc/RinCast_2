@@ -24,7 +24,7 @@ inline Vec2 ApplyThumbstickDeadzone(Vec2 raw, float deadzone) {
     if (!std::isfinite(raw.x) || !std::isfinite(raw.y)) return {};
     const float d = ClampStickDeadzone(deadzone);
     const double r = StickMagnitude(raw);
-    if (r <= 1e-6 || r <= d) return {};
+    if (r <= 1e-6 || d >= 1.f || r <= d) return {};
     if (d == 0.f) {
         if (r <= 1.0) return raw;
         const double gain = 1.0 / r;

@@ -22,9 +22,11 @@
 #define STB_TRUETYPE_IMPLEMENTATION
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <fstream>
 #include <map>
+#include <set>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -63,6 +65,224 @@ static uint32_t NextCodepoint(const std::string& s, size_t& i) {
         return cp >= 0x10000 ? cp : b0;
     }
     return b0;
+}
+
+static bool ReadTextFile(const std::string& path, std::string& out) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f.is_open()) return false;
+    out.assign(std::istreambuf_iterator<char>(f), {});
+    return true;
+}
+
+static void AppendUtf8(std::string& out, uint32_t cp) {
+    if (cp < 0x80) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp < 0x800) {
+        out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp < 0x10000) {
+        out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp <= 0x10FFFF) {
+        out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
+}
+
+static std::string FormatCodepoint(uint32_t cp) {
+    std::string utf8;
+    AppendUtf8(utf8, cp);
+    char hex[16];
+    std::snprintf(hex, sizeof(hex), "U+%04X", cp);
+    return utf8 + "(" + hex + ")";
+}
+
+static std::set<uint32_t> ExtractNonAsciiFromCharset(const std::string& text) {
+    std::set<uint32_t> cps;
+    for (size_t i = 0; i < text.size();) {
+        const uint32_t cp = NextCodepoint(text, i);
+        if (cp > 0x7F && cp != 0xFEFF) cps.insert(cp);
+    }
+    return cps;
+}
+
+static bool ParseHexDigits(const std::string& s, size_t pos, size_t count, uint32_t& out) {
+    if (pos + count > s.size()) return false;
+    uint32_t val = 0;
+    for (size_t k = 0; k < count; k++) {
+        const char c = s[pos + k];
+        val <<= 4;
+        if (c >= '0' && c <= '9') val |= uint32_t(c - '0');
+        else if (c >= 'a' && c <= 'f') val |= uint32_t(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') val |= uint32_t(c - 'A' + 10);
+        else return false;
+    }
+    out = val;
+    return true;
+}
+
+// Extracts all non-ASCII Unicode codepoints from C++ string literals while skipping
+// // line comments, /* block comments */, character literals, and non-string code.
+static std::set<uint32_t> ExtractNonAsciiFromCpp(const std::string& src) {
+    std::set<uint32_t> cps;
+    for (size_t i = 0; i < src.size();) {
+        if (src[i] == '/' && i + 1 < src.size() && src[i + 1] == '/') {
+            i += 2;
+            while (i < src.size() && src[i] != '\n') i++;
+            continue;
+        }
+        if (src[i] == '/' && i + 1 < src.size() && src[i + 1] == '*') {
+            i += 2;
+            while (i + 1 < src.size() && !(src[i] == '*' && src[i + 1] == '/')) i++;
+            i = (i + 1 < src.size()) ? i + 2 : src.size();
+            continue;
+        }
+        if (src[i] == '\'') {
+            i++;
+            while (i < src.size() && src[i] != '\'') {
+                if (src[i] == '\\' && i + 1 < src.size()) i += 2;
+                else i++;
+            }
+            if (i < src.size()) i++;
+            continue;
+        }
+        if (src[i] == 'R' && i + 1 < src.size() && src[i + 1] == '"') {
+            const size_t openParen = src.find('(', i + 2);
+            if (openParen != std::string::npos && openParen - (i + 2) <= 16) {
+                const std::string endMarker = ")" + src.substr(i + 2, openParen - (i + 2)) + "\"";
+                size_t j = openParen + 1;
+                const size_t closePos = src.find(endMarker, j);
+                const size_t limit = (closePos == std::string::npos) ? src.size() : closePos;
+                while (j < limit) {
+                    const uint32_t cp = NextCodepoint(src, j);
+                    if (cp > 0x7F && cp != 0xFEFF) cps.insert(cp);
+                }
+                i = (closePos == std::string::npos) ? src.size() : closePos + endMarker.size();
+                continue;
+            }
+        }
+        if (src[i] == '"') {
+            i++;
+            while (i < src.size() && src[i] != '"') {
+                if (src[i] == '\\' && i + 1 < src.size()) {
+                    const char esc = src[i + 1];
+                    uint32_t ucp = 0;
+                    if (esc == 'u' && ParseHexDigits(src, i + 2, 4, ucp)) {
+                        if (ucp > 0x7F && ucp != 0xFEFF) cps.insert(ucp);
+                        i += 6;
+                        continue;
+                    }
+                    if (esc == 'U' && ParseHexDigits(src, i + 2, 8, ucp)) {
+                        if (ucp > 0x7F && ucp != 0xFEFF) cps.insert(ucp);
+                        i += 10;
+                        continue;
+                    }
+                    if (esc == '\r' && i + 2 < src.size() && src[i + 2] == '\n') {
+                        i += 3;
+                        continue;
+                    }
+                    i += 2;
+                    continue;
+                }
+                const uint32_t cp = NextCodepoint(src, i);
+                if (cp > 0x7F && cp != 0xFEFF) cps.insert(cp);
+            }
+            if (i < src.size() && src[i] == '"') i++;
+            continue;
+        }
+        i++;
+    }
+    return cps;
+}
+
+static std::vector<uint32_t> FindMissingCodepoints(const std::set<uint32_t>& required,
+                                                   const std::set<uint32_t>& covered) {
+    std::vector<uint32_t> missing;
+    for (uint32_t cp : required) {
+        if (covered.find(cp) == covered.end()) missing.push_back(cp);
+    }
+    return missing;
+}
+
+static void PrintMissingReport(FILE* stream, const std::string& stringsPath, const std::string& charsetPath,
+                               const std::vector<uint32_t>& missing) {
+    std::fprintf(stream, "ERROR: %zu non-ASCII character(s) in %s missing from %s:", missing.size(),
+                 stringsPath.c_str(), charsetPath.c_str());
+    for (uint32_t cp : missing) std::fprintf(stream, " %s", FormatCodepoint(cp).c_str());
+    std::fprintf(stream, "\n");
+}
+
+static bool SyncCharsetFile(const std::string& path, const std::string& existingRaw,
+                            const std::vector<uint32_t>& missing) {
+    std::string updated = existingRaw;
+    while (!updated.empty() && (updated.back() == '\n' || updated.back() == '\r')) updated.pop_back();
+    if (!updated.empty()) updated.push_back('\n');
+    for (uint32_t cp : missing) AppendUtf8(updated, cp);
+    updated.push_back('\n');
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out.is_open()) return false;
+    out.write(updated.data(), static_cast<std::streamsize>(updated.size()));
+    return out.good();
+}
+
+static int CheckCharsetCmd(int argc, char** argv) {
+    if (argc != 4) {
+        std::printf("usage: assetbaker --check-charset <strings.cpp> <charset file>\n");
+        return 1;
+    }
+    const std::string stringsPath = argv[2], charsetPath = argv[3];
+    std::string stringsSrc, charsetRaw;
+    if (!ReadTextFile(stringsPath, stringsSrc)) {
+        std::fprintf(stderr, "ERROR: cannot read %s\n", stringsPath.c_str());
+        return 1;
+    }
+    if (!ReadTextFile(charsetPath, charsetRaw)) {
+        std::fprintf(stderr, "ERROR: cannot read %s\n", charsetPath.c_str());
+        return 1;
+    }
+    const auto required = ExtractNonAsciiFromCpp(stringsSrc);
+    const auto covered = ExtractNonAsciiFromCharset(charsetRaw);
+    const auto missing = FindMissingCodepoints(required, covered);
+    std::printf("charset check: %zu non-ASCII in %s, %zu in %s\n", required.size(), stringsPath.c_str(),
+                covered.size(), charsetPath.c_str());
+    if (!missing.empty()) {
+        PrintMissingReport(stderr, stringsPath, charsetPath, missing);
+        return 1;
+    }
+    std::printf("OK: charset covers 100%% of non-ASCII characters (0 missing)\n");
+    return 0;
+}
+
+static int SyncCharsetCmd(int argc, char** argv) {
+    if (argc != 4) {
+        std::printf("usage: assetbaker --sync-charset <strings.cpp> <charset file>\n");
+        return 1;
+    }
+    const std::string stringsPath = argv[2], charsetPath = argv[3];
+    std::string stringsSrc, charsetRaw;
+    if (!ReadTextFile(stringsPath, stringsSrc)) {
+        std::fprintf(stderr, "ERROR: cannot read %s\n", stringsPath.c_str());
+        return 1;
+    }
+    ReadTextFile(charsetPath, charsetRaw);  // missing file starts empty
+    const auto required = ExtractNonAsciiFromCpp(stringsSrc);
+    const auto covered = ExtractNonAsciiFromCharset(charsetRaw);
+    const auto missing = FindMissingCodepoints(required, covered);
+    if (missing.empty()) {
+        std::printf("charset sync: already 100%% covered (%zu non-ASCII characters)\n", required.size());
+        return 0;
+    }
+    if (!SyncCharsetFile(charsetPath, charsetRaw, missing)) {
+        std::fprintf(stderr, "ERROR: cannot write %s\n", charsetPath.c_str());
+        return 1;
+    }
+    std::printf("charset sync: added %zu missing character(s) to %s:", missing.size(), charsetPath.c_str());
+    for (uint32_t cp : missing) std::printf(" %s", FormatCodepoint(cp).c_str());
+    std::printf("\n");
+    return 0;
 }
 
 struct Glyph {
@@ -188,12 +408,36 @@ static int BakeFace(int argc, char** argv) {
 
 int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--face") return BakeFace(argc, argv);
-    if (argc < 5) {
-        std::printf("usage: assetbaker <inter ttf dir> <MaterialSymbols.ttf> <codepoints> <out dir> [charset file]\n");
+    if (argc > 1 && std::string(argv[1]) == "--check-charset") return CheckCharsetCmd(argc, argv);
+    if (argc > 1 && std::string(argv[1]) == "--sync-charset") return SyncCharsetCmd(argc, argv);
+
+    std::vector<std::string> pos;
+    std::string stringsPath;
+    bool updateCharset = false;
+    for (int i = 1; i < argc; i++) {
+        const std::string arg = argv[i];
+        if (arg == "--strings") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "ERROR: --strings requires a file path\n");
+                return 1;
+            }
+            stringsPath = argv[++i];
+        } else if (arg == "--update-charset") {
+            updateCharset = true;
+        } else {
+            pos.push_back(arg);
+        }
+    }
+    if (pos.size() < 4 || pos.size() > 5) {
+        std::printf(
+            "usage: assetbaker <inter ttf dir> <MaterialSymbols.ttf> <codepoints> <out dir> [charset file] [--strings <strings.cpp>] [--update-charset]\n"
+            "       assetbaker --check-charset <strings.cpp> <charset file>\n"
+            "       assetbaker --sync-charset <strings.cpp> <charset file>\n"
+            "       assetbaker --face <out dir> <charset file> <font> [fallback font...]\n");
         return 1;
     }
-    const std::string fontsDir = argv[1], iconFont = argv[2], codepointsPath = argv[3], outDir = argv[4];
-    const std::string charsetPath = argc > 5 ? argv[5] : "";
+    const std::string fontsDir = pos[0], iconFont = pos[1], codepointsPath = pos[2], outDir = pos[3];
+    const std::string charsetPath = pos.size() > 4 ? pos[4] : "";
     constexpr float kTextPx = 56.f;
     constexpr int kPad = 8;
 
@@ -210,9 +454,43 @@ int main(int argc, char** argv) {
     // Characters of the translations that Inter doesn't cover, from the charset file.
     // One codepoint goes to exactly one font: the Inter list wins, the rest are CJK.
     std::string charset;
+    bool charsetReadable = false;
     if (!charsetPath.empty()) {
-        const std::vector<unsigned char> raw = ReadFile(charsetPath);
-        charset.assign(raw.begin(), raw.end());
+        charsetReadable = ReadTextFile(charsetPath, charset);
+    }
+    if (!stringsPath.empty()) {
+        std::string stringsSrc;
+        if (!ReadTextFile(stringsPath, stringsSrc)) {
+            std::fprintf(stderr, "ERROR: cannot read %s\n", stringsPath.c_str());
+            return 1;
+        }
+        const auto required = ExtractNonAsciiFromCpp(stringsSrc);
+        if (!charsetPath.empty()) {
+            if (!charsetReadable && !updateCharset) {
+                std::fprintf(stderr, "ERROR: cannot read %s (pass --update-charset to create it)\n",
+                             charsetPath.c_str());
+                return 1;
+            }
+            const auto covered = ExtractNonAsciiFromCharset(charset);
+            const auto missing = FindMissingCodepoints(required, covered);
+            if (!missing.empty()) {
+                if (!updateCharset) {
+                    PrintMissingReport(stderr, stringsPath, charsetPath, missing);
+                    std::fprintf(stderr, "Re-run with --update-charset (or --sync-charset) to update %s.\n",
+                                 charsetPath.c_str());
+                    return 1;
+                }
+                if (!SyncCharsetFile(charsetPath, charset, missing)) {
+                    std::fprintf(stderr, "ERROR: cannot write %s\n", charsetPath.c_str());
+                    return 1;
+                }
+                for (uint32_t cp : missing) AppendUtf8(charset, cp);
+                std::printf("charset synced: added %zu missing character(s) from %s to %s\n", missing.size(),
+                            stringsPath.c_str(), charsetPath.c_str());
+            }
+        } else {
+            for (uint32_t cp : required) AppendUtf8(charset, cp);
+        }
     }
     std::vector<int> cjkCodepoints;
     if (!charset.empty()) {

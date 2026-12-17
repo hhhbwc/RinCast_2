@@ -105,6 +105,9 @@ class XrInput {
     PFN_xrResumeSimultaneousHandsAndControllersTrackingMETA m_resumeSimultaneous = nullptr;
     PFN_xrPauseSimultaneousHandsAndControllersTrackingMETA m_pauseSimultaneous = nullptr;
     std::vector<XrPath> m_controllerProfiles;  // those the runtime took
+    std::vector<XrPath> m_handProfiles;        // hand-interaction profiles (ext/htc)
+    bool m_legacyPicoSkippedExtHand = false;
+    bool m_aimPoseActive[2] = {false, false};
     bool m_simultaneous = false;
     int m_simultaneousRetry = 0;
     int64_t m_lastControllerActivityNs[2] = {0, 0};

@@ -16,7 +16,10 @@ T Proc(XrInstance instance, const char* name) {
     return reinterpret_cast<T>(f);
 }
 
-uint8_t Byte(float v) { return uint8_t(std::lround(std::clamp(v, 0.f, 1.f) * 255.f)); }
+uint8_t Byte(float v) {
+    if (!std::isfinite(v)) return 0;
+    return uint8_t(std::lround(std::clamp(v, 0.f, 1.f) * 255.f));
+}
 
 constexpr int kPicoExpressions = 52;  // XrFaceExpressionBD
 
@@ -121,30 +124,55 @@ bool PicoFace::Read(XrContext& xr, XrTime time, rc::FaceTrackingPayload& out) {
         XrFacialSimulationModeBD modes[8];
         uint32_t count = 0;
         if (XR_FAILED(m_modes(xr.Session(), 8, &count, modes))) count = 0;
+        if (count > 8) count = 8;
         // The cameras with the microphone's help where there are cameras, else the microphone.
-        XrFacialSimulationModeBD mode = XR_FACIAL_SIMULATION_MODE_DEFAULT_BD;
-        bool found = false;
-        for (XrFacialSimulationModeBD want : {XR_FACIAL_SIMULATION_MODE_COMBINED_AUDIO_BD, XR_FACIAL_SIMULATION_MODE_DEFAULT_BD,
-                                              XR_FACIAL_SIMULATION_MODE_COMBINED_AUDIO_WITH_LIP_BD,
-                                              XR_FACIAL_SIMULATION_MODE_ONLY_AUDIO_WITH_LIP_BD}) {
-            for (uint32_t i = 0; i < count && !found; i++)
+        // Try each supported mode in priority order so a missing permission or sub-capability
+        // falls back cleanly instead of stalling on the first choice.
+        constexpr XrFacialSimulationModeBD kPreferred[] = {
+            XR_FACIAL_SIMULATION_MODE_COMBINED_AUDIO_BD,
+            XR_FACIAL_SIMULATION_MODE_DEFAULT_BD,
+            XR_FACIAL_SIMULATION_MODE_COMBINED_AUDIO_WITH_LIP_BD,
+            XR_FACIAL_SIMULATION_MODE_ONLY_AUDIO_WITH_LIP_BD,
+        };
+        XrFacialSimulationModeBD candidates[4];
+        uint32_t candidateCount = 0;
+        for (XrFacialSimulationModeBD want : kPreferred) {
+            for (uint32_t i = 0; i < count; i++) {
                 if (modes[i] == want) {
-                    mode = want;
-                    found = true;
+                    candidates[candidateCount++] = want;
+                    break;
                 }
-            if (found) break;
+            }
         }
-        XrFaceTrackerCreateInfoBD ci{XR_TYPE_FACE_TRACKER_CREATE_INFO_BD};
-        ci.mode = mode;
-        const XrResult r = m_create(xr.Session(), &ci, &m_face);
-        if (XR_FAILED(r)) {
-            RC_LOGW("PICO face tracking did not start (%d)", int(r));
+        if (candidateCount == 0) {
+            candidates[candidateCount++] = XR_FACIAL_SIMULATION_MODE_DEFAULT_BD;
+            candidates[candidateCount++] = XR_FACIAL_SIMULATION_MODE_ONLY_AUDIO_WITH_LIP_BD;
+        }
+        XrFacialSimulationModeBD startedMode = XR_FACIAL_SIMULATION_MODE_DEFAULT_BD;
+        XrResult lastErr = XR_ERROR_FEATURE_UNSUPPORTED;
+        for (uint32_t i = 0; i < candidateCount; i++) {
+            XrFaceTrackerCreateInfoBD ci{XR_TYPE_FACE_TRACKER_CREATE_INFO_BD};
+            ci.mode = candidates[i];
+            const XrResult r = m_create(xr.Session(), &ci, &m_face);
+            if (XR_SUCCEEDED(r)) {
+                startedMode = candidates[i];
+                break;
+            }
+            lastErr = r;
             m_face = XR_NULL_HANDLE;
+            if (i + 1 < candidateCount) {
+                RC_LOGW("PICO face tracking mode %d failed (%d), falling back to mode %d", int(candidates[i]), int(r),
+                        int(candidates[i + 1]));
+            }
+        }
+        if (!m_face) {
+            RC_LOGW("PICO face tracking did not start (%d)", int(lastErr));
             return false;
         }
-        m_audioOnly = mode == XR_FACIAL_SIMULATION_MODE_ONLY_AUDIO_WITH_LIP_BD;
-        RC_LOGI("PICO face tracking started, mode %d", int(mode));
+        m_audioOnly = startedMode == XR_FACIAL_SIMULATION_MODE_ONLY_AUDIO_WITH_LIP_BD;
+        RC_LOGI("PICO face tracking started, mode %d", int(startedMode));
     }
+
     float weights[kPicoExpressions] = {};
     XrFacialSimulationDataBD data{XR_TYPE_FACIAL_SIMULATION_DATA_BD};
     data.faceExpressionWeightCount = kPicoExpressions;

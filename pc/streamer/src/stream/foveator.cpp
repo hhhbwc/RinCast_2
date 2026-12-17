@@ -1,6 +1,7 @@
 #include "foveator.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 
@@ -19,7 +20,7 @@ Texture2D src : register(t0);
 SamplerState samp : register(s0);
 cbuffer Params : register(b0) {
     float4 start;    // left eye x, y, right eye x, y
-    float4 layout;   // F, density x, density y
+    float4 layout;   // F, density x, density y, hdrFloatToSdr
     float4 texel;    // 1 / full frame width, 1 / height
 };
 struct V { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
@@ -38,6 +39,13 @@ float Unsqueeze(float e, float a, float s) {
 float2 EyeUv(float2 p, float eye) {
     return float2(clamp(p.x, eye * 0.5 + 0.5 * texel.x, eye * 0.5 + 0.5 - 0.5 * texel.x), p.y);
 }
+float3 ToSdrSrgb(float3 c) {
+    c = (isnan(c) || c <= 0.0) ? 0.0 : min(c, 65504.0);
+    c = c / (1.0 + c);
+    float3 lo = c * 12.92;
+    float3 hi = 1.055 * pow(max(c, 1e-6), 1.0 / 2.4) - 0.055;
+    return saturate(lerp(lo, hi, step(0.0031308, c)));
+}
 float4 ps(V i) : SV_Target {
     float eye = i.uv.x < 0.5 ? 0 : 1;
     float2 a = eye < 0.5 ? start.xy : start.zw;
@@ -47,15 +55,18 @@ float4 ps(V i) : SV_Target {
     // Taps a quarter of the covered stretch either side of the centre.
     float2 o = float2(ux < a.x || ux >= a.x + layout.x ? 0.25 * texel.x / layout.y : 0,
                       uy < a.y || uy >= a.y + layout.x ? 0.25 * texel.y / layout.z : 0);
-    if (o.x == 0 && o.y == 0) return src.Sample(samp, uv);
-    if (o.x == 0) return 0.5 * (src.Sample(samp, EyeUv(uv + float2(0, -o.y), eye)) +
-                                 src.Sample(samp, EyeUv(uv + float2(0, o.y), eye)));
-    if (o.y == 0) return 0.5 * (src.Sample(samp, EyeUv(uv + float2(-o.x, 0), eye)) +
-                                 src.Sample(samp, EyeUv(uv + float2(o.x, 0), eye)));
-    return 0.25 * (src.Sample(samp, EyeUv(uv + float2(-o.x, -o.y), eye)) +
-                   src.Sample(samp, EyeUv(uv + float2(o.x, -o.y), eye)) +
-                   src.Sample(samp, EyeUv(uv + float2(-o.x, o.y), eye)) +
-                   src.Sample(samp, EyeUv(uv + float2(o.x, o.y), eye)));
+    float4 res;
+    if (o.x == 0 && o.y == 0) res = src.Sample(samp, uv);
+    else if (o.x == 0) res = 0.5 * (src.Sample(samp, EyeUv(uv + float2(0, -o.y), eye)) +
+                                    src.Sample(samp, EyeUv(uv + float2(0, o.y), eye)));
+    else if (o.y == 0) res = 0.5 * (src.Sample(samp, EyeUv(uv + float2(-o.x, 0), eye)) +
+                                    src.Sample(samp, EyeUv(uv + float2(o.x, 0), eye)));
+    else res = 0.25 * (src.Sample(samp, EyeUv(uv + float2(-o.x, -o.y), eye)) +
+                       src.Sample(samp, EyeUv(uv + float2(o.x, -o.y), eye)) +
+                       src.Sample(samp, EyeUv(uv + float2(-o.x, o.y), eye)) +
+                       src.Sample(samp, EyeUv(uv + float2(o.x, o.y), eye)));
+    if (layout.w > 0.5) res.rgb = ToSdrSrgb(res.rgb);
+    return res;
 }
 )";
 
@@ -65,6 +76,41 @@ struct Params {
     float texel[4];
 };
 
+// {9F4E2A1B-6C3D-4E8F-A5B2-1D7C8E9F0A3B}
+const GUID kFoveatorSrvCacheGuid = {
+    0x9f4e2a1b, 0x6c3d, 0x4e8f, {0xa5, 0xb2, 0x1d, 0x7c, 0x8e, 0x9f, 0x0a, 0x3b}};
+
+// Lifetime-bound to Foveator::m_output via SetPrivateDataInterface so cached input SRVs
+// are released automatically on Init() resize and ~Foveator() without modifying foveator.h.
+struct SrvCache final : public IUnknown {
+    static constexpr size_t kCapacity = 8;
+    struct Entry {
+        ID3D11Texture2D* key = nullptr;
+        ComPtr<ID3D11ShaderResourceView> srv;
+        bool isHdrFloat = false;
+    };
+    Entry entries[kCapacity]{};
+    size_t nextEvict = 0;
+    std::atomic<ULONG> refs{1};
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == __uuidof(IUnknown)) {
+            *ppv = static_cast<IUnknown*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return refs.fetch_add(1, std::memory_order_relaxed) + 1; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG n = refs.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (n == 0) delete this;
+        return n;
+    }
+};
+
 }  // namespace
 
 // Foveator::EncodedSize moved inline into foveator.h (TASK-COMBO-SWEEP-2026-11-21):
@@ -72,15 +118,19 @@ struct Params {
 
 bool Foveator::Init(ID3D11Device* device, uint32_t eyeWidth, uint32_t eyeHeight, uint32_t encodedEyeWidth,
                     uint32_t encodedEyeHeight, float fovea, bool tenBit) {
+    const bool sameDevice = (m_device.Get() == device);
     m_device = device;
     m_output.Reset();
     m_rtv.Reset();
-    m_vs.Reset();
-    m_ps.Reset();
-    m_sampler.Reset();
-    m_params.Reset();
+    if (!sameDevice) {
+        m_vs.Reset();
+        m_ps.Reset();
+        m_sampler.Reset();
+        m_params.Reset();
+    }
     m_lastInput = nullptr;
     m_inputSrv.Reset();
+    m_inputIsHdrFloat = false;
     if (!device || eyeWidth == 0 || eyeHeight == 0 || encodedEyeWidth == 0 || encodedEyeHeight == 0 ||
         !std::isfinite(fovea)) {
         m_eyeWidth = m_eyeHeight = m_encodedWidth = m_encodedHeight = 0;
@@ -99,25 +149,38 @@ bool Foveator::Init(ID3D11Device* device, uint32_t eyeWidth, uint32_t eyeHeight,
     td.SampleDesc.Count = 1;
     td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
     HRESULT hr = device->CreateTexture2D(&td, nullptr, &m_output);
-    if (FAILED(hr) || FAILED(device->CreateRenderTargetView(m_output.Get(), nullptr, &m_rtv))) {
+    if (SUCCEEDED(hr)) hr = device->CreateRenderTargetView(m_output.Get(), nullptr, &m_rtv);
+    if (FAILED(hr)) {
+        m_rtv.Reset();
+        m_output.Reset();
         RC_LOGE("Foveated encoding: texture creation failed: %s", HResultString(hr).c_str());
         return false;
     }
-    auto vs = CompileShader(kShader, "vs", "vs_5_0");
-    auto ps = CompileShader(kShader, "ps", "ps_5_0");
-    if (!vs || !ps) return false;
-    device->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &m_vs);
-    device->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &m_ps);
-    D3D11_SAMPLER_DESC sd{};
-    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
-    sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
-    device->CreateSamplerState(&sd, &m_sampler);
-    D3D11_BUFFER_DESC bd{};
-    bd.ByteWidth = sizeof(Params);
-    bd.Usage = D3D11_USAGE_DYNAMIC;
-    bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-    bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-    return SUCCEEDED(device->CreateBuffer(&bd, nullptr, &m_params)) && m_vs && m_ps && m_sampler;
+    ComPtr<SrvCache> cache;
+    cache.Attach(new SrvCache());
+    m_output->SetPrivateDataInterface(kFoveatorSrvCacheGuid, cache.Get());
+    if (!m_vs || !m_ps) {
+        auto vs = CompileShader(kShader, "vs", "vs_5_0");
+        auto ps = CompileShader(kShader, "ps", "ps_5_0");
+        if (!vs || !ps) return false;
+        device->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &m_vs);
+        device->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &m_ps);
+    }
+    if (!m_sampler) {
+        D3D11_SAMPLER_DESC sd{};
+        sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+        sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+        device->CreateSamplerState(&sd, &m_sampler);
+    }
+    if (!m_params) {
+        D3D11_BUFFER_DESC bd{};
+        bd.ByteWidth = sizeof(Params);
+        bd.Usage = D3D11_USAGE_DYNAMIC;
+        bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        if (FAILED(device->CreateBuffer(&bd, nullptr, &m_params))) return false;
+    }
+    return m_vs && m_ps && m_sampler && m_params;
 }
 
 bool Foveator::Squeeze(ID3D11DeviceContext* ctx, ID3D11Texture2D* frame, const float foveaStart[2][2]) {
@@ -125,29 +188,65 @@ bool Foveator::Squeeze(ID3D11DeviceContext* ctx, ID3D11Texture2D* frame, const f
         !m_eyeHeight || !m_encodedWidth || !m_encodedHeight) {
         return false;
     }
-    if (frame != m_lastInput) {
-        m_inputSrv.Reset();
-        m_lastInput = nullptr;
-        D3D11_TEXTURE2D_DESC desc;
-        frame->GetDesc(&desc);
-        D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
-        sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-        sd.Texture2D.MipLevels = 1;
-        // Shared VR textures are typeless; read the raw (gamma-encoded) values, as the colour
-        // converter does.
-        sd.Format = desc.Format == DXGI_FORMAT_R8G8B8A8_TYPELESS   ? DXGI_FORMAT_R8G8B8A8_UNORM
-                    : desc.Format == DXGI_FORMAT_B8G8R8A8_TYPELESS ? DXGI_FORMAT_B8G8R8A8_UNORM
-                    : desc.Format == DXGI_FORMAT_R10G10B10A2_TYPELESS
-                        ? DXGI_FORMAT_R10G10B10A2_UNORM
-                    : desc.Format == DXGI_FORMAT_R16G16B16A16_TYPELESS
-                        ? DXGI_FORMAT_R16G16B16A16_FLOAT
-                        : desc.Format;
-        const HRESULT hr = m_device->CreateShaderResourceView(frame, &sd, &m_inputSrv);
-        if (FAILED(hr)) {
-            RC_LOGE("Foveated encoding: source view creation failed: %s", HResultString(hr).c_str());
-            return false;
+    if (frame != m_lastInput || !m_inputSrv) {
+        ComPtr<SrvCache> cache;
+        if (m_output) {
+            SrvCache* rawCache = nullptr;
+            UINT cacheSize = sizeof(rawCache);
+            if (SUCCEEDED(m_output->GetPrivateData(kFoveatorSrvCacheGuid, &cacheSize, &rawCache)) && rawCache) {
+                cache.Attach(rawCache);
+            }
         }
-        m_lastInput = frame;
+        bool cacheHit = false;
+        if (cache) {
+            for (const auto& entry : cache->entries) {
+                if (entry.key == frame && entry.srv) {
+                    m_inputSrv = entry.srv;
+                    m_inputIsHdrFloat = entry.isHdrFloat;
+                    m_lastInput = frame;
+                    cacheHit = true;
+                    break;
+                }
+            }
+        }
+        if (!cacheHit) {
+            m_inputSrv.Reset();
+            m_lastInput = nullptr;
+            m_inputIsHdrFloat = false;
+            D3D11_TEXTURE2D_DESC desc;
+            frame->GetDesc(&desc);
+            D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
+            sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+            sd.Texture2D.MipLevels = 1;
+            // Shared VR textures are typeless; read the raw (gamma-encoded) values, as the colour
+            // converter does.
+            sd.Format = desc.Format == DXGI_FORMAT_R8G8B8A8_TYPELESS   ? DXGI_FORMAT_R8G8B8A8_UNORM
+                        : desc.Format == DXGI_FORMAT_B8G8R8A8_TYPELESS ? DXGI_FORMAT_B8G8R8A8_UNORM
+                        : desc.Format == DXGI_FORMAT_B8G8R8X8_TYPELESS ? DXGI_FORMAT_B8G8R8X8_UNORM
+                        : desc.Format == DXGI_FORMAT_R10G10B10A2_TYPELESS
+                            ? DXGI_FORMAT_R10G10B10A2_UNORM
+                        : desc.Format == DXGI_FORMAT_R16G16B16A16_TYPELESS
+                            ? DXGI_FORMAT_R16G16B16A16_FLOAT
+                            : desc.Format;
+            const HRESULT hr = m_device->CreateShaderResourceView(frame, &sd, &m_inputSrv);
+            if (FAILED(hr)) {
+                RC_LOGE("Foveated encoding: source view creation failed: %s", HResultString(hr).c_str());
+                return false;
+            }
+            m_inputIsHdrFloat = (sd.Format == DXGI_FORMAT_R16G16B16A16_FLOAT);
+            m_lastInput = frame;
+            if (cache) {
+                size_t slot = cache->nextEvict;
+                for (size_t i = 0; i < SrvCache::kCapacity; ++i) {
+                    if (!cache->entries[i].srv) {
+                        slot = i;
+                        break;
+                    }
+                }
+                cache->entries[slot] = {frame, m_inputSrv, m_inputIsHdrFloat};
+                cache->nextEvict = (slot + 1) % SrvCache::kCapacity;
+            }
+        }
     }
     const float F = m_fovea;
     const float maxStart = std::max(0.0f, 1.0f - F);
@@ -162,6 +261,7 @@ bool Foveator::Squeeze(ID3D11DeviceContext* ctx, ID3D11Texture2D* frame, const f
     const float oneMinusF = std::max(1e-4f, 1.0f - F);
     p.layout[1] = std::clamp(m_eyeWidth ? (float(m_encodedWidth) / m_eyeWidth - F) / oneMinusF : 1.0f, 1e-3f, 1.0f);
     p.layout[2] = std::clamp(m_eyeHeight ? (float(m_encodedHeight) / m_eyeHeight - F) / oneMinusF : 1.0f, 1e-3f, 1.0f);
+    p.layout[3] = m_inputIsHdrFloat ? 1.0f : 0.0f;
     p.texel[0] = m_eyeWidth ? 1.f / (m_eyeWidth * 2) : 0.f;
     p.texel[1] = m_eyeHeight ? 1.f / m_eyeHeight : 0.f;
     D3D11_MAPPED_SUBRESOURCE mapped;

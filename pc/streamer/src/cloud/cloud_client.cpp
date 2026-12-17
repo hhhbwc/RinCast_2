@@ -367,11 +367,17 @@ void CloudClient::HandleEvent(const json& ev) {
     try {
         std::thread(&CloudClient::RendezvousLoop, this, sessionId, relayToken, rvHost, rvPort).detach();
     } catch (const std::exception& e) {
-        --m_rvActive;
+        {
+            std::lock_guard lock(m_rvDoneMutex);
+            --m_rvActive;
+        }
         m_rvDoneCv.notify_all();
         RC_LOGW("Failed to start rendezvous thread: %s", e.what());
     } catch (...) {
-        --m_rvActive;
+        {
+            std::lock_guard lock(m_rvDoneMutex);
+            --m_rvActive;
+        }
         m_rvDoneCv.notify_all();
         RC_LOGW("Failed to start rendezvous thread");
     }
@@ -387,7 +393,10 @@ void CloudClient::RendezvousLoop(std::string sessionId, std::string token, std::
     struct ActiveGuard {
         CloudClient* self;
         ~ActiveGuard() {
-            --self->m_rvActive;
+            {
+                std::lock_guard lock(self->m_rvDoneMutex);
+                --self->m_rvActive;
+            }
             self->m_rvDoneCv.notify_all();
         }
     } activeGuard{this};

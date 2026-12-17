@@ -42,7 +42,10 @@ std::filesystem::path ExeDir() {
 
 std::wstring RandomHex16() {
     uint8_t bytes[16]{};
-    BCryptGenRandom(nullptr, bytes, sizeof(bytes), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+    if (!BCRYPT_SUCCESS(BCryptGenRandom(nullptr, bytes, sizeof(bytes), BCRYPT_USE_SYSTEM_PREFERRED_RNG))) {
+        OutputDebugStringW(L"[ERROR] RinCastService: BCryptGenRandom failed\n");
+        ExitProcess(1);
+    }
     wchar_t out[33]{};
     for (int i = 0; i < 16; ++i) swprintf_s(out + i * 2, 3, L"%02x", bytes[i]);
     return out;
@@ -389,9 +392,18 @@ void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
     HANDLE streamerStopEvent = nullptr;  // Created per-user SID with explicit SDDL.
     HANDLE jobObject = CreateChildJobObject();
     if (!g_stopEvent || !g_sessionEvent) {
+        const DWORD err = GetLastError();
+        if (g_stopEvent) {
+            CloseHandle(g_stopEvent);
+            g_stopEvent = nullptr;
+        }
+        if (g_sessionEvent) {
+            CloseHandle(g_sessionEvent);
+            g_sessionEvent = nullptr;
+        }
         if (jobObject) CloseHandle(jobObject);
         if (captureStopEvent) CloseHandle(captureStopEvent);
-        ReportStatus(SERVICE_STOPPED, GetLastError());
+        ReportStatus(SERVICE_STOPPED, err);
         return;
     }
     if (captureStopEvent) ResetEvent(captureStopEvent);
@@ -536,9 +548,15 @@ void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
     if (jobObject) CloseHandle(jobObject);
     if (streamerStopEvent) CloseHandle(streamerStopEvent);
     if (captureStopEvent) CloseHandle(captureStopEvent);
-    if (g_sessionEvent) CloseHandle(g_sessionEvent);
-    if (g_stopEvent) CloseHandle(g_stopEvent);
     ReportStatus(SERVICE_STOPPED);
+    if (g_sessionEvent) {
+        CloseHandle(g_sessionEvent);
+        g_sessionEvent = nullptr;
+    }
+    if (g_stopEvent) {
+        CloseHandle(g_stopEvent);
+        g_stopEvent = nullptr;
+    }
 }
 
 int InstallService() {

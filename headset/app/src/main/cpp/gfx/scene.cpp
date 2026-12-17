@@ -188,21 +188,22 @@ vec3 ApplyFoveaDebug(vec2 fullUv, float eye, vec3 col) {
 }
 )";
 static const char* kColorGradeFs = R"(
-uniform float uVibrance;
-uniform float uDarkGamma;
-vec3 ColorGrade(vec3 g) {
+uniform mediump float uVibrance;
+uniform mediump float uDarkGamma;
+mediump vec3 ColorGrade(mediump vec3 g) {
+    g = clamp(g, 0.0, 1.0);
     if (uDarkGamma > 0.001) {
-        float luma = dot(g, vec3(0.2126, 0.7152, 0.0722));
-        float shadowWeight = (1.0 - luma) * (1.0 - luma);
-        float gamma = 1.0 + uDarkGamma * shadowWeight;
-        g = pow(max(g, vec3(0.0)), vec3(gamma));
+        mediump float luma = dot(g, vec3(0.2126, 0.7152, 0.0722));
+        mediump float shadowWeight = (1.0 - luma) * (1.0 - luma);
+        mediump float gamma = 1.0 + uDarkGamma * shadowWeight;
+        g = pow(max(g, vec3(1e-4)), vec3(gamma));
     }
     if (uVibrance > 0.001) {
-        float mx = max(g.r, max(g.g, g.b));
-        float mn = min(g.r, min(g.g, g.b));
-        float sat = mx - mn;
-        float luma = dot(g, vec3(0.2126, 0.7152, 0.0722));
-        float boost = 1.0 + uVibrance * (1.0 - sat);
+        mediump float mx = max(g.r, max(g.g, g.b));
+        mediump float mn = min(g.r, min(g.g, g.b));
+        mediump float sat = mx - mn;
+        mediump float luma = dot(g, vec3(0.2126, 0.7152, 0.0722));
+        mediump float boost = 1.0 + uVibrance * (1.0 - sat);
         g = clamp(mix(vec3(luma), g, boost), 0.0, 1.0);
     }
     return g;
@@ -210,26 +211,31 @@ vec3 ColorGrade(vec3 g) {
 )";
 static const char* kCasExtFs = R"(
 // Adreno's ES 3.1 compiler rejects samplerExternalOES function parameters; keep uTex global.
+// Luma-only CAS prevents per-channel RGB weight divergence on 4:2:0 YUV chroma edges and
+// chroma dither, which otherwise creates colored RGB sparkle dots during head motion.
 uniform samplerExternalOES uTex;
-uniform float uSharpen;
+uniform mediump float uSharpen;
 uniform vec2 uInvTexSize;
-vec3 ApplyCasExtAt(vec2 tc, vec2 lo, vec2 hi, vec2 stepUv, float strength) {
-    vec3 e = texture(uTex, tc).rgb;
+mediump vec3 ApplyCasExtAt(vec2 tc, vec2 lo, vec2 hi, vec2 stepUv, mediump float strength) {
+    mediump vec3 e = clamp(texture(uTex, tc).rgb, 0.0, 1.0);
     if (strength <= 0.001 || stepUv.x <= 0.0 || stepUv.y <= 0.0) return e;
-    vec3 b = texture(uTex, clamp(tc + vec2(0.0, -stepUv.y), lo, hi)).rgb;
-    vec3 d = texture(uTex, clamp(tc + vec2(-stepUv.x, 0.0), lo, hi)).rgb;
-    vec3 f = texture(uTex, clamp(tc + vec2(stepUv.x, 0.0), lo, hi)).rgb;
-    vec3 h = texture(uTex, clamp(tc + vec2(0.0, stepUv.y), lo, hi)).rgb;
-    vec3 mn = min(min(min(d, e), min(f, b)), h);
-    vec3 mx = max(max(max(d, e), max(f, b)), h);
-    vec3 amp = clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-4)), 0.0, 1.0);
+    const mediump vec3 kLuma = vec3(0.2126, 0.7152, 0.0722);
+    mediump float le = dot(e, kLuma);
+    mediump float lb = dot(clamp(texture(uTex, clamp(tc + vec2(0.0, -stepUv.y), lo, hi)).rgb, 0.0, 1.0), kLuma);
+    mediump float ld = dot(clamp(texture(uTex, clamp(tc + vec2(-stepUv.x, 0.0), lo, hi)).rgb, 0.0, 1.0), kLuma);
+    mediump float lf = dot(clamp(texture(uTex, clamp(tc + vec2(stepUv.x, 0.0), lo, hi)).rgb, 0.0, 1.0), kLuma);
+    mediump float lh = dot(clamp(texture(uTex, clamp(tc + vec2(0.0, stepUv.y), lo, hi)).rgb, 0.0, 1.0), kLuma);
+    mediump float mn = min(min(min(ld, le), min(lf, lb)), lh);
+    mediump float mx = max(max(max(ld, le), max(lf, lb)), lh);
+    mediump float amp = clamp(min(mn, 1.0 - mx) / max(mx, 1e-4), 0.0, 1.0);
     amp = sqrt(amp);
-    float peak = -1.0 / mix(8.0, 5.0, strength);
-    vec3 w = amp * peak;
-    vec3 outCol = (e + (b + d + f + h) * w) / (1.0 + 4.0 * w);
-    return clamp(outCol, 0.0, 1.0);
+    mediump float peak = -1.0 / mix(8.0, 5.0, strength);
+    mediump float w = amp * peak;
+    mediump float sharpL = clamp((le + (lb + ld + lf + lh) * w) / (1.0 + 4.0 * w), 0.0, 1.0);
+    mediump float deltaL = clamp(sharpL - le, -0.15, 0.15);
+    return clamp(e + vec3(deltaL), 0.0, 1.0);
 }
-vec3 ApplyCasExt(vec2 uv, vec4 crop, vec2 invSize, float strength) {
+mediump vec3 ApplyCasExt(vec2 uv, vec4 crop, vec2 invSize, mediump float strength) {
     float eye = step(0.5, uv.x);
     vec2 cropMin = crop.xy + vec2(eye * 0.5, 0.0) * crop.zw;
     vec2 cropMax = cropMin + vec2(0.5, 1.0) * crop.zw;
@@ -242,44 +248,75 @@ vec3 ApplyCasExt(vec2 uv, vec4 crop, vec2 invSize, float strength) {
     float yMid = crop.y + 0.5 * crop.w;
     vec2 lo = vec2(min(eyeMin, eyeMid), min(yMin, yMid));
     vec2 hi = vec2(max(eyeMax, eyeMid), max(yMax, yMid));
-    return ApplyCasExtAt(clamp(crop.xy + uv * crop.zw, lo, hi), lo, hi, invSize * crop.zw, strength);
+    return ApplyCasExtAt(clamp(crop.xy + uv * crop.zw, lo, hi), lo, hi, invSize, strength);
 }
 )";
 static const char* kCas2DFs = R"(
-uniform float uSharpen;
+uniform mediump float uSharpen;
 uniform vec2 uInvTexSize;
-vec3 ApplyCas2D(sampler2D tex, vec2 uv, vec2 invSize, float strength) {
-    vec3 e = texture(tex, uv).rgb;
+mediump vec3 ApplyCas2D(sampler2D tex, vec2 uv, vec2 invSize, mediump float strength) {
+    mediump vec3 e = clamp(texture(tex, uv).rgb, 0.0, 1.0);
     if (strength <= 0.001 || invSize.x <= 0.0 || invSize.y <= 0.0) return e;
     float eye = step(0.5, uv.x);
     vec2 lo = vec2(eye * 0.5 + 0.5 * invSize.x, 0.5 * invSize.y);
     vec2 hi = vec2(eye * 0.5 + 0.5 - 0.5 * invSize.x, 1.0 - 0.5 * invSize.y);
-    vec3 b = texture(tex, clamp(uv + vec2(0.0, -invSize.y), lo, hi)).rgb;
-    vec3 d = texture(tex, clamp(uv + vec2(-invSize.x, 0.0), lo, hi)).rgb;
-    vec3 f = texture(tex, clamp(uv + vec2(invSize.x, 0.0), lo, hi)).rgb;
-    vec3 h = texture(tex, clamp(uv + vec2(0.0, invSize.y), lo, hi)).rgb;
-    vec3 mn = min(min(min(d, e), min(f, b)), h);
-    vec3 mx = max(max(max(d, e), max(f, b)), h);
-    vec3 amp = clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-4)), 0.0, 1.0);
+    const mediump vec3 kLuma = vec3(0.2126, 0.7152, 0.0722);
+    mediump float le = dot(e, kLuma);
+    mediump float lb = dot(clamp(texture(tex, clamp(uv + vec2(0.0, -invSize.y), lo, hi)).rgb, 0.0, 1.0), kLuma);
+    mediump float ld = dot(clamp(texture(tex, clamp(uv + vec2(-invSize.x, 0.0), lo, hi)).rgb, 0.0, 1.0), kLuma);
+    mediump float lf = dot(clamp(texture(tex, clamp(uv + vec2(invSize.x, 0.0), lo, hi)).rgb, 0.0, 1.0), kLuma);
+    mediump float lh = dot(clamp(texture(tex, clamp(uv + vec2(0.0, invSize.y), lo, hi)).rgb, 0.0, 1.0), kLuma);
+    mediump float mn = min(min(min(ld, le), min(lf, lb)), lh);
+    mediump float mx = max(max(max(ld, le), max(lf, lb)), lh);
+    mediump float amp = clamp(min(mn, 1.0 - mx) / max(mx, 1e-4), 0.0, 1.0);
     amp = sqrt(amp);
-    float peak = -1.0 / mix(8.0, 5.0, strength);
-    vec3 w = amp * peak;
-    vec3 outCol = (e + (b + d + f + h) * w) / (1.0 + 4.0 * w);
-    return clamp(outCol, 0.0, 1.0);
+    mediump float peak = -1.0 / mix(8.0, 5.0, strength);
+    mediump float w = amp * peak;
+    mediump float sharpL = clamp((le + (lb + ld + lf + lh) * w) / (1.0 + 4.0 * w), 0.0, 1.0);
+    mediump float deltaL = clamp(sharpL - le, -0.15, 0.15);
+    return clamp(e + vec3(deltaL), 0.0, 1.0);
 }
 )";
 static const char* kBlitExtFs = R"(
 uniform vec4 uCrop;  // visible part of the decoder buffer: offset.xy, scale.zw
 in vec2 vUv;
-out vec4 oColor;
+out mediump vec4 oColor;
 
 // Layer swapchains are sRGB: ToLayer() linearizes the gamma-encoded video, or with sRGB writes
 // off leaves it as it is.
 void main() {
+    vec2 fullUv = vec2(vUv.x, 1.0 - vUv.y);
+    float eye = step(0.5, fullUv.x);
     vec2 uv = Foveate(vec2(vUv.x, 1.0 - vUv.y), step(0.5, vUv.x));
-    vec3 g = ApplyCasExt(uv, uCrop, uInvTexSize, uSharpen);
+    mediump float foveaWeight = 1.0;
+    if (uFoveated != 0) {
+        vec2 a = eye < 0.5 ? uFoveaStart.xy : uFoveaStart.zw;
+        float F = uFoveaLayout.x;
+        vec2 p = vec2(fullUv.x * 2.0 - eye, fullUv.y);
+        vec2 dIn = min(p - a, (a + vec2(F)) - p);
+        foveaWeight = smoothstep(0.0, 0.015, min(dIn.x, dIn.y));
+    }
+    mediump vec3 g = ApplyCasExt(uv, uCrop, uInvTexSize, uSharpen * foveaWeight);
     g = ColorGrade(g);
     g = ApplyFoveaDebug(vec2(vUv.x, 1.0 - vUv.y), step(0.5, vUv.x), g);
+    oColor = vec4(ToLayer(g), 1.0);
+}
+)";
+// Non-stereo (2D desktop monitor) OES blit: no VR stereo center-seam clamping, foveation, or CAS.
+static const char* kBlitExtMonoFs = R"(
+uniform samplerExternalOES uTex;
+uniform vec4 uCrop;  // visible part of the decoder buffer: offset.xy, scale.zw
+uniform vec2 uInvTexSize;
+in vec2 vUv;
+out mediump vec4 oColor;
+void main() {
+    vec2 uv = vec2(vUv.x, 1.0 - vUv.y);
+    vec2 halfTexel = 0.5 * uInvTexSize;
+    vec2 mid = uCrop.xy + 0.5 * uCrop.zw;
+    vec2 lo = min(uCrop.xy + halfTexel, mid);
+    vec2 hi = max(uCrop.xy + uCrop.zw - halfTexel, mid);
+    vec2 sampleUv = clamp(uCrop.xy + uv * uCrop.zw, lo, hi);
+    mediump vec3 g = texture(uTex, sampleUv).rgb;
     oColor = vec4(ToLayer(g), 1.0);
 }
 )";
@@ -302,6 +339,7 @@ vec2 weightY(float dx, float dy, float c, float std) {
 // Runs only inside the full-density fovea box (foveaWeight > 0), skipping stretched periphery
 // and avoiding the intermediate KeepVideo FBO write/read when frame generation is off.
 static const char* kBlitExtGsrFs = R"(
+precision highp int;
 uniform samplerExternalOES uTex;
 uniform vec4 uCrop;
 uniform vec2 uInvTexSize;
@@ -402,10 +440,9 @@ void main() {
             aWY += weightY(pl.x - 2.0, pl.y - 1.0, ry, std);
             aWY += weightY(pl.x - 2.0, pl.y, rz, std);
             aWY += weightY(pl.x - 1.0, pl.y, rw, std);
-            float finalY = aWY.y / aWY.x;
             float maxY = max(max(ly, lz), max(rx, rw));
             float minY = min(min(ly, lz), min(rx, rw));
-            finalY = clamp(edgeSharpness * finalY, minY, maxY);
+            float finalY = abs(aWY.x) > 1e-5 ? clamp(edgeSharpness * (aWY.y / aWY.x), minY, maxY) : c;
             float deltaY = clamp(finalY - c, -23.0 / 255.0, 23.0 / 255.0) * sharpenScale * foveaWeight;
             col = clamp(col + deltaY, 0.0, 1.0);
         }
@@ -431,9 +468,12 @@ void main() {
     float eyeMin = cropMin.x + eye * 1.5 * halfTexel.x;
     float eyeMax = cropMax.x - (1.0 - eye) * 1.5 * halfTexel.x;
     float eyeMid = 0.5 * (cropMin.x + cropMax.x);
+    float yMin = uCrop.y + halfTexel.y;
+    float yMax = uCrop.y + uCrop.w - halfTexel.y;
+    float yMid = uCrop.y + 0.5 * uCrop.w;
     vec2 sampleUv = clamp(uCrop.xy + uv * uCrop.zw,
-                          vec2(min(eyeMin, eyeMid), uCrop.y),
-                          vec2(max(eyeMax, eyeMid), uCrop.y + uCrop.w));
+                          vec2(min(eyeMin, eyeMid), min(yMin, yMid)),
+                          vec2(max(eyeMax, eyeMid), max(yMax, yMid)));
     vec3 c = texture(uTex, sampleUv).rgb;
     c = ApplyFoveaDebug(vec2(vUv.x, 1.0 - vUv.y), eye, c);
     oColor = vec4(c, 1.0);
@@ -447,7 +487,8 @@ void main() {
 // textureGather order is .x=(i,j+1) .y=(i+1,j+1) .z=(i+1,j) .w=(i,j), so the left
 // column is .x/.w — the left boundary replicates .w, not .z.
 static const char* kGsrFs = R"(
-precision mediump float;
+precision highp float;
+precision highp int;
 uniform highp vec4 uViewport;  // 1/width, 1/height, width, height
 uniform int uFoveated;
 uniform highp vec4 uFoveaStart;
@@ -517,10 +558,9 @@ void main() {
         aWY += weightY(pl.x - 2.0, pl.y - 1.0, right.y, std);
         aWY += weightY(pl.x - 2.0, pl.y, right.z, std);
         aWY += weightY(pl.x - 1.0, pl.y, right.w, std);
-        float finalY = aWY.y / aWY.x;
         float maxY = max(max(left.y, left.z), max(right.x, right.w));
         float minY = min(min(left.y, left.z), min(right.x, right.w));
-        finalY = clamp(edgeSharpness * finalY, minY, maxY);
+        float finalY = abs(aWY.x) > 1e-5 ? clamp(edgeSharpness * (aWY.y / aWY.x), minY, maxY) : color.w;
         float deltaY = clamp(finalY - color.w, -23.0 / 255.0, 23.0 / 255.0) * sharpenScale * foveaWeight;
         color.xyz = clamp(color.xyz + deltaY, 0.0, 1.0);
     }
@@ -531,9 +571,9 @@ void main() {
 static const char* kKeptFs = R"(
 uniform sampler2D uTex;
 in vec2 vUv;
-out vec4 oColor;
+out mediump vec4 oColor;
 void main() {
-    vec3 g = ApplyCas2D(uTex, vUv, uInvTexSize, uSharpen);
+    mediump vec3 g = ApplyCas2D(uTex, vUv, uInvTexSize, uSharpen);
     g = ColorGrade(g);
     oColor = vec4(ToLayer(g), 1.0);
 }
@@ -541,35 +581,39 @@ void main() {
 // The kept picture has its top at v = 0; so does the motion field, whose y points down.
 static const char* kKeptMovedFs = R"(
 uniform sampler2D uTex;
-uniform mediump sampler2D uMotion;
+uniform highp sampler2D uMotion;
 uniform vec2 uScale;
 uniform vec2 uField;
 uniform vec2 uMotionHalfTexel;
 uniform vec2 uHalfTexel;
 in vec2 vUv;
-out vec4 oColor;
+out mediump vec4 oColor;
+vec2 DecodeMotion(vec2 raw) { return (raw * 255.0 - 128.0) / 127.0; }
 void main() {
     vec2 uv = vec2(vUv.x, 1.0 - vUv.y);
     float eye = step(0.5, vUv.x);
-    vec2 motionUv = uv * uField;
+    vec2 motionUv = vec2(eye * 0.5 + (uv.x - eye * 0.5) * uField.x, uv.y * uField.y);
     motionUv.x = clamp(motionUv.x, eye * 0.5 + uMotionHalfTexel.x, 0.5 + eye * 0.5 - uMotionHalfTexel.x);
     motionUv.y = clamp(motionUv.y, uMotionHalfTexel.y, 1.0 - uMotionHalfTexel.y);
-    vec2 m = texture(uMotion, motionUv).rg;
+    vec2 m = DecodeMotion(texture(uMotion, motionUv).rg);
     vec2 mStep = 2.0 * uMotionHalfTexel;
     vec2 mLo = vec2(eye * 0.5 + uMotionHalfTexel.x, uMotionHalfTexel.y);
     vec2 mHi = vec2(0.5 + eye * 0.5 - uMotionHalfTexel.x, 1.0 - uMotionHalfTexel.y);
-    vec2 mL = texture(uMotion, clamp(motionUv - vec2(mStep.x, 0.0), mLo, mHi)).rg;
-    vec2 mR = texture(uMotion, clamp(motionUv + vec2(mStep.x, 0.0), mLo, mHi)).rg;
-    vec2 mU = texture(uMotion, clamp(motionUv - vec2(0.0, mStep.y), mLo, mHi)).rg;
-    vec2 mD = texture(uMotion, clamp(motionUv + vec2(0.0, mStep.y), mLo, mHi)).rg;
+    vec2 mL = DecodeMotion(texture(uMotion, clamp(motionUv - vec2(mStep.x, 0.0), mLo, mHi)).rg);
+    vec2 mR = DecodeMotion(texture(uMotion, clamp(motionUv + vec2(mStep.x, 0.0), mLo, mHi)).rg);
+    vec2 mU = DecodeMotion(texture(uMotion, clamp(motionUv - vec2(0.0, mStep.y), mLo, mHi)).rg);
+    vec2 mD = DecodeMotion(texture(uMotion, clamp(motionUv + vec2(0.0, mStep.y), mLo, mHi)).rg);
     float jump = max(max(length(mR - m), length(mL - m)), max(length(mD - m), length(mU - m)));
-    float damp = mix(1.0, 0.15, smoothstep(0.016, 0.048, jump));
-    uv -= (m * damp) * uScale;
+    float damp = mix(1.0, 0.0, smoothstep(0.016, 0.040, jump));
+    vec2 delta = (m * damp) * uScale;
+    float dLen = length(delta);
+    if (dLen > 0.025) delta *= (0.025 / dLen);
+    uv -= delta;
     uv.x = clamp(uv.x, eye * 0.5, 0.5 + eye * 0.5);
     uv.y = clamp(uv.y, 0.0, 1.0);
     uv.x = clamp(uv.x, eye * 0.5 + uHalfTexel.x, 0.5 + eye * 0.5 - uHalfTexel.x);
     uv.y = clamp(uv.y, uHalfTexel.y, 1.0 - uHalfTexel.y);
-    vec3 g = uSharpen > 0.001
+    mediump vec3 g = uSharpen > 0.001
         ? ApplyCas2D(uTex, vec2(uv.x, 1.0 - uv.y), uInvTexSize, uSharpen)
         : texture(uTex, vec2(uv.x, 1.0 - uv.y)).rgb;
     g = ColorGrade(g);
@@ -582,30 +626,35 @@ void main() {
 // uCrop.z degenerates toward 0 (eyeMin > eyeMax would be undefined).
 static const char* kExternalMovedFs = R"(
 uniform vec4 uCrop;
-uniform mediump sampler2D uMotion;
+uniform highp sampler2D uMotion;
 uniform vec2 uScale;
 uniform vec2 uField;
 uniform vec2 uMotionHalfTexel;
 uniform vec2 uHalfTexel;
 in vec2 vUv;
-out vec4 oColor;
+out mediump vec4 oColor;
+vec2 DecodeMotion(vec2 raw) { return (raw * 255.0 - 128.0) / 127.0; }
 void main() {
-    vec2 uv = vec2(vUv.x, 1.0 - vUv.y);
+    vec2 fullUv = vec2(vUv.x, 1.0 - vUv.y);
+    vec2 uv = fullUv;
     float eye = step(0.5, vUv.x);
-    vec2 motionUv = uv * uField;
+    vec2 motionUv = vec2(eye * 0.5 + (uv.x - eye * 0.5) * uField.x, uv.y * uField.y);
     motionUv.x = clamp(motionUv.x, eye * 0.5 + uMotionHalfTexel.x, 0.5 + eye * 0.5 - uMotionHalfTexel.x);
     motionUv.y = clamp(motionUv.y, uMotionHalfTexel.y, 1.0 - uMotionHalfTexel.y);
-    vec2 m = texture(uMotion, motionUv).rg;
+    vec2 m = DecodeMotion(texture(uMotion, motionUv).rg);
     vec2 mStep = 2.0 * uMotionHalfTexel;
     vec2 mLo = vec2(eye * 0.5 + uMotionHalfTexel.x, uMotionHalfTexel.y);
     vec2 mHi = vec2(0.5 + eye * 0.5 - uMotionHalfTexel.x, 1.0 - uMotionHalfTexel.y);
-    vec2 mL = texture(uMotion, clamp(motionUv - vec2(mStep.x, 0.0), mLo, mHi)).rg;
-    vec2 mR = texture(uMotion, clamp(motionUv + vec2(mStep.x, 0.0), mLo, mHi)).rg;
-    vec2 mU = texture(uMotion, clamp(motionUv - vec2(0.0, mStep.y), mLo, mHi)).rg;
-    vec2 mD = texture(uMotion, clamp(motionUv + vec2(0.0, mStep.y), mLo, mHi)).rg;
+    vec2 mL = DecodeMotion(texture(uMotion, clamp(motionUv - vec2(mStep.x, 0.0), mLo, mHi)).rg);
+    vec2 mR = DecodeMotion(texture(uMotion, clamp(motionUv + vec2(mStep.x, 0.0), mLo, mHi)).rg);
+    vec2 mU = DecodeMotion(texture(uMotion, clamp(motionUv - vec2(0.0, mStep.y), mLo, mHi)).rg);
+    vec2 mD = DecodeMotion(texture(uMotion, clamp(motionUv + vec2(0.0, mStep.y), mLo, mHi)).rg);
     float jump = max(max(length(mR - m), length(mL - m)), max(length(mD - m), length(mU - m)));
-    float damp = mix(1.0, 0.15, smoothstep(0.016, 0.048, jump));
-    uv -= (m * damp) * uScale;
+    float damp = mix(1.0, 0.0, smoothstep(0.016, 0.040, jump));
+    vec2 delta = (m * damp) * uScale;
+    float dLen = length(delta);
+    if (dLen > 0.025) delta *= (0.025 / dLen);
+    uv -= delta;
     uv.x = clamp(uv.x, eye * 0.5, 0.5 + eye * 0.5);
     uv.y = clamp(uv.y, 0.0, 1.0);
     vec2 sampleUv = uCrop.xy + Foveate(uv, eye) * uCrop.zw;
@@ -621,8 +670,16 @@ void main() {
     sampleUv.y = clamp(sampleUv.y, uCrop.y, uCrop.y + uCrop.w);
     vec2 casLo = vec2(min(eyeMin, eyeMid), min(yMin, yMid));
     vec2 casHi = vec2(max(eyeMax, eyeMid), max(yMax, yMid));
-    vec3 g = uSharpen > 0.001
-        ? ApplyCasExtAt(sampleUv, casLo, casHi, uInvTexSize * uCrop.zw, uSharpen)
+    mediump float foveaWeight = 1.0;
+    if (uFoveated != 0) {
+        vec2 a = eye < 0.5 ? uFoveaStart.xy : uFoveaStart.zw;
+        float F = uFoveaLayout.x;
+        vec2 p = vec2(fullUv.x * 2.0 - eye, fullUv.y);
+        vec2 dIn = min(p - a, (a + vec2(F)) - p);
+        foveaWeight = smoothstep(0.0, 0.015, min(dIn.x, dIn.y));
+    }
+    mediump vec3 g = uSharpen > 0.001
+        ? ApplyCasExtAt(sampleUv, casLo, casHi, uInvTexSize, uSharpen * foveaWeight)
         : texture(uTex, sampleUv).rgb;
     g = ColorGrade(g);
     g = ApplyFoveaDebug(vec2(vUv.x, 1.0 - vUv.y), step(0.5, vUv.x), g);
@@ -655,6 +712,22 @@ void SceneRenderer::Shutdown() {
         glDeleteBuffers(1, &m_gridVbo);
         m_gridVbo = 0;
     }
+    if (m_gsrFbo) {
+        glDeleteFramebuffers(1, &m_gsrFbo);
+        m_gsrFbo = 0;
+    }
+    if (m_gsrTexture) {
+        glDeleteTextures(1, &m_gsrTexture);
+        m_gsrTexture = 0;
+    }
+    if (m_motionTexture) {
+        glDeleteTextures(1, &m_motionTexture);
+        m_motionTexture = 0;
+    }
+    m_gsrWidth = m_gsrHeight = 0;
+    m_gsrFailedWidth = m_gsrFailedHeight = 0;
+    m_motionWidth = m_motionHeight = 0;
+    m_keptValid = false;
 }
 
 bool SceneRenderer::Init(bool srgbSwapchain) {
@@ -664,9 +737,9 @@ bool SceneRenderer::Init(bool srgbSwapchain) {
     m_gridVbo = 0;
     const std::string panelColor = srgbSwapchain
         ? "vec3 PanelLinearToEye(vec3 lin) { return lin; }\n"
-          "vec3 PanelGammaToEye(vec3 g) { return mix(g / 12.92, pow((g + 0.055) / 1.055, vec3(2.4)), step(0.04045, g)); }\n"
-        : "vec3 PanelLinearToEye(vec3 lin) { vec3 c = max(lin, vec3(0.0)); return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c)); }\n"
-          "vec3 PanelGammaToEye(vec3 g) { return g; }\n";
+          "vec3 PanelGammaToEye(vec3 g) { g = clamp(g, 0.0, 1.0); return mix(g / 12.92, pow(max((g + 0.055) / 1.055, vec3(1e-6)), vec3(2.4)), step(0.04045, g)); }\n"
+        : "vec3 PanelLinearToEye(vec3 lin) { vec3 c = max(lin, vec3(0.0)); return mix(c * 12.92, 1.055 * pow(max(c, vec3(1e-6)), vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c)); }\n"
+          "vec3 PanelGammaToEye(vec3 g) { return clamp(g, 0.0, 1.0); }\n";
     bool ok = m_panel2D.Build(kPanelVs, (std::string(kPanelFsCommon) + panelColor + kPanel2DFs).c_str(), "panel2d");
     // GLSL requires #extension before any other statement: build the source with it first.
     const std::string extFs = std::string("#extension GL_OES_EGL_image_external_essl3 : require\n") +
@@ -679,10 +752,13 @@ bool SceneRenderer::Init(bool srgbSwapchain) {
     // its values go in as they are; otherwise every pixel is decoded
     // to linear (three pow()s) for the hardware to encode right back, for the same bytes.
     const char* glExtensions = reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
-    m_rawSrgbWrites = glExtensions && std::strstr(glExtensions, "GL_EXT_sRGB_write_control");
+    m_rawSrgbWrites = srgbSwapchain && glExtensions && std::strstr(glExtensions, "GL_EXT_sRGB_write_control");
+    GLint maxTexSize = 4096;
+    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maxTexSize);
+    m_maxTexSize = maxTexSize > 0 ? maxTexSize : 4096;
     const std::string toLayer = (!srgbSwapchain || m_rawSrgbWrites)
-        ? "vec3 ToLayer(vec3 g) { return g; }\n"
-        : "vec3 ToLayer(vec3 g) { return mix(g / 12.92, pow((g + 0.055) / 1.055, vec3(2.4)), step(0.04045, g)); }\n";
+        ? "vec3 ToLayer(vec3 g) { return clamp(g, 0.0, 1.0); }\n"
+        : "vec3 ToLayer(vec3 g) { g = clamp(g, 0.0, 1.0); return mix(g / 12.92, pow(max((g + 0.055) / 1.055, vec3(1e-6)), vec3(2.4)), step(0.04045, g)); }\n";
     const std::string ext = "#extension GL_OES_EGL_image_external_essl3 : require\n";
     const std::string blitExt = ext + toLayer + kColorGradeFs + kCasExtFs + kFoveateFs + kBlitExtFs;
     const std::string blitExtGamma = ext + kFoveateFs + kBlitExtGammaFs;
@@ -697,6 +773,7 @@ bool SceneRenderer::Init(bool srgbSwapchain) {
         RC_LOGW("Optional externalMoved shader failed to build, frame reprojection will degrade safely");
     }
     ok &= m_blitExt.Build(kBlitVs, blitExt.c_str(), "blitExt");
+    ok &= m_blitExtMono.Build(kBlitVs, (ext + toLayer + kBlitExtMonoFs).c_str(), "blitExtMono");
     ok &= m_blit2D.Build(kBlitVs, kBlit2DFs, "blit2d");
 
     // Grid: (segments + 1) x 2 vertices as a triangle strip.
@@ -772,8 +849,12 @@ void SceneRenderer::Beam(const Vec3& from, const Vec3& to, float width, const Co
     glUniformMatrix4fv(m_beam.Uniform("uViewProj"), 1, GL_FALSE, m_viewProj.m);
     glUniform4f(m_beam.Uniform("uStart"), start.r, start.g, start.b, start.a);
     glUniform4f(m_beam.Uniform("uEnd"), end.r, end.g, end.b, end.a);
+    glDisable(GL_CULL_FACE);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LEQUAL);
     glEnable(GL_BLEND);
     glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    glDepthMask(GL_FALSE);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     glBindVertexArray(0);
 }
@@ -790,8 +871,12 @@ void SceneRenderer::Dot(const Vec3& position, const Vec3& normal, float radius, 
     glUniform3f(m_dot.Uniform("uRight"), right.x, right.y, right.z);
     glUniform3f(m_dot.Uniform("uUp"), up.x, up.y, up.z);
     glUniform4f(m_dot.Uniform("uColor"), c.r, c.g, c.b, c.a);
+    glDisable(GL_CULL_FACE);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LEQUAL);
     glEnable(GL_BLEND);
     glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    glDepthMask(GL_FALSE);
     glBindVertexArray(EmptyVao());
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 }
@@ -826,6 +911,7 @@ void SceneRenderer::BlitExternal(GLuint dstFbo, GLuint texture, int width, int h
     static const float kFull[4] = {0, 0, 1, 1};
     glBindFramebuffer(GL_FRAMEBUFFER, dstFbo);
     glViewport(0, 0, width, height);
+    glDisable(GL_SCISSOR_TEST);
     glDisable(GL_BLEND);
     glDisable(GL_DEPTH_TEST);
     DiscardTarget();
@@ -843,6 +929,29 @@ void SceneRenderer::BlitExternal(GLuint dstFbo, GLuint texture, int width, int h
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_EXTERNAL_OES, texture);
     glUniform1i(m_blitExt.Uniform("uTex"), 0);
+    glBindVertexArray(EmptyVao());
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+}
+
+void SceneRenderer::BlitExternalMono(GLuint dstFbo, GLuint texture, int width, int height, const float* crop,
+                                     int srcWidth, int srcHeight, float u0, float v0, float u1, float v1) {
+    static const float kFull[4] = {0, 0, 1, 1};
+    glBindFramebuffer(GL_FRAMEBUFFER, dstFbo);
+    glViewport(0, 0, width, height);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_BLEND);
+    glDisable(GL_DEPTH_TEST);
+    DiscardTarget();
+    RawSrgbWrites raw(m_rawSrgbWrites);
+    m_blitExtMono.Use();
+    glUniform4f(m_blitExtMono.Uniform("uRect"), u0, v0, u1, v1);
+    glUniform4fv(m_blitExtMono.Uniform("uCrop"), 1, crop ? crop : kFull);
+    const float tw = srcWidth > 0 ? float(srcWidth) : float(width);
+    const float th = srcHeight > 0 ? float(srcHeight) : float(height);
+    glUniform2f(m_blitExtMono.Uniform("uInvTexSize"), tw > 0 ? 1.0f / tw : 0.0f, th > 0 ? 1.0f / th : 0.0f);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_EXTERNAL_OES, texture);
+    glUniform1i(m_blitExtMono.Uniform("uTex"), 0);
     glBindVertexArray(EmptyVao());
     glDrawArrays(GL_TRIANGLES, 0, 3);
 }
@@ -874,7 +983,8 @@ void SceneRenderer::BlitExternalUpscaled(GLuint dstFbo, GLuint texture, int dstW
     glDrawArrays(GL_TRIANGLES, 0, 3);
 }
 
-bool SceneRenderer::KeepVideo(GLuint texture, const float* crop, int width, int height, const VideoFoveation* foveation) {
+bool SceneRenderer::KeepVideo(GLuint texture, const float* crop, int width, int height, const VideoFoveation* foveation,
+                              int srcWidth, int srcHeight) {
     if (!texture || width <= 0 || height <= 0) {
         m_keptValid = false;
         return false;
@@ -882,9 +992,7 @@ bool SceneRenderer::KeepVideo(GLuint texture, const float* crop, int width, int 
     m_keptFoveated = foveation != nullptr;
     if (foveation) m_keptFoveation = *foveation;
     static const float kFull[4] = {0, 0, 1, 1};
-    GLint maxTexSize = 4096;
-    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maxTexSize);
-    if (width > maxTexSize || height > maxTexSize) {
+    if (width > m_maxTexSize || height > m_maxTexSize) {
         m_keptValid = false;
         return false;
     }
@@ -953,7 +1061,9 @@ bool SceneRenderer::KeepVideo(GLuint texture, const float* crop, int width, int 
     m_blitExtGamma.Use();
     glUniform4f(m_blitExtGamma.Uniform("uRect"), 0, 0, 1, 1);
     glUniform4fv(m_blitExtGamma.Uniform("uCrop"), 1, crop ? crop : kFull);
-    glUniform2f(m_blitExtGamma.Uniform("uInvTexSize"), width > 0 ? 1.f / width : 0.f, height > 0 ? 1.f / height : 0.f);
+    const float tw = srcWidth > 0 ? float(srcWidth) : float(width);
+    const float th = srcHeight > 0 ? float(srcHeight) : float(height);
+    glUniform2f(m_blitExtGamma.Uniform("uInvTexSize"), tw > 0.f ? 1.f / tw : 0.f, th > 0.f ? 1.f / th : 0.f);
     SetFoveation(m_blitExtGamma, foveation, m_foveaDebug);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_EXTERNAL_OES, texture);
@@ -991,6 +1101,7 @@ void SceneRenderer::DrawKeptUpscaled(GLuint dstFbo, int dstW, int dstH, float u0
 }
 
 void SceneRenderer::DrawKept(GLuint dstFbo, int dstW, int dstH) {
+    if (!dstFbo || !m_gsrTexture || m_gsrWidth <= 0 || m_gsrHeight <= 0) return;
     glBindFramebuffer(GL_FRAMEBUFFER, dstFbo);
     glViewport(0, 0, dstW, dstH);
     glDisable(GL_BLEND);
@@ -1100,11 +1211,31 @@ bool SceneRenderer::DrawExternalMoved(GLuint dstFbo, int dstW, int dstH, float s
 }
 
 void SceneRenderer::UploadMotion(const int8_t* grid, int width, int height) {
+    if (!grid || width <= 0 || height <= 0 || width > m_maxTexSize || height > m_maxTexSize) return;
+    const size_t count = size_t(width) * size_t(height) * 2u;
+    m_motionUpload.resize(count);
+    for (size_t i = 0; i < count; ++i) {
+        m_motionUpload[i] = rc::EncodeMotionUnormByte(grid[i]);
+    }
+    glActiveTexture(GL_TEXTURE0);
     if (rc::NeedsTextureResize(m_motionWidth, m_motionHeight, width, height)) {
-        if (m_motionTexture) glDeleteTextures(1, &m_motionTexture);
+        if (m_motionTexture) {
+            glDeleteTextures(1, &m_motionTexture);
+            m_motionTexture = 0;
+        }
+        m_motionWidth = m_motionHeight = 0;
+        while (glGetError() != GL_NO_ERROR) {}
         glGenTextures(1, &m_motionTexture);
         glBindTexture(GL_TEXTURE_2D, m_motionTexture);
-        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RG8_SNORM, width, height);
+        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RG8, width, height);
+        if (glGetError() != GL_NO_ERROR || !m_motionTexture) {
+            RC_LOGW("UploadMotion tex storage failed (%dx%d)", width, height);
+            if (m_motionTexture) {
+                glDeleteTextures(1, &m_motionTexture);
+                m_motionTexture = 0;
+            }
+            return;
+        }
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -1112,9 +1243,10 @@ void SceneRenderer::UploadMotion(const int8_t* grid, int width, int height) {
         m_motionWidth = width;
         m_motionHeight = height;
     }
+    if (!m_motionTexture) return;
     glBindTexture(GL_TEXTURE_2D, m_motionTexture);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RG, GL_BYTE, grid);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RG, GL_UNSIGNED_BYTE, m_motionUpload.data());
     glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
 }
 
@@ -1141,7 +1273,10 @@ void SceneRenderer::Blit2DAlpha(GLuint texture, int width, int height, float alp
 
 void SceneRenderer::Blit2D(GLuint texture, int width, int height, float u0, float v0, float u1, float v1) {
     glViewport(0, 0, width, height);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_DEPTH_TEST);
     glDisable(GL_BLEND);
+    DiscardTarget();
     m_blit2D.Use();
     glUniform4f(m_blit2D.Uniform("uRect"), u0, v0, u1, v1);
     glActiveTexture(GL_TEXTURE0);

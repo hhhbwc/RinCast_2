@@ -15,6 +15,7 @@ import os
 import signal
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 import threading
 import time
 from pathlib import Path
@@ -30,6 +31,8 @@ PY_GATES = [
     "test-bounds-sync",
     "test-setting-sync",
     "test-pc-video-settings",
+    "test-pc-runtime-contracts",
+    "test-diagnostic-logging-contracts",
     "test-decoder-contracts",
     "test-headset-layer-contracts",
     "test-generation-contracts",
@@ -43,6 +46,7 @@ PY_GATES = [
 GATE_ARGS = {
     "test-bounds-sync": ["--out"],
     "test-setting-sync": ["--out"],
+    "test-generation-contracts": ["--self-test"],
     "test-shader-coordinate-pixels": ["--out"],
     "test-image-effect-contracts": ["--selftest", "--out"],
     "triage": ["--selftest"],
@@ -52,7 +56,7 @@ PC_EXES = ["rincast-streamer-tests", "rincast-core-tests", "rincast-headset-test
            "vr-motion-test", "json-field-test", "hello-trust-test", "portmap-test"]
 
 
-def run_item(name, cmd, cwd, results, log_dir, timeout=1200, advisory=False, env=None):
+def _execute_item(name, cmd, cwd, log_dir, timeout=1200, advisory=False, env=None):
     start = time.time()
     log_path = log_dir / f"{name.replace(':', '_')}.log"
     try:
@@ -96,26 +100,54 @@ def run_item(name, cmd, cwd, results, log_dir, timeout=1200, advisory=False, env
             log_path.write_text(
                 f"cmd: {' '.join(str(c) for c in cmd)}\nexit: TIMEOUT ({termination})\n",
                 encoding="utf-8", errors="replace")
-            results.append({"name": name, "status": "FAIL", "seconds": round(time.time() - start, 1),
-                            "log": f"TIMEOUT ({termination})"})
-            return False
+            return False, {"name": name, "status": "FAIL", "seconds": round(time.time() - start, 1),
+                           "log": f"TIMEOUT ({termination})"}
         ok = returncode == 0
         if returncode == 2:
             log_path.write_text(f"cmd: {' '.join(str(c) for c in cmd)}\nexit: {returncode} (SKIP)\n\n"
                                 f"{stdout}\n{stderr}", encoding="utf-8", errors="replace")
-            results.append({"name": name, "status": "SKIP", "seconds": round(time.time() - start, 1),
-                            "log": str(log_path)})
-            return True
+            return True, {"name": name, "status": "SKIP", "seconds": round(time.time() - start, 1),
+                          "log": str(log_path)}
         status = "PASS" if ok else ("WARN" if advisory else "FAIL")
         log_path.write_text(f"cmd: {' '.join(str(c) for c in cmd)}\nexit: {returncode}\n\n"
                             f"{stdout}\n{stderr}", encoding="utf-8", errors="replace")
-        results.append({"name": name, "status": status,
-                        "seconds": round(time.time() - start, 1), "log": str(log_path)})
-        return ok
+        return ok, {"name": name, "status": status,
+                    "seconds": round(time.time() - start, 1), "log": str(log_path)}
     except FileNotFoundError as e:
-        results.append({"name": name, "status": "SKIP", "seconds": 0,
-                        "log": f"not available: {e}"})
+        return True, {"name": name, "status": "SKIP", "seconds": 0,
+                      "log": f"not available: {e}"}
+
+
+def run_item(name, cmd, cwd, results, log_dir, timeout=1200, advisory=False, env=None):
+    ok, entry = _execute_item(name, cmd, cwd, log_dir, timeout=timeout, advisory=advisory, env=env)
+    results.append(entry)
+    return ok
+
+
+def _parse_filter_tokens(values):
+    tokens = set()
+    for raw in values or []:
+        for part in raw.split(","):
+            item = part.strip()
+            if item:
+                tokens.add(item)
+    return tokens
+
+
+def _matches_filter(name, tokens):
+    if name in tokens:
         return True
+    if name.startswith("py:") and name[3:] in tokens:
+        return True
+    return False
+
+
+def _should_run(name, only_set, skip_set):
+    if only_set and not _matches_filter(name, only_set):
+        return False
+    if skip_set and _matches_filter(name, skip_set):
+        return False
+    return True
 
 
 def main():
@@ -126,7 +158,17 @@ def main():
     parser.add_argument("--asan", action="store_true", help="also build & run core C++ test binaries with MSVC AddressSanitizer")
     parser.add_argument("--allow-skip", action="store_true", help="allow SKIP results to pass --full")
     parser.add_argument("--out", type=Path, default=OUT / "offline-gates-summary.json")
+    parser.add_argument("--only", action="append", default=[],
+                        help="comma-separated gate names to run (supports py:name or bare name)")
+    parser.add_argument("--skip", action="append", default=[],
+                        help="comma-separated gate names to skip (supports py:name or bare name)")
+    parser.add_argument("--jobs", type=int, default=min(4, os.cpu_count() or 1),
+                        help="max parallel workers for independent py:/node:/exe: checks (default: min(4, cpu_count))")
     args = parser.parse_args()
+    if args.jobs < 1:
+        parser.error("--jobs must be >= 1")
+    only_set = _parse_filter_tokens(args.only)
+    skip_set = _parse_filter_tokens(args.skip)
     full = args.full or not args.fast
     test_env = dict(os.environ, RINCAST_STRESS="1") if args.stress else None
 
@@ -135,36 +177,86 @@ def main():
     results = []
 
     # Build the PC tests and all shipping PC executables/drivers once; missing build tree turns the exe items into SKIPs.
-    if BUILD.exists():
+    if BUILD.exists() and _should_run("build-pc-tests", only_set, skip_set):
         targets = [*PC_EXES, "rincast-streamer", "rincast-service", "rincast-capture-host",
                    "rincast-setup", "driver_rincast"]
         run_item("build-pc-tests",
                  ["cmake", "--build", str(BUILD), "--config", "Release", "--parallel", "--target", *targets],
                  REPO, results, log_dir, timeout=1800)
 
+    independent_items = []
     for gate in PY_GATES:
+        item_name = f"py:{gate}"
+        if not _should_run(item_name, only_set, skip_set):
+            continue
         gate_cmd = [sys.executable, "-I", f"tools/{gate}.py"]
         for flag in GATE_ARGS.get(gate, []):
             gate_cmd += [flag, str(OUT / f"{gate}.json")] if flag == "--out" else [flag]
-        run_item(f"py:{gate}", gate_cmd, REPO, results, log_dir)
+        independent_items.append((item_name, gate_cmd, REPO))
 
     for js in NODE_CHECKS:
-        run_item(f"node:check:{js}", ["node", "--check", f"pc/streamer/ui/{js}"], REPO, results, log_dir)
+        item_name = f"node:check:{js}"
+        if _should_run(item_name, only_set, skip_set):
+            independent_items.append((item_name, ["node", "--check", f"pc/streamer/ui/{js}"], REPO))
 
-    run_item("node:setting-intents", ["node", "tools/test-setting-intents.mjs"], REPO, results, log_dir)
+    if _should_run("node:setting-intents", only_set, skip_set):
+        independent_items.append(("node:setting-intents", ["node", "tools/test-setting-intents.mjs"], REPO))
+
+    if args.jobs == 1 or len(independent_items) <= 1:
+        for item_name, item_cmd, item_cwd in independent_items:
+            run_item(item_name, item_cmd, item_cwd, results, log_dir)
+    else:
+        with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+            futures = [
+                pool.submit(_execute_item, item_name, item_cmd, item_cwd, log_dir)
+                for item_name, item_cmd, item_cwd in independent_items
+            ]
+            for fut in futures:
+                _, entry = fut.result()
+                results.append(entry)
 
     # Advisory environment scan: WARNs are informative, only hard FAILs block the gate.
-    run_item("env:preflight", [sys.executable, "-I", "tools/preflight.py",
-                               "--json", str(OUT / "preflight.json")], REPO, results, log_dir,
-             timeout=600, advisory=True)
+    if _should_run("env:preflight", only_set, skip_set):
+        run_item("env:preflight", [sys.executable, "-I", "tools/preflight.py",
+                                   "--json", str(OUT / "preflight.json")], REPO, results, log_dir,
+                 timeout=600, advisory=True)
 
+    exe_items = []
     for exe in PC_EXES:
+        item_name = f"exe:{exe}"
+        if not _should_run(item_name, only_set, skip_set):
+            continue
         bin_path = BIN / f"{exe}.exe"
-        if bin_path.exists():
-            run_item(f"exe:{exe}", [str(bin_path)], BIN, results, log_dir, timeout=900, env=test_env)
-        else:
-            results.append({"name": f"exe:{exe}", "status": "SKIP", "seconds": 0,
-                            "log": f"{bin_path} not built"})
+        exe_items.append((item_name, bin_path))
+
+    if args.jobs == 1 or len(exe_items) <= 1:
+        for item_name, bin_path in exe_items:
+            if bin_path.exists():
+                run_item(item_name, [str(bin_path)], BIN, results, log_dir, timeout=900, env=test_env)
+            else:
+                results.append({"name": item_name, "status": "SKIP", "seconds": 0,
+                                "log": f"{bin_path} not built"})
+    else:
+        with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+            slots = []
+            for item_name, bin_path in exe_items:
+                if bin_path.exists():
+                    slots.append((
+                        "fut",
+                        pool.submit(_execute_item, item_name, [str(bin_path)], BIN, log_dir, 900, False, test_env),
+                    ))
+                else:
+                    slots.append((
+                        "entry",
+                        {"name": item_name, "status": "SKIP", "seconds": 0,
+                         "log": f"{bin_path} not built"},
+                    ))
+            for kind, payload in slots:
+                if kind == "fut":
+                    _, entry = payload.result()
+                    results.append(entry)
+                else:
+                    results.append(payload)
 
     if args.asan:
         asan_build = REPO / "build/pc-asan"
@@ -223,27 +315,35 @@ def main():
                     run_item(f"asan:{exe}", [str(p)], asan_bin, results, log_dir, timeout=900, env=asan_env)
 
     if full:
-        run_item("node:setting-browser", ["node", "tools/test-setting-browser.mjs", str(OUT)],
-                 REPO, results, log_dir, timeout=900)
+        if _should_run("node:setting-browser", only_set, skip_set):
+            run_item("node:setting-browser", ["node", "tools/test-setting-browser.mjs", str(OUT)],
+                     REPO, results, log_dir, timeout=900)
         env = dict(os.environ, JAVA_HOME=JAVA_HOME, ANDROID_HOME=ANDROID_HOME)
-        gradle = run_item("android:assembleStandardDebug",
-                          ["cmd", "/c", "gradlew.bat", "--no-daemon", ":app:assembleStandardDebug",
-                           "--offline", "--console=plain"],
-                          REPO / "headset", results, log_dir, timeout=1800, env=env)
-        results[-1]["cmd_env"] = f"JAVA_HOME={JAVA_HOME}"
-        if gradle:
-            run_item("apk:integrity",
-                     [sys.executable, "-I", "tools/test-apk-integrity.py",
-                      "--out", str(OUT / "apk-integrity.json")], REPO, results, log_dir)
-        else:
-            results.append({"name": "apk:integrity", "status": "SKIP", "seconds": 0,
-                            "log": "skipped: Android build failed"})
-        run_item("android:assembleCompatDebug",
-                 ["cmd", "/c", "gradlew.bat", "--no-daemon", ":app:assembleQuest1Debug",
-                  ":app:assembleNeo2Debug", "--offline", "--console=plain"],
-                 REPO / "headset", results, log_dir, timeout=1800, env=env)
-        results[-1]["cmd_env"] = f"JAVA_HOME={JAVA_HOME}"
+        gradle = True
+        if _should_run("android:assembleStandardDebug", only_set, skip_set):
+            gradle = run_item("android:assembleStandardDebug",
+                              ["cmd", "/c", "gradlew.bat", "--no-daemon", ":app:assembleStandardDebug",
+                               "--offline", "--console=plain"],
+                              REPO / "headset", results, log_dir, timeout=1800, env=env)
+            results[-1]["cmd_env"] = f"JAVA_HOME={JAVA_HOME}"
+        if _should_run("apk:integrity", only_set, skip_set):
+            if gradle:
+                run_item("apk:integrity",
+                         [sys.executable, "-I", "tools/test-apk-integrity.py",
+                          "--out", str(OUT / "apk-integrity.json")], REPO, results, log_dir)
+            else:
+                results.append({"name": "apk:integrity", "status": "SKIP", "seconds": 0,
+                                "log": "skipped: Android build failed"})
+        if _should_run("android:assembleCompatDebug", only_set, skip_set):
+            run_item("android:assembleCompatDebug",
+                     ["cmd", "/c", "gradlew.bat", "--no-daemon", ":app:assembleQuest1Debug",
+                      ":app:assembleNeo2Debug", "--offline", "--console=plain"],
+                     REPO / "headset", results, log_dir, timeout=1800, env=env)
+            results[-1]["cmd_env"] = f"JAVA_HOME={JAVA_HOME}"
 
+    if not results:
+        print("FAIL: no gate items matched the active --only/--skip filter")
+        return 1
     failed = [r for r in results if r["status"] == "FAIL"]
     skipped = [r for r in results if r["status"] == "SKIP"]
     required_skips = skipped if not args.allow_skip else []
