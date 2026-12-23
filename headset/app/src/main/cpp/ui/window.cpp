@@ -1,4 +1,5 @@
 #include "window.h"
+#include "window_hit_logic.h"
 
 #include <algorithm>
 #include <cstring>
@@ -12,9 +13,17 @@ namespace {
 struct ChromeCacheEntry {
     GLuint fboOwner = 0;
     HitZone hover = HitZone::None;
+    bool dragging = false;
     float widthM = -1.f;
     bool resizable = false;
+    uint32_t themeKey = 0;  // the chrome colours follow the palette, so redraw when it changes
 };
+
+uint32_t ChromeThemeKey() {
+    const Color& s = theme::kSurface;  // RenderChrome draws with kSurface/kAccent; redraw when palette flips
+    const Color& a = theme::kAccent;
+    return (uint32_t(s.r * 255.f + 0.5f) << 16) | (uint32_t(a.r * 255.f + 0.5f) << 8) | uint32_t(a.b * 255.f + 0.5f);
+}
 
 std::unordered_map<const Window*, ChromeCacheEntry> g_chromeCache;
 bool g_faceSteep = false;
@@ -108,10 +117,17 @@ Quat WindowManager::FaceTowards(const Vec3& position, const Vec3& target, const 
     // Window +Z faces the target, upright while that leaves it readable. A window above or below
     // the head (e.g. a user reclining or lying down) aligns its up vector with the head so text
     // reads naturally without snapping edge-on.
-    const Vec3 f = Normalize(position - target);
+    const Vec3 delta = position - target;
+    const Vec3 f = Length(delta) > 1e-5f
+                       ? Normalize(delta)
+                       : (headOrientation ? headOrientation->Rotate({0, 0, -1}) : Vec3{0, 0, -1});
     Vec3 up{0, 1, 0};
     if (UpdateSteepHysteresis(std::fabs(f.y), g_faceSteep))
         up = headOrientation ? headOrientation->Rotate({0, 1, 0}) : Vec3{0, 0, -1};
+    if (std::fabs(Dot(f, up)) > 0.99f) {
+        up = headOrientation ? headOrientation->Rotate({0, 0, -1}) : Vec3{0, 0, -1};
+        if (std::fabs(Dot(f, up)) > 0.99f) up = Vec3{1, 0, 0};
+    }
     return LookRotation(f, up);
 }
 
@@ -133,44 +149,36 @@ Pose WindowManager::PlaceInFront(const Pose& head, float distance, float yawOffs
 
 // Ray against a window's content (flat or cylindrical) and chrome.
 static bool HitContent(const Window& w, const Vec3& origin, const Vec3& dir, WindowHit& out) {
-    const float hw = w.widthM / 2, hh = w.HeightM() / 2;
     const Quat inv = w.pose.orientation.Conjugate();
     const Vec3 o = inv.Rotate(origin - w.pose.position);
     const Vec3 d = inv.Rotate(dir);
+    float t = 0, u = 0, v = 0;
+    if (!ProjectWindowRayUv(o.x, o.y, o.z, d.x, d.y, d.z, w.widthM, w.HeightM(), w.curveRadius, true, t, u, v))
+        return false;
+    out.distance = t;
+    out.uv = {u, v};
+    out.point = origin + dir * t;
     if (w.curveRadius <= 0) {
-        if (std::fabs(d.z) < 1e-6f) return false;
-        const float t = -o.z / d.z;
-        if (t < 0) return false;
-        const Vec3 p = o + d * t;
-        if (std::fabs(p.x) > hw || std::fabs(p.y) > hh) return false;
-        out.distance = t;
-        out.uv = {p.x / w.widthM + 0.5f, 0.5f - p.y / w.HeightM()};
-        out.point = origin + dir * t;
         out.normal = w.pose.orientation.Rotate({0, 0, 1});
-        return true;
-    }
-    // Cylinder centred at local (0, *, R), surface passes through the origin.
-    const float R = w.curveRadius;
-    const float a = d.x * d.x + d.z * d.z;
-    const float b = 2 * (o.x * d.x + (o.z - R) * d.z);
-    const float c = o.x * o.x + (o.z - R) * (o.z - R) - R * R;
-    const float disc = b * b - 4 * a * c;
-    if (a < 1e-8f || disc < 0) return false;
-    const float sq = std::sqrt(disc);
-    for (float t : {(-b - sq) / (2 * a), (-b + sq) / (2 * a)}) {
-        if (t < 0) continue;
+    } else {
         const Vec3 p = o + d * t;
-        if (p.z > R) continue;  // only the half of the cylinder behind the axis
-        const float angle = std::atan2(p.x, R - p.z);
-        const float arc = angle * R;
-        if (std::fabs(arc) > hw || std::fabs(p.y) > hh) continue;
-        out.distance = t;
-        out.uv = {arc / w.widthM + 0.5f, 0.5f - p.y / w.HeightM()};
-        out.point = origin + dir * t;
-        out.normal = w.pose.orientation.Rotate(Normalize(Vec3{-p.x, 0, R - p.z}));
-        return true;
+        out.normal = w.pose.orientation.Rotate(Normalize(Vec3{-p.x, 0, w.curveRadius - p.z}));
     }
-    return false;
+    return true;
+}
+
+// Content UV under a ray even when the ray misses the pane, so a captured pointer keeps
+// tracking past the window edge while the trigger is held.
+static bool ProjectContentUv(const Window& w, const Vec3& origin, const Vec3& dir, Vec2& uv) {
+    const Quat inv = w.pose.orientation.Conjugate();
+    const Vec3 o = inv.Rotate(origin - w.pose.position);
+    const Vec3 d = inv.Rotate(dir);
+    float t = 0, u = 0, v = 0;
+    if (!ProjectWindowRayUv(o.x, o.y, o.z, d.x, d.y, d.z, w.widthM, w.HeightM(), w.curveRadius, false, t, u, v))
+        return false;
+    if (!std::isfinite(u) || !std::isfinite(v)) return false;
+    uv = {u, v};
+    return true;
 }
 
 WindowHit WindowManager::Raycast(const Vec3& origin, const Vec3& dir) {
@@ -184,7 +192,7 @@ WindowHit WindowManager::Raycast(const Vec3& origin, const Vec3& dir) {
             h.zone = w.zoneAt ? w.zoneAt({h.uv.x * w.canvasW, h.uv.y * w.canvasH}) : HitZone::Content;
             if (h.zone != HitZone::None) best = h;
         }
-        if (w.showChrome && (w.movable || w.resizable)) {
+        if (w.showChrome && (w.movable || w.resizable) && w.widthM > 1e-4f) {
             const Pose cp = w.ChromePose();
             Vec2 local;
             const float t = RayRect(origin, dir, cp, w.widthM / 2, w.ChromeHeightM() / 2, &local);
@@ -192,9 +200,11 @@ WindowHit WindowManager::Raycast(const Vec3& origin, const Vec3& dir) {
                 const float u = local.x / w.widthM + 0.5f;
                 HitZone zone = HitZone::None;
                 const float handleHalf = std::min(0.16f, 0.12f / std::max(w.widthM, 0.3f)) + 0.06f;
+                // Keep corner resize targets at least ~8 cm wide on smaller resizable windows without crowding the handle.
+                const float resizeSpan = std::clamp(0.08f / std::max(w.widthM, 0.35f), 0.10f, 0.20f);
                 if (w.movable && std::fabs(u - 0.5f) < handleHalf) zone = HitZone::Handle;
-                else if (w.resizable && u < 0.1f) zone = HitZone::ResizeLeft;
-                else if (w.resizable && u > 0.9f) zone = HitZone::ResizeRight;
+                else if (w.resizable && u < resizeSpan) zone = HitZone::ResizeLeft;
+                else if (w.resizable && u > 1.f - resizeSpan) zone = HitZone::ResizeRight;
                 if (zone != HitZone::None) {
                     best.window = &w;
                     best.zone = zone;
@@ -232,21 +242,15 @@ void WindowManager::Update(const HandRay hands[2], const Pose& head, float dt, f
                 w.widthM = std::clamp(w.widthM * factor, w.minWidthM, w.maxWidthM);
             }
             const Vec3 grab = r.origin + r.dir * m_drag.distance;
-            if (m_drag.useHandRot && r.hasOrientation && IsFinite(r.orientation)) {
-                const Quat handDelta = Normalize(r.orientation) * m_drag.startHandRot.Conjugate();
-                const Quat targetRot = Normalize(handDelta * m_drag.startWinRot);
-                const Vec3 target = grab + targetRot.Rotate(m_drag.offsetLocal);
-                w.pose.position = Damp(w.pose.position, target, 22.f, dt);
-                w.pose.orientation = Slerp(w.pose.orientation, targetRot, Clamp01(dt * 18.f));
-            } else {
-                const Quat rolled = Quat::AxisAngle({0, 0, 1}, w.roll);
-                const Quat facing = FaceTowards(grab, head.position, &head.orientation) * rolled;
-                const Vec3 target = grab + facing.Rotate(m_drag.offsetLocal);
-                w.pose.position = Damp(w.pose.position, target, 22.f, dt);
-                w.pose.orientation =
-                    Slerp(w.pose.orientation, FaceTowards(w.pose.position, head.position, &head.orientation) * rolled,
-                          Clamp01(dt * 18.f));
-            }
+            // Windows always turn to face the head while dragged; only the keyboard's tilt
+            // handle adds roll on top (the controller's own rotation does not rotate windows).
+            const Quat rolled = Quat::AxisAngle({0, 0, 1}, w.roll);
+            const Quat facing = FaceTowards(grab, head.position, &head.orientation) * rolled;
+            const Vec3 target = grab + facing.Rotate(m_drag.offsetLocal);
+            w.pose.position = Damp(w.pose.position, target, 22.f, dt);
+            w.pose.orientation =
+                Slerp(w.pose.orientation, FaceTowards(w.pose.position, head.position, &head.orientation) * rolled,
+                      Clamp01(dt * 18.f));
         } else if (m_drag.zone == HitZone::Tilt) {
             // Like a steering wheel, still facing you: the corner held follows the ray. Within 3
             // degrees of level it snaps level (the keyboard's tilt handle).
@@ -306,9 +310,6 @@ void WindowManager::Update(const HandRay hands[2], const Pose& head, float dt, f
                 m_drag.zone = dragZone;
                 m_drag.distance = hit.distance;
                 m_drag.offsetLocal = w.pose.orientation.Conjugate().Rotate(w.pose.position - hit.point);
-                m_drag.startWinRot = Normalize(w.pose.orientation);
-                m_drag.useHandRot = hands[h].hasOrientation && IsFinite(hands[h].orientation);
-                m_drag.startHandRot = m_drag.useHandRot ? Normalize(hands[h].orientation) : Quat{};
                 m_drag.startWidth = w.widthM;
                 const Vec3 local = w.pose.orientation.Conjugate().Rotate(hit.point - w.pose.position);
                 m_drag.startSpan = std::max(0.05f, std::fabs(local.x));
@@ -332,7 +333,10 @@ void WindowManager::Update(const HandRay hands[2], const Pose& head, float dt, f
         return hits[h].window && hits[h].zone == HitZone::Content && hits[h].window->kind == WindowKind::Ui &&
                !hits[h].window->twoHands;
     };
-    if (m_pressHand >= 0 && !hands[m_pressHand].triggerDown && !hands[m_pressHand].triggerReleased) m_pressHand = -1;
+    if (m_pressHand >= 0 && !hands[m_pressHand].triggerDown && !hands[m_pressHand].triggerReleased) {
+        m_pressHand = -1;
+        m_pressWindowId.clear();
+    }
     int primary = -1;
     if (m_pressHand >= 0) {
         if (onUi(m_pressHand)) primary = m_pressHand;  // off every window: the release below still reaches it
@@ -344,9 +348,52 @@ void WindowManager::Update(const HandRay hands[2], const Pose& head, float dt, f
         }
     }
     const int deliveredPrimary = (primary >= 0 && !m_drag.window) ? primary : -1;
-    if (m_pressHand < 0 && deliveredPrimary >= 0 && hands[deliveredPrimary].triggerPressed)
+    if (m_pressHand < 0 && deliveredPrimary >= 0 && hands[deliveredPrimary].triggerPressed) {
         m_pressHand = deliveredPrimary;
-    if (deliveredPrimary >= 0) {
+        const WindowHit& hit = hits[deliveredPrimary];
+        m_pressWindowId = hit.window->id;
+        m_pressPos = {hit.uv.x * hit.window->canvasW, hit.uv.y * hit.window->canvasH};
+    }
+    // A held press stays with the window that captured it: sliding the ray off the pane keeps
+    // feeding that window a pointer projected onto the pane (no clamping), so slider and
+    // scrollbar drags survive leaving the window and the release still lands there.
+    bool delivered = false;
+    if (m_pressHand >= 0 && !m_pressWindowId.empty() && !m_drag.window) {
+        Window* pressWin = nullptr;
+        for (auto& w : m_windows)
+            if (w->id == m_pressWindowId) pressWin = w.get();
+        if (!pressWin || pressWin->removed || pressWin->kind != WindowKind::Ui || pressWin->twoHands || !pressWin->visible) {
+            m_pressWindowId.clear();
+            pressWin = nullptr;
+        }
+        if (pressWin) {
+            Window& w = *pressWin;
+            const int h = m_pressHand;
+            const bool stillOn = onUi(h) && hits[h].window == &w;
+            Vec2 uv{};
+            bool haveUv = false;
+            if (stillOn) {
+                uv = hits[h].uv;
+                haveUv = true;
+            } else if (hands[h].valid) {
+                haveUv = ProjectContentUv(w, hands[h].origin, hands[h].dir, uv);
+            }
+            if (haveUv && std::isfinite(uv.x) && std::isfinite(uv.y) && std::fabs(uv.x) < 64.f && std::fabs(uv.y) < 64.f)
+                m_pressPos = {uv.x * w.canvasW, uv.y * w.canvasH};
+            const bool handValid = hands[h].valid;
+            PointerState p;
+            p.hovering = handValid && stillOn;
+            p.pos = handValid ? m_pressPos : Vec2{-1e6f, -1e6f};
+            p.down = handValid && hands[h].triggerDown;
+            p.pressed = handValid && hands[h].triggerPressed;
+            p.released = hands[h].triggerReleased || !handValid;
+            p.scroll = handValid ? -hands[h].scroll * 900.f * dt : 0.f;
+            m_pointers[w.id] = p;
+            m_hapticHand = h;
+            delivered = true;
+        }
+    }
+    if (!delivered && deliveredPrimary >= 0) {
         const WindowHit& hit = hits[deliveredPrimary];
         Window& w = *hit.window;
         PointerState p;
@@ -371,6 +418,11 @@ void WindowManager::Update(const HandRay hands[2], const Pose& head, float dt, f
                 }
         }
     }
+    // The press ends with its release event, so the very next press may land on another window.
+    if (m_pressHand >= 0 && hands[m_pressHand].triggerReleased) {
+        m_pressHand = -1;
+        m_pressWindowId.clear();
+    }
     // Windows that point for themselves get both hands, wherever they point: a press is theirs
     // until it's let go.
     for (auto& w : m_windows) {
@@ -387,18 +439,19 @@ void WindowManager::Update(const HandRay hands[2], const Pose& head, float dt, f
             p.scroll = 0;
         }
     }
-    // Chrome hover (for highlighting).
+    // Chrome hover (for highlighting). Suppress off-hand chrome hover on other windows during an active drag.
     for (auto& w : m_windows) {
         HitZone hover = HitZone::None;
         int hoverHand = -1;
-        for (int h = 0; h < 2; h++)
-            if (hits[h].window == w.get() && hits[h].zone != HitZone::Content) {
-                hover = hits[h].zone;
-                hoverHand = h;
-            }
         if (m_drag.window == w.get()) {
             hover = m_drag.zone;
             hoverHand = m_drag.hand;
+        } else if (!m_drag.window) {
+            for (int h = 0; h < 2; h++)
+                if (hits[h].window == w.get() && hits[h].zone != HitZone::Content) {
+                    hover = hits[h].zone;
+                    hoverHand = h;
+                }
         }
         if (m_chromeHover[w->id] != hover) {
             m_chromeHover[w->id] = hover;
@@ -411,7 +464,8 @@ void WindowManager::Update(const HandRay hands[2], const Pose& head, float dt, f
     (void)time;
 }
 
-void WindowManager::RenderChrome(Window& w, HitZone hover) {
+void WindowManager::RenderChrome(Window& w, HitZone hover, bool dragging) {
+    if (w.widthM <= 1e-4f) return;
     const int cw = 600, ch = 60;
     if (!w.chromeRt.fbo && !w.chromeRt.Create(cw, ch, GL_SRGB8_ALPHA8, false, true)) return;
     glBindFramebuffer(GL_FRAMEBUFFER, w.chromeRt.fbo);
@@ -421,16 +475,59 @@ void WindowManager::RenderChrome(Window& w, HitZone hover) {
     m_r->Begin(cw, ch);
     // Fixed physical size for the handle regardless of window width.
     const float pxPerM = cw / w.widthM;
-    const float handleW = std::min(cw * 0.5f, 0.16f * pxPerM);
+    const float baseHandleW = std::min(cw * 0.5f, 0.16f * pxPerM);
+    const bool light = theme::kPanel.r > 0.5f;
     const bool handleHot = hover == HitZone::Handle;
-    m_r->RectFill({cw / 2.f - handleW / 2, ch / 2.f - 5, handleW, 10}, handleHot ? Color(1, 1, 1, 1) : Color(1, 1, 1, 0.7f), 2);
-    if (w.resizable) {  // always there, so it can be found: faint until pointed at
-        const Color c = hover == HitZone::None ? Color(1, 1, 1, 0.3f) : Color(1, 1, 1, 0.6f);
-        const float s = std::min(48.f, 0.05f * pxPerM);
-        m_r->RectFill({6, 4, s, 8}, hover == HitZone::ResizeLeft ? Color(1, 1, 1, 0.95f) : c, 1);
-        m_r->RectFill({6, 4, 8, s * 0.6f}, hover == HitZone::ResizeLeft ? Color(1, 1, 1, 0.95f) : c, 1);
-        m_r->RectFill({cw - 6 - s, 4, s, 8}, hover == HitZone::ResizeRight ? Color(1, 1, 1, 0.95f) : c, 1);
-        m_r->RectFill({cw - 14.f, 4, 8, s * 0.6f}, hover == HitZone::ResizeRight ? Color(1, 1, 1, 0.95f) : c, 1);
+    const bool handleDrag = dragging && handleHot;
+    const Color chromeFill = theme::kSurface;
+    const Color chromeBorder = theme::kEdge;
+    // Floats on transparent 3D space (dark Void or bright Passthrough): paper fill + edge border stays readable on both.
+    const float pillH = handleDrag ? 16.f : handleHot ? 14.f : 12.f;
+    const float pillW = handleDrag ? std::min(cw * 0.56f, baseHandleW + 16.f)
+                                   : handleHot ? std::min(cw * 0.54f, baseHandleW + 8.f) : baseHandleW;
+    const Rect pill{cw / 2.f - pillW / 2.f, ch / 2.f - pillH / 2.f, pillW, pillH};
+    if (handleHot) {
+        m_r->RectFill(pill.Inset(-4.f), theme::kAccent.WithAlpha(handleDrag ? 0.34f : 0.22f), pillH * 0.5f + 4.f);
+    } else if (light) {
+        m_r->Shadow({pill.x, pill.y + 2.f, pill.w, pill.h}, pillH * 0.5f, 7.f, Color::Hex(0x132030, 0.22f));
+    }
+    const Color pillFill = handleDrag ? theme::kAccentHover : handleHot ? theme::kAccent : chromeFill.WithAlpha(0.92f);
+    const Color pillEdge = handleDrag ? theme::kOnAccent.WithAlpha(0.75f) : handleHot ? theme::kAccent : chromeBorder;
+    m_r->RectBorder(pill, pillFill, pillH * 0.5f, pillEdge, handleHot ? 2.f : 1.8f);
+    if (w.resizable) {  // always there, so it can be found: softer until pointed at
+        const float a = hover == HitZone::None ? 0.72f : 0.94f;
+        auto drawCorner = [&](bool isLeft, bool hot, bool drag) {
+            const float thick = drag ? 10.f : hot ? 9.f : 8.f;
+            const float armW = std::min(52.f, 0.055f * pxPerM) + (hot ? 4.f : 0.f);
+            const float armH = std::min(34.f, armW * 0.62f);
+            const float xEdge = isLeft ? 8.f : (cw - 8.f - armW);
+            const float xVert = isLeft ? 8.f : (cw - 8.f - thick);
+            const float yTop = 6.f;
+            const Rect hBar{xEdge, yTop, armW, thick};
+            const Rect vBar{xVert, yTop, thick, armH};
+            if (hot) {
+                const Color halo = theme::kAccent.WithAlpha(drag ? 0.34f : 0.22f);
+                m_r->RectFill(hBar.Inset(-3.f), halo, 5.f);
+                m_r->RectFill(vBar.Inset(-3.f), halo, 5.f);
+            } else if (light) {
+                const Color sh = Color::Hex(0x132030, 0.18f);
+                m_r->Shadow({hBar.x, hBar.y + 1.5f, hBar.w, hBar.h}, 4.f, 5.f, sh);
+                m_r->Shadow({vBar.x, vBar.y + 1.5f, vBar.w, vBar.h}, 4.f, 5.f, sh);
+            }
+            const Color fill = drag ? theme::kAccentHover : hot ? theme::kAccent : chromeFill.WithAlpha(a);
+            const Color edge = drag ? theme::kOnAccent.WithAlpha(0.75f) : hot ? theme::kAccent : chromeBorder.WithAlpha(a);
+            // Draw outer border silhouette then non-overlapping inner fill so the L-corner has no internal seam.
+            m_r->RectFill(hBar, edge, 4.f);
+            m_r->RectFill(vBar, edge, 4.f);
+            m_r->RectFill(hBar.Inset(1.5f), fill, 2.5f);
+            if (armH > thick) {
+                m_r->RectFill({xVert + 1.5f, yTop + thick - 1.5f, thick - 3.f, armH - thick}, fill, 2.f);
+            }
+        };
+        const bool leftHot = hover == HitZone::ResizeLeft;
+        const bool rightHot = hover == HitZone::ResizeRight;
+        drawCorner(true, leftHot, dragging && leftHot);
+        drawCorner(false, rightHot, dragging && rightHot);
     }
     m_r->End();
     glBindTexture(GL_TEXTURE_2D, w.chromeRt.color.id);
@@ -444,15 +541,20 @@ void WindowManager::RenderCanvases(float dt, float time) {
         if (w.canvasLayer) continue;
         if (w.showChrome) {
             const HitZone hover = m_chromeHover[w.id];
+            const bool dragging = m_drag.window == &w;
+            const uint32_t themeKey = ChromeThemeKey();
             auto& cache = g_chromeCache[&w];
             if (!w.chromeRt.fbo || cache.fboOwner != w.chromeRt.fbo || cache.hover != hover ||
+                cache.dragging != dragging || cache.themeKey != themeKey ||
                 std::fabs(cache.widthM - w.widthM) > 1e-4f || cache.resizable != w.resizable) {
-                RenderChrome(w, hover);
+                RenderChrome(w, hover, dragging);
                 if (w.chromeRt.fbo) {
                     cache.fboOwner = w.chromeRt.fbo;
                     cache.hover = hover;
+                    cache.dragging = dragging;
                     cache.widthM = w.widthM;
                     cache.resizable = w.resizable;
+                    cache.themeKey = themeKey;
                 }
             }
         }
@@ -467,12 +569,23 @@ void WindowManager::RenderCanvases(float dt, float time) {
         // enough for news from the PC. All of them every frame, supersampled and mipmapped, kept
         // the GPU busy for nothing.
         const PointerState p = m_pointers.count(w.id) ? m_pointers[w.id] : PointerState{};
-        const auto active = [](const PointerState& s) { return s.hovering || s.down || s.pressed || s.released; };
-        const bool pointed = active(p) || (w.twoHands && (active(w.hands[0]) || active(w.hands[1])));
+        const auto toSample = [](const PointerState& s) {
+            return PointerSample{s.hovering, s.pos.x, s.pos.y, s.down, s.pressed, s.released, s.scroll};
+        };
+        // Stationary hover jitter (< 0.5 px, no button/scroll/hover-edge change) does not keep
+        // the canvas in lively 72-120 Hz redraws; evaluate both hands without short-circuiting so
+        // each hand tracks its own anchor independently.
+        bool pointed = UpdatePointerActivity(w.lastPtrActivity, toSample(p));
+        if (w.twoHands) {
+            const bool h0 = UpdatePointerActivity(w.lastHandActivity[0], toSample(w.hands[0]));
+            const bool h1 = UpdatePointerActivity(w.lastHandActivity[1], toSample(w.hands[1]));
+            pointed = pointed || h0 || h1;
+        }
         if (pointed) w.lastPointedTime = time;
-        const bool lively = time - w.lastPointedTime < 0.2f || w.appear < 0.995f || !w.visible;
         w.pendingDt += dt;
-        if (!resized && !w.needsRedraw && !lively && time - w.lastRedrawTime < 0.1f) continue;
+        if (!ShouldRedrawCanvas(resized, w.needsRedraw, time, w.lastPointedTime,
+                                w.lastRedrawTime, w.appear, w.visible, w.idlePollSec))
+            continue;
         const float drawDt = std::min(w.pendingDt, 0.25f);
         w.pendingDt = 0;
         w.lastRedrawTime = time;
@@ -504,7 +617,7 @@ void WindowManager::RenderCanvases(float dt, float time) {
 }
 
 void WindowManager::RenderCanvasTo(Window& w, GLuint fbo, int width, int height, float dt, float time) {
-    if (w.kind != WindowKind::Ui || !w.build) return;
+    if (w.kind != WindowKind::Ui || !w.build || w.canvasW <= 0 || w.canvasH <= 0 || width <= 0 || height <= 0) return;
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
     glClearColor(0, 0, 0, 0);
     glViewport(0, 0, width, height);

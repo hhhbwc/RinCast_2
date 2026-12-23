@@ -89,6 +89,16 @@ NO_MID_GUARD_BOUNDS = """    float eyeMin = cropMin.x + eye * 1.5 * uHalfTexel.x
     sampleUv.x = clamp(sampleUv.x, eyeMin, eyeMax);"""
 FIXED_MOTION_UFIELD = "    vec2 motionUv = vec2(eye * 0.5 + (uv.x - eye * 0.5) * uField.x, uv.y * uField.y);"
 GLOBAL_MOTION_UFIELD = "    vec2 motionUv = uv * uField;"
+FIXED_ISOTROPIC_CLAMP = """    vec2 eyeDelta = vec2(delta.x * 2.0, delta.y);
+    float dLen = length(eyeDelta);
+    if (dLen > 0.05) delta *= (0.05 / dLen);"""
+OLD_ANISOTROPIC_CLAMP = """    float dLen = length(delta);
+    if (dLen > 0.025) delta *= (0.025 / dLen);"""
+NO_X2_CLAMP = """    vec2 eyeDelta = vec2(delta.x, delta.y);
+    float dLen = length(eyeDelta);
+    if (dLen > 0.05) delta *= (0.05 / dLen);"""
+FIXED_EXTERNAL_Y_CLAMP = "    sampleUv.y = clamp(sampleUv.y, min(yMin, yMid), max(yMax, yMid));"
+OLD_EXTERNAL_Y_CLAMP = "    sampleUv.y = clamp(sampleUv.y, uCrop.y, uCrop.y + uCrop.w);"
 
 
 def compact_glsl(body: str) -> str:
@@ -103,7 +113,7 @@ def extract_shaders() -> tuple[str, str, str, str, str, str, str]:
         if name not in raw:
             raise RuntimeError(f"missing shader {name}")
     foveate = raw.get("kColorGradeFs", "") + raw.get("kCasExtFs", "") + raw["kFoveateFs"]
-    kept_moved = raw.get("kColorGradeFs", "") + raw["kCas2DFs"] + raw["kKeptMovedFs"]
+    kept_moved = raw.get("kColorGradeFs", "") + raw["kCas2DFs"] + raw["kFoveateFs"] + raw["kKeptMovedFs"]
     return (
         raw["kBlitVs"],
         foveate,
@@ -153,6 +163,22 @@ def apply_mutations(gsr: str, external: str, kept: str, mutations: list[str]) ->
             if compact_glsl(FIXED_MOTION_UFIELD) not in compact_glsl(kept):
                 raise RuntimeError("kept-global-ufield mutation requires per-eye motionUv")
             kept = kept.replace(FIXED_MOTION_UFIELD, GLOBAL_MOTION_UFIELD)
+        elif mutation == "moved-old-aniso-clamp":
+            if (compact_glsl(FIXED_ISOTROPIC_CLAMP) not in compact_glsl(external) or
+                    compact_glsl(FIXED_ISOTROPIC_CLAMP) not in compact_glsl(kept)):
+                raise RuntimeError("moved-old-aniso-clamp mutation requires isotropic eyeDelta clamp")
+            external = external.replace(FIXED_ISOTROPIC_CLAMP, OLD_ANISOTROPIC_CLAMP)
+            kept = kept.replace(FIXED_ISOTROPIC_CLAMP, OLD_ANISOTROPIC_CLAMP)
+        elif mutation == "moved-no-x2-clamp":
+            if (compact_glsl(FIXED_ISOTROPIC_CLAMP) not in compact_glsl(external) or
+                    compact_glsl(FIXED_ISOTROPIC_CLAMP) not in compact_glsl(kept)):
+                raise RuntimeError("moved-no-x2-clamp mutation requires isotropic eyeDelta clamp")
+            external = external.replace(FIXED_ISOTROPIC_CLAMP, NO_X2_CLAMP)
+            kept = kept.replace(FIXED_ISOTROPIC_CLAMP, NO_X2_CLAMP)
+        elif mutation == "external-no-y-half-texel":
+            if compact_glsl(FIXED_EXTERNAL_Y_CLAMP) not in compact_glsl(external):
+                raise RuntimeError("external-no-y-half-texel mutation requires half-texel y clamp")
+            external = external.replace(FIXED_EXTERNAL_Y_CLAMP, OLD_EXTERNAL_Y_CLAMP)
         else:
             raise RuntimeError(f"unknown mutation {mutation}")
     return gsr, external, kept
@@ -784,9 +810,12 @@ def sample_motion_delta(motion: np.ndarray, raw_motion_uv: tuple[float, float], 
     damp = 1.0 - smoothstep(0.016, 0.040, jump)
     dx = float(m[0]) * damp * scale[0]
     dy = float(m[1]) * damp * scale[1]
-    d_len = math.hypot(dx, dy)
-    if d_len > 0.025:
-        k = 0.025 / d_len
+    # Isotropic per-eye clamp (P3-2 A1): dx lives on a half-width eye, so double it before
+    # the magnitude check to give vertical motion the same 5%-of-eye reach as horizontal.
+    eye_dx = dx * 2.0
+    d_len = math.hypot(eye_dx, dy)
+    if d_len > 0.05:
+        k = 0.05 / d_len
         dx *= k
         dy *= k
     return (dx, dy)
@@ -815,8 +844,11 @@ def reference_external(texture: np.ndarray, crop: tuple[float, float, float, flo
             eye_min = crop_min + eye * 1.5 * half_x
             eye_max = crop_max - (1.0 - eye) * 1.5 * half_x
             eye_mid = 0.5 * (crop_min + crop_max)
+            y_min = crop[1] + 0.5 / height
+            y_max = crop[1] + crop[3] - 0.5 / height
+            y_mid = crop[1] + 0.5 * crop[3]
             sample = (clamp(sample[0], min(eye_min, eye_mid), max(eye_max, eye_mid)),
-                      clamp(sample[1], crop[1], crop[1] + crop[3]))
+                      clamp(sample[1], min(y_min, y_mid), max(y_max, y_mid)))
             output[y, x] = [*sample_bilinear(texture, *sample)[:3], 1.0]
     return output
 
@@ -944,6 +976,65 @@ def varying_per_eye_motion(width: int = 16, height: int = 4) -> np.ndarray:
     return motion
 
 
+def asymmetric_2d_texture(width: int = 512, height: int = 64) -> np.ndarray:
+    """Per-eye 2D gradient texture (X + Y) keeping left B == 0 and right R == 0 for solid_eyes isolation."""
+    half = width // 2
+    texture = np.zeros((height, width, 4), dtype=np.float32)
+    gx = np.linspace(0.0, 1.0, half, dtype=np.float32)
+    for y in range(height):
+        gy = y / float(max(1, height - 1))
+        texture[y, :half, 0] = gx
+        texture[y, :half, 1] = gy
+        texture[y, :half, 3] = 1.0
+        texture[y, half:, 1] = 1.0 - gy
+        texture[y, half:, 2] = gx
+        texture[y, half:, 3] = 1.0
+    return texture
+
+
+def asymmetric_clamp_motion(width: int = 16, height: int = 4) -> np.ndarray:
+    """Left eye: pure vertical dy=+0.045 (eye-len 0.045 <= 0.05, rejects legacy 0.025 cap).
+    Right eye: diagonal (dx=+0.025, dy=-0.040) -> eye-len 0.0640 > 0.05 while raw len 0.0472 <= 0.05,
+    rejecting both legacy 0.025 cap and forgetting delta.x * 2.0 (or removing the clamp).
+    """
+    half = width // 2
+    motion = np.zeros((height, width, 4), dtype=np.float32)
+    motion[:, :half, 0] = 0.0
+    motion[:, :half, 1] = 0.045
+    motion[:, half:, 0] = 0.025
+    motion[:, half:, 1] = -0.040
+    motion[:, :, 3] = 1.0
+    return motion
+
+
+def horizontal_clamp_motion(width: int = 16, height: int = 4) -> np.ndarray:
+    """Pure horizontal dx=+-0.040: eye-len 0.080 > 0.05 clamps to +-0.025 (5% eye width);
+    forgetting delta.x * 2.0 leaves dx=+-0.040 unclamped (0.030 eye-X error).
+    """
+    half = width // 2
+    motion = np.zeros((height, width, 4), dtype=np.float32)
+    motion[:, :half, 0] = 0.040
+    motion[:, half:, 0] = -0.040
+    motion[:, :, 3] = 1.0
+    return motion
+
+
+def external_vertical_pad_texture() -> tuple[np.ndarray, tuple[float, float, float, float]]:
+    """Visible rows [2, 30) in a 32-row buffer; top/bottom padding rows [0,2) and [30,32) are bright green.
+
+    With uSharpen=0 and vertical motion pushing uv.y to 0/1, missing the half-texel yMin/yMax
+    clamp blends 50% green padding into the visible top/bottom rows.
+    """
+    width, height = 512, 32
+    texture = np.zeros((height, width, 4), dtype=np.float32)
+    texture[:] = (0.0, 1.0, 0.0, 1.0)
+    half = width // 2
+    texture[2:30, :half] = (1.0, 0.0, 0.0, 1.0)
+    texture[2:30, half:] = (0.0, 0.0, 1.0, 1.0)
+    crop = (0.0, 2.0 / height, 1.0, 28.0 / height)
+    return texture, crop
+
+
 def compare(name: str, actual: np.ndarray, expected: np.ndarray, tolerance: float,
             solid_eyes: bool, out_dir: Path) -> dict:
     finite = bool(np.isfinite(actual).all())
@@ -987,7 +1078,9 @@ def main() -> int:
                         choices=["gsr-old", "gsr-wrong-taps", "gsr-old-column",
                                  "external-old", "external-no-seam",
                                  "external-one-half-seam", "external-no-mid-guard",
-                                 "external-global-ufield", "kept-global-ufield"])
+                                 "external-global-ufield", "kept-global-ufield",
+                                 "moved-old-aniso-clamp", "moved-no-x2-clamp",
+                                 "external-no-y-half-texel"])
     parser.add_argument("--label", default="current")
     parser.add_argument("--out", type=Path, default=ROOT / "build/evidence/shader-pixels")
     args = parser.parse_args()
@@ -1106,6 +1199,7 @@ def main() -> int:
 
         # kKeptMovedFs: WGL compile + pixel render (uField=1.0, uField<1.0, and cross-eye isolation)
         runner.set4f(kept_moved_program, "uRect", (0.0, 0.0, 1.0, 1.0))
+        runner.set1i(kept_moved_program, "uFoveated", 0)
         runner.set1i(kept_moved_program, "uTex", 0)
         runner.set1i(kept_moved_program, "uMotion", 1)
         runner.set1f(kept_moved_program, "uSharpen", 0.0)
@@ -1148,6 +1242,52 @@ def main() -> int:
             actual_ext = runner.render(external_program, 256, 8, [(0, gpu_grad_ext), (1, gpu_rg8)])
             expected_ext = reference_external(grad_kept, full_crop, 256, 8, decoded_m, (1.0, 1.0), rg8_scale)
             results.append(compare(f"{args.label}-external-rg8-{tag}", actual_ext, expected_ext, tol, False, out_dir))
+
+        # P3-2 A1: isotropic per-eye clamp proof (vertical + over-cap diagonal + pure horizontal)
+        # and non-zero vertical padding proof on kExternalMovedFs with uSharpen=0.
+        tex_2d = asymmetric_2d_texture(512, 64)
+        gpu_tex_2d = runner.texture(tex_2d.shape[1], tex_2d.shape[0], tex_2d)
+        aniso_motion = asymmetric_clamp_motion(16, 4)
+        gpu_aniso_motion = runner.texture(aniso_motion.shape[1], aniso_motion.shape[0],
+                                          encode_motion_rg8(aniso_motion))
+        horiz_motion = horizontal_clamp_motion(16, 4)
+        gpu_horiz_motion = runner.texture(horiz_motion.shape[1], horiz_motion.shape[0],
+                                          encode_motion_rg8(horiz_motion))
+        runner.set2f(kept_moved_program, "uField", 1.0, 1.0)
+        runner.set2f(kept_moved_program, "uScale", 1.0, 1.0)
+        runner.set2f(kept_moved_program, "uHalfTexel", 0.5 / tex_2d.shape[1], 0.5 / tex_2d.shape[0])
+        runner.set2f(kept_moved_program, "uInvTexSize", 1.0 / tex_2d.shape[1], 1.0 / tex_2d.shape[0])
+        runner.set2f(kept_moved_program, "uMotionHalfTexel",
+                     0.5 / aniso_motion.shape[1], 0.5 / aniso_motion.shape[0])
+        for mtag, mfield, gpu_m in (("isotropic-clamp", aniso_motion, gpu_aniso_motion),
+                                    ("horizontal-clamp", horiz_motion, gpu_horiz_motion)):
+            actual_kept_a1 = runner.render(kept_moved_program, 512, 64, [(0, gpu_tex_2d), (1, gpu_m)])
+            expected_kept_a1 = reference_kept_moved(tex_2d, 512, 64, mfield, (1.0, 1.0), (1.0, 1.0))
+            results.append(compare(f"{args.label}-kept-moved-{mtag}",
+                                   actual_kept_a1, expected_kept_a1, 0.005, True, out_dir))
+
+        runner.set1f(external_program, "uSharpen", 0.0)
+        runner.set4f(external_program, "uCrop", full_crop)
+        runner.set2f(external_program, "uField", 1.0, 1.0)
+        runner.set2f(external_program, "uScale", 1.0, 1.0)
+        runner.set2f(external_program, "uHalfTexel", 0.5 / tex_2d.shape[1], 0.5 / tex_2d.shape[0])
+        runner.set2f(external_program, "uMotionHalfTexel",
+                     0.5 / aniso_motion.shape[1], 0.5 / aniso_motion.shape[0])
+        for mtag, mfield, gpu_m in (("isotropic-clamp", aniso_motion, gpu_aniso_motion),
+                                    ("horizontal-clamp", horiz_motion, gpu_horiz_motion)):
+            actual_ext_a1 = runner.render(external_program, 512, 64, [(0, gpu_tex_2d), (1, gpu_m)])
+            expected_ext_a1 = reference_external(tex_2d, full_crop, 512, 64, mfield, (1.0, 1.0), (1.0, 1.0))
+            results.append(compare(f"{args.label}-external-{mtag}",
+                                   actual_ext_a1, expected_ext_a1, 0.005, True, out_dir))
+
+        vpad_tex, vpad_crop = external_vertical_pad_texture()
+        gpu_vpad = runner.texture(vpad_tex.shape[1], vpad_tex.shape[0], vpad_tex)
+        runner.set4f(external_program, "uCrop", vpad_crop)
+        runner.set2f(external_program, "uHalfTexel", 0.5 / vpad_tex.shape[1], 0.5 / vpad_tex.shape[0])
+        actual_vpad = runner.render(external_program, 512, 32, [(0, gpu_vpad), (1, gpu_aniso_motion)])
+        expected_vpad = reference_external(vpad_tex, vpad_crop, 512, 32, aniso_motion, (1.0, 1.0), (1.0, 1.0))
+        results.append(compare(f"{args.label}-external-vertical-pad",
+                               actual_vpad, expected_vpad, 0.005, True, out_dir))
 
         # kBlitExtGsrFs: single-pass OES 12-tap Lanczos2 + eye-seam isolation + foveated-only sharpening
         runner.set4f(blit_ext_gsr_program, "uRect", (0.0, 0.0, 1.0, 1.0))

@@ -5,6 +5,7 @@
 
 #include "../headsets/headset.h"
 #include "rc/protocol.h"
+#include "hand_switch_policy.h"
 #include "xr_context.h"
 #ifdef RINCAST_PICO_LEGACY
 #include "pico_legacy_backend.h"
@@ -47,10 +48,11 @@ class XrInput {
     void Locate(XrTime time, HandInput hands[2]);
     // One controller's grip at `time`, from any thread (XrContext::LocateSpace locks).
     bool LocateGrip(int hand, XrTime time, Pose& pose, Vec3* linVel, Vec3* angVel) const {
+        if (hand < 0 || hand >= 2) return false;
 #ifdef RINCAST_PICO_LEGACY
-        if (m_legacy) return m_legacy->LocateSpace(static_cast<XrSpace>(hand + 1), time, pose, linVel, angVel);
+        if (m_legacy) return m_legacy->LocateSpace(PicoLegacyBackend::HandSpaceToken(hand), time, pose, linVel, angVel);
 #endif
-        return m_gripSpace[hand] && m_xr->LocateSpace(m_gripSpace[hand], time, pose, linVel, angVel);
+        return m_xr && m_gripSpace[hand] && m_xr->LocateSpace(m_gripSpace[hand], time, pose, linVel, angVel);
     }
     const HandInput& Hand(int i) const { return m_hands[i]; }
     // A tracked hand's joints at `time`, in app space. False if the hand isn't tracked then.
@@ -110,8 +112,15 @@ class XrInput {
     bool m_aimPoseActive[2] = {false, false};
     bool m_simultaneous = false;
     int m_simultaneousRetry = 0;
-    int64_t m_lastControllerActivityNs[2] = {0, 0};
+    HandSwitchState m_handSwitch[2];
+    XrSession m_handSwitchSession = XR_NULL_HANDLE;
+    bool m_haveLastControllerPose[2] = {false, false};
     Pose m_lastControllerPose[2] = {};
+    // What the log was last told of each hand's mode, so a change between the controller and the
+    // bare hand is written once, with its reason.
+    bool m_handModeLogged[2] = {false, false};
+    bool m_handFlapLogged[2] = {false, false};
+    void NoteHandSwitch(int hand, const HandSwitchSample& sample);
 };
 
 }  // namespace rv

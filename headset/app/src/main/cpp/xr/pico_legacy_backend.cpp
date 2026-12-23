@@ -10,7 +10,9 @@
 #include <sys/system_properties.h>
 
 #include <array>
+#include <chrono>
 #include <mutex>
+#include <thread>
 
 #include "rc/platform.h"
 #include "rc/protocol.h"
@@ -33,8 +35,17 @@ std::string ReadSysProp(const char* name) {
     return buf;
 }
 
+struct HeadSnapshot {
+    bool valid = false;
+    Pose pose{{0.f, 0.f, 0.f, 1.f}, {0.f, 0.f, 0.f}};
+    Vec3 linVel{};
+    Vec3 angVel{};
+    int64_t timestampNs = 0;
+};
+
 std::mutex g_ctrlMutex;
 std::array<ControllerSnapshot, 2> g_controllers{};
+HeadSnapshot g_headSnap{};
 std::array<float, 7> g_latestHeadRaw{0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f};
 
 class ScopedJniEnv {
@@ -70,7 +81,7 @@ private:
     bool m_attached = false;
 };
 
-// SDK function pointer typedefs — signatures transcribed from the RE'd
+// SDK function pointer typedefs  signatures transcribed from the RE'd
 // pico_sdk.h in alvr-pico-legacy, verified against the .so exports with llvm-nm.
 using PvrInitFn = int (*)(int);
 using PvrStartSensorFn = int (*)(int);
@@ -80,6 +91,7 @@ using PvrSetInitActivityFn = void (*)(void*, void*);
 using PvrSetTrackingModeFn = bool (*)(int);
 using PvrGetTrackingModeFn = int (*)();
 using PvrSetTrackingOriginFn = bool (*)(int);
+using PvrBoundaryGetConfiguredFn = bool (*)();
 using PvrDisableBoundaryFn = void (*)();
 using PvrShutdownBoundaryFn = void (*)();
 using PvrSetDepthSizeFn = bool (*)(int, int);
@@ -284,7 +296,22 @@ bool PicoLegacyBackend::InitEgl() {
     }
     // Shared context dedicated to the SDK warp thread (EV_InitRenderThread) so it owns
     // the window surface while we render eye textures offscreen on m_eglContext.
-    m_warpContext = eglCreateContext(m_eglDisplay, m_eglConfig, m_eglContext, ctxAttribs);
+    // Request HIGH GPU context priority (IMG_context_priority) so DIATW can preempt our
+    // decode/composite work on Adreno 630 and avoid "frame from past" stutter.
+#ifndef EGL_CONTEXT_PRIORITY_LEVEL_IMG
+#define EGL_CONTEXT_PRIORITY_LEVEL_IMG 0x3100
+#define EGL_CONTEXT_PRIORITY_HIGH_IMG 0x3101
+#endif
+    const EGLint warpAttribsHigh[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_CONTEXT_PRIORITY_LEVEL_IMG,
+                                      EGL_CONTEXT_PRIORITY_HIGH_IMG, EGL_NONE};
+    m_warpContext = eglCreateContext(m_eglDisplay, m_eglConfig, m_eglContext, warpAttribsHigh);
+    if (m_warpContext == EGL_NO_CONTEXT) {
+        m_warpContext = eglCreateContext(m_eglDisplay, m_eglConfig, m_eglContext, ctxAttribs);
+    } else {
+        EGLint prio = -1;
+        eglQueryContext(m_eglDisplay, m_warpContext, EGL_CONTEXT_PRIORITY_LEVEL_IMG, &prio);
+        RC_LOGI("Neo 2: warp EGL context priority=0x%x (HIGH=0x%x)", prio, EGL_CONTEXT_PRIORITY_HIGH_IMG);
+    }
     if (m_warpContext == EGL_NO_CONTEXT) {
         RC_LOGE("Neo 2: eglCreateContext (warp shared) failed (0x%x)", eglGetError());
         ShutdownEgl();
@@ -327,25 +354,118 @@ bool PicoLegacyBackend::AttachWindowSurface(ANativeWindow* window) {
     }
     const PvrSymCache syms = GetPvrSyms(m_sdk);
     RenderEventFn re = syms.getRenderEvent ? syms.getRenderEvent() : nullptr;
+    bool attached = false;
     if (re) {
         if (eglMakeCurrent(m_eglDisplay, m_windowSurface, m_windowSurface, m_warpContext)) {
+            // Always re-issue EV_InitRenderThread so TimeWarpLocal::ReadSurface captures the
+            // new EGLSurface on resume; without it the warp thread stays bound to the dead
+            // surface and presents black after sleep/resume.
+            const bool resuming = m_warpInited;
             re(kEvInitRenderThread);
-            if (m_warpInited) re(kEvResume);
+            if (resuming) re(kEvResume);
             m_warpInited = true;
-            RC_LOGI("Neo 2: DIATW warp surface attached (EV_InitRenderThread)");
+            attached = true;
+            RC_LOGI("Neo 2: DIATW warp surface %s (EV_InitRenderThread%s)",
+                    resuming ? "re-attached" : "attached", resuming ? " + EV_Resume" : "");
+            if (resuming) {
+                if (m_pbuffer != EGL_NO_SURFACE && m_eglContext != EGL_NO_CONTEXT) {
+                    eglMakeCurrent(m_eglDisplay, m_pbuffer, m_pbuffer, m_eglContext);
+                }
+                ReclaimControllerLink();
+            }
         } else {
             RC_LOGW("Neo 2: eglMakeCurrent(warp) failed (0x%x)", eglGetError());
         }
+    } else {
+        RC_LOGW("Neo 2: GetRenderEventFunc unavailable; cannot attach DIATW warp surface");
     }
     if (m_pbuffer != EGL_NO_SURFACE && m_eglContext != EGL_NO_CONTEXT) {
         eglMakeCurrent(m_eglDisplay, m_pbuffer, m_pbuffer, m_eglContext);
     } else {
         eglMakeCurrent(m_eglDisplay, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
     }
+    if (!attached) {
+        eglDestroySurface(m_eglDisplay, m_windowSurface);
+        m_windowSurface = EGL_NO_SURFACE;
+        return false;
+    }
+    if (auto asyncWarp = Resolve<PvrSetAsyncTimeWarpFn>("Pvr_SetAsyncTimeWarp")) asyncWarp(1);
     return true;
 }
 
+void PicoLegacyBackend::ReclaimControllerLink() {
+    JavaVM* vm = nullptr;
+    {
+        std::lock_guard lock(g_bridgeMutex);
+        if (!m_bridgeClass || !m_androidApp || !m_androidApp->activity || !m_androidApp->activity->vm) return;
+        vm = m_androidApp->activity->vm;
+    }
+    ScopedJniEnv jni(vm);
+    JNIEnv* env = jni.Get();
+    if (!env) return;
+    jclass localCls = nullptr;
+    {
+        std::lock_guard lock(g_bridgeMutex);
+        if (!m_bridgeClass) return;
+        localCls = static_cast<jclass>(env->NewLocalRef(m_bridgeClass));
+    }
+    if (!localCls) return;
+    jmethodID id = env->GetStaticMethodID(localCls, "reclaim", "()V");
+    if (env->ExceptionCheck() || !id) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        RC_LOGW("Neo 2: PicoControllerBridge.reclaim lookup failed");
+    } else {
+        env->CallStaticVoidMethod(localCls, id);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            RC_LOGW("Neo 2: PicoControllerBridge.reclaim threw exception");
+        }
+    }
+    env->DeleteLocalRef(localCls);
+}
+
+void PicoLegacyBackend::RemovePlatformLogo() {
+    if (m_logoRemoved) return;
+    JavaVM* vm = nullptr;
+    jclass vrActCls = nullptr;
+    {
+        std::lock_guard lock(g_bridgeMutex);
+        if (!m_vrActivityClass || !m_androidApp || !m_androidApp->activity || !m_androidApp->activity->vm) {
+            m_logoRemoved = true;
+            return;
+        }
+        vm = m_androidApp->activity->vm;
+        vrActCls = m_vrActivityClass;
+    }
+    m_logoRemoved = true;
+    ScopedJniEnv jni(vm);
+    JNIEnv* env = jni.Get();
+    if (!env) return;
+    jclass localCls = nullptr;
+    {
+        std::lock_guard lock(g_bridgeMutex);
+        if (!m_vrActivityClass || m_vrActivityClass != vrActCls) return;
+        localCls = static_cast<jclass>(env->NewLocalRef(m_vrActivityClass));
+    }
+    if (!localCls) return;
+    jmethodID id = env->GetStaticMethodID(localCls, "removePlatformLogo", "()V");
+    if (env->ExceptionCheck() || !id) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        RC_LOGW("Neo 2: VrActivity.removePlatformLogo not found");
+    } else {
+        env->CallStaticVoidMethod(localCls, id);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            RC_LOGW("Neo 2: VrActivity.removePlatformLogo threw exception");
+        } else {
+            RC_LOGI("Neo 2: VrActivity.removePlatformLogo called");
+        }
+    }
+    env->DeleteLocalRef(localCls);
+}
+
 void PicoLegacyBackend::DetachWindowSurface() {
+    m_useVrRenderPoses = false;
     if (m_windowSurface == EGL_NO_SURFACE || m_eglDisplay == EGL_NO_DISPLAY) return;
     if (m_warpInited) {
         const PvrSymCache syms = GetPvrSyms(m_sdk);
@@ -366,6 +486,7 @@ void PicoLegacyBackend::DetachWindowSurface() {
 }
 
 void PicoLegacyBackend::SetForeground(bool foreground) {
+    m_foreground = foreground;
     JavaVM* vm = nullptr;
     {
         std::lock_guard lock(g_bridgeMutex);
@@ -410,6 +531,25 @@ void PicoLegacyBackend::SetForeground(bool foreground) {
     env->DeleteLocalRef(localCls);
 }
 
+void PicoLegacyBackend::SetVrRenderEyePoses(bool active, const Pose eyePoses[2]) {
+    m_useVrRenderPoses = active && eyePoses != nullptr;
+    if (m_useVrRenderPoses) {
+        m_vrRenderEyePoses[0] = eyePoses[0];
+        m_vrRenderEyePoses[1] = eyePoses[1];
+    }
+}
+
+void PicoLegacyBackend::SetPerformanceLevels(bool high) {
+    if (!m_sdk || !m_running) return;
+    if (m_perfSet && m_perfHigh == high) return;
+    const int lvl = high ? 3 : 2;
+    if (auto setCpu = Resolve<PvrSetPerfLevelFn>("PVR_SetCpuLevel")) setCpu(lvl);
+    if (auto setGpu = Resolve<PvrSetPerfLevelFn>("PVR_SetGpuLevel")) setGpu(lvl);
+    m_perfSet = true;
+    m_perfHigh = high;
+    RC_LOGI("Neo 2 performance level: CPU=%d GPU=%d (%s)", lvl, lvl, high ? "VR active" : "idle");
+}
+
 bool PicoLegacyBackend::Init(android_app* app, const std::vector<const char*>& extensions) {
     (void)extensions;
     Shutdown();
@@ -418,10 +558,21 @@ bool PicoLegacyBackend::Init(android_app* app, const std::vector<const char*>& e
         m_androidApp = app;
     }
     if (!InitEgl()) return false;
+    // libPvr_UnitySDK.so does not list libtracking_module.so in DT_NEEDED; preload it into
+    // global scope first so the PVR 6DoF tracking bridge symbols resolve cleanly.
+    m_trackingLib = dlopen("libtracking_module.so", RTLD_NOW | RTLD_GLOBAL);
+    if (!m_trackingLib) {
+        const char* err = dlerror();
+        RC_LOGW("Neo 2: libtracking_module.so preload warning: %s", err ? err : "?");
+    }
     m_sdk = dlopen("libPvr_UnitySDK.so", RTLD_NOW | RTLD_GLOBAL);
     if (!m_sdk) {
         const char* err = dlerror();
         RC_LOGW("Neo 2: libPvr_UnitySDK.so not loadable: %s", err ? err : "?");
+        if (m_trackingLib) {
+            dlclose(m_trackingLib);
+            m_trackingLib = nullptr;
+        }
         ShutdownEgl();
         return false;
     }
@@ -435,6 +586,10 @@ bool PicoLegacyBackend::Init(android_app* app, const std::vector<const char*>& e
         PopulatePvrSymCache(nullptr);
         dlclose(m_sdk);
         m_sdk = nullptr;
+        if (m_trackingLib) {
+            dlclose(m_trackingLib);
+            m_trackingLib = nullptr;
+        }
         ShutdownEgl();
         return false;
     }
@@ -550,16 +705,25 @@ bool PicoLegacyBackend::StartSession(bool preferStage, bool velocitiesFromPoses)
     if (!m_sdk) return false;
     SetPreferStage(preferStage);
     const int eyeDim = int(pico_legacy::kNeo2RecommendedEyeSize);
-    for (int eye = 0; eye < 2; ++eye) {
-        if (m_eyes[eye].fbos.empty() &&
-            !CreateSwapchain(eyeDim, eyeDim, ColorSwapchainFormat(), 1, true, m_eyes[eye], 1,
-                             eye == 0 ? "neo2-eye-left" : "neo2-eye-right")) {
-            for (int prev = 0; prev < eye; ++prev) DestroySwapchain(m_eyes[prev]);
-            return false;
+    for (int slot = 0; slot < 2; ++slot) {
+        for (int eye = 0; eye < 2; ++eye) {
+            if (m_eyeSlots[slot][eye].fbos.empty() &&
+                !CreateSwapchain(eyeDim, eyeDim, ColorSwapchainFormat(), 1, true, m_eyeSlots[slot][eye], 1,
+                                 eye == 0 ? "neo2-eye-left" : "neo2-eye-right")) {
+                for (auto& s : m_eyeSlots)
+                    for (auto& e : s) DestroySwapchain(e);
+                return false;
+            }
         }
     }
     if (auto setCpu = Resolve<PvrSetPerfLevelFn>("PVR_SetCpuLevel")) setCpu(2);
     if (auto setGpu = Resolve<PvrSetPerfLevelFn>("PVR_SetGpuLevel")) setGpu(2);
+    m_perfSet = true;
+    m_perfHigh = false;
+    m_useVrRenderPoses = false;
+    m_logoRemoved = false;
+    m_submittedFrames = 0;
+    m_eyeSlot = 0;
     m_running = true;
     m_epochNs = rc::NowNs();
     return true;
@@ -580,6 +744,7 @@ void PicoLegacyBackend::Shutdown() {
         if (m_androidApp && m_androidApp->activity) vm = m_androidApp->activity->vm;
         ClearBridgeMethodCacheLocked();
     }
+    DetachWindowSurface();
     const bool hasGl = (m_eglDisplay != EGL_NO_DISPLAY && m_eglContext != EGL_NO_CONTEXT &&
                         m_pbuffer != EGL_NO_SURFACE &&
                         (eglGetCurrentContext() == m_eglContext ||
@@ -588,13 +753,16 @@ void PicoLegacyBackend::Shutdown() {
         if (hasGl) glDeleteSync(m_frameFence);
         m_frameFence = nullptr;
     }
-    for (auto& eye : m_eyes) {
-        if (hasGl) DestroySwapchain(eye);
-        else eye = XrSwapchainGl{};
+    for (auto& slot : m_eyeSlots) {
+        for (auto& eye : slot) {
+            if (hasGl) DestroySwapchain(eye);
+            else eye = XrSwapchainGl{};
+        }
     }
     {
         std::lock_guard lock(g_ctrlMutex);
         g_controllers = {};
+        g_headSnap = {};
         g_latestHeadRaw = {0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f};
     }
     if (vm && (bridgeToStop || vrActToDelete)) {
@@ -622,19 +790,33 @@ void PicoLegacyBackend::Shutdown() {
             }
         }
     }
+    if (m_eyeEnabled) SetEyeTrackingEnabled(false);
     ShutdownEgl();
+    m_foreground = true;
     m_eyeSupported = false;
     m_eyeEnabled = false;
     m_preferStage = false;
     m_lastEyePoses = {};
     m_lastGoodQuats = {{{0.f, 0.f, 0.f, 1.f}, {0.f, 0.f, 0.f, 1.f}}};
     m_loggedFirstFrame = false;
+    m_perfSet = false;
+    m_perfHigh = false;
+    m_useVrRenderPoses = false;
+    m_logoRemoved = false;
+    m_submittedFrames = 0;
+    m_eyeSlot = 0;
     m_lastDiagNs = 0;
+    m_frameStartNs = 0;
+    m_eyeRetryAfterNs = 0;
     m_boundEye = -1;
     PopulatePvrSymCache(nullptr);
     if (m_sdk) {
         dlclose(m_sdk);
         m_sdk = nullptr;
+    }
+    if (m_trackingLib) {
+        dlclose(m_trackingLib);
+        m_trackingLib = nullptr;
     }
     {
         std::lock_guard lock(g_bridgeMutex);
@@ -649,21 +831,36 @@ bool PicoLegacyBackend::PollEvents() {
 
 bool PicoLegacyBackend::BeginFrame(FrameState& frame) {
     frame = FrameState{};
-    if (!m_running) return false;
+    if (!Running()) return false;
+    m_frameStartNs = rc::NowNs();
 
     const PvrSymCache syms = GetPvrSyms(m_sdk);
     if (!syms.getMainSensor) return false;
     float x = 0, y = 0, z = 0, w = 1, px = 0, py = 0, pz = 0, vfov = 0, hfov = 0;
     int views = 0;
     if (syms.getMainSensor(&x, &y, &z, &w, &px, &py, &pz, &vfov, &hfov, &views) == 0 && views <= 0) {
-        // No fresh sensor sample this frame; still hand back a valid (zero) frame.
+        // No fresh sensor sample this frame; back off briefly to avoid hot-spinning the CPU.
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
         return false;
     }
     const Quat headQ = pico_legacy::SanitizeUnitQuat({x, y, z, w}, m_lastGoodQuats[0]);
     const Vec3 headP = (std::isfinite(px) && std::isfinite(py) && std::isfinite(pz)) ? Vec3{px, py, pz} : Vec3{};
+    const int64_t nowNs = rc::NowNs();
     {
         std::lock_guard lock(g_ctrlMutex);
         g_latestHeadRaw = {headQ.x, headQ.y, headQ.z, headQ.w, headP.x, headP.y, headP.z};
+        Vec3 headLv{};
+        Vec3 headAv{};
+        if (g_headSnap.valid && g_headSnap.timestampNs > 0 && nowNs > g_headSnap.timestampNs) {
+            const int64_t dtNs = nowNs - g_headSnap.timestampNs;
+            headLv = pico_legacy::ComputeLinearVelocity(g_headSnap.pose.position, headP, dtNs);
+            headAv = pico_legacy::ComputeAngularVelocity(g_headSnap.pose.orientation, headQ, dtNs);
+        }
+        g_headSnap.valid = true;
+        g_headSnap.pose = {headQ, headP};
+        g_headSnap.linVel = headLv;
+        g_headSnap.angVel = headAv;
+        g_headSnap.timestampNs = nowNs;
     }
     frame.head = {headQ, headP};
     frame.headValid = true;
@@ -671,7 +868,6 @@ bool PicoLegacyBackend::BeginFrame(FrameState& frame) {
     frame.period = int64_t(1'000'000'000.0 / double(pico_legacy::kNeo2RefreshHz));
     const double fv = syms.getFractionalVsync ? syms.getFractionalVsync() : -1.0;
     const int64_t vsyncOffsetNs = pico_legacy::PredictDisplayOffsetNs(fv, frame.period);
-    const int64_t nowNs = rc::NowNs();
     frame.predictedDisplayTime = static_cast<XrTime>((nowNs - m_epochNs) + vsyncOffsetNs);
 
     float ipd = pico_legacy::kNeo2DefaultIpdM;
@@ -738,14 +934,15 @@ bool PicoLegacyBackend::BeginFrame(FrameState& frame) {
 }
 
 bool PicoLegacyBackend::BindEye(int eye) {
-    if (eye < 0 || eye >= 2 || m_eyes[eye].fbos.empty() || !m_eyes[eye].fbos[0] ||
+    const int slot = m_eyeSlot & 1;
+    if (eye < 0 || eye >= 2 || m_eyeSlots[slot][eye].fbos.empty() || !m_eyeSlots[slot][eye].fbos[0] ||
         eglGetCurrentContext() == EGL_NO_CONTEXT) {
         m_boundEye = -1;
         return false;
     }
     m_boundEye = eye;
-    glBindFramebuffer(GL_FRAMEBUFFER, m_eyes[eye].fbos[0]);
-    glViewport(0, 0, m_eyes[eye].width, m_eyes[eye].height);
+    glBindFramebuffer(GL_FRAMEBUFFER, m_eyeSlots[slot][eye].fbos[0]);
+    glViewport(0, 0, m_eyeSlots[slot][eye].width, m_eyeSlots[slot][eye].height);
     return true;
 }
 
@@ -760,6 +957,10 @@ void PicoLegacyBackend::EndFrame(const FrameState& frame,
     (void)overlays;
     (void)eyeLayer;
     (void)displayDeltaFrames;
+    struct ResetVrRenderPosesGuard {
+        bool& flag;
+        ~ResetVrRenderPosesGuard() { flag = false; }
+    } resetVrRenderPoses{m_useVrRenderPoses};
     if (eglGetCurrentContext() != EGL_NO_CONTEXT) {
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         if (m_frameFence) {
@@ -779,19 +980,34 @@ void PicoLegacyBackend::EndFrame(const FrameState& frame,
         }
     }
     m_boundEye = -1;
-    if (!m_running || m_windowSurface == EGL_NO_SURFACE) return;
+    if (!m_running || m_windowSurface == EGL_NO_SURFACE || !m_warpInited) return;
     const PvrSymCache syms = GetPvrSyms(m_sdk);
     if (!syms.cameraEnd || !syms.timeWarp) return;
+    const int slot = m_eyeSlot & 1;
     for (int eye = 0; eye < 2; ++eye) {
-        if (m_eyes[eye].images.empty() || !m_eyes[eye].images[0]) continue;
-        syms.cameraEnd(static_cast<unsigned int>(eye), m_eyes[eye].images[0]);
+        if (m_eyeSlots[slot][eye].images.empty() || !m_eyeSlots[slot][eye].images[0]) continue;
+        syms.cameraEnd(static_cast<unsigned int>(eye), m_eyeSlots[slot][eye].images[0]);
         if (syms.changePose) {
             PvrPoseBlk blk{};
-            pico_legacy::BuildPvrPoseBlock(m_lastEyePoses[eye], blk.v);
+            const Pose& warpPose = m_useVrRenderPoses ? m_vrRenderEyePoses[eye] : m_lastEyePoses[eye];
+            pico_legacy::BuildPvrPoseBlock(warpPose, blk.v);
             syms.changePose(static_cast<unsigned int>(eye), 0, blk);
         }
     }
+    m_useVrRenderPoses = false;
     syms.timeWarp(0);
+    m_eyeSlot ^= 1;
+    if (!m_logoRemoved && ++m_submittedFrames >= 3) RemovePlatformLogo();
+
+    // One-vsync trailing pacing (alvr-pico-legacy render_thread.cpp:3616): PVR_TimeWarpEvent is
+    // non-blocking, so pace each frame to >= 1 panel period and always yield >= 2 ms so two
+    // submits never land in the same refresh and desync the DIATW per-eye latch.
+    const int64_t periodNs =
+        frame.period > 0 ? frame.period : int64_t(1'000'000'000.0 / double(pico_legacy::kNeo2RefreshHz));
+    constexpr int64_t kMinYieldNs = 2'000'000LL;
+    const int64_t workNs = m_frameStartNs > 0 ? std::max<int64_t>(0, rc::NowNs() - m_frameStartNs) : 0;
+    const int64_t sleepNs = std::max<int64_t>(periodNs - workNs, kMinYieldNs);
+    std::this_thread::sleep_for(std::chrono::nanoseconds(std::min<int64_t>(sleepNs, periodNs)));
 }
 
 bool PicoLegacyBackend::CreateSwapchain(int width, int height, int64_t format, int arraySize, bool withDepth,
@@ -878,7 +1094,7 @@ bool PicoLegacyBackend::ReleaseImage(XrSwapchainGl& sc) {
 }
 
 int64_t PicoLegacyBackend::ColorSwapchainFormat() const {
-    // GL_SRGB8_ALPHA8 — matches XrContext's default colour format.
+    // GL_SRGB8_ALPHA8  matches XrContext's default colour format.
     return 0x8C43;
 }
 
@@ -900,15 +1116,33 @@ void PicoLegacyBackend::SetPreferStage(bool stage) {
     if (m_preferStage == stage) return;
     m_preferStage = stage;
     if (auto setOrigin = Resolve<PvrSetTrackingOriginFn>("Pvr_SetTrackingOriginType")) {
-        setOrigin(stage ? kOriginStage : kOriginFloor);
+        bool useStage = stage;
+        if (useStage) {
+            if (auto boundaryConfigured = Resolve<PvrBoundaryGetConfiguredFn>("Pvr_BoundaryGetConfigured")) {
+                if (!boundaryConfigured()) {
+                    useStage = false;
+                    RC_LOGI("Neo 2: guardian boundary not configured; using FloorLevel origin instead of StageLevel");
+                }
+            }
+        }
+        setOrigin(useStage ? kOriginStage : kOriginFloor);
     }
 }
 
 bool PicoLegacyBackend::LocateSpace(XrSpace space, XrTime time, Pose& pose, Vec3* linVel, Vec3* angVel) {
     (void)time;
-    const uint64_t token = static_cast<uint64_t>(space);
-    if (token != 1 && token != 2) return false;
-    const int hand = int(token - 1);
+    if (space == kViewSpaceToken) {
+        std::lock_guard lock(g_ctrlMutex);
+        if (!g_headSnap.valid) return false;
+        pose = g_headSnap.pose;
+        if (linVel) *linVel = g_headSnap.linVel;
+        if (angVel) *angVel = g_headSnap.angVel;
+        return true;
+    }
+    int hand = -1;
+    if (space == HandSpaceToken(0)) hand = 0;
+    else if (space == HandSpaceToken(1)) hand = 1;
+    else return false;
     std::lock_guard lock(g_ctrlMutex);
     const ControllerSnapshot& snap = g_controllers[hand];
     if (!snap.connected) return false;
@@ -983,11 +1217,17 @@ void PicoLegacyBackend::TriggerHaptic(int hand, float amplitude, float durationS
 bool PicoLegacyBackend::SetEyeTrackingEnabled(bool enable) {
     if (!m_eyeSupported) return false;
     if (enable == m_eyeEnabled) return true;
+    const int64_t nowNs = rc::NowNs();
+    if (enable && m_eyeRetryAfterNs > 0 && nowNs < m_eyeRetryAfterNs) return false;
     auto setMode = Resolve<PvrSetTrackingModeFn>("Pvr_SetTrackingMode");
     if (!setMode) return false;
     const int modes = kTrackingPosition | (enable ? kTrackingEye : 0);
-    if (!setMode(modes)) return false;
+    if (!setMode(modes)) {
+        if (enable) m_eyeRetryAfterNs = nowNs + 2'000'000'000LL;
+        return false;
+    }
     m_eyeEnabled = enable;
+    m_eyeRetryAfterNs = 0;
     return true;
 }
 
@@ -1010,7 +1250,11 @@ bool PicoLegacyBackend::LocateGaze(float direction[3]) const {
     if (!IsFinite(raw)) return false;
     const float mag = Length(raw);
     if (!(mag > 0.5f && mag < 2.0f)) return false;
-    const Vec3 norm = raw * (1.0f / mag);
+    Vec3 norm = raw * (1.0f / mag);
+    // Pvr_GetEyeTrackingData raw combined vector is natively -Z forward (OpenXR convention);
+    // only flip if a firmware variant reports +Z forward, then reject degenerate/rear vectors.
+    if (norm.z > 0.2f) norm.z = -norm.z;
+    if (norm.z >= -0.2f) return false;
     direction[0] = norm.x;
     direction[1] = norm.y;
     direction[2] = norm.z;

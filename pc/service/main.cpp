@@ -133,6 +133,14 @@ bool QueryConsoleUserInfo(DWORD sessionId, std::wstring& outSid, std::filesystem
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, userToken, &localAppData)) && localAppData) {
         outPipeInfoPath = std::filesystem::path(localAppData) / L"RinCast" / L"capture-pipe.json";
         CoTaskMemFree(localAppData);
+    } else {
+        // Fallback when Shell known-folder lookup fails transiently (e.g. early logon or locked session).
+        wchar_t profileDir[MAX_PATH]{};
+        DWORD cch = DWORD(std::size(profileDir));
+        if (GetUserProfileDirectoryW(userToken, profileDir, &cch) && profileDir[0] != L'\0') {
+            outPipeInfoPath = std::filesystem::path(profileDir) / L"AppData" / L"Local" / L"RinCast" /
+                              L"capture-pipe.json";
+        }
     }
     CloseHandle(userToken);
     return !outSid.empty() && !outPipeInfoPath.empty();
@@ -156,6 +164,7 @@ HANDLE CreateUserStreamerStopEvent(const std::wstring& userSid) {
             SetSecurityInfo(ev, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, dacl, nullptr);
         }
     }
+    if (ev) ResetEvent(ev);
     LocalFree(sd);
     return ev;
 }
@@ -384,6 +393,7 @@ void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
     g_statusHandle = RegisterServiceCtrlHandlerExW(kServiceName, ServiceCtrlHandler, nullptr);
     if (!g_statusHandle) return;
 
+    const bool comInit = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
     ReportStatus(SERVICE_START_PENDING, NO_ERROR, 3000);
 
     g_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -403,6 +413,7 @@ void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
         }
         if (jobObject) CloseHandle(jobObject);
         if (captureStopEvent) CloseHandle(captureStopEvent);
+        if (comInit) CoUninitialize();
         ReportStatus(SERVICE_STOPPED, err);
         return;
     }
@@ -426,6 +437,7 @@ void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
     std::wstring nonceHex;
     std::wstring activeUserSid;
     std::filesystem::path activePipeInfoPath;
+    bool pipeInfoDirty = false;
 
     auto rotatePipeSecrets = [&] {
         pipeName = L"RinCast.Capture." + RandomHex16();
@@ -453,6 +465,7 @@ void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
             capturePid = 0;
             activeUserSid.clear();
             activePipeInfoPath.clear();
+            pipeInfoDirty = false;
             pipeName.clear();
             nonceHex.clear();
             captureBackoffMs = userBackoffMs = 1000;
@@ -472,7 +485,8 @@ void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
             rotatePipeSecrets();
             // Write pipe secrets before launching Streamer so it configures CaptureHost
             // even if Capture's first launch attempt fails and retries later.
-            if (!WritePipeInfoFile(activePipeInfoPath, activeUserSid, pipeName, nonceHex, 0)) {
+            pipeInfoDirty = !WritePipeInfoFile(activePipeInfoPath, activeUserSid, pipeName, nonceHex, 0);
+            if (pipeInfoDirty) {
                 OutputDebugStringW(L"[WARN] RinCastService: initial WritePipeInfoFile failed\n");
             }
             captureBackoffMs = userBackoffMs = 1000;
@@ -484,13 +498,21 @@ void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
             if (LaunchCaptureHostInSession(activeSession, jobObject, pipeName, nonceHex, activeUserSid,
                                            captureProcess, capturePid)) {
                 captureStartMs = nowMs;
-                if (!WritePipeInfoFile(activePipeInfoPath, activeUserSid, pipeName, nonceHex, capturePid)) {
+                bool wrotePipeInfo = WritePipeInfoFile(activePipeInfoPath, activeUserSid, pipeName, nonceHex, capturePid);
+                if (!wrotePipeInfo) {
                     Sleep(50);
-                    WritePipeInfoFile(activePipeInfoPath, activeUserSid, pipeName, nonceHex, capturePid);
+                    wrotePipeInfo = WritePipeInfoFile(activePipeInfoPath, activeUserSid, pipeName, nonceHex, capturePid);
                 }
+                pipeInfoDirty = !wrotePipeInfo;
             } else {
                 nextCaptureAttemptMs = nowMs + captureBackoffMs;
                 captureBackoffMs = std::min<DWORD>(captureBackoffMs * 2, 15000);
+            }
+        }
+
+        if (pipeInfoDirty && userLoggedIn && !pipeName.empty()) {
+            if (WritePipeInfoFile(activePipeInfoPath, activeUserSid, pipeName, nonceHex, capturePid)) {
+                pipeInfoDirty = false;
             }
         }
 
@@ -515,6 +537,7 @@ void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
             waits[count++] = userProcess;
         }
         DWORD waitMs = 2000;
+        if (pipeInfoDirty && userLoggedIn) waitMs = std::min<DWORD>(waitMs, 250);
         if (!captureProcess && userLoggedIn && nextCaptureAttemptMs > nowMs)
             waitMs = std::min<DWORD>(waitMs, DWORD(nextCaptureAttemptMs - nowMs));
         if (!userProcess && userLoggedIn && nextUserAttemptMs > nowMs)
@@ -529,6 +552,7 @@ void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
             capturePid = 0;
             // Rotate pipe name & nonce on restart so FILE_FLAG_FIRST_PIPE_INSTANCE cannot collide
             // with an old client handle still held by RinCast Streamer.
+            pipeInfoDirty = false;
             pipeName.clear();
             nonceHex.clear();
             if (GetTickCount64() - captureStartMs > 30000) captureBackoffMs = 1000;
@@ -557,6 +581,7 @@ void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
         CloseHandle(g_stopEvent);
         g_stopEvent = nullptr;
     }
+    if (comInit) CoUninitialize();
 }
 
 int InstallService() {

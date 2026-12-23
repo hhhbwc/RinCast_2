@@ -7,6 +7,7 @@ import sys
 
 REPO = Path(__file__).resolve().parent.parent
 APP = REPO / "headset/app/src/main/cpp/app/app.cpp"
+BG_SLEEP = REPO / "headset/app/src/main/cpp/app/background_sleep_logic.h"
 SCREENS = REPO / "headset/app/src/main/cpp/app/screens.cpp"
 UI = REPO / "headset/app/src/main/cpp/ui/ui.cpp"
 WINDOW = REPO / "headset/app/src/main/cpp/ui/window.cpp"
@@ -14,10 +15,20 @@ SCENE = REPO / "headset/app/src/main/cpp/gfx/scene.cpp"
 SKY = REPO / "headset/app/src/main/cpp/gfx/sky.cpp"
 XR = REPO / "headset/app/src/main/cpp/xr/xr_context.cpp"
 XR_INPUT = REPO / "headset/app/src/main/cpp/xr/xr_input.cpp"
+HAND_SWITCH_POLICY = REPO / "headset/app/src/main/cpp/xr/hand_switch_policy.h"
 XR_LOADER = REPO / "headset/app/src/main/cpp/xr/xr_loader.cpp"
 PICO_HEADSET = REPO / "headset/app/src/main/cpp/headsets/pico/pico_headset.cpp"
 STREAM_CLIENT = REPO / "headset/app/src/main/cpp/net/stream_client.cpp"
 CLOUD = REPO / "headset/app/src/main/cpp/net/cloud.cpp"
+KEYBOARD = REPO / "headset/app/src/main/cpp/keyboard/keyboard.cpp"
+KB_LAYOUT = REPO / "headset/app/src/main/cpp/keyboard/kb_layout.cpp"
+KEYBOARD_LOGIC = REPO / "headset/app/src/main/cpp/keyboard/keyboard_logic.h"
+KB_SOUND = REPO / "headset/app/src/main/cpp/keyboard/kb_sound.cpp"
+CHARSET = REPO / "headset/app/src/main/assets/ui/charset.txt"
+UI_RENDERER = REPO / "headset/app/src/main/cpp/gfx/ui_renderer.cpp"
+TEXT_WRAP = REPO / "headset/app/src/main/cpp/gfx/text_wrap_logic.h"
+WINDOW_HIT = REPO / "headset/app/src/main/cpp/ui/window_hit_logic.h"
+STRINGS = REPO / "headset/app/src/main/cpp/app/strings.cpp"
 
 
 def compact(source: str) -> str:
@@ -44,6 +55,17 @@ def extract_function(source: str, signature: str) -> str:
     return ""
 
 
+VR_FLUSH_PATTERN = "glBindFramebuffer(GL_FRAMEBUFFER,0);glFlush();"
+# Every expression that hands a VR swapchain image back to the compositor. `[prev]` is the
+# partial-acquire rollback: those images were never drawn into, and it is listed anyway so the
+# rule is uniform and a future site cannot hide behind an unlisted shape.
+VR_RELEASE_TOKENS = (
+    "m_xr.ReleaseImage(m_vrEyeSwapchains[eye])",
+    "m_xr.ReleaseImage(m_vrEyeSwapchains[prev])",
+    "m_xr.ReleaseImage(m_vrSwapchain)",
+)
+
+
 def check_vr_layer_tracking(app_src: str) -> bool:
     code = compact(app_src)
     build_layers = compact(extract_function(app_src, "void App::BuildLayers("))
@@ -62,27 +84,62 @@ def check_vr_layer_tracking(app_src: str) -> bool:
     )
 
 
+def vr_release_sites(code: str) -> list:
+    """Every VR swapchain hand-back in a compacted function body, in program order."""
+    sites = []
+    for token in VR_RELEASE_TOKENS:
+        pos = code.find(token)
+        while pos >= 0:
+            sites.append(pos)
+            pos = code.find(token, pos + 1)
+    return sorted(sites)
+
+
+def every_vr_release_flushed(code: str, require_fence_sync: bool) -> bool:
+    # Per-site on purpose. The old form anchored on the FIRST release of each shape, so a new
+    # hand-back added above it (the R32-era stale-image reclaim loops did exactly that) was
+    # invisible: the anchor moved to a site that had no flush or fence in front of it, and the
+    # real draw-then-release site was never looked at again. Each hand-back now has to carry its
+    # own submit - and its own fence wait, since R32 D - in the window after the previous one.
+    previous = 0
+    for pos in vr_release_sites(code):
+        window = code[previous:pos]
+        flush = window.rfind(VR_FLUSH_PATTERN)
+        if flush < 0:
+            return False
+        if require_fence_sync:
+            # The fence may be taken before the submit (the split-eye path fences each eye as it
+            # draws) or after it; what is not allowed is a hand-back whose window has no fence at
+            # all, or a wait that comes before the flush instead of after it.
+            synced = window.rfind("SyncGpuBeforeRelease(", flush)
+            if synced < flush or "MakeReleaseFence()" not in window:
+                return False
+        previous = pos
+    return True
+
+
 def check_vr_flush_before_release(app_src: str) -> bool:
     latch = compact(extract_function(app_src, "void App::LatchVideo("))
     gen = compact(extract_function(app_src, "void App::GenerateFrame("))
     stats_fn = compact(extract_function(app_src, "void App::UpdateStatsLayer("))
-    pattern = "glBindFramebuffer(GL_FRAMEBUFFER,0);glFlush();"
-    latch_split_rel = latch.find("m_xr.ReleaseImage(m_vrEyeSwapchains[eye])")
-    latch_split_idx = latch.find(pattern)
-    latch_single_rel = latch.find("m_xr.ReleaseImage(m_vrSwapchain)")
-    latch_single_idx = latch.rfind(pattern, 0, latch_single_rel) if latch_single_rel > 0 else -1
-    gen_split_rel = gen.find("m_xr.ReleaseImage(m_vrEyeSwapchains[eye])")
-    gen_split_idx = gen.find(pattern)
-    gen_single_rel = gen.find("m_xr.ReleaseImage(m_vrSwapchain)")
-    gen_single_idx = gen.rfind(pattern, 0, gen_single_rel) if gen_single_rel > 0 else -1
-    stats_idx = stats_fn.find(pattern)
+    if not (every_vr_release_flushed(latch, False) and every_vr_release_flushed(gen, False)):
+        return False
+    # Both paths must exist in both functions, and the split-eye hand-backs must precede the
+    # single-swapchain one: the branches are exclusive, so an inverted layout means a path lost
+    # its release rather than that the order changed.
+    if not (latch and gen and vr_release_sites(latch) and vr_release_sites(gen)):
+        return False
+    if "m_xr.ReleaseImage(m_vrSwapchain)" not in latch or "m_xr.ReleaseImage(m_vrEyeSwapchains[eye])" not in gen:
+        return False
+    if latch.find("m_xr.ReleaseImage(m_vrEyeSwapchains[eye])") >= latch.find("m_xr.ReleaseImage(m_vrSwapchain)"):
+        return False
+    if gen.find("m_xr.ReleaseImage(m_vrEyeSwapchains[eye])") >= gen.find("m_xr.ReleaseImage(m_vrSwapchain)"):
+        return False
+    # The stats layer is not a VR eye image: it keeps its own flush-only discipline (no fence).
+    stats_idx = stats_fn.find(VR_FLUSH_PATTERN)
     stats_rel = stats_fn.rfind("m_xr.ReleaseImage(m_statsLayer)")
     return (
-        latch_split_idx >= 0 and latch_split_rel > latch_split_idx
-        and latch_single_idx > latch_split_rel and latch_single_rel > latch_single_idx
-        and gen_split_idx >= 0 and gen_split_rel > gen_split_idx
-        and gen_single_idx > gen_split_rel and gen_single_rel > gen_single_idx
-        and stats_idx >= 0 and stats_rel > stats_idx
+        stats_idx >= 0 and stats_rel > stats_idx
         and "if(m_statsLayer.imageAcquired&&!m_xr.ReleaseImage(m_statsLayer))" in stats_fn
     )
 
@@ -96,18 +153,9 @@ def check_vr_gpu_sync_before_release(app_src: str) -> bool:
         return False
     if "glClientWaitSync(" not in sync:
         return False
-    for fn in (latch, gen):
-        if "MakeReleaseFence()" not in fn:
-            return False
-        for rel in ("m_xr.ReleaseImage(m_vrEyeSwapchains[eye])", "m_xr.ReleaseImage(m_vrSwapchain)"):
-            rel_idx = fn.find(rel)
-            if rel_idx < 0:
-                return False
-            sync_idx = fn.rfind("SyncGpuBeforeRelease(", 0, rel_idx)
-            flush_idx = fn.rfind("glFlush();", 0, rel_idx)
-            if sync_idx < 0 or flush_idx < 0 or sync_idx < flush_idx:
-                return False
-    return True
+    # glFlush only promises the draws were issued; the compositor may only get an image whose
+    # draws completed. Fence creation and the wait must sit in front of EVERY hand-back.
+    return (every_vr_release_flushed(latch, True) and every_vr_release_flushed(gen, True))
 
 
 def check_motion_metadata_bytes(app_src: str) -> bool:
@@ -219,6 +267,28 @@ def check_desktop_monitor_relayout(app_src: str) -> bool:
     )
 
 
+def check_desktop_menu_stack_and_layout_persist(app_src: str) -> bool:
+    home = compact(extract_function(app_src, "Pose ComputeHomePose("))
+    dock = compact(extract_function(app_src, "Pose ComputeDockPose("))
+    enter_mode = compact(extract_function(app_src, "void App::EnterMode("))
+    build_layers = compact(extract_function(app_src, "void App::BuildLayers("))
+    desktop_idx = enter_mode.find("caseMode::Desktop:")
+    launch_idx = enter_mode.find("caseMode::LaunchingVr:")
+    desktop_branch = enter_mode[desktop_idx:launch_idx] if desktop_idx >= 0 and launch_idx > desktop_idx else ""
+    monitor_pass = build_layers.find("if(m_mode==Mode::Desktop){for(Window*w:m_windows.DrawOrder()){")
+    ui_pass = build_layers.find("for(Window*w:m_windows.DrawOrder()){if(w->kind!=WindowKind::Ui)continue;")
+    return (
+        "PanelDistanceInFrontOfMonitor(menuDist,nearestMonitorFront,0.25f)" in home
+        and "PanelDistanceInFrontOfMonitor(dockDist,nearestMonitorFront,0.20f)" in dock
+        and "std::max(0.85f,nearestMonitorFront-0.25f)" not in home
+        and "std::max(0.85f,nearestMonitorFront-0.20f)" not in dock
+        and '(prev==Mode::Vr||prev==Mode::LaunchingVr)&&m_placed.count("dock")' in desktop_branch
+        and 'ToggleWindow("dock",true);' in desktop_branch
+        and monitor_pass >= 0
+        and ui_pass > monitor_pass
+    )
+
+
 def check_ui_overlap_guards(screens_src: str, ui_src: str) -> bool:
     vr_overlay = compact(extract_function(screens_src, "void BuildVrOverlay("))
     btn = compact(extract_function(ui_src, "bool Ui::Button("))
@@ -296,15 +366,26 @@ def check_ui_scroll_thumb_clamp(ui_src: str) -> bool:
     return "constfloatbarH=std::min(r.h,std::max(40.f,r.h*r.h/contentHeight));" in begin_scroll
 
 
-def check_xr_input_hand_vs_controller_and_aim_fallback(xr_input_src: str) -> bool:
+def check_xr_input_hand_vs_controller_and_aim_fallback(xr_input_src: str, hand_switch_src: str) -> bool:
     update_ht = compact(extract_function(xr_input_src, "void XrInput::UpdateHandTracking("))
+    is_ctrl_busy = compact(extract_function(hand_switch_src, ") const {\n        const bool activeControllerPose"))
+    evaluate = compact(extract_function(hand_switch_src, ") {\n        // 1. Track"))
     return (
         "std::find(m_handProfiles.begin(),m_handProfiles.end(),activeProfile.interactionProfile)!=m_handProfiles.end()" in update_ht
         and "constboolisControllerProfile=!isHandProfile&&" in update_ht
-        and "std::find(m_controllerProfiles.begin(),m_controllerProfiles.end(),activeProfile.interactionProfile)!=m_controllerProfiles.end()" in update_ht
-        and "(isControllerProfile&&m_hands[i].active&&" in update_ht
+        and "(!haveProfile||activeProfile.interactionProfile!=XR_NULL_PATH);" in update_ht
+        and "sample.isControllerProfile=isControllerProfile;" in update_ht
+        and "sample.poseActiveOrValid=m_hands[i].active||m_hands[i].aimValid||m_hands[i].gripValid;" in update_ht
+        and "if(m_handSwitch[i].IsControllerBusy(sample)){" in update_ht
+        and "constboolactiveControllerPose=s.isControllerProfile&&s.poseActiveOrValid;" in is_ctrl_busy
+        and "(activeControllerPose&&(s.controllerInput||recentControllerActivity))" in is_ctrl_busy
+        and "constboolactiveControllerPose=s.isControllerProfile&&s.poseActiveOrValid;" in evaluate
+        and "(activeControllerPose&&(s.controllerInput||recentControllerActivity))" in evaluate
         and "if(isHandProfile&&(m_legacyPicoSkippedExtHand||!m_aimPoseActive[i]))h.aimValid=false;" in update_ht
-        and "if(!h.aimValid){" in update_ht
+        # The derived aim must be gated on live joint data: a failed locate leaves `joints`
+        # untouched, and a pointing ray built from it is a fabricated aim. (xr_input.cpp now
+        # caches joints only when jointsActive, so the fallback asks for the same flag.)
+        and "if(!h.aimValid&&jointsActive){" in update_ht
         and "joints[XR_HAND_JOINT_PALM_EXT]" in update_ht
         and "joints[XR_HAND_JOINT_INDEX_PROXIMAL_EXT]" in update_ht
         and "h.aim=aimPose;h.aimValid=true;" in update_ht
@@ -313,21 +394,29 @@ def check_xr_input_hand_vs_controller_and_aim_fallback(xr_input_src: str) -> boo
 
 def check_codec_fallback_preserved_on_non_codec_settings(app_src: str) -> bool:
     fn = compact(extract_function(app_src, "void App::ApplyStreamSettings("))
-    return (
+    # The lock guard is scoped to the codec-fallback clear only; the network send must stay
+    # outside it so a blocked control write cannot stall the decoder thread.
+    locked_clear_then_send = (
+        '{std::lock_guardlock(m_decoderMutex);'
         'if(previousSnapshot.value("codec",std::string())!=m_settings.codec||'
         'previousSnapshot.value("tenBit",false)!=m_settings.tenBit){'
-        "m_runtimeCodecFallback.clear();m_decoderFailStreak.clear();}"
-        in fn
+        'm_runtimeCodecFallback.clear();m_decoderFailStreak.clear();}}'
+        'm_displayHzForPc=0;m_displayOffSince=-1;'
+        'if(m_client.GetState()==StreamClient::State::Connected)'
+        'm_client.SendControl(SettingsUpdateForPc());'
     )
+    return locked_clear_then_send in fn
 
 
 def check_pico_desktop_input_and_ray_hardening(
-    app_src: str, xr_src: str, xr_input_src: str, scene_src: str, pico_headset_src: str
+    app_src: str, xr_src: str, xr_input_src: str, hand_switch_src: str, scene_src: str, pico_headset_src: str
 ) -> bool:
     xr_init = compact(extract_function(xr_input_src, "bool XrInput::Init("))
     xr_update = compact(extract_function(xr_input_src, "void XrInput::Update("))
     xr_locate = compact(extract_function(xr_input_src, "void XrInput::Locate("))
     xr_ht = compact(extract_function(xr_input_src, "void XrInput::UpdateHandTracking("))
+    is_ctrl_busy = compact(extract_function(hand_switch_src, ") const {\n        const bool activeControllerPose"))
+    evaluate = compact(extract_function(hand_switch_src, ") {\n        // 1. Track"))
     xr_poll = compact(extract_function(xr_src, "bool XrContext::PollEvents("))
     xr_res = compact(extract_function(xr_src, "const char* XrResultString("))
     app_input = compact(extract_function(app_src, "void App::UpdateInput("))
@@ -344,7 +433,10 @@ def check_pico_desktop_input_and_ray_hardening(
         and "h.active=aimPoseActive||gripPoseActive;" in xr_update
         and "if(!h.aimValid&&h.gripValid){h.aim=h.grip;h.aimValid=true;}" in xr_locate
         and "constboolexplicitControllerProfile=haveProfile&&activeProfile.interactionProfile!=XR_NULL_PATH&&isControllerProfile;" in xr_ht
-        and "(explicitControllerProfile&&!m_simultaneous&&(m_hands[i].active||m_hands[i].aimValid||m_hands[i].gripValid))" in xr_ht
+        and "sample.explicitControllerProfile=explicitControllerProfile;" in xr_ht
+        and "sample.simultaneous=m_simultaneous;" in xr_ht
+        and "(s.explicitControllerProfile&&!s.simultaneous&&(s.poseActiveOrValid||s.controllerInput))" in is_ctrl_busy
+        and "(s.explicitControllerProfile&&!s.simultaneous&&(s.poseActiveOrValid||s.controllerInput))" in evaluate
         and "m_hands[i].thumbstickClick||" in xr_ht
         and "m_hands[i].touchTrigger||" in xr_ht
         and "constPose&motionPose=m_hands[i].gripValid?m_hands[i].grip:m_hands[i].aim;" in xr_ht
@@ -370,20 +462,489 @@ def check_stream_client_and_cloud_guards(stream_client_src: str, cloud_src: str)
     run_fn = extract_function(stream_client_src, "void StreamClient::Run(")
     burst_loop = compact(extract_function(run_fn, "for (int burst = 0;"))
     run_compact = compact(run_fn)
+    disc_run = compact(extract_function(stream_client_src, "void Discovery::Run()"))
+    disconnect_fn = compact(extract_function(stream_client_src, "void StreamClient::Disconnect()"))
+    connect_fn = compact(extract_function(stream_client_src, "void StreamClient::Connect("))
+    send_ctrl = compact(extract_function(stream_client_src, "void StreamClient::SendControl("))
+    on_packet = compact(extract_function(stream_client_src, "void StreamClient::OnPacket("))
+    poll_timeouts = compact(extract_function(stream_client_src, "bool StreamClient::PollReassemblyTimeouts("))
     reset_stream = compact(extract_function(stream_client_src, "void StreamClient::ResetStream("))
+    quantiles_ex = compact(extract_function(stream_client_src, "StreamClient::DecodeQuantiles StreamClient::PeekDecodeQuantiles("))
+    send_fb_raw = extract_function(stream_client_src, "void StreamClient::SendFeedback(")
+    send_fb_lock_pos = send_fb_raw.find("std::lock_guard lock(m_streamsMutex);")
+    send_fb_lock_open = send_fb_raw.rfind("{", 0, send_fb_lock_pos) if send_fb_lock_pos >= 0 else -1
+    send_fb_lock_raw = extract_function(send_fb_raw[send_fb_lock_open:], "{") if send_fb_lock_open >= 0 else ""
+    send_fb_locked = compact(send_fb_lock_raw)
+    send_fb_after_lock = send_fb_raw[send_fb_lock_open + len(send_fb_lock_raw):] if send_fb_lock_raw else ""
+    send_fb_emit_raw = extract_function(send_fb_after_lock, "if (emitRxDiag)")
+    send_fb_emit = compact(send_fb_emit_raw)
     cloud_run = compact(extract_function(cloud_src, "void Cloud::Run()"))
+    cloud_signout = compact(extract_function(cloud_src, "void Cloud::SignOut()"))
+    self_disc_pos = disconnect_fn.find("if(g_activeClientThread==this){m_running.store(false);m_state=State::Failed;return;}")
+    life_lock_pos = disconnect_fn.find("std::lock_guardlifecycle(m_lifecycleMutex);")
+    connect_self_pos = connect_fn.find("if(g_activeClientThread==this){")
+    connect_life_pos = connect_fn.find("std::lock_guardlifecycle(m_lifecycleMutex);")
     return (
         "constexprintkMaxBurst=64;" in run_compact
         and "m_socket.RecvFrom(buf,sizeof(buf),from,burst==0?2:0)" in burst_loop
         and "c->HandleDatagram(buf,size_t(n),from);" in burst_loop
         and "m_peers" not in burst_loop
+        and "if(ShouldPollReassemblyExpire(now,nextExpirePollNs)){PollReassemblyTimeouts(now);}" in run_compact
+        and "if(r->HasPendingLoss()){m_feedbackNow.store(true,std::memory_order_relaxed);}" in on_packet
+        and "StreamReassemblyExpireNs(id,m_remote,m_vpn)" in poll_timeouts
+        and "m_pendingKeyframe[id]=true;" in poll_timeouts
+        and "m_feedbackNow.store(true,std::memory_order_relaxed);" in poll_timeouts
         and "m_feedbackNow=true;" in reset_stream
+        and "q.p99=samples[size_t((samples.size()-1)*99/100)];" in quantiles_ex
+        and "m_decodeCount=0;" not in quantiles_ex
+        and "AccumulateWeightedDiagSample(m_rxDiagQueueMs,m_rxDiagQueueSamples," in send_fb_locked
+        # Each of the three averages is divided by its own weight: a window without a figure for
+        # one of them (the PC sends none) must not pull that average down.
+        and "AccumulateWeightedDiagSample(m_rxDiagDecodeMs,m_rxDiagDecodeSamples,fb.decodeMs,frameWeight);" in send_fb_locked
+        and "AccumulateWeightedDiagSample(m_rxDiagNetworkMs,m_rxDiagNetworkSamples,fb.networkMs,frameWeight);" in send_fb_locked
+        and "AccumulateWeightedDiagSample(m_rxDiagLatencyMs,m_rxDiagLatencySamples,fb.totalLatencyMs,frameWeight);" in send_fb_locked
+        # Snapshot and zero m_rxDiag* under m_streamsMutex, then compute and log strictly from locals outside the lock.
+        and "emitRxDiag=true;" in send_fb_locked
+        and "rxDiagSecs=double(now-m_rxDiagStartNs)/1e9;" in send_fb_locked
+        and "rxDiagBytes=m_rxDiagBytes;" in send_fb_locked
+        and "rxDiagFragRecv=m_rxDiagFragRecv;" in send_fb_locked
+        and "rxDiagFragRecovered=m_rxDiagFragRecovered;" in send_fb_locked
+        and "rxDiagFragLost=m_rxDiagFragLost;" in send_fb_locked
+        and "rxDiagFramesLost=m_rxDiagFramesLost;" in send_fb_locked
+        and "rxDiagQueueSamples=m_rxDiagQueueSamples;" in send_fb_locked
+        and "rxDiagDecodeSamples=m_rxDiagDecodeSamples;" in send_fb_locked
+        and "rxDiagNetworkSamples=m_rxDiagNetworkSamples;" in send_fb_locked
+        and "rxDiagLatencySamples=m_rxDiagLatencySamples;" in send_fb_locked
+        and "rxDiagQueueMs=m_rxDiagQueueMs;" in send_fb_locked
+        and "rxDiagDecodeMs=m_rxDiagDecodeMs;" in send_fb_locked
+        and "rxDiagNetworkMs=m_rxDiagNetworkMs;" in send_fb_locked
+        and "rxDiagLatencyMs=m_rxDiagLatencyMs;" in send_fb_locked
+        and "rxDiagBaseMs=m_rxDiagBaseMs;" in send_fb_locked
+        and "rxDiagBaseSeen=m_rxDiagBaseSeen;" in send_fb_locked
+        and "m_rxDiagStartNs=now;" in send_fb_locked
+        and "m_rxDiagBytes=m_rxDiagFragRecv=m_rxDiagFragRecovered=m_rxDiagFragLost=0;" in send_fb_locked
+        and "m_rxDiagFramesLost=m_rxDiagSamples=m_rxDiagQueueSamples=0;" in send_fb_locked
+        and "m_rxDiagDecodeSamples=m_rxDiagNetworkSamples=m_rxDiagLatencySamples=0;" in send_fb_locked
+        and "m_rxDiagQueueMs=m_rxDiagDecodeMs=m_rxDiagNetworkMs=m_rxDiagLatencyMs=0;" in send_fb_locked
+        and "m_rxDiagBaseMs=0;" in send_fb_locked
+        and "m_rxDiagBaseSeen=false;" in send_fb_locked
+        and "RC_LOGI(" not in send_fb_locked
+        and "m_rxDiag" not in send_fb_emit
+        and "constuint32_tfragTotal=rxDiagFragRecv+rxDiagFragRecovered+rxDiagFragLost;" in send_fb_emit
+        and "constdoublelossPct=fragTotal?double(rxDiagFragLost)*100.0/fragTotal:0.0;" in send_fb_emit
+        and "constuint32_tframesLostRate=rxDiagFramesLost?std::max<uint32_t>(1u,uint32_t(double(rxDiagFramesLost)/rxDiagSecs+0.5)):0u;" in send_fb_emit
+        and "constdoublequeueAvgMs=rxDiagQueueSamples?(rxDiagQueueMs/rxDiagQueueSamples):0.0;" in send_fb_emit
+        and "constdoubledecodeAvgMs=rxDiagDecodeSamples?(rxDiagDecodeMs/rxDiagDecodeSamples):0.0;" in send_fb_emit
+        and "constdoublenetworkAvgMs=rxDiagNetworkSamples?(rxDiagNetworkMs/rxDiagNetworkSamples):0.0;" in send_fb_emit
+        and "constdoublelatencyAvgMs=rxDiagLatencySamples?(rxDiagLatencyMs/rxDiagLatencySamples):0.0;" in send_fb_emit
+        and '"rc vr rx 1s: %.1f Mbps in, loss %.1f%% (%u frags lost of %u, FEC recovered %u), "' in send_fb_emit_raw
+        and '"%u frames lost/s, queue %.1f ms, decode %.1f ms, net spread %.1f ms, total latency %.1f ms, "' in send_fb_emit_raw
+        and '"delayBase %s ms"' in send_fb_emit_raw
+        and "double(rxDiagBytes)*8.0/rxDiagSecs/1e6,lossPct,rxDiagFragLost,fragTotal,rxDiagFragRecovered,"
+            "framesLostRate,queueAvgMs,decodeAvgMs,networkAvgMs,latencyAvgMs,baseBuf" in send_fb_emit
         and "if(m_state==SignInState::SignedIn)m_pcs=std::move(pcs);" in cloud_run
+        and "ActiveClientThreadGuardthreadGuard(this);" in run_compact
+        and self_disc_pos >= 0
+        and life_lock_pos > self_disc_pos
+        # R33: Connect has the same self-thread hazard (it reassigns the joinable m_thread and takes
+        # m_lifecycleMutex), and its guard must also precede the lifecycle lock. Pinned separately from
+        # Disconnect so neither site can silently drop the check while the other one keeps it alive.
+        and connect_self_pos >= 0
+        and connect_life_pos > connect_self_pos
+        and "if(n<0&&m_running)rc::SleepMs(50);" in disc_run
+        and "message.dump(-1,'',false,json::error_handler_t::replace)" in send_ctrl
+        and "hello.dump(-1,'',false,json::error_handler_t::replace)" in run_compact
+        and "std::unique_lockrefreshLock(m_refreshMutex,std::try_to_lock);" in cloud_signout
+        # R33: SignOut's disk clear is deferred behind a try_to_lock, and the enqueued request
+        # re-checks under m_mutex before it may wipe the stored credentials. The re-check must refuse
+        # a session that signed in again; spelling that "== SignedOut" or "!= SignedIn" is the same
+        # guard here (an in-flight re-login has no tokens in m_refresh yet, and the request thread
+        # serialises the clear ahead of that login's own persist). A bare `stillSignedOut = true;`
+        # is the clobber this pins, and the mutation below proves it.
+        and re.search(
+            r"stillSignedOut=m_refresh\.empty\(\)&&m_state(?:==SignInState::SignedOut|!=SignInState::SignedIn);",
+            cloud_signout,
+        ) is not None
+    )
+
+
+def check_vr_overlay_state_and_audio_controls(app_src: str, screens_src: str) -> bool:
+    disconnect = compact(extract_function(app_src, "void App::DisconnectNow("))
+    enter_mode = compact(extract_function(app_src, "void App::EnterMode("))
+    home_idx = enter_mode.find("caseMode::Home:")
+    conn_idx = enter_mode.find("caseMode::Connecting:")
+    launch_idx = enter_mode.find("caseMode::LaunchingVr:")
+    vr_idx = enter_mode.find("caseMode::Vr:")
+    if min(home_idx, conn_idx, launch_idx, vr_idx) < 0:
+        return False
+    home_branch = enter_mode[home_idx:conn_idx]
+    launch_branch = enter_mode[launch_idx:vr_idx]
+    vr_branch = enter_mode[vr_idx:]
+
+    vr_overlay = compact(extract_function(screens_src, "void BuildVrOverlay("))
+    build_fn = compact(extract_function(screens_src, "void Build("))
+    return (
+        "m_vrOverlay=false;" in disconnect
+        and "m_vrOverlay=false;" in home_branch
+        and "m_vrOverlay=false;" in launch_branch
+        and "m_vrOverlay=false;" in vr_branch
+        and 'make("vr-overlay",1040,236,1.02f,false,BuildVrOverlay);' in build_fn
+        and 'ui.Button("vr-mic",' in vr_overlay
+        and "Platform::HasMicPermission()" in vr_overlay
+        and 'ui.Bar("vr-vol",' in vr_overlay
+        and "rc::bounds::kSpeakerVolumeMin,rc::bounds::kSpeakerVolumeMax" in vr_overlay
+        and 'ui.Bar("vr-mic-vol",' in vr_overlay
+        and "rc::bounds::kMicVolumeMin,rc::bounds::kMicVolumeMax" in vr_overlay
+        and "app.ApplyAudioRuntimeFromSettings();" in vr_overlay
+        and 'if(vrVolDirty&&!ui.IsHeld("vr-vol")){vrVolDirty=false;app.SaveSettings();}' in vr_overlay
+        and 'if(vrMicVolDirty&&!ui.IsHeld("vr-mic-vol")){vrMicVolDirty=false;app.ApplyStreamSettings();}' in vr_overlay
+    )
+
+
+def check_ui_round8_fixes(screens_src: str, ui_src: str, window_src: str, ui_renderer_src: str,
+                          text_wrap_src: str, window_hit_src: str, strings_src: str) -> bool:
+    build_main = compact(extract_function(screens_src, "void BuildMain("))
+    build_dock = compact(extract_function(screens_src, "void BuildDock("))
+    toggle_menu = compact(extract_function(screens_src, "void ToggleMenu("))
+    vr_overlay = compact(extract_function(screens_src, "void BuildVrOverlay("))
+    flush_fn = compact(extract_function(screens_src, "void FlushPendingSaves("))
+    reset_armed = compact(extract_function(screens_src, "void ResetDisconnectArmed("))
+    page_pcs = compact(extract_function(screens_src, "void PageComputers("))
+    controllers = compact(extract_function(screens_src, "void PageControllers("))
+    ui_check = compact(extract_function(ui_src, "bool Ui::Check("))
+    ui_radio = compact(extract_function(ui_src, "bool Ui::Radio("))
+    ui_row = compact(extract_function(ui_src, "bool Ui::Row("))
+    wm_update = compact(extract_function(window_src, "void WindowManager::Update("))
+    wrap_fn = compact(extract_function(ui_renderer_src, "float UiRenderer::WrapText("))
+    wrap_logic = compact(text_wrap_src)
+    hit_logic = compact(window_hit_src)
+    trouble_pos = build_main.find("if(trouble&&!wasTrouble)")
+    nav_pos = build_main.find("names[kPageCount]")
+    return (
+        # Held press stays with the capturing window and tracks the pane past its edge.
+        "m_pressWindowId=hit.window->id;" in wm_update
+        and "m_pressWindowId.clear();" in wm_update
+        and "haveUv=ProjectContentUv(w,hands[h].origin,hands[h].dir,uv);" in wm_update
+        and "bool ProjectContentUv(" in window_src
+        and "requireBounds,float&tOut,float&uOut,float&vOut)" in hit_logic
+        and hit_logic.count("if(requireBounds&&") >= 2
+        and "if(z>R)continue;" in hit_logic
+        and "if(m_pressHand>=0&&hands[m_pressHand].triggerReleased){m_pressHand=-1;m_pressWindowId.clear();}" in wm_update
+        # Wrapping logic lives in a testable header; height limits truncate with an ellipsis.
+        and '#include "text_wrap_logic.h"' in ui_renderer_src
+        and "WrapTextLines(" in wrap_fn
+        and "text,r.w,lineHeight,r.h," in wrap_fn
+        and "maxLines=static_cast<int>(std::floor((maxHeight+0.5f)/lineHeight));" in wrap_logic
+        and "IsCjkCodepoint(" in wrap_logic
+        and "finishWithEllipsis(cur,wStart,sep);" in wrap_logic
+        and "if(addSpace&&!all.empty())all.push_back('');" in wrap_logic
+        and "while (bestCut > 0 && text[bestCut - 1] == ' ') --bestCut;" in ui_renderer_src
+        # Per-surface two-press arm timers, reset when leaving computers or disconnecting.
+        and "float g_disconnectArmedPage = -100.f;" in screens_src
+        and "float g_disconnectArmedDock = -100.f;" in screens_src
+        and "float g_disconnectArmedOverlay = -100.f;" in screens_src
+        and re.search(r"\bg_disconnectArmed\b", compact(screens_src)) is None
+        and "g_disconnectArmedPage=g_disconnectArmedDock=g_disconnectArmedOverlay=-100.f;" in reset_armed
+        and "g_disconnectArmedPage<4.f" in page_pcs
+        and "g_disconnectArmedDock<4.f" in build_dock
+        and "g_disconnectArmedOverlay<4.f" in vr_overlay
+        # Losing the connection switches to the computers page before anything is drawn that frame.
+        and 0 <= trouble_pos < nav_pos
+        and "if(!connected){ResetDisconnectArmed();g_stopSteamVrArmed=-100.f;}" in build_main
+        and "if(g_page!=kVrGames)FlushVrQualitySettings(app);" in build_main
+        # Dock widths sized from the normal label, reserving the longer armed label up front.
+        and 'constfloatpressAgainW=R.GetFont().Measure(Tr("btn.pressAgain"),18.f,Face::SemiBold);' in build_dock
+        and "if(isDisconnect||isStopSteamVr)measured=std::max(measured,pressAgainW);" in build_dock
+        and "constfloatkMinBtn=64.f;" in build_dock
+        # Deferred slider saves flush when the page/window goes away.
+        and "FlushPendingSaves(app);Background(ui,r);" in build_dock
+        and "FlushPendingSaves(app);" in toggle_menu
+        and "FlushPendingSaves(app);" in vr_overlay
+        and "FlushPendingSaves(app);" in build_main
+        and "(!homeShown||g_page!=kControllers)" in flush_fn
+        and 'if(!app.IsVisible("vr-overlay")){' in flush_fn
+        and "bool&dragDeadzoneDirty=g_ctrlDeadzoneDirty;" in controllers
+        and "bool&vrVolDirty=g_vrVolDirty;" in vr_overlay
+        and "bool&vrMicVolDirty=g_vrMicVolDirty;" in vr_overlay
+        and 'if(!app.IsVisible("home")&&g_page==kGames&&Connected(app))app.RequestGames();' in toggle_menu
+        # Localized screen-reader text.
+        and 'Tr("speech.selected")' in ui_radio
+        and 'Tr("speech.selected")' in ui_row
+        and 'Tr("speech.on")' in ui_check and 'Tr("speech.off")' in ui_check
+        and '"speech.selected"' in strings_src
+        and '"vr.decodeWallAction"' in strings_src
+        and '"vr.foveatedExternalPc"' in strings_src
+    )
+
+
+def check_keyboard_super_and_shortcuts(keyboard_src: str, kb_layout_src: str) -> bool:
+    press_fn = compact(extract_function(keyboard_src, "void Keyboard::Press("))
+    bar_items = compact(extract_function(kb_layout_src, "Row Data::BarItems("))
+    return (
+        'elseif(a=="super"){m_st.meta=LockTap("super",m_st.meta,m_now);}' in press_fn
+        and "ResolveMinimalFnKey((*digitKey)[0])" in press_fn
+        and "ResolveShortcutCombo(a,combo)" in press_fn
+        and 'if(a=="ctrl-alt-del")Flash("Ctrl+Alt+Del",1.2f);' in press_fn
+        and '"win-v"' in bar_items
+        and '"ctrl-alt-del"' in bar_items
+    )
+
+
+def check_keyboard_ime_badge(keyboard_src: str, kb_layout_src: str, logic_src: str, app_src: str,
+                             charset: str) -> bool:
+    # The PC's input method on the keyboard's bar: shown only once the PC has said what it is,
+    # part of the bar's layout (so the bar is laid out again when it changes), tapped to switch
+    # the input method over, forgotten when the PC goes, and drawn with glyphs the font has.
+    press_fn = compact(extract_function(keyboard_src, "void Keyboard::Press("))
+    size_fn = compact(extract_function(keyboard_src, "void Keyboard::Size("))
+    sig = compact(extract_function(keyboard_src, "struct LayoutSig {"))
+    set_fn = compact(extract_function(keyboard_src, "void Keyboard::SetPcImeState("))
+    control_fn = compact(extract_function(app_src, "void App::HandleControl("))
+    disconnect_fn = compact(extract_function(app_src, "void App::DisconnectNow("))
+    bar_items = compact(extract_function(kb_layout_src, "Row Data::BarItems("))
+    badge = compact(extract_function(logic_src, "inline std::string ImeBadge("))
+    parse = compact(extract_function(logic_src, "inline ImeMode ParseImeMode("))
+    return (
+        'elseif(a=="ime"){RC_LOGI("Keyboard:askedthePCtoswitchitsinputmethod");if(m_out.imeToggle)m_out.imeToggle();}'
+        in press_fn
+        and 'k.act=="swipe"||k.act=="ime";' in press_fn
+        and "conststd::stringime=ImeBadge(m_st.ime);" in size_fn
+        # The badge's presence is layout geometry (the bar makes room for it, and the keys are
+        # laid out again only for geometry); its glyph is style (a badge change does not drop
+        # what is held or being typed).
+        and "constLayoutSigcur{m_st.layout,m_st.page,m_st.lang,m_st.fmt,m_conf.bar,m_conf.bottom,m_st.lgroup,"
+            "!ime.empty(),m_st.words,directVk," in size_fn
+        and "constboolsameGeom=sameOwner&&g_kbCache.sig.sameGeometry(cur);" in size_fn
+        and "constboolsameStyle=sameOwner&&g_kbCache.sig.sameStyle(cur);" in size_fn
+        and "if(!sameGeom){for(intsl=0;sl<2;sl++)CancelSlot(sl);" in size_fn
+        and "elseif(!sameStyle){Layout();g_kbCache.sig=cur;relaid=true;}" in size_fn
+        and "returnhasImeBadge==o.hasImeBadge&&words==o.words&&" in sig
+        and "bottom==o.bottom&&lgroup==o.lgroup;}" in sig
+        and "returnswipe==o.swipe&&curved==o.curved&&panel==o.panel&&theme==o.theme&&ime==o.ime;" in sig
+        and "if(now==m_st.ime)return;m_st.ime=std::move(now);" in set_fn
+        and 'conststd::stringime=ImeBadge(st.ime);if(!ime.empty()){Keybadge=t("ime",ime,"Inputmethod",false);'
+        'badge.on=st.ime.mode==ImeMode::Native;bar.insert(bar.begin(),badge);}' in bar_items
+        and 'if(mode=="native")returnImeMode::Native;' in parse
+        and 'if(mode=="alphanumeric")returnImeMode::Alphanumeric;' in parse
+        and 'caseImeMode::Unknown:return"";' in badge
+        and 'caseImeMode::Alphanumeric:return"EN";' in badge
+        and "中" in badge
+        and "あ" in badge
+        # The charset lists what is not ASCII: the two glyphs the badge borrows from it.
+        and all(ch in charset for ch in "中あ")
+        and 'kbOut.imeToggle=[this]{m_client.SendControl({{"type",rc::msg::kImeToggle}});};' in compact(app_src)
+        and '}elseif(type==rc::msg::kImeState){'
+        'm_keyboard.SetPcImeState(kb::ParseImeMode(JsonString(m,"mode")),JsonString(m,"lang"));}' in control_fn
+        and 'm_keyboard.SetPcImeState(kb::ImeMode::Unknown,"");' in disconnect_fn
+    )
+
+
+def check_keyboard_round8_fixes(keyboard_src: str, kb_layout_src: str, logic_src: str, sound_src: str) -> bool:
+    # Round 8 keyboard audit fixes (A -> fix -> B review): layout/style split, held-key and
+    # typing correctness, ray hover, tooltip / flick-guide clamping, swipe warming off the
+    # render thread, and the small input/visual polish. Each string pins one fixed spot.
+    press_fn = compact(extract_function(keyboard_src, "void Keyboard::Press("))
+    pressed_fn = compact(extract_function(keyboard_src, "void Keyboard::Pressed("))
+    timers_fn = compact(extract_function(keyboard_src, "void Keyboard::Timers("))
+    repeat_fn = compact(extract_function(keyboard_src, "std::string Keyboard::RepeatText("))
+    type_char_fn = compact(extract_function(keyboard_src, "void Keyboard::TypeChar("))
+    tap_char_fn = compact(extract_function(keyboard_src, "bool Keyboard::TapCharVk("))
+    swipe_lang_fn = compact(extract_function(keyboard_src, "std::string Keyboard::SwipeLang("))
+    real_swipe_fn = compact(extract_function(keyboard_src, "bool Keyboard::RealSwipe("))
+    warm_swipe_fn = compact(extract_function(keyboard_src, "void Keyboard::WarmSwipe("))
+    warm_loop_fn = compact(extract_function(keyboard_src, "void Keyboard::WarmLoop("))
+    finish_fn = compact(extract_function(keyboard_src, "void Keyboard::FinishSwipe("))
+    note_fn = compact(extract_function(keyboard_src, "void Keyboard::NoteWord("))
+    replace_fn = compact(extract_function(keyboard_src, "void Keyboard::NoteWordReplaceLast("))
+    size_fn = compact(extract_function(keyboard_src, "void Keyboard::Size("))
+    update_words_fn = compact(extract_function(keyboard_src, "void Keyboard::UpdateWords("))
+    layout_fn = compact(extract_function(keyboard_src, "void Keyboard::Layout("))
+    draw_fn = compact(extract_function(keyboard_src, "void Keyboard::Draw("))
+    drawkeys_fn = compact(extract_function(keyboard_src, "void Keyboard::DrawKeys("))
+    overlays_fn = compact(extract_function(keyboard_src, "void Keyboard::DrawOverlays("))
+    item_at_fn = compact(extract_function(keyboard_src, "int Keyboard::ItemAt("))
+    input_fn = compact(extract_function(keyboard_src, "void Keyboard::Input("))
+    conf_fn = compact(extract_function(keyboard_src, "void Keyboard::ConfChanged("))
+    setvis_fn = compact(extract_function(keyboard_src, "void Keyboard::SetVisible("))
+    dtor = compact(extract_function(keyboard_src, "Keyboard::~Keyboard("))
+    logic = compact(logic_src)
+    sound = compact(sound_src)
+    bar_items = compact(extract_function(kb_layout_src, "Row Data::BarItems("))
+    return (
+        # --- layout signature: geometry drops held keys, style does not
+        "boolsameGeometry(constLayoutSig&o)const{returnhasImeBadge==o.hasImeBadge&&words==o.words&&" in compact(keyboard_src)
+        and "elseif(!sameStyle){Layout();g_kbCache.sig=cur;relaid=true;}" in size_fn
+        and "if(relaid&&m_st.swipe&&m_st.page==\"abc\")WarmSwipe();" in size_fn
+        # --- layout rows: pages taller than the letter page make room; bar spacers scale by w
+        and "constintlayoutRows=std::max(refRows,int(rows.size()));" in layout_fn
+        and "need.push_back(k.spacer?barH*0.7f*k.w:barH*factor+m_gap);" in layout_fn
+        and "constfloatby=below?top+layoutRows*m_uph+m_gap*0.6f:top;" in layout_fn
+        and "?(layoutRows-int(rows.size()))/2.f:float(layoutRows-int(rows.size()));" in layout_fn
+        and "constfloatgy=below&&!bar.empty()?by+barH+m_gap*2.0f:y0+layoutRows*m_uph+m_gap*0.6f;" in layout_fn
+        # --- language picker text size cached until the layout changes
+        and "m_panel={};}m_pickCapDirty=true;}" in layout_fn
+        and "if(m_pickCapDirty){" in draw_fn
+        # --- held keys: DirectVk hold-for-shift, hold-shift keeps the pre-press char, repeat reads after Press
+        and "if(DirectVkActive()&&m_conf.hold!=\"shift\")return\"\";" in repeat_fn
+        and "constboolmodsBefore=m_st.ctrl||m_st.altm||m_st.meta||m_st.fn;"
+            "conststd::stringtypedBefore=m_conf.hold==\"shift\"?RepeatText(k):std::string();Press(k);"
+            "conststd::stringtext=m_conf.hold==\"shift\"?typedBefore:(modsBefore?std::string():RepeatText(k));" in pressed_fn
+        and "s.pressedUntil=now+0.11f;" in pressed_fn
+        and "if(m_repeat&&m_repeat->slot!=sl){m_repeat.reset();}" in pressed_fn
+        and "if(r->first){TypeChar(alt);NoteWord(k,alt);Sound(false);m_lastPress=now;}"
+            "elseif(alt!=r->text){Tap(VK_BACK,false,false);TypeChar(alt);NoteWordReplaceLast(alt);Sound(false);}"
+            "if(r->first||alt!=r->text)m_lastChar=Length(alt)==1?alt:\"\";"
+            "if(m_st.shift){if(ShiftHeld())m_shiftTyped=true;elsem_st.shift=false;}m_repeat.reset();" in timers_fn
+        and "TypeChar(r->text);NoteWord(k,r->text);m_lastChar=Length(r->text)==1?r->text:\"\";"
+            "if(r->first){r->first=false;r->next=now+0.3f;m_lastPress=now;"
+            "if(m_st.shift){if(ShiftHeld())m_shiftTyped=true;elsem_st.shift=false;}r->text=RepeatText(k);}}" in timers_fn
+        and "if(m_repeat&&m_repeat->next<=now){if(m_repeat->since<0)m_repeat->since=now;"
+            "constboolaccelerates=k.act==\"back\"||k.act==\"del\"||k.act==\"left\"||k.act==\"right\";"
+            "m_repeat->next=now+kb::RepeatInterval(now-m_repeat->since,accelerates);}" in timers_fn
+        and "!(g_kbCache.owner==this&&g_kbCache.hasCapsKey)){m_st.caps=true;" in timers_fn
+        and "constboolpressShift=needShift||(mods&&m_st.shift);if(pressShift&&m_out.key)m_out.key(VK_SHIFT,true);"
+            "Tap(vk,true,false);if(pressShift&&m_out.key)m_out.key(VK_SHIFT,false);" in tap_char_fn
+        and "voidKeyboard::TypeChar(conststd::string&c){if(DirectVkActive()&&c.size()==1&&TapCharVk(c,false))return;"
+            "TypeText(c);}" in type_char_fn
+        and "if(!TapCharVk(c,mods))TypeText(c);" in press_fn
+        and "if((k.ch||k.sym||k.ins)&&m_st.shift){" in press_fn
+        and "if(!m_st.swipe){m_swipeProbe=false;}"
+            "elseif(lang.kana||lang.romaji||!lang.ime.empty()||lang.flick){Flash(\"Swipetypingisn'tavailablefor\"+lang.name+\"yet\");}"
+            "elseif(DirectVkActive()){Flash(\"SwipetypingisoffwhiletypingtothePCdirectly\");}"
+            "else{m_swipeProbe=true;WarmSwipe();}" in press_fn
+        # --- word bar sees what was really typed
+        and "conststd::stringc=k.ch?(typed.empty()?CharFor(k):typed):\"\";" in note_fn
+        and "voidKeyboard::NoteWordReplaceLast(conststd::string&c){if(!m_st.words||DirectVkActive()||m_curWord.empty()||"
+            "Length(c)!=1)return;" in replace_fn
+        and "autocs=Chars(m_curWord);if(cs.empty())return;cs.back()=c;" in replace_fn
+        # --- swipe warming on a worker thread; SwipeLang never waits for it and never parses
+        and "m_warmStop=true;}m_warmCv.notify_one();if(m_warmThread.joinable())m_warmThread.join();" in dtor
+        and "if(!m_decoder||!m_st.swipe)return;" in warm_swipe_fn
+        and "if(lang.kana||lang.romaji||!lang.ime.empty()||lang.flick)return;" in warm_swipe_fn
+        and "autokeys=m_st.page==\"abc\"?SwipeKeys(nullptr):std::map<std::string,Pt>{};"
+            "if(keys.empty()&&!m_swipeProbe)return;" in warm_swipe_fn
+        and "if(!m_warmThread.joinable())m_warmThread=std::thread([this]{WarmLoop();});" in warm_swipe_fn
+        and "m_decoder->Warm(code,keys);boolok=false;{std::lock_guard<std::recursive_mutex>dl(m_decoder->Lock());"
+            "ok=m_decoder->Available(code);}{std::lock_guard<std::mutex>l(m_warmLock);"
+            "m_warmDoneCode=code;m_warmDoneOk=ok;}if(code!=\"en\"){boolmore=false;"
+            "{std::lock_guard<std::mutex>l(m_warmLock);more=m_warmWanted||m_warmStop;}"
+            "if(!more)m_decoder->Warm(\"en\",{});}" in warm_loop_fn
+        and "if(lang.kana||lang.romaji||!lang.ime.empty()||lang.flick)return\"\";" in swipe_lang_fn
+        and "std::lock_guard<std::mutex>wl(m_warmLock);if(m_warmDoneCode==code)returnm_warmDoneOk?code:\"\";"
+            "if(m_warmActive==code||(m_warmWanted&&m_warmPendingCode==code))returncode;" in swipe_lang_fn
+        and "std::unique_lock<std::recursive_mutex>l(m_decoder->Lock(),std::try_to_lock);if(!l.owns_lock()){"
+            "if(m_swipeCodeOk&&m_swipeCode==code)returncode;return\"\";}" in swipe_lang_fn
+        and "if(m_swipeProbe){constLang&lang=Data::Get().Language(m_st.lang);"
+            "conststd::stringcode=lang.code.substr(0,lang.code.find('-'));booldone=false,ok=false;"
+            "{std::lock_guard<std::mutex>l(m_warmLock);done=m_warmDoneCode==code;ok=m_warmDoneOk;}" in size_fn
+        and "if(!m_st.swipe||DirectVkActive()||!m_decoder||lang.kana||lang.romaji||!lang.ime.empty()||lang.flick){m_swipeProbe=false;}"
+            in size_fn
+        and "}elseif(done){m_swipeProbe=false;if(!ok)Flash(\"Swipetypingisn'tavailablefor\"+lang.name+\"yet\");}}}" in size_fn
+        and "if(!lang.kana&&!lang.romaji&&lang.ime.empty()&&!lang.flick){" in update_words_fn
+        and "if(lang.kana||lang.romaji||!lang.ime.empty()||lang.flick){m_wordsDue=false;m_wordList={m_curWord};return;}"
+            in update_words_fn
+        and "if(kb::IsSwipeTrajectory(sw.keys.size(),length,KeyW()))sw.real=true;" in real_swipe_fn
+        and "if(!kb::IsSwipeTrajectory(sw->keys.size(),length,kw)){" in finish_fn
+        and "constboollangSupportsSwipe=!lang.kana&&!lang.romaji&&lang.ime.empty()&&!lang.flick;" in finish_fn
+        and "Flash(\"Didn'tcatchthatword\");Sound(false);return;" in finish_fn
+        # --- the small helpers live in the tested logic header
+        and "inlineboolIsSwipeTrajectory(size_tkeyCount,floatlength,floatkeyWidth){returnkeyCount>=2&&"
+            "length>=keyWidth*1.3f;}" in logic
+        and "inlinefloatRepeatInterval(floatheldFor,boolaccelerates){if(!accelerates)return0.05f;"
+            "returnheldFor<0.8f?0.07f:0.03f;}" in logic
+        and "inlinefloatClampTooltipLeft(floatcenter,floatw,floatpanelWidth,floatmargin){constfloatwant=center-w/2;"
+            "constfloatmaxLeft=panelWidth-w-margin;if(maxLeft<=margin)returnmargin;if(want<margin)returnmargin;"
+            "if(want>maxLeft)returnmaxLeft;returnwant;}" in logic
+        # --- ray input: hover clears off the panel (even with a bad position), gaps land on the nearest key, no ghost hover
+        and "}elseif(!p.pressed){s.hover=-1;" in input_fn
+        and "constfloattol=m_gap*0.55f;" in item_at_fn
+        and "if(it.k.ghost)continue;" in item_at_fn
+        and "if(it.k.ghost){intslot=-1;if(it.k.act.rfind(\"sugg:\",0)!=0||!ParseInt(it.k.act,5,slot))continue;"
+            "if(swiping||slot<0||slot>=int(m_wordList.size()))continue;}" in overlays_fn
+        # --- settings sync, tooltip / flick guide / toast fit inside the canvas
+        and "constboollangChanged=m_st.lang!=m_conf.lang;" in conf_fn
+        and "m_st.erecent=m_conf.recent;m_st.efav=m_conf.fav;" in conf_fn
+        and "if(langChanged){m_st.alt=-1;m_swipeProbe=false;ClearComposition();}" in conf_fn
+        and "m_shiftLock.reset();m_st.alt=-1;ClearComposition();}" in setvis_fn
+        and "constfloatbx=kb::ClampTooltipLeft((it.x0+it.x1)/2,w,m_W,6.f);" in overlays_fn
+        and "gyc-=lift;" in overlays_fn
+        and "if(gyc+1.45f*cell+4.f>m_H)cell=std::max(4.f,(m_H-gyc-4.f)/1.45f);" in overlays_fn
+        and "DrawText(R,m_msg,cx-w/2+pad,cy,FitFont(R,m_msg,f,w-pad*2),Pal(\"text\"),true);" in overlays_fn
+        and "constintsteps=std::clamp(int(segLen/9.f),1,64);" in overlays_fn
+        # --- key visuals: Shift armed vs Caps locked, minimal Fn labels, mod/go label fit, press wash
+        and "constboolshiftArmed=k.act==\"shift\"&&m_st.shift&&!capsOnShift;" in drawkeys_fn
+        and "if(shiftArmed)R.RectBorder(box,Color{0,0,0,0},h*0.2f,colAccent,std::max(2.f,std::floor(h*0.07f)));"
+            in drawkeys_fn
+        and "conststd::stringname=fnKnown?d.FnName(k.act):\"F\"+std::to_string(minimalFnVk-kVkF1+1);"
+            in drawkeys_fn
+        and "constfloatpadL=h*0.24f,maxW=std::max(10.f,(x1-x0)-padL*1.6f);"
+            "DrawText(R,label,x0+padL,cy,FitFont(R,label,h*0.26f,maxW),text,true);" in drawkeys_fn
+        and "if(pressed)R.RectFill({it.x0+lw*2,it.y0+lw*2,it.W()-lw*4,kh-lw*4},Pal(\"accent\",0.35f),kh*0.16f);"
+            in overlays_fn
+        and "elseif(m_wordMode==\"type\"&&i>0)R.RectFill({x0+H*0.16f,m_stripY0+H*0.18f,x1-x0-H*0.32f,H*0.64f},"
+            "Pal(\"mod\",0.55f),H*0.32f);" in overlays_fn
+        # --- Flick's digits/symbols use Minimal's rows; Ctrl+Alt+Del stands apart on the bar
+        and "if(lang.kana||lang.flick)layout=\"minimal\";" in compact(kb_layout_src)
+        and "Spacer(0.5f),minimal,full,advanced,Spacer(0.75f),t(\"ctrl-alt-del\",\"Ctrl+Alt+Del\",\"SendCtrl+Alt+Del\"),"
+            "Spacer(0.75f),b(\"recenter\"," in bar_items
+        # --- click voices are capped so a burst of repeats is not a wall of noise
+        and "m_voices.reserve(16);" in sound
+        and "if(m_voices.size()<8)m_voices.push_back({&m_clicks[i],0});" in sound
+    )
+
+
+def check_background_sleep_disconnect(app_src: str, bgsleep_src: str) -> bool:
+    # The 20 s background disconnect goes through the tested logic header, and a Failed session
+    # (which Disconnect() keeps at Failed on purpose) stops re-arming it.
+    fn = compact(extract_function(app_src, "void App::UpdateBackgroundSleep("))
+    logic = compact(bgsleep_src)
+    return (
+        "if(ShouldRunBackgroundDisconnect(elapsedNs,kSleepDisconnectNs,m_disconnectRequested,m_client.GetState())){"
+        in fn
+        and "m_client.GetState()!=StreamClient::State::Idle" not in fn
+        and "constboollive=state==StreamClient::State::Connecting||state==StreamClient::State::WaitingApproval||"
+        "state==StreamClient::State::Connected;" in logic
+        and "returnelapsedNs>=thresholdNs&&(live||!disconnectRequested);" in logic
+    )
+
+
+def check_launching_vr_frame_gate(app_src: str) -> bool:
+    update_mode = compact(extract_function(app_src, "void App::UpdateMode("))
+    enter_mode = compact(extract_function(app_src, "void App::EnterMode("))
+    handle_ctrl = compact(extract_function(app_src, "void App::HandleControl("))
+    latch_video = compact(extract_function(app_src, "void App::LatchVideo("))
+
+    launch_pos = update_mode.find("if(m_mode==Mode::LaunchingVr){")
+    vr_pos = update_mode.find("}elseif(m_mode==Mode::Vr){", launch_pos if launch_pos >= 0 else 0)
+    launch_branch = update_mode[launch_pos:vr_pos] if launch_pos >= 0 and vr_pos > launch_pos else ""
+
+    vr_state_pos = handle_ctrl.find("}elseif(type==rc::msg::kVrState){")
+    games_pos = handle_ctrl.find("}elseif(type==rc::msg::kGames){", vr_state_pos if vr_state_pos >= 0 else 0)
+    vr_state_branch = handle_ctrl[vr_state_pos:games_pos] if vr_state_pos >= 0 and games_pos > vr_state_pos else ""
+
+    prev_pos = vr_state_branch.find("conststd::stringprevVrState=m_vrState;")
+    assign_pos = vr_state_branch.find('m_vrState=JsonString(m,"state","idle");')
+    return (
+        'if(m_vrState=="running"&&m_vrHasFrame)EnterMode(Mode::Vr);' not in launch_branch
+        and 'if(m_vrHasFrame&&m_vrState!="error"){' in launch_branch
+        and 'if(m_vrState!="running"){' in launch_branch
+        and 'm_vrState="running";' in launch_branch
+        and "EnterMode(Mode::Vr);" in launch_branch
+        and "vrState=%s" in enter_mode
+        and "hasFrame=%d" in enter_mode
+        and "noPic=%.1fs" in enter_mode
+        and 'if(m_vrState=="error")m_vrState="launching";' in enter_mode
+        and prev_pos >= 0
+        and assign_pos > prev_pos
+        and "if(m_vrState!=prevVrState){" in vr_state_branch
+        and 'RC_LOGI("VRstatesync:%s->%s(' in vr_state_branch
+        and "m_vrHasFrame=true;" in latch_video
     )
 
 
 def main() -> int:
     app_src = APP.read_text(encoding="utf-8")
+    bgsleep_src = BG_SLEEP.read_text(encoding="utf-8")
     screens_src = SCREENS.read_text(encoding="utf-8")
     ui_src = UI.read_text(encoding="utf-8")
     window_src = WINDOW.read_text(encoding="utf-8")
@@ -391,10 +952,20 @@ def main() -> int:
     sky_src = SKY.read_text(encoding="utf-8")
     xr_src = XR.read_text(encoding="utf-8")
     xr_input_src = XR_INPUT.read_text(encoding="utf-8")
+    hand_switch_src = HAND_SWITCH_POLICY.read_text(encoding="utf-8")
     xr_loader_src = XR_LOADER.read_text(encoding="utf-8")
     pico_headset_src = PICO_HEADSET.read_text(encoding="utf-8")
     stream_client_src = STREAM_CLIENT.read_text(encoding="utf-8")
     cloud_src = CLOUD.read_text(encoding="utf-8")
+    keyboard_src = KEYBOARD.read_text(encoding="utf-8")
+    kb_layout_src = KB_LAYOUT.read_text(encoding="utf-8")
+    keyboard_logic_src = KEYBOARD_LOGIC.read_text(encoding="utf-8")
+    kb_sound_src = KB_SOUND.read_text(encoding="utf-8")
+    charset = CHARSET.read_text(encoding="utf-8")
+    ui_renderer_src = UI_RENDERER.read_text(encoding="utf-8")
+    text_wrap_src = TEXT_WRAP.read_text(encoding="utf-8")
+    window_hit_src = WINDOW_HIT.read_text(encoding="utf-8")
+    strings_src = STRINGS.read_text(encoding="utf-8")
 
     checks = [
         ("vr_layer_tracking", check_vr_layer_tracking(app_src)),
@@ -408,16 +979,25 @@ def main() -> int:
         ("curved_ui_cylinder_layer", check_curved_ui_cylinder_layer(app_src)),
         ("stats_mode_persistence", check_stats_mode_persistence(app_src)),
         ("desktop_monitor_relayout", check_desktop_monitor_relayout(app_src)),
+        ("desktop_menu_stack_and_layout_persist", check_desktop_menu_stack_and_layout_persist(app_src)),
         ("ui_overlap_guards", check_ui_overlap_guards(screens_src, ui_src)),
         ("ui_scroll_thumb_clamp", check_ui_scroll_thumb_clamp(ui_src)),
         ("desktop_mouse_and_secondary_aim", check_desktop_mouse_and_secondary_aim(app_src)),
         ("lifecycle_and_safety_guards", check_lifecycle_and_safety_guards(app_src, ui_src, window_src, scene_src, xr_src)),
         ("cross_device_xr_compat", check_cross_device_xr_compat(app_src, xr_src)),
-        ("xr_input_hand_vs_controller_and_aim_fallback", check_xr_input_hand_vs_controller_and_aim_fallback(xr_input_src)),
+        ("xr_input_hand_vs_controller_and_aim_fallback", check_xr_input_hand_vs_controller_and_aim_fallback(xr_input_src, hand_switch_src)),
         ("codec_fallback_preserved_on_non_codec_settings", check_codec_fallback_preserved_on_non_codec_settings(app_src)),
-        ("pico_desktop_input_and_ray_hardening", check_pico_desktop_input_and_ray_hardening(app_src, xr_src, xr_input_src, scene_src, pico_headset_src)),
+        ("pico_desktop_input_and_ray_hardening", check_pico_desktop_input_and_ray_hardening(app_src, xr_src, xr_input_src, hand_switch_src, scene_src, pico_headset_src)),
         ("pico_ultra_loader_exclusion", check_pico_ultra_loader_exclusion(xr_loader_src)),
         ("stream_client_and_cloud_guards", check_stream_client_and_cloud_guards(stream_client_src, cloud_src)),
+        ("vr_overlay_state_and_audio_controls", check_vr_overlay_state_and_audio_controls(app_src, screens_src)),
+        ("ui_round8_fixes", check_ui_round8_fixes(screens_src, ui_src, window_src, ui_renderer_src, text_wrap_src,
+                                                  window_hit_src, strings_src)),
+        ("keyboard_super_and_shortcuts", check_keyboard_super_and_shortcuts(keyboard_src, kb_layout_src)),
+        ("keyboard_ime_badge", check_keyboard_ime_badge(keyboard_src, kb_layout_src, keyboard_logic_src, app_src, charset)),
+        ("keyboard_round8_fixes", check_keyboard_round8_fixes(keyboard_src, kb_layout_src, keyboard_logic_src, kb_sound_src)),
+        ("background_sleep_disconnect", check_background_sleep_disconnect(app_src, bgsleep_src)),
+        ("launching_vr_frame_gate", check_launching_vr_frame_gate(app_src)),
     ]
     for name, ok in checks:
         if not ok:
@@ -484,6 +1064,10 @@ def main() -> int:
         ("desktop_monitor_relayout:gate", check_desktop_monitor_relayout(
             app_src.replace("LayoutMonitors(relayout);", "LayoutMonitors(!m_monitorsLaidOut);", 1)
         )),
+        ("desktop_menu_stack_and_layout_persist:floor", check_desktop_menu_stack_and_layout_persist(
+            app_src.replace("menuDist = PanelDistanceInFrontOfMonitor(menuDist, nearestMonitorFront, 0.25f);",
+                            "menuDist = std::min(menuDist, std::max(0.85f, nearestMonitorFront - 0.25f));", 1)
+        )),
         ("ui_overlap_guards:vrOverlay", check_ui_overlap_guards(
             screens_src.replace("if (sum > avail)", "if (false)", 1), ui_src
         )),
@@ -522,69 +1106,92 @@ def main() -> int:
         )),
         ("xr_input:handProfilesDistinction", check_xr_input_hand_vs_controller_and_aim_fallback(
             xr_input_src.replace("const bool isControllerProfile =\n            !isHandProfile &&",
-                                 "const bool isControllerProfile =", 1)
+                                 "const bool isControllerProfile =", 1),
+            hand_switch_src
         )),
         ("xr_input:controllerBusyGate", check_xr_input_hand_vs_controller_and_aim_fallback(
-            xr_input_src.replace("(isControllerProfile && m_hands[i].active &&",
-                                 "(m_hands[i].active &&", 1)
+            xr_input_src,
+            hand_switch_src.replace("const bool activeControllerPose = s.isControllerProfile && s.poseActiveOrValid;",
+                                    "const bool activeControllerPose = s.poseActiveOrValid;", 1)
         )),
         ("xr_input:aimFallback", check_xr_input_hand_vs_controller_and_aim_fallback(
-            xr_input_src.replace("h.aim = aimPose;\n                    h.aimValid = true;", "", 1)
+            xr_input_src.replace("h.aim = aimPose;\n                    h.aimValid = true;", "", 1),
+            hand_switch_src
         )),
         ("xr_input:handAimPoseOverwritten", check_xr_input_hand_vs_controller_and_aim_fallback(
             xr_input_src.replace(
                 "if (isHandProfile && (m_legacyPicoSkippedExtHand || !m_aimPoseActive[i])) h.aimValid = false;",
                 "if (isHandProfile) h.aimValid = false;",
                 1,
-            )
+            ),
+            hand_switch_src
         )),
         ("codec_fallback_preserved:unconditionalClear", check_codec_fallback_preserved_on_non_codec_settings(
             app_src.replace(
                 'if (previousSnapshot.value("codec", std::string()) != m_settings.codec ||\n'
-                '        previousSnapshot.value("tenBit", false) != m_settings.tenBit) {\n'
-                '        m_runtimeCodecFallback.clear();\n'
-                '        m_decoderFailStreak.clear();\n'
-                '    }',
-                "m_runtimeCodecFallback.clear();\n    m_decoderFailStreak.clear();",
+                '            previousSnapshot.value("tenBit", false) != m_settings.tenBit) {\n'
+                '            m_runtimeCodecFallback.clear();\n'
+                '            m_decoderFailStreak.clear();\n'
+                '        }',
+                "m_runtimeCodecFallback.clear();\n        m_decoderFailStreak.clear();",
                 1,
             )
         )),
+        ("codec_fallback_preserved:sendHeldUnderDecoderLock",
+         check_codec_fallback_preserved_on_non_codec_settings(
+             app_src.replace(
+                 "            m_decoderFailStreak.clear();\n        }\n    }\n"
+                 "    m_displayHzForPc = 0;\n    m_displayOffSince = -1;\n"
+                 "    // Send the settings update outside m_decoderMutex: a blocked control socket must not\n"
+                 "    // stall the decoder thread waiting on the same lock.\n"
+                 "    if (m_client.GetState() == StreamClient::State::Connected)\n"
+                 "        m_client.SendControl(SettingsUpdateForPc());",
+                 "            m_decoderFailStreak.clear();\n        }\n"
+                 "    m_displayHzForPc = 0;\n    m_displayOffSince = -1;\n"
+                 "    if (m_client.GetState() == StreamClient::State::Connected)\n"
+                 "        m_client.SendControl(SettingsUpdateForPc());\n    }",
+                 1,
+             )
+         )),
         ("pico_desktop_input:simpleControllerProfile", check_pico_desktop_input_and_ray_hardening(
             app_src, xr_src,
             xr_input_src.replace("if (XR_SUCCEEDED(simpleRes)) {\n        m_controllerProfiles.push_back(simplePath);\n    }", "", 1),
+            hand_switch_src,
             scene_src, pico_headset_src
         )),
         ("pico_desktop_input:explicitCtrlNoHijack", check_pico_desktop_input_and_ray_hardening(
-            app_src, xr_src,
-            xr_input_src.replace("(explicitControllerProfile && !m_simultaneous &&", "(false && !m_simultaneous &&", 1),
+            app_src, xr_src, xr_input_src,
+            hand_switch_src.replace("(s.explicitControllerProfile && !s.simultaneous &&", "(false && !s.simultaneous &&", 1),
             scene_src, pico_headset_src
         )),
         ("pico_desktop_input:gripToAimFallback", check_pico_desktop_input_and_ray_hardening(
             app_src, xr_src,
             xr_input_src.replace("if (!h.aimValid && h.gripValid) {\n            h.aim = h.grip;\n            h.aimValid = true;\n        }", "", 1),
+            hand_switch_src,
             scene_src, pico_headset_src
         )),
         ("pico_desktop_input:gripPoseActive", check_pico_desktop_input_and_ray_hardening(
             app_src, xr_src,
             xr_input_src.replace("h.active = aimPoseActive || gripPoseActive;", "h.active = aimPoseActive;", 1),
+            hand_switch_src,
             scene_src, pico_headset_src
         )),
         ("pico_desktop_input:profileChangedEvent", check_pico_desktop_input_and_ray_hardening(
             app_src,
             xr_src.replace("case XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED:", "case XR_TYPE_UNKNOWN:", 1),
-            xr_input_src, scene_src, pico_headset_src
+            xr_input_src, hand_switch_src, scene_src, pico_headset_src
         )),
         ("pico_desktop_input:smoothDirFiniteGuard", check_pico_desktop_input_and_ray_hardening(
             app_src.replace("if (!std::isfinite(smooth.x) || !std::isfinite(smooth.y) || !std::isfinite(smooth.z)) smooth = target;", "", 1),
-            xr_src, xr_input_src, scene_src, pico_headset_src
+            xr_src, xr_input_src, hand_switch_src, scene_src, pico_headset_src
         )),
         ("pico_desktop_input:beamCullDepthGuard", check_pico_desktop_input_and_ray_hardening(
-            app_src, xr_src, xr_input_src,
+            app_src, xr_src, xr_input_src, hand_switch_src,
             scene_src.replace("glDisable(GL_CULL_FACE);\n    glEnable(GL_DEPTH_TEST);\n    glDepthFunc(GL_LEQUAL);", "", 1),
             pico_headset_src
         )),
         ("pico_desktop_input:touchThumbrestFalse", check_pico_desktop_input_and_ray_hardening(
-            app_src, xr_src, xr_input_src, scene_src,
+            app_src, xr_src, xr_input_src, hand_switch_src, scene_src,
             pico_headset_src.replace('{"/interaction_profiles/oculus/touch_controller", nullptr, false, true}',
                                      '{"/interaction_profiles/oculus/touch_controller", nullptr, true, true}', 1)
         )),
@@ -610,10 +1217,525 @@ def main() -> int:
             ),
             cloud_src
         )),
+        ("stream_client:quantilesExResetRing", check_stream_client_and_cloud_guards(
+            stream_client_src.replace(
+                "q.p99 = samples[size_t((samples.size() - 1) * 99 / 100)];",
+                "m_decodeCount = 0; q.p99 = samples[size_t((samples.size() - 1) * 99 / 100)];",
+                1,
+            ),
+            cloud_src,
+        )),
+        ("stream_client:unweightedRxDiagQueue", check_stream_client_and_cloud_guards(
+            stream_client_src.replace(
+                "AccumulateWeightedDiagSample(m_rxDiagQueueMs, m_rxDiagQueueSamples,",
+                "m_rxDiagQueueMs += fb.queueDelayMs; ++m_rxDiagQueueSamples; //",
+                1,
+            ),
+            cloud_src,
+        )),
+        ("stream_client:rxDiagSharedDenominator", check_stream_client_and_cloud_guards(
+            stream_client_src.replace(
+                "AccumulateWeightedDiagSample(m_rxDiagDecodeMs, m_rxDiagDecodeSamples, fb.decodeMs, frameWeight);",
+                "if (std::isfinite(fb.decodeMs)) m_rxDiagDecodeMs += double(fb.decodeMs) * double(frameWeight); "
+                "m_rxDiagDecodeSamples += frameWeight; //",
+                1,
+            ),
+            cloud_src,
+        )),
+        ("stream_client:rxDiagDecodeDividesByAllFrames", check_stream_client_and_cloud_guards(
+            stream_client_src.replace(
+                "const double decodeAvgMs = rxDiagDecodeSamples ? (rxDiagDecodeMs / rxDiagDecodeSamples) : 0.0;",
+                "const double decodeAvgMs = m_rxDiagSamples ? (rxDiagDecodeMs / m_rxDiagSamples) : 0.0;",
+                1,
+            ),
+            cloud_src,
+        )),
+        ("stream_client:rxDiagDropLockedReset", check_stream_client_and_cloud_guards(
+            stream_client_src.replace(
+                "m_rxDiagDecodeSamples = m_rxDiagNetworkSamples = m_rxDiagLatencySamples = 0;",
+                "",
+                1,
+            ),
+            cloud_src,
+        )),
+        ("stream_client:rxDiagLogReadsMember", check_stream_client_and_cloud_guards(
+            stream_client_src.replace(
+                "double(rxDiagBytes) * 8.0 / rxDiagSecs / 1e6",
+                "double(m_rxDiagBytes) * 8.0 / rxDiagSecs / 1e6",
+                1,
+            ),
+            cloud_src,
+        )),
+        ("stream_client:rxDiagSnapshotMissing", check_stream_client_and_cloud_guards(
+            stream_client_src.replace(
+                "rxDiagDecodeSamples = m_rxDiagDecodeSamples;",
+                "",
+                1,
+            ),
+            cloud_src,
+        )),
+        ("stream_client:dropOnPacketPendingLossTrigger", check_stream_client_and_cloud_guards(
+            stream_client_src.replace(
+                "if (r->HasPendingLoss()) {\n                m_feedbackNow.store(true, std::memory_order_relaxed);\n            }",
+                "",
+                1,
+            ),
+            cloud_src,
+        )),
+        ("stream_client:dropRunReassemblyExpirePoll", check_stream_client_and_cloud_guards(
+            stream_client_src.replace(
+                "if (ShouldPollReassemblyExpire(now, nextExpirePollNs)) {\n            PollReassemblyTimeouts(now);\n        }",
+                "",
+                1,
+            ),
+            cloud_src,
+        )),
+        ("stream_client:dropPollPendingKeyframeLatch", check_stream_client_and_cloud_guards(
+            stream_client_src.replace(
+                "m_pendingKeyframe[id] = true;\n                anyLost = true;",
+                "anyLost = true;",
+                1,
+            ),
+            cloud_src,
+        )),
         ("cloud:signedInGuard", check_stream_client_and_cloud_guards(
             stream_client_src,
             cloud_src.replace("if (m_state == SignInState::SignedIn) m_pcs = std::move(pcs);",
                               "m_pcs = std::move(pcs);", 1)
+        )),
+        ("stream_client:disconnectSelfThreadDeadlock", check_stream_client_and_cloud_guards(
+            # R33: site-anchored. Connect now has the identical guard line, so a bare first-occurrence
+            # replace mutated Connect and left Disconnect intact - the check passed and this entry
+            # became a silent no-op.
+            stream_client_src.replace(
+                "    if (g_activeClientThread == this) {\n"
+                "        // Called from a callback on m_thread while another thread may already hold",
+                "    if (false) {\n"
+                "        // Called from a callback on m_thread while another thread may already hold", 1),
+            cloud_src,
+        )),
+        ("stream_client:connectSelfThreadDeadlock", check_stream_client_and_cloud_guards(
+            stream_client_src.replace(
+                "    if (g_activeClientThread == this) {\n"
+                "        // Joining or overwriting m_thread from inside its own callback",
+                "    if (false) {\n"
+                "        // Joining or overwriting m_thread from inside its own callback", 1),
+            cloud_src,
+        )),
+        ("stream_client:discoverySocketErrorSpin", check_stream_client_and_cloud_guards(
+            stream_client_src.replace("if (n < 0 && m_running) rc::SleepMs(50);", "", 1),
+            cloud_src,
+        )),
+        ("stream_client:sendControlStrictDump", check_stream_client_and_cloud_guards(
+            stream_client_src.replace("message.dump(-1, ' ', false, json::error_handler_t::replace)",
+                                      "message.dump()", 1),
+            cloud_src,
+        )),
+        ("stream_client:helloStrictDump", check_stream_client_and_cloud_guards(
+            stream_client_src.replace("hello.dump(-1, ' ', false, json::error_handler_t::replace)",
+                                      "hello.dump()", 1),
+            cloud_src,
+        )),
+        ("cloud:signOutBlocksOnRefreshMutex", check_stream_client_and_cloud_guards(
+            stream_client_src,
+            cloud_src.replace("std::unique_lock refreshLock(m_refreshMutex, std::try_to_lock);",
+                              "std::lock_guard refreshLock(m_refreshMutex);", 1),
+        )),
+        ("cloud:signOutDeferredPersistClobbersReSignIn", check_stream_client_and_cloud_guards(
+            stream_client_src,
+            # R33: regex so the mutation tracks whichever re-check spelling the needle above accepted.
+            # It drops the session condition entirely (unconditional deferred wipe), which is the
+            # regression this pins; if the pattern ever stops matching, cloud_src stays unmodified and
+            # the unmodified source passes, so this fails loudly instead of degrading into a no-op.
+            re.sub(r"stillSignedOut = m_refresh\.empty\(\) && m_state [!=]= SignInState::\w+;",
+                   "stillSignedOut = true;", cloud_src, count=1),
+        )),
+        ("vr_overlay:disconnectReset", check_vr_overlay_state_and_audio_controls(
+            app_src.replace("m_vrLeftByUser = false;\n    m_vrOverlay = false;",
+                            "m_vrLeftByUser = false;", 1),
+            screens_src,
+        )),
+        ("vr_overlay:enterModeVrReset", check_vr_overlay_state_and_audio_controls(
+            app_src.replace("case Mode::Vr:\n            m_vrOverlay = false;",
+                            "case Mode::Vr:", 1),
+            screens_src,
+        )),
+        ("vr_overlay:windowHeight", check_vr_overlay_state_and_audio_controls(
+            app_src,
+            screens_src.replace('make("vr-overlay", 1040, 236, 1.02f, false, BuildVrOverlay);',
+                                'make("vr-overlay", 1040, 166, 1.02f, false, BuildVrOverlay);', 1),
+        )),
+        ("vr_overlay:volReleaseSaveGuard", check_vr_overlay_state_and_audio_controls(
+            app_src,
+            screens_src.replace('if (vrVolDirty && !ui.IsHeld("vr-vol")) {', 'if (false) {', 1),
+        )),
+        ("keyboard:superBranch", check_keyboard_super_and_shortcuts(
+            keyboard_src.replace('} else if (a == "super") {\n            m_st.meta = LockTap("super", m_st.meta, m_now);', "", 1),
+            kb_layout_src,
+        )),
+        ("keyboard:minimalFnHelper", check_keyboard_super_and_shortcuts(
+            keyboard_src.replace("ResolveMinimalFnKey((*digitKey)[0])", "0", 1),
+            kb_layout_src,
+        )),
+        ("keyboard:shortcutCombo", check_keyboard_super_and_shortcuts(
+            keyboard_src.replace("ResolveShortcutCombo(a, combo)", "0", 1),
+            kb_layout_src,
+        )),
+        ("keyboard:barCtrlAltDel", check_keyboard_super_and_shortcuts(
+            keyboard_src,
+            kb_layout_src.replace('"ctrl-alt-del"', '"removed"', 1),
+        )),
+        ("keyboard:imeBadgeDoesNotSwitch", check_keyboard_ime_badge(
+            keyboard_src.replace("if (m_out.imeToggle) m_out.imeToggle();", "if (false) m_out.imeToggle();", 1),
+            kb_layout_src, keyboard_logic_src, app_src, charset,
+        )),
+        ("keyboard:imeBadgeNotLaidOutAgain", check_keyboard_ime_badge(
+            keyboard_src.replace("!ime.empty(), m_st.words, directVk,", "false, m_st.words, directVk,", 1),
+            kb_layout_src, keyboard_logic_src, app_src, charset,
+        )),
+        ("keyboard:imeBadgeLabelNotRefreshed", check_keyboard_ime_badge(
+            keyboard_src.replace(" && theme == o.theme && ime == o.ime;", " && theme == o.theme;", 1),
+            kb_layout_src, keyboard_logic_src, app_src, charset,
+        )),
+        ("keyboard:styleChangeDropsHeldKeys", check_keyboard_ime_badge(
+            keyboard_src.replace("        // being typed or held carries on\n        Layout();",
+                                 "        // being typed or held carries on\n        CancelSlot(0);\n        Layout();", 1),
+            kb_layout_src, keyboard_logic_src, app_src, charset,
+        )),
+        ("kb_layout:imeBadgeBeforeThePcSays", check_keyboard_ime_badge(
+            keyboard_src,
+            kb_layout_src.replace("if (!ime.empty()) {", "if (true) {", 1),
+            keyboard_logic_src, app_src, charset,
+        )),
+        ("keyboard_logic:imeBadgeGlyphNotInFont", check_keyboard_ime_badge(
+            keyboard_src, kb_layout_src,
+            keyboard_logic_src.replace('return ime.lang == "zh" ? "中"', 'return ime.lang == "zh" ? "英"', 1),
+            app_src, charset,
+        )),
+        ("keyboard_logic:imeModeTakenLoosely", check_keyboard_ime_badge(
+            keyboard_src, kb_layout_src,
+            keyboard_logic_src.replace('if (mode == "native") return ImeMode::Native;',
+                                       'if (mode != "") return ImeMode::Native;', 1),
+            app_src, charset,
+        )),
+        ("app:imeStateFromPcDropped", check_keyboard_ime_badge(
+            keyboard_src, kb_layout_src, keyboard_logic_src,
+            app_src.replace('m_keyboard.SetPcImeState(kb::ParseImeMode(JsonString(m, "mode")), JsonString(m, "lang"));', "", 1),
+            charset,
+        )),
+        ("app:imeStateOutlivesThePc", check_keyboard_ime_badge(
+            keyboard_src, kb_layout_src, keyboard_logic_src,
+            app_src.replace('    m_keyboard.SetPcImeState(kb::ImeMode::Unknown, "");\n', "", 1),
+            charset,
+        )),
+        ("background_sleep_disconnect:oldCondition", check_background_sleep_disconnect(
+            app_src.replace(
+                "if (ShouldRunBackgroundDisconnect(elapsedNs, kSleepDisconnectNs, m_disconnectRequested, m_client.GetState())) {",
+                "if (elapsedNs >= kSleepDisconnectNs &&\n"
+                "        (!m_disconnectRequested || m_client.GetState() != StreamClient::State::Idle)) {",
+                1),
+            bgsleep_src,
+        )),
+        ("background_sleep_disconnect:failedRepeats", check_background_sleep_disconnect(
+            app_src,
+            bgsleep_src.replace(
+                "return elapsedNs >= thresholdNs && (live || !disconnectRequested);",
+                "return elapsedNs >= thresholdNs && (state != StreamClient::State::Idle || !disconnectRequested);",
+                1),
+        )),
+        ("background_sleep_disconnect:waitingNotLive", check_background_sleep_disconnect(
+            app_src,
+            bgsleep_src.replace(" || state == StreamClient::State::WaitingApproval", "", 1),
+        )),
+        ("kb_r8:hoverStaysAfterRayLeaves", check_keyboard_round8_fixes(
+            keyboard_src.replace("} else if (!p.pressed) {\n            s.hover = -1;",
+                                 "} else if (!p.hovering && !p.pressed) {\n            s.hover = -1;", 1),
+            kb_layout_src, keyboard_logic_src, kb_sound_src,
+        )),
+        ("kb_r8:swipeThresholdDrifts", check_keyboard_round8_fixes(
+            keyboard_src.replace("if (!kb::IsSwipeTrajectory(sw->keys.size(), length, kw)) {",
+                                 "if (sw->keys.size() < 2 || length < kw * 1.3f) {", 1),
+            kb_layout_src, keyboard_logic_src, kb_sound_src,
+        )),
+        ("kb_r8:flickDigitsNotMinimal", check_keyboard_round8_fixes(
+            keyboard_src,
+            kb_layout_src.replace('if (lang.kana || lang.flick) layout = "minimal";', 'if (lang.kana) layout = "minimal";', 1),
+            keyboard_logic_src, kb_sound_src,
+        )),
+        ("kb_r8:tooltipUnclamped", check_keyboard_round8_fixes(
+            keyboard_src.replace("const float bx = kb::ClampTooltipLeft((it.x0 + it.x1) / 2, w, m_W, 6.f);",
+                                 "const float bx = (it.x0 + it.x1) / 2 - w / 2;", 1),
+            kb_layout_src, keyboard_logic_src, kb_sound_src,
+        )),
+        ("kb_r8:modLabelOverflows", check_keyboard_round8_fixes(
+            keyboard_src.replace("FitFont(R, label, h * 0.26f, maxW)", "h * 0.26f", 1),
+            kb_layout_src, keyboard_logic_src, kb_sound_src,
+        )),
+        ("kb_r8:minimalFnLabelBlank", check_keyboard_round8_fixes(
+            keyboard_src.replace('const std::string name = fnKnown ? d.FnName(k.act) : "F" + std::to_string(minimalFnVk - kVkF1 + 1);',
+                                 "const std::string name = d.FnName(k.act);", 1),
+            kb_layout_src, keyboard_logic_src, kb_sound_src,
+        )),
+        ("kb_r8:swipeDirectVkSilent", check_keyboard_round8_fixes(
+            keyboard_src.replace(
+                '            } else if (DirectVkActive()) {\n'
+                '                Flash("Swipe typing is off while typing to the PC directly");\n', "", 1),
+            kb_layout_src, keyboard_logic_src, kb_sound_src,
+        )),
+        ("kb_r8:swipeProbeParsesOnRenderThread", check_keyboard_round8_fixes(
+            keyboard_src.replace(
+                '                m_swipeProbe = true;\n                WarmSwipe();',
+                '                if (SwipeLang().empty()) Flash("Swipe typing isn\'t available for " + lang.name + " yet");', 1),
+            kb_layout_src, keyboard_logic_src, kb_sound_src,
+        )),
+        ("kb_r8:swipeProbeNoFlash", check_keyboard_round8_fixes(
+            keyboard_src.replace('            if (!ok) Flash("Swipe typing isn\'t available for " + lang.name + " yet");',
+                                 '            if (false) Flash("Swipe typing isn\'t available for " + lang.name + " yet");', 1),
+            kb_layout_src, keyboard_logic_src, kb_sound_src,
+        )),
+        ("kb_r8:confChangeKeepsOldAccents", check_keyboard_round8_fixes(
+            keyboard_src.replace("    if (langChanged) {  // a new language: the accent layer and the word being composed are of the old one\n"
+                                 "        m_st.alt = -1;\n"
+                                 "        m_swipeProbe = false;  // so is a swipe-availability probe that has not answered yet\n"
+                                 "        ClearComposition();\n    }\n", "", 1),
+            kb_layout_src, keyboard_logic_src, kb_sound_src,
+        )),
+        ("kb_r8:langChangeKeepsSwipeProbe", check_keyboard_round8_fixes(
+            keyboard_src.replace("        m_swipeProbe = false;  // so is a swipe-availability probe that has not answered yet\n", "", 1),
+            kb_layout_src, keyboard_logic_src, kb_sound_src,
+        )),
+        ("kb_r8:swipeLangWaitsForWarm", check_keyboard_round8_fixes(
+            keyboard_src.replace("std::unique_lock<std::recursive_mutex> l(m_decoder->Lock(), std::try_to_lock);",
+                                 "std::lock_guard<std::recursive_mutex> l(m_decoder->Lock());", 1),
+            kb_layout_src, keyboard_logic_src, kb_sound_src,
+        )),
+        ("kb_r8:swipeFlickNotSkipped", check_keyboard_round8_fixes(
+            keyboard_src.replace('if (lang.kana || lang.romaji || !lang.ime.empty() || lang.flick) return "";',
+                                 'if (lang.kana || lang.romaji || !lang.ime.empty()) return "";', 1),
+            kb_layout_src, keyboard_logic_src, kb_sound_src,
+        )),
+        ("kb_r8:warmLoopIgnoresStop", check_keyboard_round8_fixes(
+            keyboard_src.replace("more = m_warmWanted || m_warmStop;", "more = m_warmWanted;", 1),
+            kb_layout_src, keyboard_logic_src, kb_sound_src,
+        )),
+        ("kb_r8:warmDoneResultDropped", check_keyboard_round8_fixes(
+            keyboard_src.replace("                m_warmDoneCode = code;\n                m_warmDoneOk = ok;\n", "", 1),
+            kb_layout_src, keyboard_logic_src, kb_sound_src,
+        )),
+        ("kb_r8:crossSlotReleasesOtherHand", check_keyboard_round8_fixes(
+            keyboard_src.replace("    if (m_repeat && m_repeat->slot != sl) {\n"
+                                 "        // a new key pressed: the old one stops repeating, like a real keyboard (its own slot\n"
+                                 "        // stays as it is: what the other hand holds is its own)\n"
+                                 "        m_repeat.reset();\n    }",
+                                 "    if (m_repeat && m_repeat->slot != sl) {\n"
+                                 "        const int o = m_repeat->slot;\n"
+                                 "        if (o >= 0 && o < 2 && m_slots[o].swipe && !m_slots[o].swipe->held) m_repeat.reset();\n"
+                                 "        else if (o >= 0 && o < 2) Release(o, now);\n"
+                                 "        else m_repeat.reset();\n    }", 1),
+            kb_layout_src, keyboard_logic_src, kb_sound_src,
+        )),
+        ("kb_r8:repeatReadBeforePress", check_keyboard_round8_fixes(
+            keyboard_src.replace(
+                "        const std::string typedBefore = m_conf.hold == \"shift\" ? RepeatText(k) : std::string();\n"
+                "        Press(k);\n"
+                "        const std::string text = m_conf.hold == \"shift\" ? typedBefore : (modsBefore ? std::string() : RepeatText(k));",
+                "        const std::string typedBefore = modsBefore ? std::string() : RepeatText(k);\n"
+                "        Press(k);\n"
+                "        const std::string text = typedBefore;", 1),
+            kb_layout_src, keyboard_logic_src, kb_sound_src,
+        )),
+        ("kb_r8:holdShiftReadsAfterPress", check_keyboard_round8_fixes(
+            keyboard_src.replace(
+                "        const std::string typedBefore = m_conf.hold == \"shift\" ? RepeatText(k) : std::string();\n"
+                "        Press(k);\n"
+                "        const std::string text = m_conf.hold == \"shift\" ? typedBefore : (modsBefore ? std::string() : RepeatText(k));",
+                "        Press(k);\n"
+                "        const std::string text = modsBefore ? std::string() : RepeatText(k);", 1),
+            kb_layout_src, keyboard_logic_src, kb_sound_src,
+        )),
+        ("kb_r8:repeatCaseNotUpdated", check_keyboard_round8_fixes(
+            keyboard_src.replace("                    r->text = RepeatText(k);\n", "", 1),
+            kb_layout_src, keyboard_logic_src, kb_sound_src,
+        )),
+        ("kb_r8:heldReplaceLastCharStale", check_keyboard_round8_fixes(
+            keyboard_src.replace("if (r->first || alt != r->text) m_lastChar", "if (alt != r->text) m_lastChar", 1),
+            kb_layout_src, keyboard_logic_src, kb_sound_src,
+        )),
+        ("kb_r8:repeatBranchLastCharStale", check_keyboard_round8_fixes(
+            keyboard_src.replace(
+                "                NoteWord(k, r->text);\n                m_lastChar = Length(r->text) == 1 ? r->text : \"\";\n                if (r->first) {",
+                "                NoteWord(k, r->text);\n                if (r->first) {", 1).replace(
+                "                    r->text = RepeatText(k);\n                }\n            } else {",
+                "                    r->text = RepeatText(k);\n                }\n                m_lastChar = Length(r->text) == 1 ? r->text : \"\";\n            } else {", 1),
+            kb_layout_src, keyboard_logic_src, kb_sound_src,
+        )),
+        ("kb_r8:swipeProbeStuckOffPage", check_keyboard_round8_fixes(
+            keyboard_src.replace("    if (keys.empty() && !m_swipeProbe) return;\n", "    if (keys.empty()) return;\n", 1),
+            kb_layout_src, keyboard_logic_src, kb_sound_src,
+        )),
+        ("kb_r8:swipeProbeIgnoresDirectVk", check_keyboard_round8_fixes(
+            keyboard_src.replace(
+                "        if (!m_st.swipe || DirectVkActive() || !m_decoder || lang.kana || lang.romaji || !lang.ime.empty() || lang.flick) {",
+                "        if (!m_st.swipe || !m_decoder || lang.kana || lang.romaji || !lang.ime.empty() || lang.flick) {", 1),
+            kb_layout_src, keyboard_logic_src, kb_sound_src,
+        )),
+        ("kb_r8:updateWordsFlickProbe", check_keyboard_round8_fixes(
+            keyboard_src.replace(
+                "        if (lang.kana || lang.romaji || !lang.ime.empty() || lang.flick) {\n            m_wordsDue = false;\n            m_wordList = {m_curWord};",
+                "        if (lang.kana || lang.romaji || !lang.ime.empty()) {\n            m_wordsDue = false;\n            m_wordList = {m_curWord};", 1),
+            kb_layout_src, keyboard_logic_src, kb_sound_src,
+        )),
+        ("kb_r8:updateWordsPreviewFlick", check_keyboard_round8_fixes(
+            keyboard_src.replace("if (!lang.kana && !lang.romaji && lang.ime.empty() && !lang.flick) {",
+                                 "if (!lang.kana && !lang.romaji && lang.ime.empty()) {", 1),
+            kb_layout_src, keyboard_logic_src, kb_sound_src,
+        )),
+        ("kb_r8:directVkHoldShiftDead", check_keyboard_round8_fixes(
+            keyboard_src.replace('if (DirectVkActive() && m_conf.hold != "shift") return "";', 'if (DirectVkActive()) return "";', 1),
+            kb_layout_src, keyboard_logic_src, kb_sound_src,
+        )),
+        ("kb_r8:holdShiftStealsCapsKey", check_keyboard_round8_fixes(
+            keyboard_src.replace(" &&\n            !(g_kbCache.owner == this && g_kbCache.hasCapsKey)) {", ") {", 1),
+            kb_layout_src, keyboard_logic_src, kb_sound_src,
+        )),
+        ("kb_r8:insShiftNotConsumed", check_keyboard_round8_fixes(
+            keyboard_src.replace("if ((k.ch || k.sym || k.ins) && m_st.shift) {", "if ((k.ch || k.sym) && m_st.shift) {", 1),
+            kb_layout_src, keyboard_logic_src, kb_sound_src,
+        )),
+        ("kb_r8:toastOverflows", check_keyboard_round8_fixes(
+            keyboard_src.replace("FitFont(R, m_msg, f, w - pad * 2)", "f", 1),
+            kb_layout_src, keyboard_logic_src, kb_sound_src,
+        )),
+        ("kb_r8:gapMissesKeys", check_keyboard_round8_fixes(
+            keyboard_src.replace("const float tol = m_gap * 0.55f;", "const float tol = 0.f;", 1),
+            kb_layout_src, keyboard_logic_src, kb_sound_src,
+        )),
+        ("kb_r8:voiceWallOfNoise", check_keyboard_round8_fixes(
+            keyboard_src, kb_layout_src, keyboard_logic_src,
+            kb_sound_src.replace("if (m_voices.size() < 8) m_voices.push_back({&m_clicks[i], 0});",
+                                 "m_voices.push_back({&m_clicks[i], 0});", 1),
+        )),
+        ("kb_r8:ctrlAltDelNextToWinV", check_keyboard_round8_fixes(
+            keyboard_src,
+            kb_layout_src.replace("advanced, Spacer(0.75f),\n            t(\"ctrl-alt-del\"",
+                                  "advanced, Spacer(0.5f),\n            t(\"ctrl-alt-del\"", 1),
+            keyboard_logic_src, kb_sound_src,
+        )),
+        ("kb_r8:holdShiftReplaceUsesPlainText", check_keyboard_round8_fixes(
+            keyboard_src.replace("NoteWordReplaceLast(alt);", "TypeText(alt);", 1),
+            kb_layout_src, keyboard_logic_src, kb_sound_src,
+        )),
+        ("kb_r8:ghostWordHover", check_keyboard_round8_fixes(
+            keyboard_src.replace("if (swiping || slot < 0 || slot >= int(m_wordList.size())) continue;", "", 1),
+            kb_layout_src, keyboard_logic_src, kb_sound_src,
+        )),
+        ("kb_r8:warmThreadLeaked", check_keyboard_round8_fixes(
+            keyboard_src.replace("    if (m_warmThread.joinable()) m_warmThread.join();\n", "", 1),
+            kb_layout_src, keyboard_logic_src, kb_sound_src,
+        )),
+        ("kb_r8:tallPageOverlapsBar", check_keyboard_round8_fixes(
+            keyboard_src.replace("const int layoutRows = std::max(refRows, int(rows.size()));",
+                                 "const int layoutRows = refRows;", 1),
+            kb_layout_src, keyboard_logic_src, kb_sound_src,
+        )),
+        ("ui_round8:pressCaptureProjection", check_ui_round8_fixes(
+            screens_src, ui_src,
+            window_src.replace("haveUv = ProjectContentUv(w, hands[h].origin, hands[h].dir, uv);", "haveUv = false;", 1),
+            ui_renderer_src, text_wrap_src, window_hit_src, strings_src,
+        )),
+        ("ui_round8:wrapHeightLimit", check_ui_round8_fixes(
+            screens_src, ui_src, window_src,
+            ui_renderer_src.replace("text, r.w, lineHeight, r.h,", "text, r.w, lineHeight, 0.f,", 1),
+            text_wrap_src, window_hit_src, strings_src,
+        )),
+        ("ui_round8:cylinderBackHalf", check_ui_round8_fixes(
+            screens_src, ui_src, window_src, ui_renderer_src, text_wrap_src,
+            window_hit_src.replace("if (z > R) continue;", "", 1), strings_src,
+        )),
+        ("ui_round8:sharedDisconnectArm", check_ui_round8_fixes(
+            screens_src.replace("float g_disconnectArmedDock = -100.f;",
+                                "float& g_disconnectArmedDock = g_disconnectArmedOverlay;", 1),
+            ui_src, window_src, ui_renderer_src, text_wrap_src, window_hit_src, strings_src,
+        )),
+        ("ui_round8:troubleAutoSwitchRemoved", check_ui_round8_fixes(
+            screens_src.replace(
+                "    if (trouble && !wasTrouble) {\n        g_page = kComputers;\n        ResetComputersFlow();\n"
+                "        ResetDisconnectArmed();\n        g_stopSteamVrArmed = -100.f;\n    }\n    wasTrouble = trouble;\n",
+                "    wasTrouble = trouble;\n", 1),
+            ui_src, window_src, ui_renderer_src, text_wrap_src, window_hit_src, strings_src,
+        )),
+        ("ui_round8:dockPressAgainWidth", check_ui_round8_fixes(
+            screens_src.replace("if (isDisconnect || isStopSteamVr) measured = std::max(measured, pressAgainW);",
+                                "if (false) measured = std::max(measured, pressAgainW);", 1),
+            ui_src, window_src, ui_renderer_src, text_wrap_src, window_hit_src, strings_src,
+        )),
+        ("ui_round8:flushOnHide", check_ui_round8_fixes(
+            screens_src.replace("    FlushPendingSaves(app);\n    Background(ui, r);", "    Background(ui, r);", 1),
+            ui_src, window_src, ui_renderer_src, text_wrap_src, window_hit_src, strings_src,
+        )),
+        ("ui_round8:toggleMenuRequestGames", check_ui_round8_fixes(
+            screens_src.replace(
+                '        if (!app.IsVisible("home") && g_page == kGames && Connected(app)) app.RequestGames();\n', "", 1),
+            ui_src, window_src, ui_renderer_src, text_wrap_src, window_hit_src, strings_src,
+        )),
+        ("ui_round8:speechSelectedKey", check_ui_round8_fixes(
+            screens_src, ui_src.replace('Tr("speech.selected")', 'Tr("speech.off")'),
+            window_src, ui_renderer_src, text_wrap_src, window_hit_src, strings_src,
+        )),
+        ("ui_round8:ellipsisInventsSpace", check_ui_round8_fixes(
+            screens_src, ui_src, window_src, ui_renderer_src,
+            text_wrap_src.replace("if (addSpace && !all.empty()) all.push_back(' ');",
+                                  "if (!all.empty()) all.push_back(' ');", 1),
+            window_hit_src, strings_src,
+        )),
+        ("ui_round8:ellipsisKeepsDanglingSpace", check_ui_round8_fixes(
+            screens_src, ui_src, window_src,
+            ui_renderer_src.replace("while (bestCut > 0 && text[bestCut - 1] == ' ') --bestCut;", "", 1),
+            text_wrap_src, window_hit_src, strings_src,
+        )),
+        ("ui_round8:dockWidthFloorRemoved", check_ui_round8_fixes(
+            screens_src.replace("const float kMinBtn = 64.f;", "const float kMinBtn = 0.f;", 1),
+            ui_src, window_src, ui_renderer_src, text_wrap_src, window_hit_src, strings_src,
+        )),
+        ("ui_round8:pressClearedOnRelease", check_ui_round8_fixes(
+            screens_src, ui_src,
+            window_src.replace("if (m_pressHand >= 0 && hands[m_pressHand].triggerReleased) {", "if (false) {", 1),
+            ui_renderer_src, text_wrap_src, window_hit_src, strings_src,
+        )),
+        ("ui_round8:flushOnVrOverlayClose", check_ui_round8_fixes(
+            screens_src.replace('        app.ToggleWindow("vr-overlay", false);\n        FlushPendingSaves(app);\n',
+                                '        app.ToggleWindow("vr-overlay", false);\n', 1),
+            ui_src, window_src, ui_renderer_src, text_wrap_src, window_hit_src, strings_src,
+        )),
+        ("launching_vr:requires_running_state_only", check_launching_vr_frame_gate(
+            app_src.replace(
+                '        if (m_vrHasFrame && m_vrState != "error") {\n'
+                '            if (m_vrState != "running") {\n'
+                '                RC_LOGW("VR: entering Mode::Vr on decoded frame while vrState=%s", m_vrState.c_str());\n'
+                '                m_vrState = "running";\n'
+                '            }\n'
+                '            EnterMode(Mode::Vr);\n'
+                '        }',
+                '        if (m_vrState == "running" && m_vrHasFrame) EnterMode(Mode::Vr);', 1),
+        )),
+        ("launching_vr:ignores_error_state", check_launching_vr_frame_gate(
+            app_src.replace('if (m_vrHasFrame && m_vrState != "error") {', "if (m_vrHasFrame) {", 1),
+        )),
+        ("launching_vr:enter_mode_drops_diag_fields", check_launching_vr_frame_gate(
+            app_src.replace(
+                '    RC_LOGI("Mode %d -> %d (vrState=%s hasFrame=%d noPic=%.1fs modeTime=%.1fs)", int(m_mode), int(m),\n'
+                '            m_vrState.c_str(), int(m_vrHasFrame), m_vrNoPicture, m_modeTime);',
+                '    RC_LOGI("Mode %d -> %d", int(m_mode), int(m));', 1),
+        )),
+        ("launching_vr:latch_never_marks_has_frame", check_launching_vr_frame_gate(
+            app_src.replace("            m_vrHasFrame = true;\n", "", 1),
+        )),
+        ("launching_vr:handle_control_drops_state_log", check_launching_vr_frame_gate(
+            app_src.replace(
+                '        if (m_vrState != prevVrState) {\n'
+                '            RC_LOGI("VR state sync: %s -> %s (producer=%s, mode=%d, hasFrame=%d)", prevVrState.c_str(),\n'
+                '                    m_vrState.c_str(), m_vrProducer.c_str(), int(m_mode), int(m_vrHasFrame));\n'
+                '        }', "", 1),
         )),
     ]
     for name, still_passed in mutations:

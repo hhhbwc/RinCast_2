@@ -69,20 +69,28 @@ inline float QualityScale(const std::string& q) {
 // (a "auto" headset choice resolves against the PC's saved codec before this call).
 inline rc::VideoCodec ChooseStreamCodec(const EncoderCaps& enc, const ClientCaps& dec, bool tenBit,
                                         const std::string& pref) {
-    auto ok = [&](rc::VideoCodec c) {
+    auto ok = [&](rc::VideoCodec c, bool requireTenBit) {
         switch (c) {
-            case rc::VideoCodec::H264: return enc.h264 && dec.h264 && !tenBit;
-            case rc::VideoCodec::HEVC: return enc.hevc && dec.hevc && (!tenBit || (enc.hevc10 && dec.hevc10));
-            case rc::VideoCodec::AV1: return enc.av1 && dec.av1 && (!tenBit || (enc.av110 && dec.av110));
+            case rc::VideoCodec::H264: return enc.h264 && dec.h264 && !requireTenBit;
+            case rc::VideoCodec::HEVC: return enc.hevc && dec.hevc && (!requireTenBit || (enc.hevc10 && dec.hevc10));
+            case rc::VideoCodec::AV1: return enc.av1 && dec.av1 && (!requireTenBit || (enc.av110 && dec.av110));
         }
         return false;
     };
-    if (pref == "av1" && ok(rc::VideoCodec::AV1)) return rc::VideoCodec::AV1;
+    if (pref == "av1" && ok(rc::VideoCodec::AV1, tenBit)) return rc::VideoCodec::AV1;
     if (pref == "h264" && (enc.h264 && dec.h264)) return rc::VideoCodec::H264;
-    if (pref == "hevc" && ok(rc::VideoCodec::HEVC)) return rc::VideoCodec::HEVC;
+    if (pref == "hevc" && ok(rc::VideoCodec::HEVC, tenBit)) return rc::VideoCodec::HEVC;
     // Auto: HEVC is the best latency/quality trade-off on Quest; AV1 when HEVC is missing.
-    if (ok(rc::VideoCodec::HEVC)) return rc::VideoCodec::HEVC;
-    if (ok(rc::VideoCodec::AV1)) return rc::VideoCodec::AV1;
+    if (ok(rc::VideoCodec::HEVC, tenBit)) return rc::VideoCodec::HEVC;
+    if (ok(rc::VideoCodec::AV1, tenBit)) return rc::VideoCodec::AV1;
+    // When 10-bit is requested but the headset/GPU only supports 8-bit HEVC/AV1 (e.g. Neo 2),
+    // prefer 8-bit HEVC/AV1 over dropping all the way down to H.264.
+    if (tenBit) {
+        if (pref == "av1" && ok(rc::VideoCodec::AV1, false)) return rc::VideoCodec::AV1;
+        if (pref == "hevc" && ok(rc::VideoCodec::HEVC, false)) return rc::VideoCodec::HEVC;
+        if (ok(rc::VideoCodec::HEVC, false)) return rc::VideoCodec::HEVC;
+        if (ok(rc::VideoCodec::AV1, false)) return rc::VideoCodec::AV1;
+    }
     return rc::VideoCodec::H264;
 }
 
@@ -199,6 +207,9 @@ inline VrStreamBuild BuildVrStreamConfig(const Settings& pc, const ClientStreamS
         // extreme-demo mode stays decode-friendly without touching the center.
         const float chosenPeriphery =
             (std::isfinite(reqPeriphery) && reqPeriphery > 0.05f) ? reqPeriphery : autoPeriphery;
+        // What was asked for (the manual value, or the auto solver's raw answer) before the
+        // bounds clamp below, so the start log can show a clamped request next to the actual.
+        cfg.foveaPeripheryRequested = std::isfinite(chosenPeriphery) ? chosenPeriphery : autoPeriphery;
         const float periphery = std::isfinite(chosenPeriphery)
                                     ? std::clamp(chosenPeriphery, rc::bounds::kFoveaPeripheryMin,
                                                  rc::bounds::kFoveaPeripheryMax)
@@ -237,6 +248,8 @@ inline VrStreamBuild BuildVrStreamConfigGuarded(const Settings& pc, const Client
                                                 const EncoderCaps& enc, const ClientCaps& dec) {
     VrStreamBuild out = BuildVrStreamConfig(pc, st, codec, slowPath, match, autoscalePct, eyeWidth, eyeHeight, fps,
                                             dec.maxFpsAtMaxRes);
+    if (out.cfg.codec == rc::VideoCodec::HEVC && (!enc.hevc10 || !dec.hevc10)) out.cfg.tenBit = false;
+    else if (out.cfg.codec == rc::VideoCodec::AV1 && (!enc.av110 || !dec.av110)) out.cfg.tenBit = false;
     const uint64_t fullWidth64 = uint64_t(out.codedEyeWidth) * 2;  // the side-by-side frame the encoder is asked for
     if (out.cfg.codec == rc::VideoCodec::H264 && fullWidth64 > 4096 && enc.hevc && dec.hevc) {
         out = BuildVrStreamConfig(pc, st, rc::VideoCodec::HEVC, slowPath, match, autoscalePct, eyeWidth, eyeHeight, fps,
@@ -274,7 +287,9 @@ inline DesktopStreamConfig BuildDesktopStreamConfig(const Settings& pc, const Cl
     DesktopStreamConfig cfg;
     cfg.cheapEncode = vrInFlight;  // VR in flight: the desktop skips two-pass
     cfg.codec = codec;
-    cfg.tenBit = st.tenBit && codec != rc::VideoCodec::H264;
+    const bool clientTenBitOk = (codec == rc::VideoCodec::HEVC && caps.hevc10) ||
+                                (codec == rc::VideoCodec::AV1 && caps.av110);
+    cfg.tenBit = st.tenBit && clientTenBitOk;
     const double w = mon.width > 0 ? double(mon.width) : 2.0;
     const double h = mon.height > 0 ? double(mon.height) : 2.0;
     double scale = 1.0;

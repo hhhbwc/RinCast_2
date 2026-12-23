@@ -3,14 +3,14 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="dark">
+  <meta name="color-scheme" content="light">
   <title>RinCast Streamer</title>
   <link rel="stylesheet" href="app.css">
 </head>
 <body>
   <a class="skip" href="#main" data-i18n="a11y.skip">Skip to content</a>
   <aside class="rail">
-    <div class="brand"><svg viewBox="0 0 64 64" width="26" height="26" aria-hidden="true"><circle cx="30" cy="34" r="15" fill="none" stroke="currentColor" stroke-width="7"/><circle cx="30" cy="34" r="6" fill="currentColor"/><path d="M37 11a24 24 0 0 1 16 16" fill="none" stroke="currentColor" stroke-width="6" stroke-linecap="round"/></svg><span>RinCast</span></div>
+    <div class="brand"><img src="mark.png" width="26" height="26" alt="" aria-hidden="true"><span>RinCast</span></div>
     <nav id="nav" aria-label="Sections" data-i18n-aria="a11y.sections">
       <button data-page="home" aria-current="page" data-i18n="nav.home">Home</button>
       <button data-page="video" data-i18n="nav.video">Streaming</button>
@@ -131,6 +131,7 @@
         <div class="fold-body" id="advancedBody" hidden>
           <!-- 分组 1: 编码画质 -->
           <div class="group-title" data-i18n="video.groupQuality">Encoding quality</div>
+          <div class="pair">
           <div class="row">
             <label class="check" id="tenBitRow" data-i18n-title="video.tenBitHint"><input type="checkbox" data-setting="tenBit"><span data-i18n="video.tenBit">10-bit color</span><small id="tenBitHint" hidden data-i18n="video.tenBitHint">Needs HEVC or AV1.</small></label>
           </div>
@@ -142,6 +143,7 @@
           </div>
           <div class="row">
             <label class="check" id="slicedRow" data-i18n-title="video.slicedEncodingHint"><input type="checkbox" data-setting="vrSlicedEncoding"><span data-i18n="video.slicedEncoding">Sliced encoding (low decode latency)</span></label>
+          </div>
           </div>
 
           <!-- 分组 2: 注视点编码与外置眼动 -->
@@ -197,7 +199,7 @@
           <div class="group-title" data-i18n="video.groupScaleRate">Scale and bitrate policy</div>
           <div class="row">
             <h3 id="l-enc-scale" data-i18n="video.encScale">Encode scale</h3>
-            <div class="options" role="radiogroup" aria-labelledby="l-enc-scale">
+            <div class="options inline" role="radiogroup" aria-labelledby="l-enc-scale">
               <label><input type="radio" name="encodeScalePct" data-setting="encodeScalePct" value="0"><span data-i18n="video.encScaleAuto">Automatic</span></label>
               <label><input type="radio" name="encodeScalePct" data-setting="encodeScalePct" value="100"><span data-i18n="video.encScaleFull">Full</span></label>
               <label><input type="radio" name="encodeScalePct" data-setting="encodeScalePct" value="85"><span>85%</span></label>
@@ -205,6 +207,7 @@
               <label><input type="radio" name="encodeScalePct" data-setting="encodeScalePct" value="50"><span>50%</span></label>
             </div>
           </div>
+          <div class="pair">
           <div class="row">
             <label class="check sub" id="l7Row" data-i18n-title="video.l7AutoscaleHint"><input type="checkbox" data-setting="l7Autoscale"><span data-i18n="video.l7Autoscale">Auto-downscale on slow decode</span></label>
             <p class="note" id="l7LevelLine" hidden><span data-i18n="video.l7Level">Current size</span>: <b id="l7Level">—</b> <button type="button" class="btn small" id="l7Reset" data-i18n="video.l7Reset">Reset to 100%</button></p>
@@ -218,12 +221,13 @@
           <div class="row">
             <label class="check" id="pcBitrateRow" data-i18n-title="video.pcBitrateHint"><input type="checkbox" data-setting="pcBitrateWins"><span data-i18n="video.pcBitrate">Use PC bitrate limit</span></label>
           </div>
+          </div>
 
           <!-- 分组 3: 网络容错 -->
           <div class="group-title" data-i18n="video.groupNetwork">Network resilience</div>
           <div class="row">
             <h3 id="l-fec" data-i18n="video.fec">Packet recovery (FEC)</h3>
-            <div class="options" role="radiogroup" aria-labelledby="l-fec">
+            <div class="options inline" role="radiogroup" aria-labelledby="l-fec">
               <label><input type="radio" name="fecPercent" data-setting="fecPercent" value="0"><span data-i18n="video.fecOff">Off</span></label>
               <label><input type="radio" name="fecPercent" data-setting="fecPercent" value="3"><span data-i18n="video.fecLight">Light</span></label>
               <label><input type="radio" name="fecPercent" data-setting="fecPercent" value="5"><span data-i18n="video.fecBalanced">Balanced</span></label>
@@ -244,6 +248,19 @@
           <label class="check"><input type="checkbox" data-setting="streamAudio"><span data-i18n="audio.stream">Play PC sound in the headset</span></label>
           <label class="check" id="playOnPcRow"><input type="checkbox" data-setting="playOnPcToo"><span data-i18n="audio.playOnPc">Also play on this PC</span></label>
           <label class="check" id="micRow"><input type="checkbox" data-setting="micPassthrough"><span data-i18n="audio.mic">Use the headset microphone</span><small id="micHint"></small></label>
+          <div class="sub-panel" id="micOpts">
+            <div class="sub-sliders">
+              <div class="sub-slider">
+                <h3 id="l-mic-vol" data-i18n="audio.micVolume">Microphone volume</h3>
+                <label class="bar" id="micVolumeBar"><input type="range" aria-labelledby="l-mic-vol" data-setting="micVolume" data-unit="pct" min="0" max="3" step="0.05"><output></output></label>
+              </div>
+              <div class="sub-slider">
+                <h3 id="l-mic-ns" data-i18n="audio.micNoiseStrength">Noise suppression</h3>
+                <label class="bar" id="micNoiseBar"><input type="range" aria-labelledby="l-mic-ns" data-setting="micNoiseStrength" data-unit="pct-off" min="0" max="1" step="0.05"><output></output></label>
+              </div>
+            </div>
+            <label class="check" id="micMonitorRow"><input type="checkbox" data-setting="micMonitor"><span data-i18n="audio.micMonitor">Microphone monitor</span><small data-i18n="audio.micMonitorHint">Hear your processed mic in the headset. Use headphones or lower volume to avoid echo.</small></label>
+          </div>
           <label class="check"><input type="checkbox" data-setting="switchDefaultAudio"><span data-i18n="audio.switchDefault">Switch Windows' default devices while connected</span></label>
         </div>
         <div>
@@ -256,6 +273,21 @@
           </div>
           <p class="note" id="audioDevicesHint"></p>
           <p class="note warn" id="audioMissing"></p>
+          <!-- Live level meters. The PC only measures while a headset is connected and this
+               page is open, so there is nothing to read before that. They sit under the device
+               pick because that is the column you check when something sounds wrong. -->
+          <h2 data-i18n="audio.levels">Volume right now</h2>
+          <p class="note" id="audioLevelsHint" data-i18n="audio.levelsHint">Shown while a headset is connected.</p>
+          <div class="levels" id="audioLevels" hidden>
+            <div class="level" id="speakerLevelRow">
+              <span id="l-level-pc" data-i18n="audio.levelPc">PC sound</span>
+              <div class="track" id="speakerLevel" role="meter" aria-labelledby="l-level-pc" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><i></i></div>
+            </div>
+            <div class="level" id="micLevelRow">
+              <span id="l-level-mic" data-i18n="audio.levelMic">Headset microphone</span>
+              <div class="track" id="micLevel" role="meter" aria-labelledby="l-level-mic" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><i></i></div>
+            </div>
+          </div>
         </div>
       </div>
     </section>

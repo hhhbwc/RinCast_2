@@ -443,7 +443,7 @@ void main() {
             float maxY = max(max(ly, lz), max(rx, rw));
             float minY = min(min(ly, lz), min(rx, rw));
             float finalY = abs(aWY.x) > 1e-5 ? clamp(edgeSharpness * (aWY.y / aWY.x), minY, maxY) : c;
-            float deltaY = clamp(finalY - c, -23.0 / 255.0, 23.0 / 255.0) * sharpenScale * foveaWeight;
+            float deltaY = clamp((finalY - c) * sharpenScale, -23.0 / 255.0, 23.0 / 255.0) * foveaWeight;
             col = clamp(col + deltaY, 0.0, 1.0);
         }
     }
@@ -561,7 +561,7 @@ void main() {
         float maxY = max(max(left.y, left.z), max(right.x, right.w));
         float minY = min(min(left.y, left.z), min(right.x, right.w));
         float finalY = abs(aWY.x) > 1e-5 ? clamp(edgeSharpness * (aWY.y / aWY.x), minY, maxY) : color.w;
-        float deltaY = clamp(finalY - color.w, -23.0 / 255.0, 23.0 / 255.0) * sharpenScale * foveaWeight;
+        float deltaY = clamp((finalY - color.w) * sharpenScale, -23.0 / 255.0, 23.0 / 255.0) * foveaWeight;
         color.xyz = clamp(color.xyz + deltaY, 0.0, 1.0);
     }
     highp vec3 g = ColorGrade(color.xyz);
@@ -573,7 +573,17 @@ uniform sampler2D uTex;
 in vec2 vUv;
 out mediump vec4 oColor;
 void main() {
-    mediump vec3 g = ApplyCas2D(uTex, vUv, uInvTexSize, uSharpen);
+    vec2 fullUv = vec2(vUv.x, 1.0 - vUv.y);
+    float eye = step(0.5, fullUv.x);
+    mediump float foveaWeight = 1.0;
+    if (uFoveated != 0) {
+        vec2 a = eye < 0.5 ? uFoveaStart.xy : uFoveaStart.zw;
+        float F = uFoveaLayout.x;
+        vec2 p = vec2(fullUv.x * 2.0 - eye, fullUv.y);
+        vec2 dIn = min(p - a, (a + vec2(F)) - p);
+        foveaWeight = smoothstep(0.0, 0.015, min(dIn.x, dIn.y));
+    }
+    mediump vec3 g = ApplyCas2D(uTex, vUv, uInvTexSize, uSharpen * foveaWeight);
     g = ColorGrade(g);
     oColor = vec4(ToLayer(g), 1.0);
 }
@@ -590,8 +600,17 @@ in vec2 vUv;
 out mediump vec4 oColor;
 vec2 DecodeMotion(vec2 raw) { return (raw * 255.0 - 128.0) / 127.0; }
 void main() {
-    vec2 uv = vec2(vUv.x, 1.0 - vUv.y);
+    vec2 fullUv = vec2(vUv.x, 1.0 - vUv.y);
+    vec2 uv = fullUv;
     float eye = step(0.5, vUv.x);
+    mediump float foveaWeight = 1.0;
+    if (uFoveated != 0) {
+        vec2 a = eye < 0.5 ? uFoveaStart.xy : uFoveaStart.zw;
+        float F = uFoveaLayout.x;
+        vec2 p = vec2(fullUv.x * 2.0 - eye, fullUv.y);
+        vec2 dIn = min(p - a, (a + vec2(F)) - p);
+        foveaWeight = smoothstep(0.0, 0.015, min(dIn.x, dIn.y));
+    }
     vec2 motionUv = vec2(eye * 0.5 + (uv.x - eye * 0.5) * uField.x, uv.y * uField.y);
     motionUv.x = clamp(motionUv.x, eye * 0.5 + uMotionHalfTexel.x, 0.5 + eye * 0.5 - uMotionHalfTexel.x);
     motionUv.y = clamp(motionUv.y, uMotionHalfTexel.y, 1.0 - uMotionHalfTexel.y);
@@ -606,15 +625,19 @@ void main() {
     float jump = max(max(length(mR - m), length(mL - m)), max(length(mD - m), length(mU - m)));
     float damp = mix(1.0, 0.0, smoothstep(0.016, 0.040, jump));
     vec2 delta = (m * damp) * uScale;
-    float dLen = length(delta);
-    if (dLen > 0.025) delta *= (0.025 / dLen);
+    // Isotropic per-eye clamp: delta.x lives on a half-width eye, so doubling it before the
+    // magnitude check gives vertical motion the same 5%-of-eye reach as horizontal (P3-2 A1;
+    // the old full-frame 0.025 cap halved vertical displacement).
+    vec2 eyeDelta = vec2(delta.x * 2.0, delta.y);
+    float dLen = length(eyeDelta);
+    if (dLen > 0.05) delta *= (0.05 / dLen);
     uv -= delta;
     uv.x = clamp(uv.x, eye * 0.5, 0.5 + eye * 0.5);
     uv.y = clamp(uv.y, 0.0, 1.0);
     uv.x = clamp(uv.x, eye * 0.5 + uHalfTexel.x, 0.5 + eye * 0.5 - uHalfTexel.x);
     uv.y = clamp(uv.y, uHalfTexel.y, 1.0 - uHalfTexel.y);
     mediump vec3 g = uSharpen > 0.001
-        ? ApplyCas2D(uTex, vec2(uv.x, 1.0 - uv.y), uInvTexSize, uSharpen)
+        ? ApplyCas2D(uTex, vec2(uv.x, 1.0 - uv.y), uInvTexSize, uSharpen * foveaWeight)
         : texture(uTex, vec2(uv.x, 1.0 - uv.y)).rgb;
     g = ColorGrade(g);
     oColor = vec4(ToLayer(g), 1.0);
@@ -652,8 +675,12 @@ void main() {
     float jump = max(max(length(mR - m), length(mL - m)), max(length(mD - m), length(mU - m)));
     float damp = mix(1.0, 0.0, smoothstep(0.016, 0.040, jump));
     vec2 delta = (m * damp) * uScale;
-    float dLen = length(delta);
-    if (dLen > 0.025) delta *= (0.025 / dLen);
+    // Isotropic per-eye clamp: delta.x lives on a half-width eye, so doubling it before the
+    // magnitude check gives vertical motion the same 5%-of-eye reach as horizontal (P3-2 A1;
+    // the old full-frame 0.025 cap halved vertical displacement).
+    vec2 eyeDelta = vec2(delta.x * 2.0, delta.y);
+    float dLen = length(eyeDelta);
+    if (dLen > 0.05) delta *= (0.05 / dLen);
     uv -= delta;
     uv.x = clamp(uv.x, eye * 0.5, 0.5 + eye * 0.5);
     uv.y = clamp(uv.y, 0.0, 1.0);
@@ -667,7 +694,7 @@ void main() {
     float yMax = uCrop.y + uCrop.w - uHalfTexel.y;
     float yMid = uCrop.y + 0.5 * uCrop.w;
     sampleUv.x = clamp(sampleUv.x, min(eyeMin, eyeMid), max(eyeMax, eyeMid));
-    sampleUv.y = clamp(sampleUv.y, uCrop.y, uCrop.y + uCrop.w);
+    sampleUv.y = clamp(sampleUv.y, min(yMin, yMid), max(yMax, yMid));
     vec2 casLo = vec2(min(eyeMin, eyeMid), min(yMin, yMid));
     vec2 casHi = vec2(max(eyeMax, eyeMid), max(yMax, yMid));
     mediump float foveaWeight = 1.0;
@@ -728,13 +755,16 @@ void SceneRenderer::Shutdown() {
     m_gsrFailedWidth = m_gsrFailedHeight = 0;
     m_motionWidth = m_motionHeight = 0;
     m_keptValid = false;
+    m_keptFoveated = false;
+    m_keptFoveation = {};
+    m_upscalerReady = false;
+    m_blitExtGsrReady = false;
+    m_externalMovedReady = false;
+    ClearExternal();
 }
 
 bool SceneRenderer::Init(bool srgbSwapchain) {
-    m_beamVao = 0;
-    m_beamVbo = 0;
-    m_gridVao = 0;
-    m_gridVbo = 0;
+    Shutdown();
     const std::string panelColor = srgbSwapchain
         ? "vec3 PanelLinearToEye(vec3 lin) { return lin; }\n"
           "vec3 PanelGammaToEye(vec3 g) { g = clamp(g, 0.0, 1.0); return mix(g / 12.92, pow(max((g + 0.055) / 1.055, vec3(1e-6)), vec3(2.4)), step(0.04045, g)); }\n"
@@ -766,8 +796,8 @@ bool SceneRenderer::Init(bool srgbSwapchain) {
     m_upscalerReady = m_blitExtGamma.Build(kBlitVs, blitExtGamma.c_str(), "blitExtGamma");
     m_upscalerReady = m_gsr.Build(kBlitVs, (toLayer + kColorGradeFs + kSgsrMathFs + kGsrFs).c_str(), "gsr") && m_upscalerReady;
     m_blitExtGsrReady = m_blitExtGsr.Build(kBlitVs, (ext + toLayer + kColorGradeFs + kFoveateFs + kSgsrMathFs + kBlitExtGsrFs).c_str(), "blitExtGsr");
-    m_upscalerReady = m_kept.Build(kBlitVs, (toLayer + kColorGradeFs + kCas2DFs + kKeptFs).c_str(), "kept") && m_upscalerReady;
-    m_upscalerReady = m_keptMoved.Build(kBlitVs, (toLayer + kColorGradeFs + kCas2DFs + kKeptMovedFs).c_str(), "keptMoved") && m_upscalerReady;
+    m_upscalerReady = m_kept.Build(kBlitVs, (toLayer + kColorGradeFs + kCas2DFs + kFoveateFs + kKeptFs).c_str(), "kept") && m_upscalerReady;
+    m_upscalerReady = m_keptMoved.Build(kBlitVs, (toLayer + kColorGradeFs + kCas2DFs + kFoveateFs + kKeptMovedFs).c_str(), "keptMoved") && m_upscalerReady;
     m_externalMovedReady = m_externalMoved.Build(kBlitVs, (ext + toLayer + kColorGradeFs + kCasExtFs + kFoveateFs + kExternalMovedFs).c_str(), "externalMoved");
     if (!m_externalMovedReady) {
         RC_LOGW("Optional externalMoved shader failed to build, frame reprojection will degrade safely");
@@ -959,6 +989,7 @@ void SceneRenderer::BlitExternalMono(GLuint dstFbo, GLuint texture, int width, i
 void SceneRenderer::BlitExternalUpscaled(GLuint dstFbo, GLuint texture, int dstW, int dstH, const float* crop,
                                          int srcW, int srcH, const VideoFoveation* foveation,
                                          float u0, float v0, float u1, float v1) {
+    if (!dstFbo || !m_blitExtGsrReady || !texture || dstW <= 0 || dstH <= 0) return;
     static const float kFull[4] = {0, 0, 1, 1};
     glBindFramebuffer(GL_FRAMEBUFFER, dstFbo);
     glViewport(0, 0, dstW, dstH);
@@ -985,12 +1016,10 @@ void SceneRenderer::BlitExternalUpscaled(GLuint dstFbo, GLuint texture, int dstW
 
 bool SceneRenderer::KeepVideo(GLuint texture, const float* crop, int width, int height, const VideoFoveation* foveation,
                               int srcWidth, int srcHeight) {
-    if (!texture || width <= 0 || height <= 0) {
+    if (!m_upscalerReady || !texture || width <= 0 || height <= 0) {
         m_keptValid = false;
         return false;
     }
-    m_keptFoveated = foveation != nullptr;
-    if (foveation) m_keptFoveation = *foveation;
     static const float kFull[4] = {0, 0, 1, 1};
     if (width > m_maxTexSize || height > m_maxTexSize) {
         m_keptValid = false;
@@ -1011,32 +1040,38 @@ bool SceneRenderer::KeepVideo(GLuint texture, const float* crop, int width, int 
             m_gsrTexture = 0;
         }
         m_gsrWidth = m_gsrHeight = 0;
-        while (glGetError() != GL_NO_ERROR) {}
-        glGenTextures(1, &m_gsrTexture);
-        glBindTexture(GL_TEXTURE_2D, m_gsrTexture);
-        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, width, height);
-        if (glGetError() != GL_NO_ERROR || !m_gsrTexture) {
-            RC_LOGW("KeepVideo tex storage failed (%dx%d), disabling GSR cache for this size", width, height);
-            if (m_gsrTexture) glDeleteTextures(1, &m_gsrTexture);
-            m_gsrFbo = 0;
-            m_gsrTexture = 0;
-            m_gsrWidth = m_gsrHeight = 0;
-            m_gsrFailedWidth = width;
-            m_gsrFailedHeight = height;
-            m_keptValid = false;
-            return false;
+        bool allocated = false;
+        for (const GLenum internalFormat : {GL_RGB10_A2, GL_RGBA8}) {
+            while (glGetError() != GL_NO_ERROR) {}
+            glGenTextures(1, &m_gsrTexture);
+            glBindTexture(GL_TEXTURE_2D, m_gsrTexture);
+            glTexStorage2D(GL_TEXTURE_2D, 1, internalFormat, width, height);
+            if (glGetError() != GL_NO_ERROR || !m_gsrTexture) {
+                if (m_gsrTexture) {
+                    glDeleteTextures(1, &m_gsrTexture);
+                    m_gsrTexture = 0;
+                }
+                continue;
+            }
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            glGenFramebuffers(1, &m_gsrFbo);
+            glBindFramebuffer(GL_FRAMEBUFFER, m_gsrFbo);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_gsrTexture, 0);
+            if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+                glDeleteFramebuffers(1, &m_gsrFbo);
+                glDeleteTextures(1, &m_gsrTexture);
+                m_gsrFbo = 0;
+                m_gsrTexture = 0;
+                continue;
+            }
+            allocated = true;
+            break;
         }
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        glGenFramebuffers(1, &m_gsrFbo);
-        glBindFramebuffer(GL_FRAMEBUFFER, m_gsrFbo);
-        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_gsrTexture, 0);
-        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
-            RC_LOGW("KeepVideo FBO incomplete (%dx%d), disabling GSR cache for this size", width, height);
-            glDeleteFramebuffers(1, &m_gsrFbo);
-            glDeleteTextures(1, &m_gsrTexture);
+        if (!allocated) {
+            RC_LOGW("KeepVideo tex storage/FBO failed (%dx%d), disabling GSR cache for this size", width, height);
             m_gsrFbo = 0;
             m_gsrTexture = 0;
             m_gsrWidth = m_gsrHeight = 0;
@@ -1052,6 +1087,8 @@ bool SceneRenderer::KeepVideo(GLuint texture, const float* crop, int width, int 
         m_keptValid = false;
         return false;
     }
+    m_keptFoveated = foveation != nullptr;
+    if (foveation) m_keptFoveation = *foveation;
     glDisable(GL_BLEND);
     glDisable(GL_DEPTH_TEST);
     glBindVertexArray(EmptyVao());
@@ -1074,7 +1111,7 @@ bool SceneRenderer::KeepVideo(GLuint texture, const float* crop, int width, int 
 }
 
 void SceneRenderer::DrawKeptUpscaled(GLuint dstFbo, int dstW, int dstH, float u0, float v0, float u1, float v1) {
-    if (!dstFbo || !m_gsrTexture || m_gsrWidth <= 0 || m_gsrHeight <= 0) return;
+    if (!dstFbo || !m_upscalerReady || !m_keptValid || !m_gsrTexture || m_gsrWidth <= 0 || m_gsrHeight <= 0) return;
     glBindFramebuffer(GL_FRAMEBUFFER, dstFbo);
     glViewport(0, 0, dstW, dstH);
     glDisable(GL_BLEND);
@@ -1101,7 +1138,7 @@ void SceneRenderer::DrawKeptUpscaled(GLuint dstFbo, int dstW, int dstH, float u0
 }
 
 void SceneRenderer::DrawKept(GLuint dstFbo, int dstW, int dstH) {
-    if (!dstFbo || !m_gsrTexture || m_gsrWidth <= 0 || m_gsrHeight <= 0) return;
+    if (!dstFbo || !m_upscalerReady || !m_keptValid || !m_gsrTexture || m_gsrWidth <= 0 || m_gsrHeight <= 0) return;
     glBindFramebuffer(GL_FRAMEBUFFER, dstFbo);
     glViewport(0, 0, dstW, dstH);
     glDisable(GL_BLEND);
@@ -1110,6 +1147,7 @@ void SceneRenderer::DrawKept(GLuint dstFbo, int dstW, int dstH) {
     RawSrgbWrites raw(m_rawSrgbWrites);
     m_kept.Use();
     glUniform4f(m_kept.Uniform("uRect"), 0, 0, 1, 1);
+    SetFoveation(m_kept, m_keptFoveated ? &m_keptFoveation : nullptr);
     glUniform2f(m_kept.Uniform("uInvTexSize"), m_gsrWidth > 0 ? 1.f / m_gsrWidth : 0.f, m_gsrHeight > 0 ? 1.f / m_gsrHeight : 0.f);
     glUniform1f(m_kept.Uniform("uSharpen"), m_vrSharpen);
     glUniform1f(m_kept.Uniform("uVibrance"), m_vrVibrance);
@@ -1123,7 +1161,7 @@ void SceneRenderer::DrawKept(GLuint dstFbo, int dstW, int dstH) {
 
 bool SceneRenderer::DrawKeptMoved(GLuint dstFbo, int dstW, int dstH, float scaleX, float scaleY, float fieldU, float fieldV,
                                   float u0, float v0, float u1, float v1) {
-    if (!dstFbo || !m_upscalerReady || !m_gsrTexture || !m_motionTexture) return false;
+    if (!dstFbo || !m_upscalerReady || !m_keptValid || m_gsrWidth <= 0 || m_gsrHeight <= 0 || !m_gsrTexture || !m_motionTexture) return false;
     glBindFramebuffer(GL_FRAMEBUFFER, dstFbo);
     glViewport(0, 0, dstW, dstH);
     DiscardTarget();
@@ -1132,6 +1170,7 @@ bool SceneRenderer::DrawKeptMoved(GLuint dstFbo, int dstW, int dstH, float scale
     glDisable(GL_DEPTH_TEST);
     m_keptMoved.Use();
     glUniform4f(m_keptMoved.Uniform("uRect"), u0, v0, u1, v1);
+    SetFoveation(m_keptMoved, m_keptFoveated ? &m_keptFoveation : nullptr);
     glUniform2f(m_keptMoved.Uniform("uInvTexSize"), m_gsrWidth > 0 ? 1.f / m_gsrWidth : 0.f, m_gsrHeight > 0 ? 1.f / m_gsrHeight : 0.f);
     glUniform1f(m_keptMoved.Uniform("uSharpen"), m_vrSharpen);
     glUniform1f(m_keptMoved.Uniform("uVibrance"), m_vrVibrance);

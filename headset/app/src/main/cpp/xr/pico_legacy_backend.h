@@ -43,9 +43,9 @@ class PicoLegacyBackend : public IXrBackend {
     bool StartSession(bool preferStage, bool velocitiesFromPoses) override;
     void Shutdown() override;
     bool PollEvents() override;
-    bool Running() const override { return m_running; }
-    bool Visible() const override { return m_running; }
-    bool Focused() const override { return m_running; }
+    bool Running() const override { return m_running && m_foreground && m_windowSurface != EGL_NO_SURFACE; }
+    bool Visible() const override { return Running(); }
+    bool Focused() const override { return Running(); }
     const std::string& RuntimeName() const override { return m_runtimeName; }
 
     // ---- frame loop --------------------------------------------------------
@@ -65,7 +65,7 @@ class PicoLegacyBackend : public IXrBackend {
     bool ReleaseImage(XrSwapchainGl& sc) override;
     bool IsSrgbSwapchain() const override { return true; }
     int64_t ColorSwapchainFormat() const override;
-    uint32_t SwapchainImages() const override { return 1; }
+    uint32_t SwapchainImages() const override { return 2; }
 
     // ---- timing ------------------------------------------------------------
     int64_t ToMonotonicNs(XrTime t) const override;
@@ -73,7 +73,7 @@ class PicoLegacyBackend : public IXrBackend {
 
     // ---- display / capabilities -------------------------------------------
     float RefreshRate() const override { return pico_legacy::kNeo2RefreshHz; }
-    std::vector<float> RefreshRates() const override { return {pico_legacy::kNeo2RefreshHz, 72.f}; }
+    std::vector<float> RefreshRates() const override { return {pico_legacy::kNeo2RefreshHz}; }
     void SetRefreshRate(float hz) override;
     void KeepRefreshRate() override {}
     uint32_t RecommendedWidth() const override { return pico_legacy::kNeo2RecommendedEyeSize; }
@@ -86,9 +86,14 @@ class PicoLegacyBackend : public IXrBackend {
     int SpaceGeneration() const override { return m_spaceGeneration; }
 
     // ---- spaces ------------------------------------------------------------
-    // Opaque hand/space tokens; only PicoLegacyBackend::LocateSpace interprets them.
-    XrSpace AppSpace() const override { return static_cast<XrSpace>(1); }
-    XrSpace ViewSpace() const override { return static_cast<XrSpace>(2); }
+    // Opaque space tokens; only PicoLegacyBackend::LocateSpace interprets them.
+    // Hand tokens live in a separate range (100+) so they never collide with AppSpace/ViewSpace.
+    static constexpr XrSpace kAppSpaceToken = static_cast<XrSpace>(1);
+    static constexpr XrSpace kViewSpaceToken = static_cast<XrSpace>(2);
+    static constexpr XrSpace HandSpaceToken(int hand) { return static_cast<XrSpace>(100 + hand); }
+
+    XrSpace AppSpace() const override { return kAppSpaceToken; }
+    XrSpace ViewSpace() const override { return kViewSpaceToken; }
     void SetPreferStage(bool stage) override;
     bool LocateSpace(XrSpace space, XrTime time, Pose& pose, Vec3* linVel = nullptr,
                      Vec3* angVel = nullptr) override;
@@ -104,23 +109,29 @@ class PicoLegacyBackend : public IXrBackend {
     bool AttachWindowSurface(ANativeWindow* window);
     void DetachWindowSurface();
     void SetForeground(bool foreground);
+    // Supplies the PC's VR render eye poses so DIATW reprojects the VR stream from its true
+    // render orientation when no headset UI is composited on top.
+    void SetVrRenderEyePoses(bool active, const Pose eyePoses[2]);
 
     // ---- XrContext API compatibility shims for App / screens.cpp -----------
     void SetCompatPlainOpenXr(bool) {}
     bool IsCompatPlainOpenXr() const { return false; }
-    void SetPerformanceLevels(bool = false) {}
+    void SetPerformanceLevels(bool high = false);
     bool HasExtension(const char*) const { return false; }
     bool PassthroughSupported() const { return false; }
     bool HandTracking() const { return false; }
-    int EyeWidth() const { return m_eyes[0].width > 0 ? m_eyes[0].width : int(pico_legacy::kNeo2RecommendedEyeSize); }
-    int EyeHeight() const { return m_eyes[0].height > 0 ? m_eyes[0].height : int(pico_legacy::kNeo2RecommendedEyeSize); }
+    int EyeWidth() const { return m_eyeSlots[0][0].width > 0 ? m_eyeSlots[0][0].width : int(pico_legacy::kNeo2RecommendedEyeSize); }
+    int EyeHeight() const { return m_eyeSlots[0][0].height > 0 ? m_eyeSlots[0][0].height : int(pico_legacy::kNeo2RecommendedEyeSize); }
 
    private:
     bool InitEgl();
     void ShutdownEgl();
+    void RemovePlatformLogo();
+    void ReclaimControllerLink();
 
     // dlsym-resolved SDK entry points; all verified present in libPvr_UnitySDK.so
     // (see PICO_NEO2_PHASE1_RESEARCH_20261201.md §1). Never guessed.
+    void* m_trackingLib = nullptr;
     void* m_sdk = nullptr;
     android_app* m_androidApp = nullptr;
     jclass m_vrActivityClass = nullptr;
@@ -133,18 +144,28 @@ class PicoLegacyBackend : public IXrBackend {
     EGLSurface m_windowSurface = EGL_NO_SURFACE;
     bool m_warpInited = false;
     bool m_running = false;
+    bool m_foreground = true;
     bool m_mounted = true;
     bool m_preferStage = false;
     bool m_eyeSupported = false;
     bool m_eyeEnabled = false;
     bool m_loggedFirstFrame = false;
+    bool m_perfSet = false;
+    bool m_perfHigh = false;
+    bool m_useVrRenderPoses = false;
+    bool m_logoRemoved = false;
+    int m_submittedFrames = 0;
+    int m_eyeSlot = 0;
     int m_spaceGeneration = 0;
     std::string m_runtimeName = "PICO Neo 2 (legacy PVR)";
     int64_t m_epochNs = 0;          // monotonic anchor for ToMonotonicNs
     int64_t m_lastDiagNs = 0;       // 5s periodic health log anchor
+    int64_t m_frameStartNs = 0;     // BeginFrame start for one-vsync trailing pacing
+    int64_t m_eyeRetryAfterNs = 0;  // backoff after failed blocking Pvr_SetTrackingMode
     int m_boundEye = -1;
-    std::array<XrSwapchainGl, 2> m_eyes{};
+    std::array<std::array<XrSwapchainGl, 2>, 2> m_eyeSlots{};
     std::array<Pose, 2> m_lastEyePoses{};
+    std::array<Pose, 2> m_vrRenderEyePoses{};
     std::array<Quat, 2> m_lastGoodQuats{{{0.f, 0.f, 0.f, 1.f}, {0.f, 0.f, 0.f, 1.f}}};
     GLsync m_frameFence = nullptr;
 

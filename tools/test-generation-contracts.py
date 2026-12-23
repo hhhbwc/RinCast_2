@@ -143,7 +143,8 @@ def audit(scene, app, xr, xrh, vr, mailbox, decoder, sky, stream, generation, po
             "Decoder: reset texture, actual dimensions and crop through the locked publisher")
     android_init = compact(block(decoder, "bool VideoDecoder::Init("))
     android_shutdown = compact(block(decoder, "void VideoDecoder::Shutdown("))
-    require("ResetTextureGeometry();" in android_init and "ResetTextureGeometry();" in android_shutdown and
+    require(("ResetTextureGeometry();" in android_init or "Shutdown();" in android_init) and
+            "ResetTextureGeometry();" in android_shutdown and
             "GLuinttexture=0;glGenTextures(1,&texture);" in android_init and "if(!texture){" in android_init and
             ordered(android_init, "glTexParameteri(", "PublishTextureGeometry(texture,0,0,crop);") and
             ordered(android_shutdown, "autogeometry=Geometry();", "ResetTextureGeometry();") and
@@ -263,8 +264,9 @@ def audit(scene, app, xr, xrh, vr, mailbox, decoder, sky, stream, generation, po
                 body.count("DecodeMotion(texture(uMotion,motionUv).rg)") == 1 and
                 "vec2DecodeMotion(vec2raw){return(raw*255.0-128.0)/127.0;}" in body,
                 f"{name}: per-eye normalized block-center sampling and biased RG8 decode contract")
-        require("floatdLen=length(delta);" in body and "if(dLen>0.025)delta*=(0.025/dLen);" in body,
-                f"{name}: clamp extrapolated UV displacement magnitude to 0.025")
+        require("vec2eyeDelta=vec2(delta.x*2.0,delta.y);" in body and
+                "floatdLen=length(eyeDelta);" in body and "if(dLen>0.05)delta*=(0.05/dLen);" in body,
+                f"{name}: isotropic per-eye displacement clamp (vertical reach == horizontal)")
         require("uv*uField-vec2(0.5)" not in body and "uv-0.5/uField" not in body and
                 "vec2motionUv=uv*uField;" not in body,
                 f"{name}: no global-UV right-eye shift or texel offset in normalized sampling")
@@ -289,9 +291,9 @@ def audit(scene, app, xr, xrh, vr, mailbox, decoder, sky, stream, generation, po
                     "floateyeMax=cropMax.x-(1.0-eye)*1.5*uHalfTexel.x;" in body and
                     "floateyeMid=0.5*(cropMin.x+cropMax.x);" in body and
                     "sampleUv.x=clamp(sampleUv.x,min(eyeMin,eyeMid),max(eyeMax,eyeMid));" in body and
-                    "sampleUv.y=clamp(sampleUv.y,uCrop.y,uCrop.y+uCrop.w);" in body and
+                    "sampleUv.y=clamp(sampleUv.y,min(yMin,yMid),max(yMax,yMid));" in body and
                     ordered(body, "sampleUv.y=clamp", "texture(uTex,"),
-                    "kExternalMovedFs: one-sided-safe seam inset and anti-reversed clamp guard")
+                    "kExternalMovedFs: one-sided-safe seam inset, half-texel y clamp and anti-reversed clamp guard")
 
     for name, ready, texture in (
         ("DrawKeptMoved", "m_upscalerReady", "m_gsrTexture"),
@@ -307,8 +309,17 @@ def audit(scene, app, xr, xrh, vr, mailbox, decoder, sky, stream, generation, po
                 f"{name}: upload motion half-texel safety in normalized field UVs")
         require(f'glUniform2f({program}.Uniform("uHalfTexel"),{source_width}>0?0.5f/float({source_width}):0.f,{source_height}>0?0.5f/float({source_height}):0.f);' in body,
                 f"{name}: upload source colour half-texel safety")
-        require(f"if(!dstFbo||!{ready}||!{texture}||!m_motionTexture)returnfalse;" in body,
-                f"{name}: reject missing FBO/program/texture")
+        # R33: an input guard is a predicate SET, not one fixed literal. DrawKeptMoved additionally
+        # rejects a stale KeepVideo generation (!m_keptValid) and non-positive source dimensions, and
+        # the old exact-string needle failed on that *stronger* guard. Require the four safety
+        # predicates to appear as top-level clauses of a single early return that still precedes the
+        # destination bind - so weakening or moving the guard fails while adding clauses passes.
+        wanted_clauses = {"!dstFbo", f"!{ready}", f"!{texture}", "!m_motionTexture"}
+        input_guard = next((candidate for candidate in re.finditer(r"if\((.*?)\)returnfalse;", body)
+                            if wanted_clauses <= set(candidate.group(1).split("|"))), None)
+        require(input_guard is not None and
+                body.find("glBindFramebuffer(GL_FRAMEBUFFER,dstFbo);") >= input_guard.end(),
+                f"{name}: reject missing FBO/program/texture before binding the destination")
 
     upload = compact(block(scene, "void SceneRenderer::UploadMotion("))
     require("glActiveTexture(GL_TEXTURE0);" in upload and
@@ -535,9 +546,15 @@ def audit(scene, app, xr, xrh, vr, mailbox, decoder, sky, stream, generation, po
     require(ordered(acquire, "sc.imageAcquired=true;", "xrWaitSwapchainImage("),
             "AcquireImage: ownership starts at successful acquire, before wait")
     release = compact(block(xr, "bool XrContext::ReleaseImage("))
-    require("if(XR_SUCCEEDED(result)){sc.imageAcquired=false;returntrue;}" in release and
+    require("if(XR_SUCCEEDED(result)){sc.imageAcquired=false;sc.imageWaited=false;returntrue;}" in release and
             "WarnSwapchain(\"releasefailed\",sc,result);returnfalse;" in release,
             "ReleaseImage: clear ownership only after runtime success")
+    require("if(!sc.imageWaited){" in release and "xrWaitSwapchainImage(" in release and
+            "sc.imageWaited=true;" in release,
+            "ReleaseImage: complete a pending wait before releasing (no CALL_ORDER_INVALID strand)")
+    require("result!=XR_SUCCESS" in acquire and "sc.imageWaited=false;" in acquire and
+            "if(result!=XR_SUCCESS){WarnSwapchain(\"waitfailed\"" in acquire,
+            "AcquireImage: reject TIMEOUT_EXPIRED and defer failed-wait release to next entry")
 
     end = compact(block(xr, "void XrContext::EndFrame("))
     require("RetryRetiredSwapchains();" in end,
@@ -598,7 +615,7 @@ def audit(scene, app, xr, xrh, vr, mailbox, decoder, sky, stream, generation, po
             "m_generatedFramesWindow=0;" in compact(app),
             "VR diagnostics: shown, repeated, generated and displays share the 1 s window")
     attach_motion = compact(block(mailbox, "bool AttachMotionField("))
-    require("rc::AttachMotionField(m_config.motionField,m_motionResults,job.frameIndex,job.headsetTargetNs,frameMeta,&motionRejectedOversize);" in compact(vr) and
+    require("rc::AttachMotionField(m_config.motionField,m_motionResults,matched.frameIndex,matched.headsetTargetNs,frameMeta,&motionRejectedOversize);" in compact(vr) and
             "if(!motionFieldEnabled)returnfalse;" in attach_motion and
             ordered(attach_motion, "if(baseSize>wireLimit){", "mailbox.TakeIfFits(frameIndex,headsetTargetNs,wireLimit-baseSize,motion,rejectedOversize)") and
             "mailbox.TakeIfFits(frameIndex,headsetTargetNs,wireLimit-baseSize,motion,rejectedOversize)" in attach_motion,
@@ -609,6 +626,7 @@ def audit(scene, app, xr, xrh, vr, mailbox, decoder, sky, stream, generation, po
                       "elseif(now-m_behindSinceNs>500'000'000LL&&now>=m_catchUpHeldUntilNs){",
                       "if(!Failed())HandOver();")
     require('Fail("releaseOutputBufferfailed"' in catchup and "m_held.pop_front();" in catchup and
+            "m_catchUpDropped.fetch_add(1,std::memory_order_relaxed);" in catchup and
             "m_held.clear();" not in catchup and
             "if(Failed()){ReleaseImage(image,nullptr);returnfalse;}" in decoder_latch,
             "Decoder: fatal catch-up releases retain unreturned buffers and discard the acquired image")
@@ -622,7 +640,13 @@ def audit(scene, app, xr, xrh, vr, mailbox, decoder, sky, stream, generation, po
             "AMediaFormat*f=AMediaCodec_getOutputFormat(m_codecHandle);if(!f){" in output_loop,
             "Decoder: fatal dequeue errors stop the decoder and output format change guards null")
     handover = compact(block(decoder, "void VideoDecoder::HandOver("))
+    require("if(m_inReaderSinceNs||m_held.empty())return;" not in handover and
+            ordered(handover, "if(m_held.empty())return;", "while(m_held.size()>StaleDropThreshold()){") and
+            ordered(handover, "while(m_held.size()>StaleDropThreshold()){", "if(m_inReaderSinceNs)return;"),
+            "Decoder: evict excess held output buffers before returning when AImageReader is busy")
     stale_drop = section(handover, "while(m_held.size()>StaleDropThreshold()){", "m_skipped++;}")
+    require("m_staleDropped.fetch_add(1,std::memory_order_relaxed);" in stale_drop,
+            "Decoder: attribute HandOver stale evictions separately while keeping m_skipped as total")
     render = handover[handover.rfind("constsize_tindex=m_held.front();"):]
     for branch, name in ((stale_drop, "stale-drop"), (render, "render")):
         require('Fail("releaseOutputBufferfailed"' in branch and
@@ -657,9 +681,9 @@ def audit(scene, app, xr, xrh, vr, mailbox, decoder, sky, stream, generation, po
             "PC motion: poll pending GPU readbacks during frame wait instead of waiting for next arrival")
     require("pollMotion()" in vr_wait,
             "PC motion: keep draining pending GPU readbacks while pacing WaitForEncoder")
-    require(ordered(vr_encode, "if(m_config.motionField&&job.motionQueued&&!SkipMotionWait())WaitForMotionField(job.frameIndex,job.headsetTargetNs);",
-                    "rc::AttachMotionField(m_config.motionField,m_motionResults,job.frameIndex,job.headsetTargetNs,frameMeta,&motionRejectedOversize);") and
-            ordered(vr_encode, "if(job.foveated){", "rc::AttachMotionField(m_config.motionField,m_motionResults,job.frameIndex,job.headsetTargetNs,frameMeta,&motionRejectedOversize);"),
+    require(ordered(vr_encode, "if(m_config.motionField&&matched.motionQueued&&!SkipMotionWait())WaitForMotionField(matched.frameIndex,matched.headsetTargetNs);",
+                    "rc::AttachMotionField(m_config.motionField,m_motionResults,matched.frameIndex,matched.headsetTargetNs,frameMeta,&motionRejectedOversize);") and
+            ordered(vr_encode, "if(job.foveated){", "rc::AttachMotionField(m_config.motionField,m_motionResults,matched.frameIndex,matched.headsetTargetNs,frameMeta,&motionRejectedOversize);"),
             "PC motion: sync in-flight readback and append motion after frame/foveation metadata")
     require("rc::ShouldResetMotionPrevious(fs.frameIndex,lastMotionFrameIndex,motionSkipPending)" in vr_run and
             "motion.ResetPrevious();" in vr_gap and "m_motionResults.Clear()" not in vr_gap,
@@ -697,9 +721,10 @@ def audit(scene, app, xr, xrh, vr, mailbox, decoder, sky, stream, generation, po
                 ("produced", "hits", "misses", "expired", "evicted", "cleared", "invalid")),
             "Motion diagnostics: activity must include pending state and every mailbox counter")
     vr_flow = compact(block(vr, "void VrStream::LogFrameFlow("))
-    require(vr_flow.count("VisitDiagRing(") == 2 and
+    require(vr_flow.count("VisitDiagRing(") == 3 and
             "VisitDiagRing(end,count,uint32_t(kDiagRing)" in vr_flow and
-            "VisitDiagRing(sendWaitEnd,sendWaitCount,uint32_t(kDiagRing)" in vr_flow,
+            "VisitDiagRing(sendWaitEnd,sendWaitCount,uint32_t(kDiagRing)" in vr_flow and
+            "VisitDiagRing(end,n,uint32_t(kDiagRing)" in vr_flow,
             "LogFrameFlow: iterate diagnostic rings via wrap-safe VisitDiagRing")
     require("ElapsedPositiveNs(now,motion.oldestEnqueuedNs)" in vr_flow and
             "ElapsedPositiveNs(now,motion.newestEnqueuedNs)" in vr_flow,
@@ -749,6 +774,10 @@ def audit(scene, app, xr, xrh, vr, mailbox, decoder, sky, stream, generation, po
             "Generation quota: rejected attempts preserve credit; only a draw spends it")
     require("elseif(amount>out.cap)" in gen,
             "Generation diagnostics: amount rejection must use the published decision cap")
+    decode = compact(block(generation, "MotionDecodeResult DecodeVrMotionMetadata("))
+    require("if(state.consistent)CleanMotionOutliers(state.grid,state.width,state.height);" in decode and
+            "res.uploadMotion=state.consistent&&state.moves;" in decode,
+            "DecodeVrMotionMetadata: gate-rejected fields skip outlier cleaning and GPU upload (A2)")
     decide = compact(block(generation, "GenerationDecision DecideFrameGeneration("))
     require("if(out.inconsistent)out.reason=GenerationRejectReason::InconsistentMotion;" in decide and
             "if(in.force)out.cap=std::min(out.cap,1.5f);" in decide,
@@ -838,12 +867,49 @@ def self_test(scene, app, xr, xrh, vr, mailbox, decoder, sky, stream, generation
         raise AssertionError("a commented shader satisfied shader extraction")
     if "texture(uMotion,uv*uField).rg" in glsl("// texture(uMotion, uv * uField).rg\n"):
         raise AssertionError("a shader comment satisfied a source contract")
+    # R33: the shutdown geometry-snapshot delete is guarded by an optional EGL-current-context
+    # condition (Android: `if (hasGlContext && geometry.texture)`, V4L2: without it). A hard-coded
+    # anchor for either spelling goes stale the moment the guard is re-spelled - and a stale anchor
+    # silently retargets the *other* platform, so the Android regression would go unpinned. Both
+    # anchors below are therefore resolved from the live source, each with its own positional
+    # occurrence index, and a missing site raises instead of mutating the wrong function.
+    def snapshot_site(source, index):
+        matches = list(re.finditer(
+            r"    auto geometry = Geometry\(\);\n"
+            r"    ResetTextureGeometry\(\);\n"
+            r"    if \([^\n]*geometry\.texture\) glDeleteTextures\(1, &geometry\.texture\);",
+            source))
+        if len(matches) < 2 or index >= len(matches):
+            raise AssertionError(
+                f"shutdown geometry-snapshot sites not found (got {len(matches)}, want 2)")
+        match = matches[index]
+        block_text = match.group(0)
+        guard_text = block_text.rsplit("\n", 1)[1]
+        return (block_text, source[:match.start()].count(block_text),
+                guard_text, source[:match.start()].count(guard_text))
+
+    android_snapshot = snapshot_site(decoder, 0)
+    linux_snapshot = snapshot_site(decoder, 1)
     mutations = (
+        (scene, "    if (!dstFbo || !m_upscalerReady || !m_keptValid || m_gsrWidth <= 0 || m_gsrHeight <= 0 || !m_gsrTexture || !m_motionTexture) return false;",
+         "    if (!m_upscalerReady) return false;",
+         "DrawKeptMoved draws into a caller FBO without checking it, its textures or its source size"),
+        (scene, "    if (!dstFbo || !m_externalMovedReady || !m_externalTexture || !m_motionTexture) return false;",
+         "    if (!m_externalMovedReady) return false;",
+         "DrawExternalMoved draws into a caller FBO without checking it or its textures"),
         (scene, "vec2 motionUv = vec2(eye * 0.5 + (uv.x - eye * 0.5) * uField.x, uv.y * uField.y);", "vec2 motionUv = uv * uField;", "shader sampling"),
         (scene, "uniform highp sampler2D uMotion;", "uniform sampler2D uMotion;", "kKeptMovedFs highp motion sampler"),
         (scene, "uniform highp sampler2D uMotion;", "uniform sampler2D uMotion;", "kExternalMovedFs highp motion sampler", 1),
-        (scene, "if (dLen > 0.025) delta *= (0.025 / dLen);", "", "kKeptMovedFs displacement clamp"),
-        (scene, "if (dLen > 0.025) delta *= (0.025 / dLen);", "", "kExternalMovedFs displacement clamp", 1),
+        (scene, "if (dLen > 0.05) delta *= (0.05 / dLen);", "", "kKeptMovedFs displacement clamp"),
+        (scene, "if (dLen > 0.05) delta *= (0.05 / dLen);", "", "kExternalMovedFs displacement clamp", 1),
+        (scene, "vec2 eyeDelta = vec2(delta.x * 2.0, delta.y);\n    float dLen = length(eyeDelta);\n    if (dLen > 0.05) delta *= (0.05 / dLen);",
+         "float dLen = length(delta);\n    if (dLen > 0.025) delta *= (0.025 / dLen);",
+         "kKeptMovedFs legacy anisotropic 0.025 clamp regression"),
+        (scene, "vec2 eyeDelta = vec2(delta.x * 2.0, delta.y);\n    float dLen = length(eyeDelta);\n    if (dLen > 0.05) delta *= (0.05 / dLen);",
+         "float dLen = length(delta);\n    if (dLen > 0.025) delta *= (0.025 / dLen);",
+         "kExternalMovedFs legacy anisotropic 0.025 clamp regression", 1),
+        (scene, "vec2 eyeDelta = vec2(delta.x * 2.0, delta.y);", "vec2 eyeDelta = vec2(delta.x, delta.y);", "kKeptMovedFs missing eye-width 2x factor"),
+        (scene, "vec2 eyeDelta = vec2(delta.x * 2.0, delta.y);", "vec2 eyeDelta = vec2(delta.x, delta.y);", "kExternalMovedFs missing eye-width 2x factor", 1),
         (scene, "GL_RG8,", "GL_RG8_SNORM,", "UploadMotion biased GL_RG8 upload"),
         (scene, "glActiveTexture(GL_TEXTURE0);\n    if (rc::NeedsTextureResize(", "if (rc::NeedsTextureResize(", "UploadMotion binds GL_TEXTURE0"),
         (app, "rc::MotionFieldUvScale(m_motionWidth, m_motionBlock, pictureW)", "1.f", "field uniform caller"),
@@ -856,13 +922,13 @@ def self_test(scene, app, xr, xrh, vr, mailbox, decoder, sky, stream, generation
         (vr, "motionDelta(&rc::MotionMailboxStats::hits)", "uint64_t(0)", "motion attachment diagnostics"),
         (mailbox, "++m_stats.misses;", "", "mailbox miss accounting"),
         (decoder, "if (!buf || capacity == 0 || p.data.size() > capacity) {", "if (!buf || capacity == 0) {", "oversized input rejection"),
-        (xr, "sc.imageAcquired = false;\n        return true;", "return true;", "release ownership"),
+        (xr, "sc.imageAcquired = false;\n        sc.imageWaited = false;\n        return true;", "return true;", "release ownership"),
         (xr, "if (projectionReady) layers.push_back", "layers.push_back", "single-eye projection"),
         (xr, "WarnSwapchain(\"destroy failed\", sc, result);\n        return false;", "WarnSwapchain(\"destroy failed\", sc, result);\n        sc = {};\n        return true;", "failed destroy retention"),
         (xr, 'const std::string key = sc.role + ":" + operation;', 'const std::string key = "swapchain";', "independent swapchain warning limits"),
         (app, "m_generatedFramesWindow++;", "", "generated window accounting"),
         (app, "++m_motionPacketFailures;\n                    ++m_motionFailureCounts[1];", "++m_motionPacketFailures;", "short metadata failure classification"),
-        (vr, "rc::AttachMotionField(m_config.motionField, m_motionResults, job.frameIndex, job.headsetTargetNs, frameMeta,\n                              &motionRejectedOversize);", "rc::AttachMotionField(true, m_motionResults, job.frameIndex, job.headsetTargetNs, frameMeta,\n                              &motionRejectedOversize);", "disabled motion mailbox lookup"),
+        (vr, "rc::AttachMotionField(m_config.motionField, m_motionResults, matched.frameIndex, matched.headsetTargetNs,\n                              frameMeta, &motionRejectedOversize);", "rc::AttachMotionField(true, m_motionResults, matched.frameIndex, matched.headsetTargetNs,\n                              frameMeta, &motionRejectedOversize);", "disabled motion mailbox lookup"),
         (mailbox, "if (!motionFieldEnabled) return false;", "if (false) return false;", "motion attachment enable gate"),
         (mailbox, "mailbox.TakeIfFits(frameIndex, headsetTargetNs, wireLimit - baseSize, motion, rejectedOversize)", "mailbox.TakeUnboundedForTest(frameIndex, headsetTargetNs, motion)", "oversize preflight before mailbox consume"),
         (mailbox, "if (baseSize > wireLimit)", "if (false)", "base metadata wire limit guard"),
@@ -879,6 +945,8 @@ def self_test(scene, app, xr, xrh, vr, mailbox, decoder, sky, stream, generation
         (stream, '            m_state = State::Failed;\n            m_connection.reset();\n            break;', '            m_state = State::Failed;\n            break;', "remote session connection cleanup"),
         (generation, "    out.cap = float(std::clamp(in.motionIntervalSmoothNs > 0 ? in.motionIntervalSmoothNs / displayNs + 0.3 : 1.2, 1.0, 2.5));\n", "", "early decision diagnostic cap"),
         (generation, "else if (amount > out.cap)", "else if (amount > cap)", "decision cap consumer"),
+        (generation, "if (state.consistent) CleanMotionOutliers(state.grid, state.width, state.height);", "CleanMotionOutliers(state.grid, state.width, state.height);", "gate-rejected field must skip outlier cleaning"),
+        (generation, "res.uploadMotion = state.consistent && state.moves;", "res.uploadMotion = state.moves;", "gate-rejected field must skip GPU upload"),
         (generation, "if (out.inconsistent) out.reason = GenerationRejectReason::InconsistentMotion;", "if (false && out.inconsistent) out.reason = GenerationRejectReason::InconsistentMotion;", "a gate-rejected field must never be drawn"),
         (generation, "if (in.force) out.cap = std::min(out.cap, 1.5f);", "if (in.force) out.cap = std::min(out.cap, 2.5f);", "forced cap must stay at 1.5f"),
         (app, "++m_generationDiag.acquireFailed;\n        m_vrHasFrame = false;", "++m_generationDiag.acquireFailed;", "failed generation projection invalidation"),
@@ -901,6 +969,7 @@ def self_test(scene, app, xr, xrh, vr, mailbox, decoder, sky, stream, generation
         (decoder, 'Fail("dequeueInputBuffer returned an error",', 'Warn("dequeueInputBuffer returned an error",', "fatal input dequeue failure"),
         (decoder, 'Fail("dequeueOutputBuffer returned an error",', 'Warn("dequeueOutputBuffer returned an error",', "fatal output dequeue failure"),
         (decoder, "        return;\n    }\n    m_held.pop_front();\n    m_inReaderSinceNs = now;", "    }\n    m_held.pop_front();\n    m_inReaderSinceNs = now;", "failed output release ownership"),
+        (decoder, "    if (m_held.empty()) return;", "    if (m_inReaderSinceNs || m_held.empty()) return;", "reader-busy early return skips output pool eviction"),
         (decoder, "                if (releaseStatus != AMEDIA_OK) {\n                    Fail(\"releaseOutputBuffer failed\",\n                         rc::StrFormat(\"status=%d index=%zu render=0 dropped=%zu held=%zu\",", "                if (releaseStatus != AMEDIA_OK) {\n                    Warn(\"releaseOutputBuffer failed\",\n                         rc::StrFormat(\"status=%d index=%zu render=0 dropped=%zu held=%zu\",", "fatal catch-up output release failure"),
         (decoder, "    if (Failed()) {\n        ReleaseImage(image, nullptr);\n        return false;\n    }", "", "failed decoder acquired-image cleanup"),
         (app, "if (sc.imageAcquired && !m_xr.ReleaseImage(sc)) {", "if (false) {", "UI outstanding release retry"),
@@ -914,13 +983,13 @@ def self_test(scene, app, xr, xrh, vr, mailbox, decoder, sky, stream, generation
         (app, "in.sinceFrameNs = rc::ElapsedSinceLatchedFrameNs(m_xr.ToMonotonicNs(frame.predictedDisplayTime), m_vrLatchedDisplayNs,\n                                                     int64_t(m_vrMeta.trackingTimestampNs));", "in.sinceFrameNs = m_xr.ToMonotonicNs(frame.predictedDisplayTime) - int64_t(m_vrMeta.trackingTimestampNs);", "predicted latency skew in frame age"),
         (app, "m_vrLatchedDisplayNs = displayNs;", "m_vrLatchedDisplayNs = 0;", "latched display slot timestamp recording"),
         (vr, "frameHoldNs = WaitForEncoder(convertAvgNs, pollPendingMotion);", "frameHoldNs = WaitForEncoder(convertAvgNs);", "async motion polling during encoder wait"),
-        (vr, "if (m_config.motionField && job.motionQueued && !SkipMotionWait())\n            WaitForMotionField(job.frameIndex, job.headsetTargetNs);", "if (false)\n            WaitForMotionField(job.frameIndex, job.headsetTargetNs);", "encoder motion readback wait"),
+        (vr, "if (m_config.motionField && matched.motionQueued && !SkipMotionWait())\n            WaitForMotionField(matched.frameIndex, matched.headsetTargetNs);", "if (false)\n            WaitForMotionField(matched.frameIndex, matched.headsetTargetNs);", "encoder motion readback wait"),
         (vr, "rc::ShouldResetMotionPrevious(fs.frameIndex, lastMotionFrameIndex, motionSkipPending)", "rc::ShouldResetMotionPrevious(fs.frameIndex, lastMotionFrameIndex, false)", "deliberate half-rate gap signal"),
         (vr, "motion.ResetPrevious();\n            lastMotionFrameIndex = 0;", "motion.Reset();\n            lastMotionFrameIndex = 0;\n            m_motionResults.Clear();", "transient bridge skip preserves mailbox"),
         (mailbox, "if (!previousFrameIndex) return false;", "if (!previousFrameIndex) return true;", "first motion frame reset"),
         (mailbox, "currentFrameIndex - previousFrameIndex != 1 &&", "false &&", "consecutive motion frames"),
         (mailbox, "!(deliberateSkipPending && currentFrameIndex - previousFrameIndex == 2)", "(deliberateSkipPending && currentFrameIndex - previousFrameIndex == 2)", "two-frame gap allowance inversion"),
-        (vr, "rc::AttachMotionField(m_config.motionField, m_motionResults, job.frameIndex, job.headsetTargetNs, frameMeta,\n                              &motionRejectedOversize);", "rc::AttachMotionField(m_config.motionField, m_motionResults, job.headsetTargetNs, job.headsetTargetNs, frameMeta,\n                              &motionRejectedOversize);", "motion frame identity matching"),
+        (vr, "rc::AttachMotionField(m_config.motionField, m_motionResults, matched.frameIndex, matched.headsetTargetNs,\n                              frameMeta, &motionRejectedOversize);", "rc::AttachMotionField(m_config.motionField, m_motionResults, matched.headsetTargetNs, matched.headsetTargetNs,\n                              frameMeta, &motionRejectedOversize);", "motion frame identity matching"),
         (vr, "motionIntervalNs = rc::ResolveMotionIntervalNs(fs.headsetTargetNs, motionPreviousTimestamp,\n                                                               fs.submitPcNs, motionPrevSubmitNs, motionLastIntervalNs);", "motionIntervalNs = motionPreviousTimestamp && fs.headsetTargetNs > motionPreviousTimestamp ? fs.headsetTargetNs - motionPreviousTimestamp : 0;", "shared headset target fallback interval"),
         (vr, "motionPreviousTimestamp = fs.headsetTargetNs;", "motionPreviousTimestamp = 0;", "motion source timing across conversion failure"),
         (vr, "motionQueued = true;", "motionQueued = false;", "queued motion readback job flag"),
@@ -948,7 +1017,7 @@ def self_test(scene, app, xr, xrh, vr, mailbox, decoder, sky, stream, generation
         (scene, "    float eyeMin = cropMin.x + eye * 1.5 * uHalfTexel.x;", "    float eyeMin = max(cropMin.x, eye * 0.5 + uHalfTexel.x);", "external colour sampling uses the crop-space eye seam"),
         (scene, "    float eyeMax = cropMax.x - (1.0 - eye) * 1.5 * uHalfTexel.x;", "    float eyeMax = min(cropMax.x, 0.5 + eye * 0.5 - uHalfTexel.x);", "external colour sampling does not hard-code an unpadded seam"),
         (scene, "    sampleUv.x = clamp(sampleUv.x, min(eyeMin, eyeMid), max(eyeMax, eyeMid));", "    sampleUv.x = clamp(sampleUv.x, eyeMin, eyeMax);", "external reversed-clamp guard"),
-        (scene, "    sampleUv.y = clamp(sampleUv.y, uCrop.y, uCrop.y + uCrop.w);", "    sampleUv.y = clamp(sampleUv.y, uCrop.y + uHalfTexel.y, uCrop.y + uCrop.w - uHalfTexel.y);", "external colour sampling double inset"),
+        (scene, "    sampleUv.y = clamp(sampleUv.y, min(yMin, yMid), max(yMax, yMid));", "    sampleUv.y = clamp(sampleUv.y, uCrop.y, uCrop.y + uCrop.w);", "external colour sampling double inset"),
         (scene, "    if (footprint < lo) return vec4(g.x, g.x, g.w, g.w);", "    if (footprint < lo) return vec4(g.x, g.x, g.z, g.z);", "GSR left boundary gather component order (.w not .z)"),
         (scene, "    if (footprint >= hi - 1.0) return vec4(g.y, g.y, g.z, g.z);", "    if (footprint >= hi - 1.0) return vec4(g.y, g.y, g.w, g.w);", "GSR right boundary gather component order"),
         (scene, "vec2((base + 1.0) / width, uv.y)", "vec2((base + 0.5) / width, uv.y)", "GSR gather centre off a floor() discontinuity"),
@@ -963,15 +1032,19 @@ def self_test(scene, app, xr, xrh, vr, mailbox, decoder, sky, stream, generation
         (decoder, "PublishTextureGeometry(texture, 0, 0, crop);", "m_texture = texture;", "Linux texture handle bypasses geometry publisher", 1),
         (decoder, "glGenTextures(1, &texture);", "glGenTextures(1, &m_texture);", "Android texture allocation bypasses local geometry publisher"),
         (decoder, "glGenTextures(1, &texture);", "glGenTextures(1, &m_texture);", "Linux texture allocation bypasses local geometry publisher", 1),
-        (decoder, "if (geometry.texture) glDeleteTextures(1, &geometry.texture);", "if (m_texture) glDeleteTextures(1, &m_texture);", "Android shutdown bypasses geometry snapshot"),
-        (decoder, "if (geometry.texture) glDeleteTextures(1, &geometry.texture);", "if (m_texture) glDeleteTextures(1, &m_texture);", "Linux shutdown bypasses geometry snapshot", 1),
+        (decoder, android_snapshot[2], "if (m_texture) glDeleteTextures(1, &m_texture);",
+         "Android shutdown bypasses geometry snapshot", android_snapshot[3]),
+        (decoder, linux_snapshot[2], "if (m_texture) glDeleteTextures(1, &m_texture);",
+         "Linux shutdown bypasses geometry snapshot", linux_snapshot[3]),
         (decoder, "TextureGeometry Geometry() const {\n        std::lock_guard lock(m_geometryMutex);", "TextureGeometry Geometry() const {", "decoder geometry snapshot lock"),
         (decoder, "void VideoDecoder::PublishTextureGeometry(GLuint texture, int width, int height, const float crop[4]) {\n    std::lock_guard lock(m_geometryMutex);", "void VideoDecoder::PublishTextureGeometry(GLuint texture, int width, int height, const float crop[4]) {", "decoder geometry publisher lock"),
         (decoder, "    m_texture = texture;\n    m_textureWidth = width;", "    m_textureWidth = width;", "decoder geometry publisher omits texture handle"),
         (decoder, "void VideoDecoder::ResetTextureGeometry() {\n    const float crop[4] = {0, 0, 0, 0};\n    PublishTextureGeometry(0, 0, 0, crop);\n}", "void VideoDecoder::ResetTextureGeometry() {\n    m_texture = 0;\n    m_textureWidth = 0;\n    m_textureHeight = 0;\n    std::memset(m_crop, 0, sizeof(m_crop));\n}", "decoder geometry reset bypasses locked publisher"),
         (decoder, "    if (!desc.width || !desc.height) {", "    if (false) {", "empty Android hardware buffer rejection"),
-        (decoder, "    auto geometry = Geometry();\n    ResetTextureGeometry();\n    if (geometry.texture) glDeleteTextures(1, &geometry.texture);", "    auto geometry = Geometry();\n    if (geometry.texture) glDeleteTextures(1, &geometry.texture);", "Android shutdown texture geometry reset"),
-        (decoder, "    auto geometry = Geometry();\n    ResetTextureGeometry();\n    if (geometry.texture) glDeleteTextures(1, &geometry.texture);", "    auto geometry = Geometry();\n    if (geometry.texture) glDeleteTextures(1, &geometry.texture);", "Linux shutdown texture geometry reset", 1),
+        (decoder, android_snapshot[0], android_snapshot[0].replace("    ResetTextureGeometry();\n", "", 1),
+         "Android shutdown texture geometry reset", android_snapshot[1]),
+        (decoder, linux_snapshot[0], linux_snapshot[0].replace("    ResetTextureGeometry();\n", "", 1),
+         "Linux shutdown texture geometry reset", linux_snapshot[1]),
         (decoder, "    m_running = false;\n    m_cv.notify_all();\n    if (m_inputThread.joinable()) m_inputThread.join();\n    if (m_outputThread.joinable()) m_outputThread.join();", "    if (m_running.exchange(false)) {\n        m_cv.notify_all();\n        if (m_inputThread.joinable()) m_inputThread.join();\n        if (m_outputThread.joinable()) m_outputThread.join();\n    }", "V4L2 failed-worker shutdown join"),
         (decoder, "if (picture.image != EGL_NO_IMAGE_KHR) m_retiredImages.push_back(picture.image);", "", "V4L2 fail queues EGLImages instead of calling EGL on the output thread"),
         (decoder, "const GLuint texture = Geometry().texture;  // locked snapshot\n            PublishTextureGeometry(texture, 0, 0, zero);", "PublishTextureGeometry(0, 0, 0, zero);", "V4L2 fail keeps texture handle for Shutdown"),
@@ -1008,6 +1081,8 @@ def self_test(scene, app, xr, xrh, vr, mailbox, decoder, sky, stream, generation
              "bounded converted frame count"),
         (vr, "ShouldSkipMotionForGpuPressure(", "SkipDisabled(", "PC GPU pressure motion skip helper"),
         (vr, "if (converted && motionReady && !skipMotionForPressure && !skipMotionForIdle && !skipMotionForStride) {", "if (converted && motionReady) {", "PC GPU pressure motion skip gate"),
+        (decoder, "m_staleDropped.fetch_add(1, std::memory_order_relaxed);", "", "Decoder stale-drop counter attribution"),
+        (decoder, "m_catchUpDropped.fetch_add(1, std::memory_order_relaxed);", "", "Decoder catch-up drop counter attribution"),
     )
     def replace_nth(source, old, new, occurrence):
         if occurrence == -1:
@@ -1111,9 +1186,10 @@ def audit_lifecycle(app, audio, audio_h, cloud, nvenc, vr):
 
     nc = compact(nvenc)
     lower = section(nc, "boolLowerPreset()override", "boolSetProfile(")
-    require("NextLowerPreset(previous)" in lower and "nvEncReconfigureEncoder" in lower and
-            "if(status!=NV_ENC_SUCCESS)" in lower,
-            "NVENC preset lowering: one-way ladder with transactional reconfigure")
+    require("NextLowerPreset(previous)" in lower and "nvEncReconfigureEncoder" not in lower and
+            "refusingin-placereconfigure" in lower and "returnfalse;" in lower,
+            "NVENC preset lowering: refuses in-place reconfigure (nvEncReconfigureEncoder would keep the old "
+            "custom config regardless of the new presetGUID) so the caller rebuilds at the lower preset")
     vc = compact(vr)
     require("rcs::Median(presetEncodeMs)" in vc and "rcs::PresetLatencyGate" in vc and
             "5'000'000'000LL" in vc and "encoder->LowerPreset()" in vc and

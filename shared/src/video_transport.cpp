@@ -157,6 +157,7 @@ bool VideoPacketizer::WaitDue(int64_t dueNs, bool precise) {
 size_t VideoPacketizer::SendFrame(uint8_t streamId, VideoCodec codec, uint8_t frameFlags, uint32_t frameIndex,
                                   const void* metadata, uint16_t metadataSize, const uint8_t* bitstream,
                                   size_t bitstreamSize, size_t* outWireBytes) {
+    m_lastPartialSend = false;
     // A45 §1.2: MaxPayload() must leave room for the LARGER of the two headers -
     // the parity datagram carries VideoParityHeader + fragPayload. Equal/smaller
     // used to divide by zero, wrap unsigned, and later underflow lastSize.
@@ -329,7 +330,10 @@ size_t VideoPacketizer::SendFrame(uint8_t streamId, VideoCodec codec, uint8_t fr
         if (paced && !burstTokens) {
             if (!WaitDue(m_nextSendNs, false)) {
                 RC_LOGD("Video pacing: stopping mid-frame (%zu of %zu datagrams sent)", sent, count);
-                return sent;
+                if (outWireBytes) *outWireBytes = 0;
+                m_lastBilledWireBytes = 0;
+                m_lastPartialSend = sent > 0;
+                return 0;
             }
             // A big lag drops the extra debt (no burst after a stall); a small lag keeps it, so
             // the pacing rate is not eaten by the wake error.
@@ -340,9 +344,23 @@ size_t VideoPacketizer::SendFrame(uint8_t streamId, VideoCodec codec, uint8_t fr
             // so Wi-Fi AP / Android rmem_max rings don't tail-drop.
             const int64_t batchDueNs =
                 frameStartNs + (burstSpreadNs * int64_t(std::min(sent, totalDatagrams))) / int64_t(totalDatagrams);
-            if (!WaitDue(batchDueNs, true)) return sent;
+            if (!WaitDue(batchDueNs, true)) {
+                if (outWireBytes) *outWireBytes = 0;
+                m_lastBilledWireBytes = 0;
+                m_lastPartialSend = sent > 0;
+                return 0;
+            }
         }
-        if (send(PacketType::Video, &h, sizeof(h), m_frame.data() + offset, len)) sent++;
+        if (!send(PacketType::Video, &h, sizeof(h), m_frame.data() + offset, len)) {
+            // A refused data datagram means the headset cannot reassemble this frame.
+            // Stop immediately so later fragments do not each wait out SO_SNDTIMEO, and
+            // report the frame as unsent so VideoSender does not commit the index.
+            if (outWireBytes) *outWireBytes = 0;
+            m_lastBilledWireBytes = 0;
+            m_lastPartialSend = sent > 0;
+            return 0;
+        }
+        sent++;
         if (paced && !burstTokens) m_nextSendNs += int64_t(double(sizeof(h) + len) * nsPerByte);
         if (group) {
             if ((i % group) == 0) {
@@ -368,7 +386,10 @@ size_t VideoPacketizer::SendFrame(uint8_t streamId, VideoCodec codec, uint8_t fr
                     if (paced && !burstTokens) {
                         if (!WaitDue(m_nextSendNs, false)) {
                             RC_LOGD("Video pacing: stopping mid-frame (%zu of %zu datagrams sent)", sent, count);
-                            return sent;
+                            if (outWireBytes) *outWireBytes = 0;
+                            m_lastBilledWireBytes = 0;
+                            m_lastPartialSend = sent > 0;
+                            return 0;
                         }
                         const int64_t now = NowNs();
                         if (m_nextSendNs < now - kPaceMaxDebtNs) m_nextSendNs = now - kPaceMaxDebtNs;
@@ -376,7 +397,12 @@ size_t VideoPacketizer::SendFrame(uint8_t streamId, VideoCodec codec, uint8_t fr
                         const int64_t batchDueNs =
                             frameStartNs +
                             (burstSpreadNs * int64_t(std::min(sent, totalDatagrams))) / int64_t(totalDatagrams);
-                        if (!WaitDue(batchDueNs, true)) return sent;
+                        if (!WaitDue(batchDueNs, true)) {
+                            if (outWireBytes) *outWireBytes = 0;
+                            m_lastBilledWireBytes = 0;
+                            m_lastPartialSend = sent > 0;
+                            return 0;
+                        }
                     }
                     if (send(PacketType::VideoParity, &ph, sizeof(ph), m_parity.data(), fragPayload)) sent++;
                     if (paced && !burstTokens) m_nextSendNs += int64_t(double(sizeof(ph) + fragPayload) * nsPerByte);
@@ -407,6 +433,7 @@ void VideoReassembler::Reset() {
     m_lastCountedFrame = 0;
     m_hasCountedFrame = false;
     m_lostSinceExpire = false;
+    m_hasPendingLoss.store(false, std::memory_order_release);
 }
 
 ReassemblyStats VideoReassembler::TakeStats() {
@@ -637,6 +664,7 @@ void VideoReassembler::TryComplete(uint32_t frameIndex, std::unique_lock<std::mu
                 m_lastCountedFrame = hi;
                 m_hasCountedFrame = true;
                 m_lostSinceExpire = true;
+                m_hasPendingLoss.store(true, std::memory_order_release);
                 gapCounted = true;
                 gapLo = lo;
                 gapHi = hi;
@@ -701,6 +729,7 @@ void VideoReassembler::MarkLost(uint32_t frameIndex, uint16_t fragmentCount, uin
     m_lastCountedFrame = frameIndex;
     m_hasCountedFrame = true;
     m_lostSinceExpire = true;
+    m_hasPendingLoss.store(true, std::memory_order_release);
 }
 
 void VideoReassembler::EnsurePendingCapacity(uint32_t frameIndex) {
@@ -743,6 +772,7 @@ bool VideoReassembler::Expire(int64_t nowNs, int64_t timeoutNs) {
     for (const auto& e : expired) MarkLost(e.index, e.fragmentCount, e.received);
     const bool lost = m_lostSinceExpire;
     m_lostSinceExpire = false;
+    m_hasPendingLoss.store(false, std::memory_order_release);
     return lost;
 }
 

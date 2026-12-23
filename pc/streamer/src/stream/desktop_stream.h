@@ -1,7 +1,9 @@
 // Streams one monitor: capture -> colour convert -> encode -> send.
 #pragma once
 
+#include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -32,6 +34,14 @@ struct DesktopStreamConfig {
     bool adaptiveQuant = true;
 };
 
+// Progressive backoff for DesktopStream (re)init attempts after device loss or transient capture
+// failures: 200, 400, 800, 1600, then 2000 ms capped. Kept pure so the schedule is unit-tested
+// offline (the retry loop itself is hardware-bound).
+inline int64_t ComputeDesktopInitRetryDelayMs(uint32_t consecutiveFailures) {
+    const uint32_t shift = std::min<uint32_t>(consecutiveFailures, 4u);
+    return std::min<int64_t>(2000, int64_t(200) << shift);
+}
+
 class DesktopStream {
    public:
     DesktopStream(rc::Connection* connection, uint8_t streamId, const MonitorInfo& monitor,
@@ -39,6 +49,10 @@ class DesktopStream {
     ~DesktopStream();
 
     bool Start();
+    // Stops production without joining the capture thread (R32 P0-3): flags + wake-ups only, so a
+    // teardown task never sits on a seconds-long join in the session FIFO. Stop() = Quiet() + join.
+    // A stream is one-shot either way: VideoSender latches its stop, so Quiet() is never undone.
+    void Quiet();
     void Stop();
     void RequestKeyframe() { m_sender.RequestKeyframe(); }
     void OnFeedback(const rc::VideoFeedbackPayload& fb) { m_sender.OnFeedback(fb); }

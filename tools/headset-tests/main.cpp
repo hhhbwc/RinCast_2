@@ -25,14 +25,23 @@
 #include <thread>
 #include <vector>
 
+#include "app/background_sleep_logic.h"
 #include "app/monitor_layout_logic.h"
 #include "app/settings.h"
 #include "input/desktop_mouse_logic.h"
 #include "keyboard/keyboard_logic.h"
+#include "media/audio_level.h"
 #include "media/audio_recovery.h"
+#include "xr/hand_switch_policy.h"
 #include "xr/xr_session_logic.h"
+#include "media/decoder_watchdog.h"
+#include "media/device_caps_logic.h"
+#include "media/android_api_compat.h"
 #include "app/strings.h"
 #include "gfx/math.h"
+#include "gfx/text_wrap_logic.h"
+#include "ui/window_hit_logic.h"
+#include "ui/window_redraw_logic.h"
 #include "media/video_decoder.h"
 #include "platform/jni_bridge.h"
 #include "net/cloud.h"
@@ -42,6 +51,7 @@
 #include "rc/handshake.h"
 #include "rc/platform.h"
 #include "rc/protocol.h"
+#include "rc/settings_bounds.h"
 #include "rc/socket.h"
 #include "rc/video_transport.h"
 #include "xr/thumbstick_deadzone.h"
@@ -362,6 +372,13 @@ void TestPicoLegacyPoseMath() {
     const rv::Vec3 lvClamped = pl::ComputeLinearVelocity({0.f, 0.f, 0.f}, {10.f, 0.f, 0.f}, 10'000'000LL);
     CHECK(std::fabs(lvClamped.x - 20.f) < 1e-4f);
 
+    // Angular velocity finite-difference & bounds (90 deg/s yaw over 100 ms -> ~1.5708 rad/s).
+    const rv::Quat qYaw9 = pl::AxisQuat({0.f, 1.f, 0.f}, 9.0f * pl::kDeg2Rad);
+    const rv::Vec3 av = pl::ComputeAngularVelocity({0.f, 0.f, 0.f, 1.f}, qYaw9, 100'000'000LL);
+    CHECK(std::fabs(av.x) < 1e-4f && std::fabs(av.y - 90.0f * pl::kDeg2Rad) < 1e-3f && std::fabs(av.z) < 1e-4f);
+    const rv::Vec3 avZero = pl::ComputeAngularVelocity({0.f, 0.f, 0.f, 1.f}, qYaw9, 500'000LL);
+    CHECK(avZero.x == 0.f && avZero.y == 0.f && avZero.z == 0.f);
+
     // Fractional vsync display-time offset prediction.
     CHECK(pl::PredictDisplayOffsetNs(10.25, 13'333'333LL) == 10'000'000LL);
     CHECK(pl::PredictDisplayOffsetNs(-1.0, 13'333'333LL) == 13'333'333LL);
@@ -679,7 +696,7 @@ void TestHeadsetSettings() {
     const rv::HeadsetSettings loaded = rv::HeadsetSettings::Load(path);
     CHECK(std::fabs(loaded.vrScale - 0.75f) < 1e-4f);
     CHECK(loaded.vrScaleOfPanel == false);
-    CHECK(loaded.micVolume == 2.0f);
+    CHECK(loaded.micVolume == 3.0f);
     CHECK(loaded.codec == "hevc");
     CHECK(loaded.usePcKeyboard == false);
     CHECK(loaded.usePcKeyboardV22Migrated == true);
@@ -738,6 +755,38 @@ void TestHeadsetSettings() {
     }
     const rv::HeadsetSettings linked = rv::HeadsetSettings::Load(path);
     CHECK(linked.leftStickDeadzone == 0.3f && linked.rightStickDeadzone == 0.3f);
+
+    // Speaker volume clamp (0..1.5), mic volume boost (0..3.0), smooth micNoiseStrength
+    // round-trip, legacy micNoiseSuppression -> micNoiseStrength migration, and micMonitor.
+    {
+        std::ofstream f(path);
+        f << R"({"volume":4.2,"micVolume":2.75,"micNoiseSuppression":2,"micMonitor":true})";
+    }
+    const rv::HeadsetSettings legacyAudio = rv::HeadsetSettings::Load(path);
+    CHECK(std::fabs(legacyAudio.volume - 1.5f) < 1e-5f);
+    CHECK(std::fabs(legacyAudio.micVolume - 2.75f) < 1e-5f);
+    CHECK(legacyAudio.micNoiseSuppression == 2);
+    CHECK(std::fabs(legacyAudio.micNoiseStrength - 1.0f) < 1e-5f);
+    CHECK(legacyAudio.micMonitor == true);
+    const auto audioStream = legacyAudio.StreamSettingsJson();
+    CHECK(std::fabs(audioStream["micVolume"].get<float>() - 2.75f) < 1e-5f);
+    CHECK(std::fabs(audioStream["micNoiseStrength"].get<float>() - 1.0f) < 1e-5f);
+    CHECK(audioStream["micNoiseSuppression"].get<int>() == 2);
+    CHECK(audioStream["micMonitor"].get<bool>() == true);
+
+    {
+        rv::HeadsetSettings fine;
+        fine.micNoiseStrength = 0.65f;
+        fine.micNoiseSuppression = 1;
+        fine.micVolume = 2.4f;
+        fine.micMonitor = true;
+        CHECK(fine.Save(path));
+        const rv::HeadsetSettings fineRt = rv::HeadsetSettings::Load(path);
+        CHECK(std::fabs(fineRt.micNoiseStrength - 0.65f) < 1e-5f);
+        CHECK(fineRt.micNoiseSuppression == 1);
+        CHECK(std::fabs(fineRt.micVolume - 2.4f) < 1e-5f);
+        CHECK(fineRt.micMonitor == true);
+    }
     rv::HeadsetSettings clamped;
     clamped.FromJson(nlohmann::json{{"leftStickDeadzone", -1.f}, {"rightStickDeadzone", 2.f}, {"linkStickDeadzone", false}});
     CHECK(clamped.leftStickDeadzone == 0.f && clamped.rightStickDeadzone == rv::kMaxStickDeadzone);
@@ -1316,6 +1365,107 @@ void TestDesktopMouseAndKeyboardLogic() {
         rv::kb::ResetTransientMods(true, locks, shift, ctrl, altm, meta, fn, shiftTyped);
         CHECK(shift);  // caps keeps shift
 
+        // Super modifier lock preservation vs transient reset.
+        meta = true;
+        std::set<std::string> superLocks = {"super"};
+        rv::kb::ResetTransientMods(false, superLocks, shift, ctrl, altm, meta, fn, shiftTyped);
+        CHECK(meta);
+        std::set<std::string> noLocks;
+        rv::kb::ResetTransientMods(false, noLocks, shift, ctrl, altm, meta, fn, shiftTyped);
+        CHECK(!meta);
+
+        // Shortcut combos: Win+V, Ctrl+Alt+Del, unknown, and null output guard.
+        uint16_t combo[3]{};
+        CHECK(rv::kb::ResolveShortcutCombo("win-v", combo) == 2);
+        CHECK(combo[0] == 0x5B && combo[1] == static_cast<uint16_t>('V'));
+        CHECK(rv::kb::ResolveShortcutCombo("ctrl-alt-del", combo) == 3);
+        CHECK(combo[0] == 0x11 && combo[1] == 0x12 && combo[2] == 0x2E);
+        CHECK(rv::kb::ResolveShortcutCombo("unknown", combo) == 0);
+        CHECK(rv::kb::ResolveShortcutCombo("", combo) == 0);
+        CHECK(rv::kb::ResolveShortcutCombo("win-v", nullptr) == 0);
+
+        // Minimal layout Fn key mapping: 1..9 -> F1..F9, 0 -> F10, '-' -> F11, '=' -> F12.
+        for (char c = '1'; c <= '9'; ++c) {
+            CHECK(rv::kb::ResolveMinimalFnKey(c) == static_cast<uint16_t>(0x70 + (c - '1')));
+        }
+        CHECK(rv::kb::ResolveMinimalFnKey('0') == 0x79);
+        CHECK(rv::kb::ResolveMinimalFnKey('-') == 0x7A);
+        CHECK(rv::kb::ResolveMinimalFnKey('=') == 0x7B);
+        CHECK(rv::kb::ResolveMinimalFnKey('a') == 0);
+        CHECK(rv::kb::ResolveMinimalFnKey(' ') == 0);
+
+        // A swipe is two keys and a path 1.3 key widths long; a shorter path is a tap that wobbled.
+        CHECK(rv::kb::IsSwipeTrajectory(2, 130.f, 100.f));
+        CHECK(rv::kb::IsSwipeTrajectory(3, 500.f, 100.f));
+        CHECK(!rv::kb::IsSwipeTrajectory(1, 500.f, 100.f));
+        CHECK(!rv::kb::IsSwipeTrajectory(2, 129.f, 100.f));
+        CHECK(!rv::kb::IsSwipeTrajectory(0, 0.f, 100.f));
+
+        // Held keys: a steady 0.05 s repeat; cursor/erase keys speed up after 0.8 s of holding.
+        CHECK(rv::kb::RepeatInterval(0.f, false) == 0.05f);
+        CHECK(rv::kb::RepeatInterval(5.f, false) == 0.05f);
+        CHECK(rv::kb::RepeatInterval(0.4f, true) == 0.07f);
+        CHECK(rv::kb::RepeatInterval(0.8f, true) == 0.03f);
+        CHECK(rv::kb::RepeatInterval(3.f, true) == 0.03f);
+
+        // Pop-up labels stay inside the panel's width.
+        CHECK(rv::kb::ClampTooltipLeft(800.f, 100.f, 1600.f, 6.f) == 750.f);
+        CHECK(rv::kb::ClampTooltipLeft(20.f, 100.f, 1600.f, 6.f) == 6.f);
+        CHECK(rv::kb::ClampTooltipLeft(1590.f, 100.f, 1600.f, 6.f) == 1494.f);
+        CHECK(rv::kb::ClampTooltipLeft(50.f, 200.f, 150.f, 6.f) == 6.f);  // wider than the panel: left margin
+
+        // The PC's input method on the keyboard's bar: what the message's "mode" means, and the
+        // badge each state shows. Nothing known shows nothing; a native script shows its own
+        // glyph (only ones the font has); letters show EN on every layout.
+        CHECK(rv::kb::ParseImeMode("native") == rv::kb::ImeMode::Native);
+        CHECK(rv::kb::ParseImeMode("alphanumeric") == rv::kb::ImeMode::Alphanumeric);
+        CHECK(rv::kb::ParseImeMode("unknown") == rv::kb::ImeMode::Unknown);
+        CHECK(rv::kb::ParseImeMode("") == rv::kb::ImeMode::Unknown);
+        CHECK(rv::kb::ParseImeMode("NATIVE") == rv::kb::ImeMode::Unknown);
+        CHECK(rv::kb::ParseImeMode("native ") == rv::kb::ImeMode::Unknown);
+        rv::kb::ImeState ime;
+        CHECK(rv::kb::ImeBadge(ime).empty());
+        ime.lang = "zh";
+        CHECK(rv::kb::ImeBadge(ime).empty());  // a language alone is not a state
+        ime.mode = rv::kb::ImeMode::Native;
+        CHECK(rv::kb::ImeBadge(ime) == "中");
+        ime.mode = rv::kb::ImeMode::Alphanumeric;
+        CHECK(rv::kb::ImeBadge(ime) == "EN");
+        ime.lang = "ja";
+        CHECK(rv::kb::ImeBadge(ime) == "EN");
+        ime.mode = rv::kb::ImeMode::Native;
+        CHECK(rv::kb::ImeBadge(ime) == "あ");
+        ime.lang = "ko";
+        CHECK(rv::kb::ImeBadge(ime) == "KO");
+        ime.lang = "";
+        CHECK(rv::kb::ImeBadge(ime) == "KO");
+        ime.mode = rv::kb::ImeMode::Unknown;
+        CHECK(rv::kb::ImeBadge(ime).empty());
+        ime.mode = rv::kb::ImeMode::Alphanumeric;  // a plain layout: letters, no language
+        CHECK(rv::kb::ImeBadge(ime) == "EN");
+        // The same state reported again is the same state.
+        rv::kb::ImeState again;
+        again.mode = rv::kb::ImeMode::Alphanumeric;
+        CHECK(ime == again);
+        again.lang = "zh";
+        CHECK(!(ime == again));
+
+        // VR overlay audio slider bounds & 7-locale i18n key coverage.
+        CHECK(rc::bounds::kSpeakerVolumeMin == 0.f && rc::bounds::kSpeakerVolumeMax == 1.5f);
+        CHECK(rc::bounds::kMicVolumeMin == 0.f && rc::bounds::kMicVolumeMax == 3.0f);
+        CHECK(std::clamp(-0.25f, rc::bounds::kSpeakerVolumeMin, rc::bounds::kSpeakerVolumeMax) == 0.f);
+        CHECK(std::clamp(2.25f, rc::bounds::kSpeakerVolumeMin, rc::bounds::kSpeakerVolumeMax) == 1.5f);
+        CHECK(std::clamp(-0.5f, rc::bounds::kMicVolumeMin, rc::bounds::kMicVolumeMax) == 0.f);
+        CHECK(std::clamp(4.0f, rc::bounds::kMicVolumeMin, rc::bounds::kMicVolumeMax) == 3.0f);
+        for (const char* loc : {"en", "zh-CN", "zh-TW", "de", "es", "fr", "ja"}) {
+            rv::SetLanguage(loc, loc);
+            for (const char* key : {"vrOverlay.micOn", "vrOverlay.micOff", "vrOverlay.volume", "vrOverlay.micVolume"}) {
+                const std::string val = rv::Tr(key);
+                CHECK(!val.empty() && val != key);
+            }
+        }
+        rv::SetLanguage("en", "en-US");
+
         std::string empty;
         CHECK(!rv::kb::UppercaseFirstCharSafe(empty, [](const std::string&) { return std::vector<std::string>{}; },
                                               [](const std::string& c) { return c; }));
@@ -1359,6 +1509,36 @@ void TestAudioRecoveryAndSequencePolicy() {
         CHECK(!b.ShouldAttemptRestart(now + 20 * kMs, true));
     }
 
+    // 1b. MicCapture::Start() initial failure must schedule backoff so PollRestart can recover
+    // (regression: a transient open failure left retryPending=false => permanent silence).
+    {
+        rv::AudioRestartBackoff b{500 * kMs, 5000 * kMs};
+        const int64_t t0 = 10'000 * kMs;
+        b.Reset();
+        // Start() calls Reset() then OnRestartResult(now,false) when StartImpl fails.
+        b.OnRestartResult(t0, false);
+        CHECK(b.retryPending);
+        CHECK(b.failures == 1);
+        // failures=1 -> delay 500ms<<1 = 1000ms: no spin before the window.
+        CHECK(!b.ShouldAttemptRestart(t0 + 500 * kMs, false));
+        CHECK(b.ShouldAttemptRestart(t0 + 1000 * kMs, false));
+        b.OnRestartResult(t0 + 1000 * kMs, true);
+        CHECK(!b.retryPending && b.failures == 0);
+        // A running stream with no pending retry never restarts.
+        CHECK(!b.ShouldAttemptRestart(t0 + 2000 * kMs, true));
+    }
+
+    // 1c. PollRestart's new guard recovers a stopped stream even without an explicit retry flag.
+    {
+        rv::AudioRestartBackoff b{500 * kMs, 5000 * kMs};
+        b.Reset();
+        const bool running = false;
+        // Matches the fixed guard: `if (running && !retryPending) return;` is false when !running.
+        CHECK(!(running && !b.retryPending));
+        // lastAttemptNs==0 => ShouldAttemptRestart returns true immediately (zero-delay recovery).
+        CHECK(b.ShouldAttemptRestart(1000 * kMs, running));
+    }
+
     // 2. Sequence classification: drops late packets, triggers PLC up to 4 missing, triggers StreamRestart on -500+ jump.
     {
         CHECK(rv::ClassifyAudioSequence(0, 1).action == rv::AudioSeqAction::Accept);
@@ -1369,7 +1549,48 @@ void TestAudioRecoveryAndSequencePolicy() {
         const auto restart = rv::ClassifyAudioSequence(1000, 1);
         CHECK(restart.action == rv::AudioSeqAction::StreamRestart && restart.missingFrames == 0u);
     }
+
+    // 3. The level on the ten-second audio lines: silence is "-inf", half scale "-6.0", and a
+    // hair below full scale is "0.0", never "-0.0".
+    {
+        char text[16] = {};
+        CHECK(std::string(rv::PeakDbText(0, text, sizeof(text))) == "-inf");
+        CHECK(std::string(rv::PeakDbText(-5, text, sizeof(text))) == "-inf");
+        CHECK(std::string(rv::PeakDbText(16384, text, sizeof(text))) == "-6.0");
+        CHECK(std::string(rv::PeakDbText(328, text, sizeof(text))) == "-40.0");
+        CHECK(std::string(rv::PeakDbText(32767, text, sizeof(text))) == "0.0");
+        CHECK(std::string(rv::PeakDbText(32768, text, sizeof(text))) == "0.0");
+    }
     std::printf("headset audio restart backoff & sequence reset policy ok\n");
+}
+
+void TestBackgroundSleepDisconnectPolicy() {
+    constexpr int64_t kSec = 1'000'000'000LL;
+    constexpr int64_t kThreshold = 20 * kSec;
+    using State = rv::StreamClient::State;
+    const auto fire = [](int64_t elapsedNs, bool requested, State state) {
+        return rv::ShouldRunBackgroundDisconnect(elapsedNs, kThreshold, requested, state);
+    };
+    // Before 20 s nothing runs, whatever the client is doing.
+    for (const State state : {State::Idle, State::Connecting, State::WaitingApproval, State::Connected, State::Failed}) {
+        CHECK(!fire(kThreshold - 1, false, state));
+        CHECK(!fire(kThreshold - 1, true, state));
+    }
+    // The first tick past 20 s always cleans up - also for a session that died on its own.
+    CHECK(fire(kThreshold, false, State::Idle));
+    CHECK(fire(kThreshold, false, State::Connected));
+    CHECK(fire(kThreshold, false, State::Failed));
+    // Idle and Failed are terminal: once the cleanup ran it does not run again.
+    // Regression: Failed stays Failed after Disconnect(), and re-reading "not Idle" as "still
+    // alive" re-ran the disconnect every loop tick for the whole 8 minutes in the background.
+    CHECK(!fire(kThreshold, true, State::Idle));
+    CHECK(!fire(kThreshold + 5 * kSec, true, State::Failed));
+    CHECK(!fire(60 * kSec, true, State::Failed));
+    // Only a client that is still live keeps re-arming the disconnect.
+    CHECK(fire(kThreshold, true, State::Connecting));
+    CHECK(fire(kThreshold, true, State::WaitingApproval));
+    CHECK(fire(kThreshold, true, State::Connected));
+    std::printf("background sleep disconnect policy ok\n");
 }
 
 void TestDecoderChainAndImageRetireHardening() {
@@ -1996,6 +2217,15 @@ void TestOpenXrCompositorSimulation() {
         CHECK(approx(at(fb, 2, 2).b, kSky.b));             // skybox outside monitor
         CHECK(approx(at(fb, 20, 20).b, 0.80f));            // monitor visible through hole punch
         CHECK(at(fb, 32, 32).r > 0.90f && at(fb, 32, 32).g > 0.90f);  // pointer dot on top
+
+        // After recenter the taskbar menu must stay above the streamed desktop window.
+        const Rgba kDesktopMenu{0.90f, 0.20f, 0.10f, 1.0f};
+        SimLayer menu = makeSolid("home-menu", 2, false, true, {0, 0, 0, 0});
+        fillRect(menu, 16, 16, 48, 48, kDesktopMenu);
+        const auto stacked = composite({monitor, menu}, &eyeProj, {}, nullptr);
+        CHECK(approx(at(stacked, 20, 20).r, kDesktopMenu.r) && approx(at(stacked, 20, 20).b, kDesktopMenu.b));
+        const auto covered = composite({menu, monitor}, &eyeProj, {}, nullptr);
+        CHECK(approx(at(covered, 20, 20).b, 0.80f));  // old order: desktop covers the menu
     }
 
     // Scenario 5: Tight maxLayerCount runtime trim (priority: projection(4) > keyboard(3) > ui(2) > stats(1)).
@@ -2068,6 +2298,15 @@ void TestMonitorLayoutNonOverlap() {
     CHECK(rv::ShouldRelayoutMonitors(true, two, twoResized));
     CHECK(rv::ShouldRelayoutMonitors(true, two, swappedId));
     CHECK(!rv::ShouldRelayoutMonitors(true, two, two));
+    // Returning from VR restarts the same desktop streams: keep the user's arrangement.
+    CHECK(!rv::ShouldRelayoutMonitors(true, two, two));
+
+    // Taskbar / menu must stay in front of a close desktop window after recenter.
+    CHECK(rv::PanelDistanceInFrontOfMonitor(1.50f, 2.40f, 0.25f) == 1.50f);
+    CHECK(rv::PanelDistanceInFrontOfMonitor(1.38f, 0.80f, 0.20f) < 0.80f);
+    CHECK(rv::PanelDistanceInFrontOfMonitor(1.50f, 0.80f, 0.25f) < 0.80f);
+    CHECK(std::fabs(rv::PanelDistanceInFrontOfMonitor(1.50f, 0.80f, 0.25f) - 0.55f) < 1e-4f);
+    CHECK(rv::PanelDistanceInFrontOfMonitor(1.50f, 10.f, 0.25f) == 1.50f);
 
     // 2. Angular spacing guarantees zero geometric overlap for flat AND curved monitors across distances.
     constexpr float kDegToRad = 0.017453292519943295f;
@@ -2339,6 +2578,158 @@ void TestLatencyAndQualityRegressions() {
         CHECK(rv::CatchUpDropCount(5) == 4);
     }
 
+    // 1b. VideoDecoder::HandOver() output-pool eviction runs even while AImageReader is busy.
+    {
+        // Reader busy (< 100 ms) with excess held frames: evict down to threshold, do not hand over.
+        const auto busyExcess = rv::DecideHandOver(/*heldSize=*/4, /*staleDropThreshold=*/2,
+                                                   /*inReaderSinceNs=*/1'000'000'000LL,
+                                                   /*nowNs=*/1'020'000'000LL);
+        CHECK(busyExcess.evictCount == 2);
+        CHECK(!busyExcess.resetInReader);
+        CHECK(!busyExcess.handOverFront);
+
+        // Reader busy (< 100 ms) at or below threshold: evict 0, do not hand over.
+        const auto busyAtLimit = rv::DecideHandOver(/*heldSize=*/2, /*staleDropThreshold=*/2,
+                                                    /*inReaderSinceNs=*/1'000'000'000LL,
+                                                    /*nowNs=*/1'020'000'000LL);
+        CHECK(busyAtLimit.evictCount == 0);
+        CHECK(!busyAtLimit.resetInReader);
+        CHECK(!busyAtLimit.handOverFront);
+
+        // Reader timed out (> 100 ms): evict excess, reset reader flag, and hand over front.
+        const auto timedOut = rv::DecideHandOver(/*heldSize=*/4, /*staleDropThreshold=*/2,
+                                                 /*inReaderSinceNs=*/1'000'000'000LL,
+                                                 /*nowNs=*/1'100'000'001LL);
+        CHECK(timedOut.evictCount == 2);
+        CHECK(timedOut.resetInReader);
+        CHECK(timedOut.handOverFront);
+
+        // Reader idle with 1 held frame: no eviction, hand over immediately.
+        const auto idle = rv::DecideHandOver(/*heldSize=*/1, /*staleDropThreshold=*/2,
+                                             /*inReaderSinceNs=*/0, /*nowNs=*/1'020'000'000LL);
+        CHECK(idle.evictCount == 0);
+        CHECK(!idle.resetInReader);
+        CHECK(idle.handOverFront);
+
+        // Empty held queue: early return with no eviction and no handover.
+        const auto empty = rv::DecideHandOver(/*heldSize=*/0, /*staleDropThreshold=*/2,
+                                              /*inReaderSinceNs=*/1'000'000'000LL,
+                                              /*nowNs=*/1'200'000'000LL);
+        CHECK(empty.evictCount == 0);
+        CHECK(!empty.resetInReader);
+        CHECK(!empty.handOverFront);
+
+        // Threshold 0 falls back to default 2.
+        const auto defaultThresh = rv::DecideHandOver(/*heldSize=*/3, /*staleDropThreshold=*/0,
+                                                      /*inReaderSinceNs=*/1'000'000'000LL,
+                                                      /*nowNs=*/1'010'000'000LL);
+        CHECK(defaultThresh.evictCount == 1);
+        CHECK(!defaultThresh.handOverFront);
+    }
+
+    // 1c. P7 phase-1: PeekDecodeQuantiles() read-only p50/p95/p99 consistency with
+    //     legacy TakeDecodeQuantiles() and frame-weighted 1 s rx diag queue average.
+    {
+        rv::StreamClient client;
+        const auto offEx = client.PeekDecodeQuantiles();
+        CHECK(offEx.p50 < 0.0 && offEx.p95 < 0.0 && offEx.p99 < 0.0);
+
+        client.SetDecodeQuantiles(true);
+        // 100 deterministic increasing samples: 1.0, 2.0, ..., 100.0 ms
+        // Sorted indices: (99*50)/100 = 49 -> 50.0, (99*95)/100 = 94 -> 95.0, (99*99)/100 = 98 -> 99.0
+        for (int s = 1; s <= 100; ++s) client.FeedDecodeSample(double(s));
+        const auto ex1 = client.PeekDecodeQuantiles();
+        CHECK(std::fabs(ex1.p50 - 50.0) < 1e-6);
+        CHECK(std::fabs(ex1.p95 - 95.0) < 1e-6);
+        CHECK(std::fabs(ex1.p99 - 99.0) < 1e-6);
+        // Read-only: second call must see the exact same ring without resetting it.
+        const auto ex2 = client.PeekDecodeQuantiles();
+        CHECK(std::fabs(ex2.p50 - ex1.p50) < 1e-9);
+        CHECK(std::fabs(ex2.p95 - ex1.p95) < 1e-9);
+        CHECK(std::fabs(ex2.p99 - ex1.p99) < 1e-9);
+        // Legacy TakeDecodeQuantiles() matches p50/p95 and consumes the window.
+        const auto legacy = client.TakeDecodeQuantiles();
+        CHECK(std::fabs(legacy.first - ex1.p50) < 1e-9);
+        CHECK(std::fabs(legacy.second - ex1.p95) < 1e-9);
+        const auto afterConsume = client.TakeDecodeQuantiles();
+        CHECK(afterConsume.first < 0.0 && afterConsume.second < 0.0);
+
+        // Weighted rx diag accumulator: 100 ms regular window (9 frames @ 4.0 ms) +
+        // 5 ms urgent window (1 frame @ 20.0 ms) + empty/NaN windows -> exact 5.6 ms.
+        double sum = 0.0;
+        uint32_t weight = 0;
+        rv::AccumulateWeightedDiagSample(sum, weight, 4.0, 9);
+        rv::AccumulateWeightedDiagSample(sum, weight, 20.0, 1);
+        rv::AccumulateWeightedDiagSample(sum, weight, 99.0, 0);
+        rv::AccumulateWeightedDiagSample(sum, weight, std::numeric_limits<double>::quiet_NaN(), 5);
+        CHECK(weight == 10);
+        CHECK(std::fabs((sum / weight) - 5.6) < 1e-9);
+
+        // P4: StreamReassemblyExpireNs & ShouldPollReassemblyExpire deterministic cadence.
+        CHECK(rv::StreamReassemblyExpireNs(rc::kVrStreamId, /*remote=*/false, /*vpn=*/false) == 80'000'000LL);
+        CHECK(rv::StreamReassemblyExpireNs(rc::kVrStreamId, /*remote=*/true, /*vpn=*/false) == 250'000'000LL);
+        CHECK(rv::StreamReassemblyExpireNs(rc::kVrStreamId, /*remote=*/false, /*vpn=*/true) == 250'000'000LL);
+        CHECK(rv::StreamReassemblyExpireNs(uint8_t(rc::kVrStreamId + 1), /*remote=*/false, /*vpn=*/false) == 250'000'000LL);
+
+        int64_t nextPoll = 20'000'000LL;
+        CHECK(!rv::ShouldPollReassemblyExpire(0LL, nextPoll));
+        CHECK(!rv::ShouldPollReassemblyExpire(19'999'999LL, nextPoll));
+        CHECK(rv::ShouldPollReassemblyExpire(20'000'000LL, nextPoll));
+        CHECK(nextPoll == 40'000'000LL);
+        CHECK(!rv::ShouldPollReassemblyExpire(39'000'000LL, nextPoll));
+        CHECK(rv::ShouldPollReassemblyExpire(40'000'000LL, nextPoll));
+        CHECK(nextPoll == 60'000'000LL);
+
+        // P4 deterministic timeout + gap urgent-feedback simulation without double-counting.
+        rc::VideoReassembler reasm([](rc::ReceivedFrame&&) {});
+        const int64_t expireNs = rv::StreamReassemblyExpireNs(rc::kVrStreamId, false, false);
+        auto makeTestFrag = [](uint32_t frameIdx, uint16_t fragIdx, uint16_t fragCount) {
+            rc::VideoFragmentHeader h{};
+            h.streamId = rc::kVrStreamId;
+            h.codec = uint8_t(rc::VideoCodec::HEVC);
+            h.frameFlags = 1;
+            h.fecGroupSize = 0;
+            h.frameIndex = frameIdx;
+            h.fragmentIndex = fragIdx;
+            h.fragmentCount = fragCount;
+            h.frameSize = 12;
+            std::vector<uint8_t> pkt(sizeof(h) + 6, 0);
+            std::memcpy(pkt.data(), &h, sizeof(h));
+            return pkt;
+        };
+        // Complete frame 1 cleanly, then deliver only frag 0 of frame 2 (tail lost).
+        const auto p1a = makeTestFrag(1, 0, 2);
+        const auto p1b = makeTestFrag(1, 1, 2);
+        reasm.HandleFragment(p1a.data(), p1a.size());
+        reasm.HandleFragment(p1b.data(), p1b.size());
+        CHECK(!reasm.HasPendingLoss());
+        (void)reasm.TakeStats();
+
+        const auto p2a = makeTestFrag(2, 0, 2);
+        reasm.HandleFragment(p2a.data(), p2a.size());
+        const int64_t startNs = rc::NowNs();
+        int64_t pollAtNs = startNs + rv::kReassemblyExpirePollIntervalNs;
+        bool urgentTriggered = false;
+        int64_t triggerOffsetMs = -1;
+        for (int ms = 10; ms <= 120; ms += 10) {
+            const int64_t simNow = startNs + int64_t(ms) * 1'000'000LL;
+            if (rv::ShouldPollReassemblyExpire(simNow, pollAtNs)) {
+                if (reasm.Expire(simNow, expireNs)) {
+                    urgentTriggered = true;
+                    triggerOffsetMs = ms;
+                    break;
+                }
+            }
+        }
+        // Detected on the 100 ms poll (<= 20 ms past the 80 ms timeout), not 180 ms.
+        CHECK(urgentTriggered);
+        CHECK(triggerOffsetMs >= 80 && triggerOffsetMs <= 100);
+        // Subsequent SendFeedback Expire() + TakeStats() counts the lost frame exactly once.
+        CHECK(!reasm.Expire(startNs + 110'000'000LL, expireNs));
+        const auto stAfter = reasm.TakeStats();
+        CHECK(stAfter.framesLost == 1);
+    }
+
     // 2. StreamClient::ResetStream() triggers urgent VideoFeedback (<60 ms, well under 100 ms tick)
     //    and burst-drains multi-fragment video frames cleanly.
     {
@@ -2568,6 +2959,757 @@ void TestPicoDesktopInputAndRayContracts() {
     std::printf("PICO 4 desktop input, grip-to-aim fallback, stillness non-hijack & on-change diag contracts: ok\n");
 }
 
+void TestPicoHandControllerSwitchContracts() {
+    using rv::DecideVrHandPacket;
+    using rv::HandSwitchConfig;
+    using rv::HandSwitchDecision;
+    using rv::HandSwitchNote;
+    using rv::HandSwitchSample;
+    using rv::HandSwitchState;
+    using rv::VrHandPacketPolicy;
+
+    // 1. handsInGames == false must NEVER emit kCtrlHandTracked and must hold last controller pose.
+    {
+        const VrHandPacketPolicy pOff = DecideVrHandPacket(
+            /*handActive=*/true, /*isHand=*/true, /*handsInGames=*/false,
+            /*vrMode=*/true, /*handJointsLocated=*/true, /*vrOverlay=*/false);
+        CHECK(!pOff.emitHandTracked);
+        CHECK(pOff.holdLastController);
+        CHECK(!pOff.sendGameInput);
+
+        // Even with handsInGames == true, missing hand joints or non-VR mode must not emit kCtrlHandTracked.
+        const VrHandPacketPolicy pNoJoints = DecideVrHandPacket(true, true, true, true, false, false);
+        CHECK(!pNoJoints.emitHandTracked);
+        CHECK(pNoJoints.holdLastController);
+
+        const VrHandPacketPolicy pDesktop = DecideVrHandPacket(true, true, true, false, true, false);
+        CHECK(!pDesktop.emitHandTracked);
+        CHECK(pDesktop.holdLastController);
+
+        // Valid bare-hand VR gameplay emits kCtrlHandTracked and forwards game input (except in overlay).
+        const VrHandPacketPolicy pHandGame = DecideVrHandPacket(true, true, true, true, true, false);
+        CHECK(pHandGame.emitHandTracked);
+        CHECK(!pHandGame.holdLastController);
+        CHECK(pHandGame.sendGameInput);
+
+        const VrHandPacketPolicy pHandOverlay = DecideVrHandPacket(true, true, true, true, true, true);
+        CHECK(pHandOverlay.emitHandTracked);
+        CHECK(!pHandOverlay.sendGameInput);
+
+        // Normal controller input never emits kCtrlHandTracked and forwards game input.
+        const VrHandPacketPolicy pCtrl = DecideVrHandPacket(true, false, false, true, false, false);
+        CHECK(!pCtrl.emitHandTracked);
+        CHECK(!pCtrl.holdLastController);
+        CHECK(pCtrl.sendGameInput);
+    }
+
+    // 2. Anti-flap: 53x PICO OS oscillation between pico4_controller and hand_interaction_ext
+    // while holding controllers must never flip to hand mode.
+    {
+        HandSwitchState st;
+        HandSwitchConfig cfg;
+        int64_t t = 1'000'000'000LL;
+        auto makeCtrl = [&](int64_t now, bool input, bool moved) {
+            HandSwitchSample s{};
+            s.nowNs = now;
+            s.explicitControllerProfile = true;
+            s.isControllerProfile = true;
+            s.poseActiveOrValid = true;
+            s.controllerInput = input;
+            s.controllerMoved = moved;
+            return s;
+        };
+        auto makeHand = [&](int64_t now, bool joints) {
+            HandSwitchSample s{};
+            s.nowNs = now;
+            s.isHandProfile = true;
+            s.poseActiveOrValid = true;
+            s.handJointsActive = joints;
+            return s;
+        };
+
+        // Initial active controller.
+        HandSwitchDecision d = st.Evaluate(makeCtrl(t, true, true), cfg);
+        CHECK(!d.useHand && !d.suppressHandProfile);
+        CHECK(st.controllerEverSeen);
+
+        for (int flap = 0; flap < 53; ++flap) {
+            // Brief 400 ms glitch to ext/hand_interaction_ext with live joints.
+            for (int step = 0; step < 4; ++step) {
+                t += 100'000'000LL;
+                d = st.Evaluate(makeHand(t, true), cfg);
+                CHECK(!d.useHand);
+                CHECK(d.suppressHandProfile);
+            }
+            // Controller profile returns: instant 0 ms recovery.
+            t += 100'000'000LL;
+            d = st.Evaluate(makeCtrl(t, false, true), cfg);
+            CHECK(!d.useHand);
+            CHECK(!d.suppressHandProfile);
+        }
+        CHECK(!st.inHandMode);
+    }
+
+    // 3. Intentional controller put-down enters hand mode after idle grace + debounce,
+    // and recovers in 0 ms when controller returns (triggering flap cooldown if bounce is rapid).
+    {
+        HandSwitchState st;
+        HandSwitchConfig cfg;
+        int64_t t = 10'000'000'000LL;
+
+        HandSwitchSample ctrl{};
+        ctrl.nowNs = t;
+        ctrl.explicitControllerProfile = true;
+        ctrl.isControllerProfile = true;
+        ctrl.poseActiveOrValid = true;
+        ctrl.controllerMoved = true;
+        CHECK(!st.Evaluate(ctrl, cfg).useHand);
+
+        HandSwitchSample hand{};
+        hand.isHandProfile = true;
+        hand.poseActiveOrValid = true;
+        hand.handJointsActive = true;
+
+        // Still inside 2.0 s controller idle grace: suppressed.
+        hand.nowNs = t + 1'900'000'000LL;
+        HandSwitchDecision d = st.Evaluate(hand, cfg);
+        CHECK(!d.useHand && d.suppressHandProfile);
+
+        // Past 2.0 s grace: dwell starts, still suppressed until 1.5 s continuous dwell.
+        hand.nowNs = t + 2'000'000'000LL;
+        d = st.Evaluate(hand, cfg);
+        CHECK(!d.useHand && d.suppressHandProfile);
+
+        hand.nowNs = t + 3'400'000'000LL;
+        d = st.Evaluate(hand, cfg);
+        CHECK(!d.useHand && d.suppressHandProfile);
+
+        // At 2.0 s + 1.5 s = 3.5 s: enters hand mode cleanly (UI menu pinch works).
+        hand.nowNs = t + 3'500'000'000LL;
+        d = st.Evaluate(hand, cfg);
+        CHECK(d.useHand && !d.suppressHandProfile);
+        CHECK(st.inHandMode);
+
+        // Controller returns 1.0 s later (< 5.0 s flap window): instant 0 ms recovery + flapDetected.
+        ctrl.nowNs = t + 4'500'000'000LL;
+        d = st.Evaluate(ctrl, cfg);
+        CHECK(!d.useHand && !d.suppressHandProfile);
+        CHECK(!st.inHandMode);
+        CHECK(st.flapDetected);
+
+        // Next hand entry now requires 3.0 s cooldown dwell after the 2.0 s grace.
+        hand.nowNs = ctrl.nowNs + 2'000'000'000LL;
+        CHECK(!st.Evaluate(hand, cfg).useHand);
+        hand.nowNs = ctrl.nowNs + 4'900'000'000LL;
+        CHECK(!st.Evaluate(hand, cfg).useHand);
+        hand.nowNs = ctrl.nowNs + 5'000'000'000LL;
+        CHECK(st.Evaluate(hand, cfg).useHand);
+    }
+
+    // 4. Cold-start bare hands (no controller ever seen) activates quickly (250 ms),
+    // and hand profile without active joints is always suppressed.
+    {
+        HandSwitchState st;
+        HandSwitchConfig cfg;
+        HandSwitchSample hand{};
+        hand.nowNs = 1'000'000'000LL;
+        hand.isHandProfile = true;
+        hand.poseActiveOrValid = true;
+        hand.handJointsActive = false;
+        HandSwitchDecision d = st.Evaluate(hand, cfg);
+        CHECK(!d.useHand && d.suppressHandProfile);
+
+        hand.handJointsActive = true;
+        hand.nowNs = 1'100'000'000LL;
+        CHECK(!st.Evaluate(hand, cfg).useHand);
+        hand.nowNs = 1'350'000'000LL;
+        d = st.Evaluate(hand, cfg);
+        CHECK(d.useHand && !d.suppressHandProfile);
+    }
+
+    // 5. What the log is told of a hand: nothing frame by frame; one note when the bare hand
+    // takes over (with how long it had been tracked), one when it gives way (with why), and one
+    // when the controller's return counts as a flap.
+    {
+        HandSwitchState st;
+        HandSwitchConfig cfg;
+        int64_t t = 10'000'000'000LL;
+        bool loggedInHand = false, loggedFlap = false;
+        auto noteOf = [&](const HandSwitchSample& s) {
+            st.Evaluate(s, cfg);
+            return rv::DescribeHandSwitchChange(st, loggedInHand, loggedFlap, s);
+        };
+
+        HandSwitchSample ctrl{};
+        ctrl.nowNs = t;
+        ctrl.explicitControllerProfile = true;
+        ctrl.isControllerProfile = true;
+        ctrl.poseActiveOrValid = true;
+        ctrl.controllerMoved = true;
+        HandSwitchNote note = noteOf(ctrl);
+        CHECK(!note.enteredHand && !note.leftHand && !note.flapped);  // a controller from the start is no news
+
+        HandSwitchSample hand{};
+        hand.isHandProfile = true;
+        hand.poseActiveOrValid = true;
+        hand.handJointsActive = true;
+        hand.nowNs = t + 1'900'000'000LL;
+        note = noteOf(hand);
+        CHECK(!note.enteredHand && !note.leftHand);
+        hand.nowNs = t + 2'000'000'000LL;
+        note = noteOf(hand);
+        CHECK(!note.enteredHand && !note.leftHand);  // the wait has only begun
+        hand.nowNs = t + 3'500'000'000LL;
+        note = noteOf(hand);
+        CHECK(note.enteredHand && !note.leftHand && !note.flapped);
+        CHECK(std::fabs(note.dwellSec - 1.5) < 1e-9);
+        loggedInHand = note.enteredHand;
+        note = noteOf(hand);  // still the hand: nothing new
+        CHECK(!note.enteredHand && !note.leftHand && !note.flapped);
+
+        // The controller, tracked again a second later: the hand gives way, and it was a flap.
+        ctrl.nowNs = t + 4'500'000'000LL;
+        ctrl.controllerMoved = false;
+        note = noteOf(ctrl);
+        CHECK(!note.enteredHand && note.leftHand && note.flapped);
+        CHECK(std::string(note.leftBecause) == "its controller is tracked again");
+        loggedInHand = false;
+        loggedFlap = true;
+        note = noteOf(ctrl);  // said once
+        CHECK(!note.enteredHand && !note.leftHand && !note.flapped);
+    }
+    {
+        // Bare hands from a cold start: losing the hand ends hand mode for that reason, and so
+        // does picking a controller up again.
+        HandSwitchState st;
+        HandSwitchConfig cfg;
+        HandSwitchSample hand{};
+        hand.isHandProfile = true;
+        hand.poseActiveOrValid = true;
+        hand.handJointsActive = true;
+        hand.nowNs = 1'000'000'000LL;
+        CHECK(!st.Evaluate(hand, cfg).useHand);
+        hand.nowNs = 1'300'000'000LL;
+        CHECK(st.Evaluate(hand, cfg).useHand);
+        HandSwitchNote note = rv::DescribeHandSwitchChange(st, true, false, hand);
+        CHECK(!note.enteredHand && !note.leftHand);
+        hand.handJointsActive = false;
+        hand.nowNs = 2'000'000'000LL;
+        st.Evaluate(hand, cfg);
+        note = rv::DescribeHandSwitchChange(st, true, false, hand);
+        CHECK(note.leftHand && !note.enteredHand && !note.flapped);
+        CHECK(std::string(note.leftBecause) == "hand tracking lost the hand");
+        CHECK(std::string(rv::HandModeLeftBecause(hand, st)) == "hand tracking lost the hand");
+        // In hand mode again, then a controller is held in that hand.
+        hand.handJointsActive = true;
+        hand.nowNs = 3'000'000'000LL;
+        st.Evaluate(hand, cfg);
+        hand.nowNs = 3'400'000'000LL;
+        CHECK(st.Evaluate(hand, cfg).useHand);
+        hand.held = true;
+        hand.nowNs = 3'500'000'000LL;
+        st.Evaluate(hand, cfg);
+        CHECK(std::string(rv::HandModeLeftBecause(hand, st)) == "a controller is held in that hand");
+    }
+
+    std::printf("PICO 4 hand/controller switch & handsInGames gating contracts: ok\n");
+}
+
+void TestTextWrapAndWindowHitLogic() {
+    using namespace rv;
+    // Fake metrics: ASCII = 1 unit, CJK = 2 units, "~" stands in for the ellipsis glyph.
+    const auto measure = [](const std::string& s) {
+        float w = 0;
+        for (size_t i = 0; i < s.size();) {
+            const uint32_t cp = NextCodepointUtf8(s, i);
+            w += IsCjkCodepoint(cp) ? 2.f : 1.f;
+        }
+        return w;
+    };
+    const auto ellipsize = [&](const std::string& s, float maxWidth) {
+        if (measure(s) <= maxWidth) return s;
+        std::string out;
+        float w = 0;
+        for (size_t i = 0; i < s.size();) {
+            const size_t s0 = i;
+            const uint32_t cp = NextCodepointUtf8(s, i);
+            const float cw = IsCjkCodepoint(cp) ? 2.f : 1.f;
+            if (w + cw + 1.f > maxWidth) break;
+            out.append(s, s0, i - s0);
+            w += cw;
+        }
+        while (!out.empty() && out.back() == ' ') out.pop_back();
+        out += "~";
+        return out;
+    };
+    const float lh = 10.f;
+    const auto wrap = [&](const std::string& t, float w, float h) {
+        return WrapTextLines(t, w, lh, h, measure, ellipsize);
+    };
+    const auto linesAre = [](const std::vector<std::string>& got, const std::vector<std::string>& want) {
+        if (got != want) {
+            std::printf("wrap mismatch: got [");
+            for (const auto& l : got) std::printf("'%s' ", l.c_str());
+            std::printf("]\n");
+            return false;
+        }
+        return true;
+    };
+
+    CHECK(wrap("", 10.f, 0.f).empty());
+    CHECK(linesAre(wrap("hello world", 8.f, 0.f), {"hello", "world"}));
+    CHECK(linesAre(wrap("aaa bbb ccc", 7.f, 0.f), {"aaa bbb", "ccc"}));
+    CHECK(linesAre(wrap("a  b", 10.f, 0.f), {"a b"}));
+    CHECK(linesAre(wrap("hello 中", 20.f, 0.f), {"hello 中"}));
+    CHECK(linesAre(wrap("中文abc", 10.f, 0.f), {"中文abc"}));
+    CHECK(linesAre(wrap("中文abc", 6.f, 0.f), {"中文", "abc"}));
+    CHECK(linesAre(wrap("中文字", 4.f, 0.f), {"中文", "字"}));
+    CHECK(linesAre(wrap("abcdefghij", 4.f, 0.f), {"abcd", "efgh", "ij"}));
+    CHECK(linesAre(wrap("abcd efgh ij", 4.f, 0.f), {"abcd", "efgh", "ij"}));
+    CHECK(linesAre(wrap("a\nb", 10.f, 0.f), {"a", "b"}));
+    CHECK(linesAre(wrap("a\n\nb", 10.f, 0.f), {"a", "", "b"}));
+    CHECK(linesAre(wrap("a\n", 10.f, 0.f), {"a"}));
+
+    // Height limits: floor((h + 0.5) / lineHeight) lines, the last one ellipsized with the rest flattened.
+    CHECK(linesAre(wrap("one two three four", 8.f, 50.f), {"one two", "three", "four"}));
+    CHECK(linesAre(wrap("one two three four", 8.f, 20.f), {"one two", "three f~"}));
+    CHECK(linesAre(wrap("abcdefghij", 4.f, 20.f), {"abcd", "efg~"}));
+    CHECK(linesAre(wrap("aa\nbb\ncc", 10.f, 20.f), {"aa", "bb cc"}));
+    CHECK(linesAre(wrap("hello world", 8.f, 5.f), {"hello w~"}));
+    CHECK(linesAre(wrap("hello world", 8.f, 25.f), {"hello", "world"}));
+    // Truncation never invents a space (CJK) and cuts a dangling space before the ellipsis.
+    CHECK(linesAre(wrap("ab中文", 5.f, 10.f), {"ab中~"}));
+    CHECK(linesAre(wrap("hello world", 7.f, 10.f), {"hello~"}));
+
+    // ProjectWindowRayUv: flat pane at z = 0 facing +z, 2 x 1 m.
+    float t = 0, u = 0, v = 0;
+    CHECK(ProjectWindowRayUv(0, 0, -1, 0, 0, 1, 2.f, 1.f, 0.f, true, t, u, v));
+    CHECK(std::fabs(t - 1.f) < 1e-5f && std::fabs(u - 0.5f) < 1e-5f && std::fabs(v - 0.5f) < 1e-5f);
+    CHECK(ProjectWindowRayUv(0.5f, 0.25f, -2, 0, 0, 1, 2.f, 1.f, 0.f, true, t, u, v));
+    CHECK(std::fabs(t - 2.f) < 1e-5f && std::fabs(u - 0.75f) < 1e-5f && std::fabs(v - 0.25f) < 1e-5f);
+    // Outside the pane: rejected with bounds, still projected without them (press capture off the edge).
+    CHECK(!ProjectWindowRayUv(1.5f, 0, -1, 0, 0, 1, 2.f, 1.f, 0.f, true, t, u, v));
+    CHECK(ProjectWindowRayUv(1.5f, 0, -1, 0, 0, 1, 2.f, 1.f, 0.f, false, t, u, v));
+    CHECK(std::fabs(u - 1.25f) < 1e-5f);
+    CHECK(ProjectWindowRayUv(0, 0.2f, -1, 0, 0, 1, 2.f, 1.f, 0.f, true, t, u, v) && std::fabs(v - 0.3f) < 1e-5f);
+    CHECK(!ProjectWindowRayUv(0, 0.6f, -1, 0, 0, 1, 2.f, 1.f, 0.f, true, t, u, v));         // above the top edge
+    CHECK(!ProjectWindowRayUv(0, 0, -1, 1, 0, 0, 2.f, 1.f, 0.f, true, t, u, v));           // parallel ray
+    CHECK(!ProjectWindowRayUv(0, 0, -1, 0, 0, -1, 2.f, 1.f, 0.f, true, t, u, v));          // pane behind the ray
+    CHECK(!ProjectWindowRayUv(0, 0, -1, 0, 0, 1, 0.f, 1.f, 0.f, true, t, u, v));           // degenerate size
+
+    // Curved pane: cylinder of radius 2 m, surface centred at the origin facing -z.
+    CHECK(ProjectWindowRayUv(0, 0, -3, 0, 0, 1, 2.f, 1.f, 2.f, true, t, u, v));
+    CHECK(std::fabs(t - 3.f) < 1e-4f && std::fabs(u - 0.5f) < 1e-5f && std::fabs(v - 0.5f) < 1e-5f);
+    CHECK(ProjectWindowRayUv(0.5f, 0.1f, -3, 0, 0, 1, 2.f, 1.f, 2.f, true, t, u, v));
+    {
+        const float expT = 5.f - std::sqrt(25.f - 21.25f);
+        const float z = -3.f + expT;
+        const float arc = std::atan2(0.5f, 2.f - z) * 2.f;
+        CHECK(std::fabs(t - expT) < 1e-4f);
+        CHECK(std::fabs(u - (arc / 2.f + 0.5f)) < 1e-4f);
+        CHECK(std::fabs(v - 0.4f) < 1e-4f);
+    }
+    // The same offset on a 1 m wide pane sits past the half-width and is clipped by bounds.
+    CHECK(!ProjectWindowRayUv(0.5f, 0.1f, -3, 0, 0, 1, 1.f, 1.f, 2.f, true, t, u, v));
+    CHECK(ProjectWindowRayUv(0.5f, 0.1f, -3, 0, 0, 1, 1.f, 1.f, 2.f, false, t, u, v));
+    // Grazing ray tangent to the cylinder reaches the rim far outside the pane.
+    CHECK(!ProjectWindowRayUv(2.f, 0, -3, 0, 0, 1, 2.f, 1.f, 2.f, true, t, u, v));
+    CHECK(ProjectWindowRayUv(2.f, 0, -3, 0, 0, 1, 2.f, 1.f, 2.f, false, t, u, v));
+    CHECK(std::fabs(u - (0.5f * 3.14159265f + 0.5f)) < 1e-4f);
+    CHECK(!ProjectWindowRayUv(3.f, 0, -3, 0, 0, 1, 2.f, 1.f, 2.f, false, t, u, v));  // misses the cylinder
+
+    std::printf("text wrap and window ray projection logic: ok\n");
+}
+
+void TestWindowRedrawLogic() {
+    using namespace rv;
+    // Stationary hover jitter below the 0.5 px threshold is not activity; entering, leaving,
+    // moving >= 0.5 px and any button/scroll input are.
+    PointerActivityState st;
+    PointerSample s;
+    CHECK(!UpdatePointerActivity(st, s));  // first sample, not hovering: nothing to redraw for
+    s.hovering = true;
+    s.posX = 100.f;
+    s.posY = 100.f;
+    CHECK(UpdatePointerActivity(st, s));  // hover enter wakes the canvas and anchors the pointer
+    s.posX = 100.2f;
+    s.posY = 100.1f;
+    CHECK(!UpdatePointerActivity(st, s));  // resting jitter does not keep it lively
+    for (int i = 0; i < 3; i++) {
+        s.posX += 0.2f;
+        const bool moved = UpdatePointerActivity(st, s);
+        CHECK(moved == (i == 1));  // slow drift still accumulates to the 0.5 px threshold
+    }
+    PointerSample btn;
+    btn.hovering = true;
+    btn.posX = s.posX;
+    btn.posY = s.posY;
+    btn.down = true;
+    CHECK(UpdatePointerActivity(st, btn));
+    btn.down = false;
+    btn.pressed = true;
+    CHECK(UpdatePointerActivity(st, btn));
+    btn.pressed = false;
+    btn.released = true;
+    CHECK(UpdatePointerActivity(st, btn));
+    btn.released = false;
+    btn.scroll = 4.f;
+    CHECK(UpdatePointerActivity(st, btn));  // wheel / stick scroll must wake the canvas
+    btn.scroll = 0.f;
+    btn.posX = std::numeric_limits<float>::quiet_NaN();
+    CHECK(UpdatePointerActivity(st, btn));  // a bad position still counts as activity
+    btn.posX = s.posX;
+    btn.hovering = false;
+    CHECK(UpdatePointerActivity(st, btn));  // leaving the window wakes it once to clear the hover
+    CHECK(!UpdatePointerActivity(st, btn));
+
+    // Redraw cadence: lively tail, dirty/resize overrides, idle polling and the idle-off case.
+    CHECK(ShouldRedrawCanvas(false, false, 10.f, 9.95f, 0.f, 1.f, true, 0.1f));   // within the 0.2 s tail
+    CHECK(!ShouldRedrawCanvas(false, false, 10.f, 9.7f, 9.95f, 1.f, true, 0.1f));  // 50 ms after the last draw
+    CHECK(ShouldRedrawCanvas(false, false, 10.f, 9.7f, 9.9f, 1.f, true, 0.1f));    // 100 ms idle poll
+    CHECK(ShouldRedrawCanvas(false, true, 10.f, 9.7f, 9.95f, 1.f, true, 0.1f));    // dirty always draws
+    CHECK(ShouldRedrawCanvas(true, false, 10.f, 9.7f, 9.95f, 1.f, true, 0.1f));    // a resize always draws
+    CHECK(ShouldRedrawCanvas(false, false, 10.f, 9.7f, 9.95f, 0.9f, true, 0.f));   // fading in always draws
+    CHECK(ShouldRedrawCanvas(false, false, 10.f, 9.7f, 9.95f, 1.f, false, 0.f));   // fading out always draws
+    CHECK(!ShouldRedrawCanvas(false, false, 10.f, 9.7f, 0.f, 1.f, true, 0.f));     // idle-off: nothing until woken
+    CHECK(ShouldRedrawCanvas(false, false, 10.f, 9.7f, 0.f, 1.f, true, 0.25f));    // stats 4 Hz
+    CHECK(!ShouldRedrawCanvas(false, false, 10.f, 9.7f, 9.8f, 1.f, true, 0.25f));
+    CHECK(ShouldRedrawCanvas(false, false, 10.f, 9.95f, 9.8f, 1.f, true, 0.f));    // lively still overrides idle-off
+
+    std::printf("window redraw and hover debounce logic: ok\n");
+}
+
+// R32 H1 (review C-1): the pure decoder-stall decision. Requirement: each of the three black-screen
+// shapes is caught after its stated deadline (3 s first picture / 2 s no progress / 3 s unreadable),
+// and the watchdog never fires for an unconfigured decoder, a never-fed one (idle connection), a
+// stream nobody polls, or a paused stream. Threshold semantics (">= deadline") are pinned with a
+// 1-ns-before miss plus an at-deadline hit; all other times are hand-chosen, not scraped from the
+// implementation.
+void TestDecoderStallWatchdogDecision() {
+    using namespace rv;
+    constexpr int64_t SEC = 1'000'000'000LL;
+
+    // (1) Never judged: not configured, non-positive now, or configured but never fed.
+    {
+        DecoderStallState s;
+        s.nowNs = 100 * SEC;
+        s.fedNs = 50 * SEC;  // configuredNs = 0: pre-configure
+        CHECK(DecideDecoderStall(s).stall == DecoderStall::None);
+    }
+    {
+        DecoderStallState s;
+        s.configuredNs = SEC;
+        s.nowNs = 0;  // bogus clock
+        s.fedNs = 0;
+        CHECK(DecideDecoderStall(s).stall == DecoderStall::None);
+    }
+    {
+        DecoderStallState s;  // configured long ago, never fed: the stream owner is idle, not dead
+        s.configuredNs = SEC;
+        s.nowNs = 100 * SEC;
+        CHECK(DecideDecoderStall(s).stall == DecoderStall::None);
+    }
+
+    // (2) NoFirstPicture: timed from the LATER of configure and the first picture in.
+    {
+        DecoderStallState s;
+        s.configuredNs = SEC;
+        s.fedNs = 2 * SEC;
+        s.nowNs = 5 * SEC - 1;  // 2.999... s since the 2 s feed
+        CHECK(DecideDecoderStall(s).stall == DecoderStall::None);
+        s.nowNs = 5 * SEC;  // exactly at the 3 s deadline
+        const auto v = DecideDecoderStall(s);
+        CHECK(v.stall == DecoderStall::NoFirstPicture);
+        CHECK(v.elapsedNs == 3 * SEC);  // counted from the feed, not from configure (1 s)
+        s.queuedSinceNs = 3 * SEC;      // oldest queued picture at 3 s shifts the origin later still
+        s.nowNs = 6 * SEC;              // origin moves to the queue: max(configure 1 s, queued 3 s) = 3 s
+        const auto v2 = DecideDecoderStall(s);
+        CHECK(v2.stall == DecoderStall::NoFirstPicture);
+        CHECK(v2.elapsedNs == 3 * SEC);  // from = max(configure 1 s, queued 3 s) = 3 s
+    }
+
+    // (3) Empty output buffers do NOT count as pictures: lastProgressNs advancing must not excuse
+    //     pictures == 0 (that was the OUTPUT_FORMAT_CHANGED loop this replaced).
+    {
+        DecoderStallState s;
+        s.configuredNs = SEC;
+        s.fedNs = 2 * SEC;
+        s.lastProgressNs = 4 * SEC;  // dequeue kept returning buffers... size 0
+        s.pictures = 0;
+        s.nowNs = 5 * SEC;
+        CHECK(DecideDecoderStall(s).stall == DecoderStall::NoFirstPicture);
+    }
+
+    // (4) NoProgress: pictures were flowing and stopped while a picture is still outstanding.
+    {
+        DecoderStallState s;
+        s.configuredNs = SEC;
+        s.pictures = 5;
+        s.fedNs = 9 * SEC;
+        s.queuedSinceNs = 8 * SEC;
+        s.lastProgressNs = 8 * SEC;
+        s.nowNs = 10 * SEC - 1;  // 1.999... s of silence
+        CHECK(DecideDecoderStall(s).stall == DecoderStall::None);
+        s.nowNs = 10 * SEC;
+        const auto v = DecideDecoderStall(s);
+        CHECK(v.stall == DecoderStall::NoProgress);
+        CHECK(v.elapsedNs == 2 * SEC);
+        s.queuedSinceNs = 0;  // nothing outstanding: a quiet stream is not a wedged one
+        s.nowNs = 30 * SEC;
+        CHECK(DecideDecoderStall(s).stall != DecoderStall::NoProgress);
+        s.queuedSinceNs = 8 * SEC;
+        s.lastProgressNs = 0;  // never made progress at all -> not this shape (it is NoFirstPicture's job)
+        s.nowNs = 10 * SEC;
+        CHECK(DecideDecoderStall(s).stall == DecoderStall::None);
+    }
+
+    // (5) NotReadable: pictures come out of the codec, somebody polls, and the reader never hands
+    //     one over - judged only while frames are still arriving (a paused stream is not it).
+    {
+        DecoderStallState s;
+        s.configuredNs = SEC;
+        s.fedNs = 9500 * (SEC / 1000);  // 9.5 s: fresh 500 ms ago
+        s.pictures = 3;
+        s.polled = 10;
+        s.readable = 0;
+        s.nowNs = 10 * SEC;
+        const auto v = DecideDecoderStall(s);
+        CHECK(v.stall == DecoderStall::NotReadable);
+        CHECK(v.elapsedNs == 9 * SEC);  // elapsed = since configure, for the log line
+        s.readable = 1;                 // hand-over works after all
+        CHECK(DecideDecoderStall(s).stall == DecoderStall::None);
+        s.readable = 0;
+        s.polled = 0;  // nobody draws -> never kill the stream for it
+        CHECK(DecideDecoderStall(s).stall == DecoderStall::None);
+        s.polled = 10;
+        s.fedNs = 6500 * (SEC / 1000);  // last feed 3.5 s ago: paused, not broken
+        CHECK(DecideDecoderStall(s).stall == DecoderStall::None);
+    }
+
+    // (6) Precedence: with pictures == 0 the first-picture branch owns the case; the unreadable
+    //     branch must not steal it once the feed is older than 3 s.
+    {
+        DecoderStallState s;
+        s.configuredNs = SEC;
+        s.fedNs = 6 * SEC;
+        s.pictures = 0;
+        s.polled = 9;
+        s.readable = 0;
+        s.nowNs = 10 * SEC;  // 4 s since the feed: NoFirstPicture fired long ago and still rules
+        const auto v = DecideDecoderStall(s);
+        CHECK(v.stall == DecoderStall::NoFirstPicture);
+        CHECK(v.elapsedNs == 4 * SEC);
+    }
+
+    // Reason strings go into the user-visible dump: empty for None, English non-empty for each stall.
+    CHECK(std::strlen(DecoderStallReason(DecoderStall::None)) == 0);
+    CHECK(std::strlen(DecoderStallReason(DecoderStall::NoFirstPicture)) > 0);
+    CHECK(std::strlen(DecoderStallReason(DecoderStall::NoProgress)) > 0);
+    CHECK(std::strlen(DecoderStallReason(DecoderStall::NotReadable)) > 0);
+    CHECK(std::strstr(DecoderStallReason(DecoderStall::NoFirstPicture), "picture") != nullptr);
+    std::printf("decoder stall watchdog decision (6 branch groups, deadline boundaries): ok\n");
+}
+
+// R32 H2 (review C-2): the bounded swapchain-wait policy as a state machine. Requirement: a success
+// always means "image usable" (Waited); consecutive failures get exactly kSwapchainWaitFailLimit-1
+//=2 retries and the 3rd consecutive failure rebuilds; an image may only be dropped with the
+// swapchain when nobody holds it or the wait gave up; the give-up flag expires after 2 s so a
+// recovered compositor is retried without help.
+void TestSwapchainWaitPolicy() {
+    using namespace rv;
+    CHECK(DecideSwapchainWait(true, 2) == SwapchainWait::Waited);
+    CHECK(DecideSwapchainWait(true, 99) == SwapchainWait::Waited);  // a success forgets the streak
+    CHECK(DecideSwapchainWait(false, 0) == SwapchainWait::RetryLater);  // 1st failure
+    CHECK(DecideSwapchainWait(false, 1) == SwapchainWait::RetryLater);  // 2nd failure
+    CHECK(DecideSwapchainWait(false, 2) == SwapchainWait::Rebuild);     // 3rd consecutive -> rebuild
+    CHECK(DecideSwapchainWait(false, 8) == SwapchainWait::Rebuild);
+    CHECK(DecideSwapchainWait(false, -1) == SwapchainWait::RetryLater);  // negative streak = first
+    CHECK(DecideSwapchainWait(false, 0, 1) == SwapchainWait::Rebuild);   // limit 1: first failure rebuilds
+    CHECK(DecideSwapchainWait(false, 0, 0) == SwapchainWait::Rebuild);   // limit <= 0 clamps to 1
+    CHECK(DecideSwapchainWait(false, 0, -5) == SwapchainWait::Rebuild);
+    // The full chain as the render loop sees it: fail, fail, fail, succeed.
+    int streak = 0;
+    auto step = [&](bool ok) {
+        const auto d = DecideSwapchainWait(ok, streak);
+        if (ok)
+            streak = 0;
+        else
+            ++streak;
+        return d;
+    };
+    CHECK(step(false) == SwapchainWait::RetryLater);
+    CHECK(step(false) == SwapchainWait::RetryLater);
+    CHECK(step(false) == SwapchainWait::Rebuild);
+    CHECK(step(true) == SwapchainWait::Waited);
+    CHECK(step(false) == SwapchainWait::RetryLater);  // streak was reset by the success
+
+    CHECK(MayDestroyWithImageHeld(false, false));   // nothing acquired: free to destroy
+    CHECK(MayDestroyWithImageHeld(false, true));
+    CHECK(!MayDestroyWithImageHeld(true, false));   // holding a live image: destroying leaks the buffer
+    CHECK(MayDestroyWithImageHeld(true, true));     // gave up: the rebuild is the only way it comes back
+
+    // Expiry with hand-written millisecond values (the requirement: one bounded recheck every 2 s):
+    const int64_t now = 50'000'000'000LL;
+    CHECK(!SwapchainGiveUpExpired(0, now));                       // never gave up
+    CHECK(!SwapchainGiveUpExpired(now, now));                     // 0 s elapsed
+    CHECK(!SwapchainGiveUpExpired(now - 1'999'999'999LL, now));   // 1 ns before the 2 s TTL
+    CHECK(SwapchainGiveUpExpired(now - 2'000'000'000LL, now));    // at the TTL
+    CHECK(SwapchainGiveUpExpired(now - 14'000'000'000LL, now));   // long past
+    CHECK(!SwapchainGiveUpExpired(now + 1'000'000'000LL, now));   // clock stepped backwards: stay unexpired
+    CHECK(SwapchainGiveUpExpired(100, 150, 50));                  // custom TTL, exactly at it
+    std::printf("swapchain wait retry/rebuild, destroy-with-image-held, give-up TTL: ok\n");
+}
+
+// R32 H3 (review C-3): device recognition precedence + the decode-capability table. The precedence
+// requirement: a suffixed marketing name must win over the plain name it contains ("PICO 4 Ultra"
+// over "PICO 4" - the old strncmp("PICO 4", 6) bug this row exists for - "A8110 Pro" over "A8110",
+// "Quest 3S" over "Quest 3"), case-insensitively, from any of the three product properties, and an
+// unrecognized machine must land on the conservative generic profile.
+void TestVrDeviceRecognitionAndDecodeProfiles() {
+    using namespace rv;
+    // --- PICO family
+    CHECK(RecognizeVrDevice("PICO 4 Ultra", "", "") == VrDevice::Pico4Ultra);
+    CHECK(RecognizeVrDevice("pico 4 ultra", "", "") == VrDevice::Pico4Ultra);  // lower-case input
+    CHECK(RecognizeVrDevice("PICO 4 Ultra Enterprise", "", "") == VrDevice::Pico4Ultra);
+    CHECK(RecognizeVrDevice("pico4ultra", "", "") == VrDevice::Pico4Ultra);
+    CHECK(RecognizeVrDevice("", "A9210", "") == VrDevice::Pico4Ultra);         // retail codename
+    CHECK(RecognizeVrDevice("", "", "a9211") == VrDevice::Pico4Ultra);         // any property counts
+    CHECK(RecognizeVrDevice("PICO 4 Ultra", "", "") != VrDevice::Pico4);       // the regression itself
+    CHECK(RecognizeVrDevice("PICO 4", "", "") == VrDevice::Pico4);
+    CHECK(RecognizeVrDevice("A8110", "", "") == VrDevice::Pico4);
+    CHECK(RecognizeVrDevice("", "phoenix", "") == VrDevice::Pico4);
+    CHECK(RecognizeVrDevice("PICO 4 Pro", "", "") == VrDevice::Pico4Pro);
+    CHECK(RecognizeVrDevice("A8110 Pro", "", "") == VrDevice::Pico4Pro);       // beats plain A8110
+    CHECK(RecognizeVrDevice("A8110 Pro", "", "") != VrDevice::Pico4);
+    CHECK(RecognizeVrDevice("", "a8120", "") == VrDevice::Pico4Pro);
+    CHECK(RecognizeVrDevice("PICO Neo2", "", "") == VrDevice::PicoNeo2);
+    CHECK(RecognizeVrDevice("A7B10", "", "") == VrDevice::PicoNeo2);
+    CHECK(RecognizeVrDevice("PICO Neo 3", "", "") == VrDevice::PicoNeo3);
+    CHECK(RecognizeVrDevice("A7H10", "", "") == VrDevice::PicoNeo3);
+    // --- Meta Quest family
+    CHECK(RecognizeVrDevice("Quest 3S", "", "") == VrDevice::Quest3S);
+    CHECK(RecognizeVrDevice("Quest 3S", "", "") != VrDevice::Quest3);          // 3S before 3
+    CHECK(RecognizeVrDevice("", "panther", "") == VrDevice::Quest3S);
+    CHECK(RecognizeVrDevice("Quest 3", "", "") == VrDevice::Quest3);
+    CHECK(RecognizeVrDevice("", "eureka", "") == VrDevice::Quest3);
+    CHECK(RecognizeVrDevice("Quest Pro", "", "") == VrDevice::QuestPro);
+    CHECK(RecognizeVrDevice("", "seacliff", "") == VrDevice::QuestPro);
+    CHECK(RecognizeVrDevice("Oculus Quest 2", "", "") == VrDevice::Quest2);
+    CHECK(RecognizeVrDevice("", "hollywood", "") == VrDevice::Quest2);
+    CHECK(RecognizeVrDevice("Quest", "", "") == VrDevice::Quest1);             // bare "Quest"
+    CHECK(RecognizeVrDevice("Oculus Quest", "", "") == VrDevice::Quest1);
+    CHECK(RecognizeVrDevice("", "monterey", "") == VrDevice::Quest1);
+    // --- HTC + negatives
+    CHECK(RecognizeVrDevice("Vive Focus 3", "", "") == VrDevice::HtcFocus3);
+    CHECK(RecognizeVrDevice("", "hf7", "") == VrDevice::HtcFocus3);
+    CHECK(RecognizeVrDevice("", "", "") == VrDevice::Unknown);
+    CHECK(RecognizeVrDevice("PICO Space", "", "") == VrDevice::Unknown);       // deliberately unmatched
+    CHECK(RecognizeVrDevice("Project Swan", "", "") == VrDevice::Unknown);     // Ultra successor, no facts
+    CHECK(RecognizeVrDevice("Vive XR Elite", "", "") == VrDevice::Unknown);
+    CHECK(RecognizeVrDevice("Quest 4", "", "") == VrDevice::Unknown);          // invented next year stays generic
+
+    // --- table rows, hand-written from the FIX_R32_H requirement list
+    const auto ultra = DecodeProfileFor(VrDevice::Pico4Ultra);
+    CHECK(ultra.fpsHintAtMaxRes == 0);  // XR2 Gen 2: no invented hint, multi-slice preserved
+    CHECK(!ultra.denyAv1 && !ultra.denyHevc10);
+    CHECK(ultra.panelMaxFps == 90);
+    CHECK(std::strcmp(ultra.name, "PICO 4 Ultra") == 0);
+    CHECK(ultra.confidence == 1);
+    const auto p4 = DecodeProfileFor(VrDevice::Pico4);
+    CHECK(p4.fpsHintAtMaxRes == 45);  // the measured wall, and ONLY on the PICO 4 rows
+    CHECK(p4.denyAv1 && !p4.denyHevc10 && !p4.legacyOmx);
+    CHECK(p4.panelMaxFps == 90);
+    CHECK(p4.confidence == 2);
+    const auto p4pro = DecodeProfileFor(VrDevice::Pico4Pro);
+    CHECK(p4pro.fpsHintAtMaxRes == 45 && p4pro.denyAv1);
+    const auto q1 = DecodeProfileFor(VrDevice::Quest1);
+    CHECK(q1.fpsHintAtMaxRes == 60 && q1.panelMaxFps == 90);
+    CHECK(q1.denyAv1 && q1.denyHevc10 && q1.legacyOmx);
+    CHECK(q1.ceilingWidth == 4096 && q1.ceilingHeight == 2160);
+    CHECK(q1.fallbackWidth == 4096 && q1.fallbackHeight == 2160);
+    CHECK(std::strcmp(q1.name, "Quest 1") == 0);
+    const auto neo2 = DecodeProfileFor(VrDevice::PicoNeo2);
+    CHECK(neo2.fpsHintAtMaxRes == 60 && neo2.denyAv1 && neo2.denyHevc10 && neo2.legacyOmx);
+    CHECK(neo2.ceilingWidth == 4096 && neo2.ceilingHeight == 2304);
+    CHECK(neo2.fallbackWidth == 4096 && neo2.fallbackHeight == 2304);
+    CHECK(neo2.confidence == 2);  // measured from the Neo 2 vendor media_codecs.xml
+    const auto q3 = DecodeProfileFor(VrDevice::Quest3);
+    const auto q3s = DecodeProfileFor(VrDevice::Quest3S);
+    CHECK(q3.fpsHintAtMaxRes == 0 && !q3.denyAv1 && !q3.denyHevc10 && q3.panelMaxFps == 120);
+    CHECK(q3s.fpsHintAtMaxRes == 0 && !q3s.denyAv1);  // same SoC as the 3
+    CHECK(std::strcmp(q3.name, "Quest 3") == 0 && std::strcmp(q3s.name, "Quest 3S") == 0);
+    const auto q2 = DecodeProfileFor(VrDevice::Quest2);
+    const auto qpro = DecodeProfileFor(VrDevice::QuestPro);
+    const auto neo3 = DecodeProfileFor(VrDevice::PicoNeo3);
+    const auto focus3 = DecodeProfileFor(VrDevice::HtcFocus3);
+    CHECK(q2.denyAv1 && !q2.denyHevc10 && !q2.legacyOmx && q2.fpsHintAtMaxRes == 0);
+    CHECK(qpro.denyAv1 && qpro.fpsHintAtMaxRes == 0);  // XR2 Gen 1 derivative per the published spec
+    CHECK(neo3.denyAv1 && neo3.panelMaxFps == 90 && neo3.fpsHintAtMaxRes == 0);
+    CHECK(focus3.denyAv1 && focus3.panelMaxFps == 90 && focus3.fpsHintAtMaxRes == 0);
+    CHECK(std::strcmp(VrDeviceName(VrDevice::HtcFocus3), "Vive Focus 3") == 0);
+    const auto unk = DecodeProfileFor(VrDevice::Unknown);
+    CHECK(unk.fpsHintAtMaxRes == 60);  // the one deliberate hint: an unnamed part may be legacy OMX
+    CHECK(unk.fallbackWidth == 4096 && unk.fallbackHeight == 2304);
+    CHECK(unk.panelMaxFps == 0 && unk.confidence == 0);
+    CHECK(!unk.denyAv1 && !unk.denyHevc10 && !unk.legacyOmx);
+    CHECK(std::strcmp(unk.name, "generic") == 0);
+    CHECK(std::strcmp(VrDeviceName(VrDevice::Unknown), "generic") == 0);
+
+    // --- ClampFpsHint units: 0/negative -> 0; above panel -> panel; panel 0 -> no clamp.
+    CHECK(ClampFpsHint(0, 90) == 0);
+    CHECK(ClampFpsHint(-5, 90) == 0);
+    CHECK(ClampFpsHint(120, 90) == 90);
+    CHECK(ClampFpsHint(45, 90) == 45);
+    CHECK(ClampFpsHint(60, 0) == 60);
+    // Table self-consistency (the review's requirement): no shipped hint exceeds its own panel rate.
+    const VrDevice all[] = {
+        VrDevice::Unknown, VrDevice::Quest1,   VrDevice::Quest2,   VrDevice::Quest3,   VrDevice::Quest3S,
+        VrDevice::QuestPro, VrDevice::PicoNeo2, VrDevice::PicoNeo3, VrDevice::Pico4,    VrDevice::Pico4Pro,
+        VrDevice::Pico4Ultra, VrDevice::HtcFocus3,
+    };
+    for (const VrDevice v : all) {
+        const auto prof = DecodeProfileFor(v);
+        CHECK(ClampFpsHint(prof.fpsHintAtMaxRes, prof.panelMaxFps) == prof.fpsHintAtMaxRes);
+    }
+    std::printf("VR device recognition precedence + decode profile table: ok\n");
+}
+
+// R32 C-13: the "which API may we trust" predicates. Rule: oldest source wins; an absent property
+// is NOT evidence of a modern device (the Magisk-empty-sdk bug), and a 32-bit-only ABI list forces
+// the legacy stack even against a modern-looking sdk prop.
+void TestAndroidApiCompatPredicates() {
+    using namespace rc::android_compat;
+    // ParseApiLevel: unset/""/garbage/zero/negative all collapse to 0 = "unknown", never a plausible
+    // level; plain numbers pass through.
+    CHECK(ParseApiLevel("") == 0);
+    CHECK(ParseApiLevel(nullptr) == 0);
+    CHECK(ParseApiLevel("0") == 0);
+    CHECK(ParseApiLevel("-1") == 0);
+    CHECK(ParseApiLevel("abc") == 0);
+    CHECK(ParseApiLevel("27") == 27);
+    CHECK(ParseApiLevel("29") == 29);
+    CHECK(ParseApiLevel("34") == 34);
+    // AbiList32BitOnly: true ONLY when a 32-bit ABI is positively named and no 64-bit one is.
+    CHECK(AbiList32BitOnly("armeabi-v7a"));
+    CHECK(AbiList32BitOnly("armeabi-v7a,armeabi"));
+    CHECK(AbiList32BitOnly("x86"));
+    CHECK(!AbiList32BitOnly("armeabi-v7a,arm64-v8a"));       // mixed list is not 32-only
+    CHECK(!AbiList32BitOnly("x86,x86_64"));
+    CHECK(!AbiList32BitOnly("arm64-v8a"));
+    CHECK(!AbiList32BitOnly(""));
+    CHECK(!AbiList32BitOnly(nullptr));
+    CHECK(!AbiList32BitOnly("riscv64"));  // names neither group: absence is not 32-bit evidence
+    // LegacyMediaStackLikely (minApi 29 = the quest1/standard flavor):
+    CHECK(LegacyMediaStackLikely("27", "arm64-v8a,armeabi-v7a,armeabi", 29, 29));  // old sdk prop wins
+    CHECK(LegacyMediaStackLikely("", "armeabi-v7a", 29, 29));  // 32-bit-only list forces legacy
+    CHECK(LegacyMediaStackLikely("", "", 27, 29));             // NDK floor below min (pico-legacy)
+    CHECK(LegacyMediaStackLikely("34", "armeabi-v7a", 29, 29));  // modern sdk, 32-bit list: legacy
+    CHECK(!LegacyMediaStackLikely("", "", 29, 29));       // all absent at a modern floor: not "legacy"
+    CHECK(!LegacyMediaStackLikely("29", "arm64-v8a,armeabi-v7a,armeabi", 29, 29));  // fully modern
+    CHECK(!LegacyMediaStackLikely("34", "arm64-v8a", 34, 29));
+    std::printf("android api-level / 32-bit ABI / legacy media stack predicates: ok\n");
+}
+
 }  // namespace
 
 int main() {
@@ -2594,10 +3736,18 @@ int main() {
     TestVrIdleTrackerAndPassthroughState();
     TestDesktopMouseAndKeyboardLogic();
     TestAudioRecoveryAndSequencePolicy();
+    TestBackgroundSleepDisconnectPolicy();
     TestRuntimeBugHuntRegressions();
     TestCrossDeviceXrAndDecoderCompat();
     TestLatencyAndQualityRegressions();
     TestPicoDesktopInputAndRayContracts();
+    TestPicoHandControllerSwitchContracts();
+    TestTextWrapAndWindowHitLogic();
+    TestWindowRedrawLogic();
+    TestDecoderStallWatchdogDecision();
+    TestSwapchainWaitPolicy();
+    TestVrDeviceRecognitionAndDecodeProfiles();
+    TestAndroidApiCompatPredicates();
     if (g_failures) {
         std::printf("FAILED: %d check(s)\n", g_failures);
         return 1;

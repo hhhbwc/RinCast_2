@@ -17,6 +17,30 @@ if(NOT TARGET opus)
   add_subdirectory(${RC_THIRD_PARTY}/opus ${CMAKE_CURRENT_BINARY_DIR}/opus EXCLUDE_FROM_ALL)
 endif()
 
+# RNNoise (xiph/rnnoise, BSD-3-Clause): 48 kHz / 10 ms-frame neural noise suppression for
+# the headset microphone. The bundled "little" sparse model keeps the APK growth modest.
+set(RNNOISE_DIR ${RC_THIRD_PARTY}/rnnoise)
+add_library(rincast-rnnoise STATIC
+  ${RNNOISE_DIR}/src/denoise.c
+  ${RNNOISE_DIR}/src/rnn.c
+  ${RNNOISE_DIR}/src/pitch.c
+  ${RNNOISE_DIR}/src/kiss_fft.c
+  ${RNNOISE_DIR}/src/celt_lpc.c
+  ${RNNOISE_DIR}/src/nnet.c
+  ${RNNOISE_DIR}/src/nnet_default.c
+  ${RNNOISE_DIR}/src/parse_lpcnet_weights.c
+  ${RNNOISE_DIR}/src/rnnoise_tables.c
+  ${RNNOISE_DIR}/src/rnnoise_data.c
+)
+target_include_directories(rincast-rnnoise PUBLIC ${RNNOISE_DIR}/include PRIVATE ${RNNOISE_DIR}/src)
+if(MSVC)
+  target_compile_options(rincast-rnnoise PRIVATE /w)
+else()
+  # Always optimize RNNoise even in Debug APK builds so 32-bit ARM / SD835 / SD845
+  # devices never stall the 10 ms microphone pipeline in unoptimized neural loops.
+  target_compile_options(rincast-rnnoise PRIVATE -w -O2)
+endif()
+
 add_library(rincast-core STATIC
   src/platform.cpp
   src/socket.cpp
@@ -25,6 +49,7 @@ add_library(rincast-core STATIC
   src/handshake.cpp
   src/video_transport.cpp
   src/audio_codec.cpp
+  src/rnnoise_denoise.cpp
   src/music.cpp
   src/discovery.cpp
   ${RC_THIRD_PARTY}/monocypher/monocypher.c
@@ -33,14 +58,17 @@ target_include_directories(rincast-core PUBLIC
   include
   ${RC_THIRD_PARTY}
   ${RC_THIRD_PARTY}/monocypher
+  ${RNNOISE_DIR}/include
 )
 target_compile_features(rincast-core PUBLIC cxx_std_20)
-target_link_libraries(rincast-core PUBLIC opus)
+target_link_libraries(rincast-core PUBLIC opus rincast-rnnoise)
 if(WIN32)
   target_compile_definitions(rincast-core PUBLIC WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
   target_link_libraries(rincast-core PUBLIC ws2_32 iphlpapi bcrypt)
 elseif(ANDROID)
-  target_link_libraries(rincast-core PUBLIC log)
+  target_link_libraries(rincast-core PUBLIC log m)
+elseif(UNIX)
+  target_link_libraries(rincast-core PUBLIC m)
 endif()
 
 option(RINCAST_CORE_TESTS "Build rincast-core tests" OFF)

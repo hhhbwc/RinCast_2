@@ -2,6 +2,7 @@
 // to the hardware, the statistics and the log.
 #include "video_decoder.h"
 
+#include <algorithm>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -28,6 +29,23 @@ void VideoDecoder::PublishTextureGeometry(GLuint texture, int width, int height,
 void VideoDecoder::ResetTextureGeometry() {
     const float crop[4] = {0, 0, 0, 0};
     PublishTextureGeometry(0, 0, 0, crop);
+}
+
+// ROUND32 H3: Capabilities() probed at most every `minRefreshNs`. The cache exists so a reconnect or
+// an OS update re-probes (the old `static const DecoderCaps` in App::HelloJson shipped the first
+// probe for the lifetime of the process) while the per-frame callers (the decode-wall callout on the
+// streaming page) stay cheap. Defined here, not in the Android file, because the Linux build has its
+// own Capabilities() and shares these callers.
+DecoderCaps VideoDecoder::CachedCapabilities(int64_t minRefreshNs) {
+    static std::mutex mutex;
+    static DecoderCaps cached;
+    static int64_t probedNs = 0;
+    const int64_t now = rc::NowNs();
+    std::lock_guard lock(mutex);
+    if (probedNs && now - probedNs < std::max<int64_t>(0, minRefreshNs)) return cached;
+    cached = Capabilities();
+    probedNs = now;
+    return cached;
 }
 
 const char* VideoDecoder::CodecName(rc::VideoCodec c) {

@@ -31,7 +31,7 @@ std::string CloudClient::BaseUrl() const {
 }
 
 bool CloudClient::Start(StreamServer* server) {
-    if (!server) return false;
+    if (!server || m_thread.joinable()) return false;
     m_server = server;
     m_server->SetRendezvousHandler(
         [this](const uint8_t* d, size_t n, const rc::NetAddress& from) { HandleRendezvous(d, n, from); });
@@ -41,7 +41,11 @@ bool CloudClient::Start(StreamServer* server) {
 }
 
 void CloudClient::Stop() {
-    m_running = false;
+    if (m_server) m_server->SetRendezvousHandler({});
+    {
+        std::lock_guard lock(m_mutex);
+        m_running = false;
+    }
     m_cv.notify_all();
     if (m_thread.joinable()) m_thread.join();
     {
@@ -104,7 +108,13 @@ std::string CloudClient::SignIn(const std::string& email, const std::string& pas
                              .dump(),
                          "", 15000);
     if (r.status != 200) return ErrorMessage(r, "Sign-in failed");
-    StoreTokens(r.Json());
+    const json tokens = r.Json();
+    if (StrField(tokens, "accessToken").empty() || StrField(tokens, "refreshToken").empty())
+        return "Unexpected response from the RinCast server.";
+    {
+        std::lock_guard refreshLock(m_refreshMutex);
+        StoreTokens(tokens);
+    }
     Wake();
     return {};
 }
@@ -117,26 +127,49 @@ std::string CloudClient::Register(const std::string& name, const std::string& em
                              .dump(),
                          "", 15000);
     if (r.status != 201 && r.status != 200) return ErrorMessage(r, "Could not create the account");
-    StoreTokens(r.Json());
+    const json tokens = r.Json();
+    if (StrField(tokens, "accessToken").empty() || StrField(tokens, "refreshToken").empty())
+        return "Unexpected response from the RinCast server.";
+    {
+        std::lock_guard refreshLock(m_refreshMutex);
+        StoreTokens(tokens);
+    }
     Wake();
     return {};
 }
 
 void CloudClient::SignOut() {
-    std::lock_guard refreshLock(m_refreshMutex);
-    const Settings s = SettingsStore::Get().Snapshot();
-    const auto refresh = UnprotectString(s.cloudRefreshTokenProtected);
-    if (refresh && !refresh->empty())
-        HttpRequest("POST", BaseUrl() + "/auth/logout", json{{"refreshToken", *refresh}}.dump(), "", 5000);
-    SettingsStore::Get().Update([](Settings& st) {
-        st.cloudRefreshTokenProtected.clear();
-        st.cloudUserName.clear();
-        st.cloudEmail.clear();
-    });
-    std::lock_guard lock(m_mutex);
-    m_accessToken.clear();
-    m_status = "signed_out";
-    m_registered = false;
+    std::string refreshToRevoke;
+    {
+        std::lock_guard refreshLock(m_refreshMutex);
+        const Settings s = SettingsStore::Get().Snapshot();
+        const auto refresh = UnprotectString(s.cloudRefreshTokenProtected);
+        if (refresh && !refresh->empty()) refreshToRevoke = *refresh;
+        SettingsStore::Get().Update([](Settings& st) {
+            st.cloudRefreshTokenProtected.clear();
+            st.cloudUserName.clear();
+            st.cloudEmail.clear();
+        });
+        {
+            std::lock_guard lock(m_mutex);
+            m_accessToken.clear();
+            m_accessExpiresNs = 0;
+            m_status = "signed_out";
+            m_lastError.clear();
+            m_registered = false;
+            m_registeredName.clear();
+        }
+        {
+            std::lock_guard lock(m_rvMutex);
+            m_rvSession.clear();
+            m_rvServers.clear();
+            m_rvPeers.clear();
+            m_rvRegistered = false;
+        }
+    }
+    m_cv.notify_all();
+    if (!refreshToRevoke.empty())
+        HttpRequest("POST", BaseUrl() + "/auth/logout", json{{"refreshToken", refreshToRevoke}}.dump(), "", 5000);
 }
 
 std::string CloudClient::ApproveHeadsetCode(const std::string& code) {
@@ -185,7 +218,14 @@ bool CloudClient::RefreshTokens(bool force) {
         m_lastError = ErrorMessage(r, "Server error");
         return false;
     }
-    StoreTokens(r.Json());
+    const json tokens = r.Json();
+    if (StrField(tokens, "accessToken").empty()) {
+        std::lock_guard lock(m_mutex);
+        m_status = "error";
+        m_lastError = "Unexpected response from the RinCast server.";
+        return false;
+    }
+    StoreTokens(tokens);
     return true;
 }
 
@@ -243,6 +283,7 @@ void CloudClient::RegisterPc() {
                  json{{"id", s.serverId}, {"name", s.pcName}, {"gpu", App::Get().Gpu().name}, {"os", WindowsVersion()},
                       {"version", App::Get().Version()}, {"localAddrs", LocalAddresses()}});
     std::lock_guard lock(m_mutex);
+    if (m_accessToken.empty()) return;  // signed out or unlinked while /pcs was in flight
     if (r.status == 200) {
         m_registered = true;
         m_registeredName = s.pcName;
@@ -267,13 +308,20 @@ void CloudClient::Run() {
         const Settings s = SettingsStore::Get().Snapshot();
         if (s.cloudRefreshTokenProtected.empty() || !s.allowRemote) {
             m_portMapper.Stop();  // no remote access: no open port on the router
+            backoffMs = 1000;
             std::unique_lock lock(m_mutex);
             if (s.cloudRefreshTokenProtected.empty()) m_status = "signed_out";
+            if (!m_running) break;
             m_cv.wait_for(lock, std::chrono::seconds(5));
             continue;
         }
         if (!EnsureAccessToken()) {
             std::unique_lock lock(m_mutex);
+            if (!m_running) break;
+            if (!m_accessToken.empty() && rc::NowNs() < m_accessExpiresNs) {
+                backoffMs = 1000;
+                continue;
+            }
             m_cv.wait_for(lock, std::chrono::milliseconds(backoffMs));
             backoffMs = std::min(backoffMs * 2, 60000);
             continue;
@@ -291,6 +339,7 @@ void CloudClient::Run() {
             }
             if (!registered) {
                 std::unique_lock lock(m_mutex);
+                if (!m_running) break;
                 m_cv.wait_for(lock, std::chrono::milliseconds(backoffMs));
                 backoffMs = std::min(backoffMs * 2, 60000);
                 continue;
@@ -309,6 +358,7 @@ void CloudClient::Run() {
         // of margin cover connect/handshake. The cost is a few more idle requests.
         auto r = Api("GET", "/pcs/" + s.serverId + "/events?wait=5", json(), 7000);
         if (r.status == 200) {
+            if (!m_running || SettingsStore::Get().Snapshot().cloudRefreshTokenProtected.empty()) continue;
             const json& body = r.Json();
             for (const auto& ev : ArrayField(body, "events")) HandleEvent(ev);
         } else if (r.status == 404) {
@@ -316,6 +366,8 @@ void CloudClient::Run() {
             m_registered = false;  // PC was removed from the account: re-register
         } else {
             std::unique_lock lock(m_mutex);
+            if (!m_running) break;
+            if (m_accessToken.empty()) continue;
             m_status = r.status == 0 ? "connecting" : "error";
             m_cv.wait_for(lock, std::chrono::seconds(3));
         }
@@ -337,16 +389,26 @@ void CloudClient::HandleEvent(const json& ev) {
             s.cloudUserName.clear();
             s.cloudEmail.clear();
         });
-        std::lock_guard lock(m_mutex);
-        m_accessToken.clear();
-        m_accessExpiresNs = 0;
-        m_registered = false;
-        m_registeredName.clear();
-        m_status = "signed_out";
-        m_lastError.clear();
+        {
+            std::lock_guard lock(m_mutex);
+            m_accessToken.clear();
+            m_accessExpiresNs = 0;
+            m_registered = false;
+            m_registeredName.clear();
+            m_status = "signed_out";
+            m_lastError.clear();
+        }
+        {
+            std::lock_guard lock(m_rvMutex);
+            m_rvSession.clear();
+            m_rvServers.clear();
+            m_rvPeers.clear();
+            m_rvRegistered = false;
+        }
         return;
     }
     if (type != "connect") return;
+    if (!m_running || SettingsStore::Get().Snapshot().cloudRefreshTokenProtected.empty()) return;
     const std::string sessionId = StrField(data, "sessionId");
     ExpectedCloudSession expected;
     expected.connectSecret = StrField(data, "connectSecret");
@@ -363,6 +425,13 @@ void CloudClient::HandleEvent(const json& ev) {
     const std::string relayToken = StrField(data, "relayToken");
     const std::string rvHost = StrField(rv, "host");
     const int rvPort = IntField(rv, "port", 0);
+    {
+        std::lock_guard lock(m_rvMutex);
+        m_rvSession = sessionId;
+        m_rvServers.clear();
+        m_rvPeers.clear();
+        m_rvRegistered = false;
+    }
     ++m_rvActive;
     try {
         std::thread(&CloudClient::RendezvousLoop, this, sessionId, relayToken, rvHost, rvPort).detach();
@@ -400,6 +469,11 @@ void CloudClient::RendezvousLoop(std::string sessionId, std::string token, std::
             self->m_rvDoneCv.notify_all();
         }
     } activeGuard{this};
+    if (!m_running) return;
+    {
+        std::lock_guard lock(m_rvMutex);
+        if (m_rvSession != sessionId) return;
+    }
     std::vector<rc::NetAddress> servers;
     if (!host.empty() && port > 0 && port <= 65535)
         for (const auto& a : rc::NetAddress::ResolveAll(host, uint16_t(port)))

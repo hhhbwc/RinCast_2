@@ -180,7 +180,15 @@ bool PicoFace::Read(XrContext& xr, XrTime time, rc::FaceTrackingPayload& out) {
     XrFacialSimulationDataGetInfoBD info{XR_TYPE_FACIAL_SIMULATION_DATA_GET_INFO_BD};
     info.time = time;
     out = {};
-    if (XR_FAILED(m_get(m_face, &info, &data)) || (!data.isUpperFaceDataValid && !data.isLowerFaceDataValid)) return false;
+    const XrResult gr = m_get(m_face, &info, &data);
+    if (XR_FAILED(gr)) {
+        if (gr == XR_ERROR_HANDLE_INVALID) {
+            m_face = XR_NULL_HANDLE;
+            m_retryFrames = 120;
+        }
+        return false;
+    }
+    if (!data.isUpperFaceDataValid && !data.isLowerFaceDataValid) return false;
     float quest[rc::kFaceExpressionCount] = {};
     for (const Map& m : kMap)
         for (int i = 0; i < m.count; i++) quest[m.to[i]] = std::max(quest[m.to[i]], weights[m.from]);

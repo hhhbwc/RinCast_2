@@ -89,6 +89,7 @@ struct Scene {
     float hoverX = -1, hoverY = -1;
     bool click = false;  // press there and let go, then keep rendering
     std::function<bool(App&)> verify;
+    float scroll = 0;  // px per frame after the first frames, while hovering
 };
 
 void Lan(App& a) {
@@ -171,7 +172,7 @@ const std::vector<Scene>& Scenes() {
         {"streaming-connected", "home", 2, [](App& a) { Live(a); a.settings.frameGeneration = true; a.settings.vrBitrateMbps = 0; }},
         {"streaming-match", "home", 2, [](App& a) { Live(a); a.settings.matchSteamVr = true; }},
         {"streaming-pico", "home", 2, [](App& a) { a.device.pico = true; a.input.simultaneous = false; }},
-        {"streaming-settings-apply", "home", 2, [](App& a) { a.settings.upscaling = true; }, 300, 180, true, [](App& a) {
+        {"streaming-settings-apply", "home", 2, [](App& a) { a.settings.upscaling = true; }, 400, 100, true, [](App& a) {
              const bool snapshotsMatch = a.savedSettings.matchSteamVr && a.appliedStreamSettings.matchSteamVr &&
                                          a.savedSettings.upscaling && a.appliedStreamSettings.upscaling;
              if (!a.settings.matchSteamVr || !a.settings.upscaling || !snapshotsMatch || a.savedSettingsCount != 1 ||
@@ -184,22 +185,25 @@ const std::vector<Scene>& Scenes() {
              return true;
          }},
         {"desktop", "home", 3, [](App&) {}},
+        {"desktop-scrolled", "home", 3, [](App&) {}, 700, 400, false, nullptr, 90},
+        {"desktop-bottom", "home", 3, [](App&) {}, 700, 400, false, nullptr, 200},
         {"environment", "home", 4, [](App&) {}},
         {"controllers", "home", 5, Controllers},
         {"controllers-linked", "home", 5, [](App& a) { Controllers(a); a.settings.linkStickDeadzone = true; a.settings.leftStickDeadzone = a.settings.rightStickDeadzone = 0.13f; }},
-        {"controllers-auto", "home", 5, Controllers, 360, 520, true, [](App& a) { return a.calibrationStarts == 1 && a.calibrationActive; }},
-        {"controllers-reset", "home", 5, Controllers, 550, 520, true, [](App& a) {
+        {"controllers-auto", "home", 5, Controllers, 430, 590, true, [](App& a) { return a.calibrationStarts == 1 && a.calibrationActive; }},
+        {"controllers-reset", "home", 5, Controllers, 560, 590, true, [](App& a) {
              return a.settings.leftStickDeadzone == 0.f && a.settings.rightStickDeadzone == 0.f && a.savedSettingsCount == 1;
          }},
-        {"controllers-sync", "home", 5, Controllers, 300, 455, true, [](App& a) {
+        {"controllers-sync", "home", 5, Controllers, 500, 532, true, [](App& a) {
              return a.settings.linkStickDeadzone && a.settings.leftStickDeadzone == 0.20f && a.settings.rightStickDeadzone == 0.20f && a.savedSettingsCount == 1;
          }},
-        {"controllers-slider", "home", 5, [](App& a) { Controllers(a); a.settings.linkStickDeadzone = true; }, 600, 605, true, [](App& a) {
+        {"controllers-slider", "home", 5, [](App& a) { Controllers(a); a.settings.linkStickDeadzone = true; }, 600, 670, true, [](App& a) {
              return a.settings.leftStickDeadzone == a.settings.rightStickDeadzone && a.settings.leftStickDeadzone > 0.13f && a.savedSettingsCount == 1;
          }},
         {"settings", "home", 6, [](App&) {}},
         {"account-signed-out", "home", 7, [](App&) {}},
         {"account-code", "home", 7, [](App& a) { a.account.state = Cloud::SignInState::WaitingForApproval; a.account.code = "K7QM-2XPL"; a.account.url = "https://rincast.com/link"; }},
+        {"account-requesting", "home", 7, [](App& a) { a.account.state = Cloud::SignInState::RequestingCode; }},
         {"account-signed-in", "home", 7, [](App& a) { a.account.state = Cloud::SignInState::SignedIn; a.account.user = "Sam"; }},
         {"help", "home", 8, [](App& a) { Live(a); }},
         {"computers-take-over", "home", 0, [](App& a) { a.lan.pcs = {{"b", "Living room", "", true}}; }},
@@ -246,9 +250,31 @@ const std::vector<Scene>& Scenes() {
              Live(a); a.mode = Mode::Vr; a.settings.frameGeneration = true;
              a.stats.fps = 42; a.stats.generatedRejectedFps = 18;
          }},
+        {"stats-stacked", "stats", 0, [](App& a) {
+             Live(a); a.mode = Mode::Vr; a.settings.frameGeneration = true;
+             a.stats.fps = 42; a.stats.generatedFps = 30; a.stats.generatedRejectedFps = 18;
+             a.stats.codec = "HEVC Main10 10-bit HDR"; a.stats.width = 3840; a.stats.height = 2160;
+             const double all[kStageCount] = {1.7, 11.4, 0.6, 4.1, 2.2, 5.3, 4.2, 2.9, 7.8};
+             std::copy(std::begin(all), std::end(all), a.stats.stageMs);
+         }},
+        {"stats-stacked-diag", "stats", 0, [](App& a) {
+             Live(a); a.mode = Mode::Vr; a.settings.frameGeneration = true;
+             a.stats.fps = 42; a.stats.generatedFps = 30; a.stats.generatedRejectedFps = 18;
+             a.stats.codec = "HEVC Main10 10-bit HDR"; a.stats.width = 3840; a.stats.height = 2160;
+             const double all[kStageCount] = {1.7, 11.4, 0.6, 4.1, 2.2, 5.3, 4.2, 2.9, 7.8};
+             std::copy(std::begin(all), std::end(all), a.stats.stageMs);
+             a.diag = "Your graphics driver does not support the video format RinCast prefers, so it switched to a compatible one. Update the driver if the picture stays black.";
+         }},
+        {"stats-waiting-diag", "stats", 0, [](App& a) {
+             a.diag = "Your graphics driver does not support the video format RinCast prefers, so it switched to a compatible one. Update the driver if the picture stays black.";
+         }},
         {"notice-error", "notices", 0, [](App& a) { a.notices.push_back({"Couldn't start Half-Life: Alyx. Check that Steam is running on your PC.", "error", "", 0, 3600}); }},
         {"notice-action", "notices", 0, [](App& a) { a.notices.push_back({Tr("notice.restartSteamVR"), "warning", "vr.restartSteamVR", 0, 15}); }},
         {"vr-overlay", "vr-overlay", 0, [](App& a) { Live(a); a.mode = Mode::Vr; a.vrRunning = true; }},
+        {"vr-overlay-audio-off", "vr-overlay", 0, [](App& a) {
+             Live(a); a.mode = Mode::Vr; a.vrRunning = true;
+             a.settings.streamAudio = false; a.settings.micPassthrough = false;
+         }},
         {"vr-overlay-desktop", "vr-overlay", 0, [](App& a) { Live(a); a.vrRunning = true; }},
         {"vr-launching", "launch", 0, [](App& a) { Live(a); a.vrState = "Starting SteamVR…"; }},
         {"notice-retry", "notices", 0, [](App& a) { a.notices.push_back({"VR couldn't start on your PC. Check that SteamVR opens there.", "error", "vr.retry", 0, 3600}); }},
@@ -258,7 +284,7 @@ const std::vector<Scene>& Scenes() {
         {"computers-reconnecting", "home", 0, [](App& a) { a.reconnecting = true; a.client.serverName = "Studio PC"; }},
         {"settings-hover-check", "home", 6, [](App&) {}, 400, 120},
         {"keyboard-symbols", "keyboard", 0, Live, 120, 520, true},
-        {"computers-address", "home", 0, [](App&) {}, 380, 366, true},
+        {"computers-address", "home", 0, [](App&) {}, 480, 188, true},
     };
     return scenes;
 }
@@ -272,8 +298,14 @@ int main(int argc, char** argv) {
     const std::string only = argc > 3 ? argv[3] : "";
     std::filesystem::create_directories(out);
     // RINCAST_LANG=<code> previews the UI in that language, e.g. zh-CN.
-    if (const char* lang = getenv("RINCAST_LANG")) SetLanguage(lang);
-    else SetLanguage("en");
+    // The click coordinates in the scenes are calibrated for English, so other languages only render.
+    bool verifyOn = true;
+    if (const char* lang = getenv("RINCAST_LANG")) {
+        SetLanguage(lang);
+        verifyOn = std::string(lang) == "en";
+    } else {
+        SetLanguage("en");
+    }
 
     // The GPU if it's free, else Windows' software renderer: the pictures come out the same.
     EGLDisplay d = eglGetDisplay(EGL_DEFAULT_DISPLAY);
@@ -334,6 +366,7 @@ int main(int argc, char** argv) {
             p.hovering = s.hoverX >= 0;
             if (s.click && frame == 2) p.pressed = p.down = true;
             if (s.click && frame == 3) p.released = true;
+            if (s.scroll != 0.f && frame >= 2) p.scroll = s.scroll;
             p.pos = {s.hoverX, s.hoverY};
             w->hands[1] = p;
             Ui& ui = wm.UiContext();
@@ -359,7 +392,7 @@ int main(int argc, char** argv) {
             }
         stbi_write_png((out + "/" + s.name + ".png").c_str(), ow, oh, 3, img.data(), ow * 3);
         printf("%s\n", s.name);
-        if (s.verify) {
+        if (s.verify && verifyOn) {
             if (!s.verify(app)) {
                 fprintf(stderr, "FAIL: UI behavior contract: %s\n", s.name);
                 rt.Destroy();

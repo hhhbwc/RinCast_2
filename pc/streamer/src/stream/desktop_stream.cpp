@@ -2,12 +2,14 @@
 
 #include <avrt.h>
 
+#include <algorithm>
 #include <cmath>
 #include <utility>
 
 #include "../gpu.h"
 #include "../input/input_injector.h"
 #include "rc/platform.h"
+#include "rc/stale_flush.h"
 
 #pragma comment(lib, "avrt.lib")
 
@@ -48,18 +50,24 @@ bool DesktopStream::Start() {
     return true;
 }
 
-void DesktopStream::Stop() {
+void DesktopStream::Quiet() {
     m_running = false;
     m_sender.RequestStop();
     {
         std::lock_guard lock(m_captureMutex);
+        // R32 P1-8: the worker may be rebuilding the pipeline right now; DesktopCaptureSource
+        // keeps its own lock around the objects a foreign thread is allowed to touch here.
         if (m_activeCapture) m_activeCapture->CancelIo();
     }
     if (m_thread.joinable()) {
         // Wake any blocking synchronous pipe ReadFile/WriteFile in RemoteDesktopCapture immediately.
         CancelSynchronousIo(reinterpret_cast<HANDLE>(m_thread.native_handle()));
-        m_thread.join();
     }
+}
+
+void DesktopStream::Stop() {
+    Quiet();
+    if (m_thread.joinable()) m_thread.join();
 }
 
 void DesktopStream::Run() {
@@ -110,11 +118,21 @@ void DesktopStream::Run() {
     } activeGuard{m_captureMutex, m_activeCapture, &capture};
     ColorConverter converter;
     std::unique_ptr<VideoEncoder> encoder;
+    // Progressive backoff for rebuild attempts (device lost / secure desktop): avoids a tight
+    // 500 ms retry storm, and sleeps in short slices so Stop() returns promptly.
+    auto sleepRetry = [&](int failures) {
+        const int64_t delayMs = ComputeDesktopInitRetryDelayMs(uint32_t(failures < 0 ? 0 : failures));
+        for (int64_t slept = 0; slept < delayMs && m_running; slept += 25) rc::SleepMs(25);
+    };
+    int initFailures = 0;
+    int64_t lastInitFailLogNs = 0;
     auto initAll = [&]() -> bool {
+        if (!m_running) return false;
         if (!device || FAILED(device->GetDeviceRemovedReason())) {
             RC_LOGW("DesktopStream: D3D11 device lost (0x%08lX); recreating device",
                     device ? static_cast<unsigned long>(device->GetDeviceRemovedReason()) : 0ul);
             capture.Shutdown();
+            converter = ColorConverter{};
             encoder.reset();
             ctx.Reset();
             device.Reset();
@@ -127,8 +145,10 @@ void DesktopStream::Run() {
                 device.Reset();
                 return false;
             }
+            if (!m_running) return false;
         }
         if (!capture.Init(device.Get(), m_monitor, m_config.width, m_config.height)) return false;
+        if (!m_running) return false;
         auto tryBuildPipeline = [&](bool tenBit) -> bool {
             if (!converter.Init(device.Get(), m_config.width, m_config.height, tenBit)) return false;
             EncoderConfig ec;
@@ -144,6 +164,7 @@ void DesktopStream::Run() {
             // Two passes by default; while VR streams the desktop gives them up (T8).
             ec.twoPass = !m_config.cheapEncode;
             ec.inputFormat = converter.Format();
+            encoder.reset();
             encoder = CreateEncoder(device.Get(), gpu.vendorId, ec);
             if (encoder) {
                 RC_LOGI("DesktopStream %s: encoder=%s codec=%s%s %ux%u @%.0f fps (adapter='%s' luid=%08lx:%08lx rot=%d)",
@@ -164,9 +185,20 @@ void DesktopStream::Run() {
         }
         return false;
     };
-    // Capture can fail transiently (secure desktop); keep retrying.
-    while (m_running && !initAll()) rc::SleepMs(500);
+    // Capture can fail transiently (secure desktop); keep retrying with bounded backoff.
+    while (m_running && !initAll()) {
+        if (rc::NowNs() - lastInitFailLogNs > 10'000'000'000LL) {
+            lastInitFailLogNs = rc::NowNs();
+            RC_LOGW("DesktopStream %s: pipeline not ready; retrying (failures %d)", m_monitor.id.c_str(),
+                    initFailures + 1);
+        }
+        sleepRetry(initFailures++);
+    }
     if (!m_running) return;
+    // R32 P2-10: the same reset the rebuild branch does on success. Without it a stream that needed
+    // a few tries to come up at all started every later rebuild at that old backoff (5 failures
+    // means 2 s before the first retry, not 200 ms).
+    initFailures = 0;
     input::WakeDisplays();
     int64_t lastWake = rc::NowNs();
 
@@ -183,33 +215,48 @@ void DesktopStream::Run() {
     EncodedFrame out;
     bool haveFrame = false;
     bool haveConverted = false;
+    bool chainBroken = false;
+    int64_t keyframeSuppressUntilNs = 0;
+    int64_t socketRefusedProbeUntilNs = 0;
 
     while (m_running) {
         // A failed rebuild leaves no encoder: skip frames until one can be created, instead
         // of dereferencing the null it just assigned.
         if (!encoder) {
             if (!initAll()) {
-                rc::SleepMs(500);
+                if (rc::NowNs() - lastInitFailLogNs > 10'000'000'000LL) {
+                    lastInitFailLogNs = rc::NowNs();
+                    RC_LOGW("DesktopStream %s: rebuild failed; retrying (failures %d)", m_monitor.id.c_str(),
+                            initFailures + 1);
+                }
+                sleepRetry(initFailures++);
                 continue;
             }
+            initFailures = 0;
             appliedKbps = m_sender.TargetBitrateKbps();
             haveConverted = false;
+            haveFrame = false;
         }
         const int64_t now = rc::NowNs();
+        const bool allowRefine = m_active && !m_config.cheapEncode;
         const int64_t interval = (m_active ? frameInterval : frameInterval * 4) * (halfRate ? 2 : 1);
         int64_t waitNs = lastSent + interval - now;
         if (m_sender.WantsFrame()) {
             waitNs = 0;
+        } else if (chainBroken) {
+            waitNs = std::min<int64_t>(33'000'000, std::max<int64_t>(1'000'000, keyframeSuppressUntilNs - now));
         } else if (waitNs <= 0) {
             if (haveFrame) {
                 waitNs = 0;
-            } else if (now - lastChange < refineNs) {
+            } else if (allowRefine && now - lastChange < refineNs) {
                 waitNs = std::max<int64_t>(1'000'000, lastSent + std::max(interval, refineInterval) - now);
             } else {
                 waitNs = std::min<int64_t>(33'000'000, std::max<int64_t>(1'000'000, lastSent + idleInterval - now));
             }
         }
-        const auto result = capture.Capture(UINT(waitNs / 1'000'000));
+        waitNs = std::min<int64_t>(waitNs, 33'000'000);
+        const UINT captureTimeoutMs = waitNs > 0 ? UINT((waitNs + 999'999) / 1'000'000) : 0u;
+        const auto result = capture.Capture(captureTimeoutMs);
         if (result == DesktopCapture::Result::NewFrame) {
             haveFrame = true;
             lastChange = rc::NowNs();
@@ -227,16 +274,23 @@ void DesktopStream::Run() {
                 encoder.reset();
                 appliedKbps = 0;
                 haveConverted = false;
+                haveFrame = false;
             } else {
                 rc::SleepMs(20);
             }
             continue;
         }
         const int64_t t = rc::NowNs();
-        const bool wanted = m_sender.WantsFrame();
+        bool wanted = m_sender.WantsFrame();
+        if (chainBroken && !wanted) {
+            if (keyframeSuppressUntilNs > 0 && t < keyframeSuppressUntilNs) continue;
+            m_sender.RequestKeyframe();
+            wanted = true;
+        }
         if (!wanted && t - lastSent < interval) continue;  // pace to target fps (never delay recovery/IDR)
         const bool stale = t - lastSent > idleInterval;
-        const bool refining = t - lastChange < refineNs && t - lastSent >= std::max(interval, refineInterval);
+        const bool refining =
+            allowRefine && t - lastChange < refineNs && t - lastSent >= std::max(interval, refineInterval);
         if (!haveFrame && !wanted && !stale && !refining) continue;
         const bool needConvert = haveFrame || !haveConverted;
         if (!haveFrame && !haveConverted) capture.Recompose();  // repeat last image (keyframe/recovery or heartbeat)
@@ -255,7 +309,22 @@ void DesktopStream::Run() {
         }
         const int64_t captureNs = t;
         if (needConvert) {
-            if (!converter.Convert(ctx.Get(), capture.Output())) continue;
+            if (!converter.Convert(ctx.Get(), capture.Output())) {
+                m_sender.RequestKeyframe();
+                if (!device || FAILED(device->GetDeviceRemovedReason())) {
+                    const HRESULT remHr = device ? device->GetDeviceRemovedReason() : DXGI_ERROR_DEVICE_REMOVED;
+                    RC_LOGW("DesktopStream %s: D3D11 device removed during convert (0x%08lX); resetting encoder",
+                            m_monitor.id.c_str(), static_cast<unsigned long>(remHr));
+                    encoder.reset();
+                    appliedKbps = 0;
+                    haveConverted = false;
+                    haveFrame = false;
+                } else {
+                    rc::SleepMs(20);
+                }
+                continue;
+            }
+            ctx->Flush();
             haveConverted = true;
         }
         const bool keyframe = m_sender.BeginFrame(*encoder);
@@ -279,8 +348,26 @@ void DesktopStream::Run() {
         meta.cursorX = cursor.x;
         meta.cursorY = cursor.y;
         if (!m_sender.Send(out, &meta, sizeof(meta), 0, rc::NsToMs(encEnd - encStart), recovery)) {
-            if (out.keyframe) encoder->OnOversizeKeyframe();
+            const SendFailureKind fail = m_sender.LastSendFailure();
+            if (fail == SendFailureKind::Stopping) break;
+            chainBroken = true;
+            if (fail == SendFailureKind::SocketRefused) {
+                const int64_t failNow = rc::NowNs();
+                if (rc::ShouldProbeSocketRefusedKeyframe(out.keyframe || recovery, failNow,
+                                                         socketRefusedProbeUntilNs)) {
+                    m_sender.RequestKeyframe();
+                }
+                keyframeSuppressUntilNs = failNow + rc::kSocketRefusedBackoffNs;
+            } else if (fail == SendFailureKind::OversizeOrInvalid && out.keyframe) {
+                encoder->OnOversizeKeyframe();
+            }
+            lastSent = t;
+            rc::SleepMs(10);
         } else {
+            if (out.keyframe || recovery) {
+                chainBroken = false;
+                keyframeSuppressUntilNs = 0;
+            }
             lastSent = t;
         }
     }

@@ -46,6 +46,15 @@ struct XrSwapchainGl {
     GLuint depth = 0;
     uint32_t acquired = 0;
     bool imageAcquired = false;
+    bool imageWaited = false;  // true only after xrWaitSwapchainImage == XR_SUCCESS
+    // ROUND32 H2: the bounded-wait state (xr_session_logic.h decides, this stores). `waitFailed`
+    // counts consecutive waits that did not return XR_SUCCESS for the image held right now; when it
+    // reaches the limit `needsRecreate` goes up, which is how the app is told to destroy and build a
+    // new swapchain instead of parking on a fence that will never be satisfied.
+    int waitFailed = 0;
+    bool needsRecreate = false;
+    int64_t gaveUpNs = 0;  // when needsRecreate went up; expires (SwapchainGiveUpExpired) so a
+                           // swapchain nobody rebuilds gets its wait retried
     std::string role = "swapchain";
 };
 
@@ -169,6 +178,10 @@ class XrContext : public IXrBackend {
     XrSpace m_viewSpace = XR_NULL_HANDLE;
     XrSessionState m_state = XR_SESSION_STATE_UNKNOWN;
     bool m_running = false;
+    // ROUND32 H1 (review C-6): whether xrEndSession still has to run for this session. Begins with
+    // xrBeginSession (READY) and is closed again on STOPPING / LOSS_PENDING / EXITING and in
+    // Shutdown(); xrDestroySession is only legal once it is, so this cannot simply be m_running.
+    bool m_sessionEnded = true;
     bool m_mounted = true;
     int m_spaceGeneration = 0;
     std::vector<std::string> m_extensions;

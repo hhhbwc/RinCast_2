@@ -69,6 +69,20 @@ void LogEvery5s(const char* reason) {
     count = 0;
 }
 
+// Once per condition, for a state that is permanent for the life of the process (a texture
+// that will never carry a keyed mutex, a runtime that never hands us a sync handle): silent is
+// not an option, and per-frame would be noise. The caller owns the flag.
+void LogOnce(bool& printed, const char* fmt, ...) {
+    if (printed) return;
+    printed = true;
+    char buf[1024];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, args);
+    va_end(args);
+    Log("%s", buf);
+}
+
 inline LONG ReadSharedLong(const volatile LONG& value) {
     return value;
 }
@@ -185,7 +199,20 @@ vr::DriverPose_t MakePose(const rcvr::BridgePose& p, bool valid, bool connected,
     pose.qWorldFromDriverRotation.w = 1;
     pose.qDriverFromHeadRotation.w = 1;
     Quat q{p.orientation[3], p.orientation[0], p.orientation[1], p.orientation[2]};
+    const bool qFinite = std::isfinite(q.w) && std::isfinite(q.x) && std::isfinite(q.y) && std::isfinite(q.z);
+    const double qNormSq = qFinite ? (q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z) : 0.0;
+    if (qNormSq > 1e-12) {
+        const double invNorm = 1.0 / std::sqrt(qNormSq);
+        q = {q.w * invNorm, q.x * invNorm, q.y * invNorm, q.z * invNorm};
+    } else {
+        q = {1.0, 0.0, 0.0, 0.0};
+        valid = false;
+    }
     double pos[3] = {p.position[0], p.position[1], p.position[2]};
+    if (!std::isfinite(pos[0]) || !std::isfinite(pos[1]) || !std::isfinite(pos[2])) {
+        pos[0] = pos[1] = pos[2] = 0.0;
+        valid = false;
+    }
     if (localPos) {
         double off[3];
         Rotate(q, localPos, off);
@@ -197,10 +224,10 @@ vr::DriverPose_t MakePose(const rcvr::BridgePose& p, bool valid, bool connected,
     pose.qRotation = {q.w, q.x, q.y, q.z};
     for (int i = 0; i < 3; i++) {
         pose.vecPosition[i] = pos[i];
-        pose.vecVelocity[i] = withVelocity ? p.linearVelocity[i] : 0;
-        pose.vecAngularVelocity[i] = withVelocity ? p.angularVelocity[i] : 0;
+        pose.vecVelocity[i] = (withVelocity && std::isfinite(p.linearVelocity[i])) ? p.linearVelocity[i] : 0;
+        pose.vecAngularVelocity[i] = (withVelocity && std::isfinite(p.angularVelocity[i])) ? p.angularVelocity[i] : 0;
     }
-    pose.poseTimeOffset = timeOffset;
+    pose.poseTimeOffset = std::isfinite(timeOffset) ? timeOffset : 0.0;
     pose.poseIsValid = valid;
     pose.deviceIsConnected = connected;
     pose.result = valid ? vr::TrackingResult_Running_OK : vr::TrackingResult_Running_OutOfRange;
@@ -296,6 +323,8 @@ class Controller : public vr::ITrackedDeviceServerDriver {
         props->SetInt32Property(c, vr::Prop_DeviceClass_Int32, vr::TrackedDeviceClass_Controller);
         props->SetUint64Property(c, vr::Prop_CurrentUniverseId_Uint64, kUniverseId);
         props->SetBoolProperty(c, vr::Prop_DeviceProvidesBatteryStatus_Bool, false);
+        // Above HandDevice (-1), so SteamVR keeps physical controllers active when both exist.
+        props->SetInt32Property(c, vr::Prop_ControllerHandSelectionPriority_Int32, 1);
         props->SetStringProperty(c, vr::Prop_NamedIconPathDeviceOff_String,
                                  left ? "{oculus}/icons/cb_left_controller_off.png" : "{oculus}/icons/cb_right_controller_off.png");
         props->SetStringProperty(c, vr::Prop_NamedIconPathDeviceReady_String,
@@ -339,6 +368,10 @@ class Controller : public vr::ITrackedDeviceServerDriver {
         in->CreateSkeletonComponent(c, left ? "/input/skeleton/left" : "/input/skeleton/right",
                                     left ? "/skeleton/hand/left" : "/skeleton/hand/right", "/pose/raw",
                                     vr::VRSkeletalTracking_Estimated, nullptr, 0, &m_skeleton);
+        {
+            std::lock_guard lock(m_poseMutex);
+            m_lastPose = MakePose(rcvr::BridgePose{}, false, false, 0.0, false);
+        }
         m_hasPushedPose = false;
         m_lastConnected = false;
         m_inputsInitialized = false;
@@ -364,10 +397,26 @@ class Controller : public vr::ITrackedDeviceServerDriver {
     uint32_t Id() const { return m_id.load(std::memory_order_acquire); }
     vr::VRInputComponentHandle_t HapticHandle() const { return m_haptic; }
 
-    void Update(const rcvr::TrackingSnapshot& t, const rcvr::HandSnapshot* tracked, bool headsetConnected, double timeOffset) {
+    void Update(const rcvr::TrackingSnapshot& t, const rcvr::HandSnapshot* tracked, bool headsetConnected, double timeOffset,
+                bool holdConnectedDuringTransientHand = false) {
         const uint32_t id = m_id.load(std::memory_order_acquire);
         if (id == vr::k_unTrackedDeviceIndexInvalid) return;
         const auto& s = t.controllers[m_hand];
+        // Suppress transient or skeletonless kCtrlHandTracked bursts without disconnecting
+        // the physical controller (disconnecting would let SteamVR hijack bindings to rincast_hand).
+        if (holdConnectedDuringTransientHand && headsetConnected) {
+            if (!m_hasPushedPose || !m_lastConnected) return;
+            vr::DriverPose_t heldPose;
+            {
+                std::lock_guard lock(m_poseMutex);
+                m_lastPose.vecVelocity[0] = m_lastPose.vecVelocity[1] = m_lastPose.vecVelocity[2] = 0.0;
+                m_lastPose.vecAngularVelocity[0] = m_lastPose.vecAngularVelocity[1] = m_lastPose.vecAngularVelocity[2] = 0.0;
+                m_lastPose.poseTimeOffset = 0.0;
+                heldPose = m_lastPose;
+            }
+            vr::VRServerDriverHost()->TrackedDevicePoseUpdated(id, heldPose, sizeof(heldPose));
+            return;
+        }
         // While the hand is tracked instead, the hand's own device stands in (VRChat's advice
         // for streaming drivers: one device per kind of input, switched by connected/valid).
         const bool connected = headsetConnected && (s.flags & 1) && !(s.flags & 4);
@@ -600,11 +649,12 @@ class HandDevice : public vr::ITrackedDeviceServerDriver {
         return m_lastPose;
     }
 
-    void Update(const rcvr::TrackingSnapshot& t, const rcvr::HandSnapshot* bones, bool headsetConnected, double timeOffset) {
+    void Update(const rcvr::TrackingSnapshot& t, const rcvr::HandSnapshot* bones, bool headsetConnected, double timeOffset,
+                bool allowHandMode = true) {
         const uint32_t id = m_id.load(std::memory_order_acquire);
         if (id == vr::k_unTrackedDeviceIndexInvalid) return;
         const auto& s = t.controllers[m_hand];
-        const bool connected = headsetConnected && (s.flags & 1) && (s.flags & 4);
+        const bool connected = headsetConnected && allowHandMode && (s.flags & 1) && (s.flags & 4);
         const bool valid = connected && (s.flags & 2);
         if (!connected && m_hasPushedPose && !m_lastConnected) return;
         // The pose is already where a controller in that hand would be: see rc::HandDevicePose.
@@ -674,6 +724,96 @@ class HandDevice : public vr::ITrackedDeviceServerDriver {
 // ---------------------------------------------------------------------------
 static const char* kBlitShader = rcvr::kBlitShader;
 
+// One frame's worth of cross-process ownership: SteamVR's sync texture, RinCast Streamer's
+// destination texture, and the frame slot. Present() used to release each of them by hand on
+// every early-return branch; a branch that forgot (or an exception thrown by the per-frame
+// containers on the way) left a keyed mutex acquired for the rest of the session, which is
+// exactly what makes vrcompositor log "AcquireSync FAILED with WAIT_TIMEOUT" followed by
+// "ReleaseSync FAILED with unknown hr 0x887a0001" (it force-releases a mutex it never owned),
+// and left the slot stuck in kSlotWriting until all three were gone.
+//
+// The guard owns ComPtr references of its own, so it is safe whatever the destruction order
+// of the locals around it is. Release order is the strict reverse of acquisition
+// (dst -> sync -> slot); the acquisition order itself (sync -> dst) is unchanged.
+class FrameLockGuard {
+   public:
+    FrameLockGuard(rcvr::BridgeClient* bridge, int slot) : m_bridge(bridge), m_slot(slot) {}
+    FrameLockGuard(const FrameLockGuard&) = delete;
+    FrameLockGuard& operator=(const FrameLockGuard&) = delete;
+
+    // Call once the acquire for a mutex reported KeyedAcquire::Acquired.
+    void HoldSync(IDXGIKeyedMutex* mutex) { m_sync = mutex; }
+    void HoldDst(IDXGIKeyedMutex* mutex) { m_dst = mutex; }
+    // Hand the frame slot over (published, or taken back by the host): the guard must stop
+    // touching it.
+    void DisownSlot() { m_slot = -1; }
+
+    // Releases the keyed mutexes. Present calls this right after Flush() so SteamVR gets its
+    // texture back before the frame metadata is written; the destructor is the safety net and
+    // is a no-op in that case.
+    void ReleaseLocks() {
+        // A failed ReleaseSync means the peer released a mutex it did not own (the streamer's
+        // unconditional release at vr_stream.cpp is exactly that) or the device went away. Only
+        // ever visible in vrcompositor's log today; one line here names the driver side of it.
+        static bool warnedDst = false;
+        static bool warnedSync = false;
+        if (m_dst) {
+            const HRESULT hr = m_dst->ReleaseSync(0);
+            if (FAILED(hr)) {
+                LogOnce(warnedDst, "Releasing the streamer's frame texture failed (0x%08lX): "
+                                  "its holder already released our lock",
+                        static_cast<unsigned long>(hr));
+            }
+            m_dst.Reset();
+        }
+        if (m_sync) {
+            const HRESULT hr = m_sync->ReleaseSync(0);
+            if (FAILED(hr)) {
+                LogOnce(warnedSync, "Releasing SteamVR's sync texture failed (0x%08lX): "
+                                    "someone else released our lock",
+                        static_cast<unsigned long>(hr));
+            }
+            m_sync.Reset();
+        }
+    }
+    ~FrameLockGuard() {
+        ReleaseLocks();
+        // The last unowned exit: a slot this Present claimed but never published goes back to
+        // Free here. Present disowns the slot on the one path that hands it to the streamer, so
+        // reaching it with m_slot >= 0 always means "this frame is void".
+        if (m_slot >= 0 && m_bridge) m_bridge->AbandonSlot(m_slot);
+    }
+
+   private:
+    rcvr::BridgeClient* m_bridge;
+    int m_slot;
+    ComPtr<IDXGIKeyedMutex> m_sync;
+    ComPtr<IDXGIKeyedMutex> m_dst;
+};
+
+// One line per reason per 5 s, carrying the raw HRESULT: every acquire outcome that was not
+// "acquired" used to be indistinguishable in the log (and WAIT_TIMEOUT/WAIT_ABANDONED are
+// SEVERITY_SUCCESS codes, so FAILED(hr) never reported them either), which made a semantic
+// inversion here invisible in the field. Present() runs on SteamVR's single submit thread, so
+// the counters need no lock (same assumption as the graphics caches below).
+void LogAcquireFailure(const char* who, rcvr::KeyedAcquire state, HRESULT hr) {
+    static int64_t lastNs[4] = {};
+    static uint32_t counts[4] = {};
+    const int i = static_cast<int>(state);
+    if (i < 0 || i > 3) return;
+    counts[i]++;
+    const int64_t now = rcvr::QpcNowNs();
+    if (lastNs[i] && now - lastNs[i] < 5'000'000'000LL) return;
+    const uint32_t window = counts[i];
+    counts[i] = 0;
+    lastNs[i] = now;
+    const char* what = state == rcvr::KeyedAcquire::TimedOut      ? "timed out"
+                       : state == rcvr::KeyedAcquire::DeviceLost ? "hit a removed device"
+                                                                 : "failed";
+    Log("Frame dropped: %s keyed mutex %s (hr 0x%08lX, %u times in this window)", who, what,
+        static_cast<unsigned long>(hr), window);
+}
+
 class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponent,
             public vr::IVRDriverDirectModeComponent {
    public:
@@ -703,8 +843,6 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
         props->SetFloatProperty(c, vr::Prop_UserHeadToEyeDepthMeters_Float, 0.f);
         props->SetFloatProperty(c, vr::Prop_SecondsFromVsyncToPhotons_Float, 0.f);
         props->SetFloatProperty(c, vr::Prop_SecondsFromPhotonsToVblank_Float, 0.f);
-        uint64_t luid = (uint64_t(uint32_t(m_cfg.adapterLuid.HighPart)) << 32) | m_cfg.adapterLuid.LowPart;
-        props->SetUint64Property(c, vr::Prop_GraphicsAdapterLuid_Uint64, luid);
         props->SetUint64Property(c, vr::Prop_CurrentUniverseId_Uint64, kUniverseId);
         props->SetStringProperty(c, vr::Prop_DriverProvidedChaperoneJson_String, DefaultChaperoneJson().c_str());
         props->SetBoolProperty(c, vr::Prop_DriverProvidedChaperoneVisibility_Bool, false);
@@ -724,13 +862,20 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
                                  "{oculus}/icons/quest_headset_searching.gif");
         props->SetStringProperty(c, vr::Prop_NamedIconPathDeviceStandby_String, "{oculus}/icons/quest_headset_standby.png");
         props->SetBoolProperty(c, vr::Prop_DoNotApplyPrediction_Bool, false);
+        {
+            std::lock_guard lock(m_poseMutex);
+            m_lastPose = MakePose(rcvr::BridgePose{}, false, false, 0.0, false);
+        }
         InitGraphics();
+        const LUID activeLuid = (m_actualLuid.LowPart || m_actualLuid.HighPart) ? m_actualLuid : m_cfg.adapterLuid;
+        const uint64_t luid = (uint64_t(uint32_t(activeLuid.HighPart)) << 32) | activeLuid.LowPart;
+        if (luid) props->SetUint64Property(c, vr::Prop_GraphicsAdapterLuid_Uint64, luid);
         m_id.store(id, std::memory_order_release);
         return vr::VRInitError_None;
     }
 
     void Deactivate() override { m_id.store(vr::k_unTrackedDeviceIndexInvalid, std::memory_order_release); }
-    void EnterStandby() override {}
+    void EnterStandby() override { Log("HMD entered SteamVR standby"); }
     void* GetComponent(const char* name) override {
         if (!strcmp(name, vr::IVRDisplayComponent_Version)) return static_cast<vr::IVRDisplayComponent*>(this);
         if (!strcmp(name, vr::IVRDriverDirectModeComponent_Version))
@@ -861,31 +1006,62 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
     void CreateSwapTextureSet(uint32_t pid, const SwapTextureSetDesc_t* desc, SwapTextureSet_t* out) override {
         if (!out) return;
         std::memset(out, 0, sizeof(*out));
-        if (!desc || !m_device) return;
+        ComPtr<ID3D11Device1> device;
+        uint64_t deviceGen = 0;
+        {
+            std::lock_guard lock(m_layerMutex);
+            device = m_device;
+            deviceGen = m_deviceGen;
+        }
+        if (!desc || !device) {
+            LogEvery5s("CreateSwapTextureSet rejected: missing desc or graphics device");
+            return;
+        }
         D3D11_TEXTURE2D_DESC td{};
         td.Width = desc->nWidth;
         td.Height = desc->nHeight;
         td.MipLevels = td.ArraySize = 1;
         td.Format = DXGI_FORMAT(desc->nFormat);
         td.SampleDesc.Count = desc->nSampleCount ? desc->nSampleCount : 1;
+        if (td.SampleDesc.Count > 1) {
+            Log("CreateSwapTextureSet %ux%u format %u requested %u samples (MSAA incompatible with MISC_SHARED)",
+                td.Width, td.Height, desc->nFormat, td.SampleDesc.Count);
+            td.SampleDesc.Count = 1;
+        }
         td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+        // Plain D3D11_RESOURCE_MISC_SHARED only: D3D11 forbids combining SHARED with
+        // SHARED_KEYEDMUTEX (E_INVALIDARG), and OpenVR Direct Mode synchronises layers via
+        // vrcompositor's separate syncTexture passed to Present(), not per-layer keyed mutexes.
         td.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
         auto set = std::make_shared<SwapSet>();
         set->pid = pid;
         for (int i = 0; i < 3; i++) {
             ComPtr<IDXGIResource> res;
             HANDLE h = nullptr;
-            if (FAILED(m_device->CreateTexture2D(&td, nullptr, &set->tex[i])) || FAILED(set->tex[i].As(&res)) ||
-                FAILED(res->GetSharedHandle(&h))) {
-                Log("CreateSwapTextureSet %ux%u format %u failed", td.Width, td.Height, desc->nFormat);
+            const HRESULT hr = device->CreateTexture2D(&td, nullptr, &set->tex[i]);
+            if (FAILED(hr)) {
+                Log("CreateSwapTextureSet %ux%u format %u samples %u failed (0x%08lX)", td.Width, td.Height,
+                    desc->nFormat, desc->nSampleCount ? desc->nSampleCount : 1, static_cast<unsigned long>(hr));
+                std::memset(out, 0, sizeof(*out));
+                return;
+            }
+            if (FAILED(set->tex[i].As(&res)) || FAILED(res->GetSharedHandle(&h))) {
+                Log("CreateSwapTextureSet %ux%u format %u: shared handle failed", td.Width, td.Height,
+                    desc->nFormat);
                 std::memset(out, 0, sizeof(*out));
                 return;
             }
             set->handles[i] = vr::SharedTextureHandle_t(h);
             out->rSharedTextureHandles[i] = set->handles[i];
         }
-        std::lock_guard lock(m_layerMutex);
-        for (auto h : set->handles) m_swapSets[h] = set;
+        {
+            std::lock_guard lock(m_layerMutex);
+            if (deviceGen != m_deviceGen || m_device.Get() != device.Get()) {
+                std::memset(out, 0, sizeof(*out));
+                return;
+            }
+            for (auto h : set->handles) m_swapSets[h] = set;
+        }
         Log("SteamVR created frame textures %ux%u, format %u, %u samples, for process %u", td.Width, td.Height,
             desc->nFormat, td.SampleDesc.Count, pid);
     }
@@ -896,12 +1072,14 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
         const auto set = it->second;
         for (auto h : set->handles) m_swapSets.erase(h);
         m_srvCacheDirty.store(true, std::memory_order_release);
+        m_backbufferCacheDirty.store(true, std::memory_order_release);
     }
     void DestroyAllSwapTextureSets(uint32_t pid) override {
         std::lock_guard lock(m_layerMutex);
         for (auto it = m_swapSets.begin(); it != m_swapSets.end();)
             it = it->second->pid == pid ? m_swapSets.erase(it) : std::next(it);
         m_srvCacheDirty.store(true, std::memory_order_release);
+        m_backbufferCacheDirty.store(true, std::memory_order_release);
     }
     void GetNextSwapTextureSetIndex(vr::SharedTextureHandle_t handles[2], uint32_t (*indices)[2]) override {
         std::lock_guard lock(m_layerMutex);
@@ -925,41 +1103,113 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
 
     void Present(vr::SharedTextureHandle_t syncTexture) override {
         m_presents++;
+        // A removed or hung device makes every call below a silent no-op (Draw and Flush have no
+        // return value), so the driver used to keep publishing black frames forever. Check the
+        // device first, and drop the frame while it is being rebuilt (bounded, see below).
+        // Present owns this frame's SubmitLayer list. Leaving it queued mixed those
+        // layers into the next successful Present, and the 8-layer cap then dropped
+        // the fresh ones while the rebuild was still retrying.
+        if (!GraphicsHealthy()) {
+            std::lock_guard lock(m_layerMutex);
+            m_layers.clear();
+            return;
+        }
         std::vector<std::array<SubmitLayerPerEye_t, 2>> layers;
         std::vector<std::array<ComPtr<ID3D11Texture2D>, 2>> textures;
+        size_t swapSetCount = 0;
         {
             std::lock_guard lock(m_layerMutex);
+            swapSetCount = m_swapSets.size() / 3;
             layers.swap(m_layers);
             for (const auto& l : layers) {
                 textures.push_back({FindSwapTexture(l[0].hTexture), FindSwapTexture(l[1].hTexture)});
             }
         }
         if (!m_device) return LogEvery5s("Frame dropped: no graphics device (see the error when the headset was added)");
-        if (layers.empty()) return LogEvery5s("Frame dropped: SteamVR presented a frame without layers");
-        if (!g_shared->bridge.shared()) return LogEvery5s("Frame dropped: not connected to RinCast Streamer");
+        if (layers.empty()) {
+            static int64_t lastNoLayerLogNs = 0;
+            static uint32_t noLayerCount = 0;
+            noLayerCount++;
+            const int64_t nowNs = rcvr::QpcNowNs();
+            if (!lastNoLayerLogNs || nowNs - lastNoLayerLogNs >= 5'000'000'000LL) {
+                Log("Frame dropped: SteamVR presented a frame without layers (%u times; textureSets=%zu, sync=%d)",
+                    noLayerCount, swapSetCount, syncTexture ? 1 : 0);
+                lastNoLayerLogNs = nowNs;
+                noLayerCount = 0;
+            }
+            return;
+        }
+        // Read the mapping once: the null check and the use must be the same pointer.
+        rcvr::BridgeClient* bridge = &g_shared->bridge;
+        rcvr::Shared* s = bridge->shared();
+        if (!s) return LogEvery5s("Frame dropped: not connected to RinCast Streamer");
         for (const auto& t : textures)
             if (!t[0] || !t[1]) LogEvery5s("A layer's texture isn't one SteamVR created through this driver; that layer is left out");
-        rcvr::Shared* s = g_shared->bridge.shared();
-        // SteamVR's rendering into the layers is done once we hold the sync texture.
-        ComPtr<ID3D11Texture2D> sync = OpenBackbuffer(syncTexture);
-        ComPtr<IDXGIKeyedMutex> syncMutex;
-        if (sync) sync.As(&syncMutex);
-        if (syncMutex && !rcvr::AcquireKeyed(syncMutex.Get(), 100))
-            return LogEvery5s("Frame dropped: SteamVR kept its frame locked for over 100 ms");
+        // Claim a frame slot and open RinCast Streamer's texture before taking SteamVR's
+        // sync texture: slot/texture work and a streamer that is slow to release a slot
+        // otherwise run while we hold the sync texture, adding to the time vrcompositor
+        // waits for the driver to release it (AcquireSync WAIT_TIMEOUT / 0x887a0001).
         const LONG genBefore = ReadSharedLong(s->configGeneration);
         MemoryBarrier();
-        const int slot = g_shared->bridge.AcquireSlot();
+        const int slot = bridge->AcquireSlot();
+        // From here to the end of the scope the slot is ours, and the guard hands it back on
+        // every exit path - including a path taken by an exception out of the per-frame
+        // containers. The branches used to abandon only while the config generation had not
+        // moved, which assumed the streamer recreates its textures on every bump; it does not
+        // (refresh rate, IPD and FOV only bump), so each such race leaked a kSlotWriting slot
+        // and three of them starved the producer for the rest of the session.
+        FrameLockGuard locks(bridge, slot);
         ID3D11Texture2D* dst = slot >= 0 ? SlotTexture(slot, genBefore) : nullptr;
-        ComPtr<IDXGIKeyedMutex> dstMutex;
-        if (dst) ComPtr<ID3D11Texture2D>(dst).As(&dstMutex);
-        if (!dst || (dstMutex && !rcvr::AcquireKeyed(dstMutex.Get(), 20))) {
-            LogEvery5s(slot < 0   ? "Frame dropped: no free frame slot, RinCast Streamer isn't taking frames"
-                       : !dst     ? "Frame dropped: couldn't open RinCast Streamer's texture"
-                                  : "Frame dropped: RinCast Streamer kept its texture locked for over 20 ms");
-            MemoryBarrier();
-            if (slot >= 0 && ReadSharedLong(s->configGeneration) == genBefore) g_shared->bridge.AbandonSlot(slot);
-            if (syncMutex) syncMutex->ReleaseSync(0);
+        if (!dst) {
+            LogEvery5s(slot < 0 ? "Frame dropped: no free frame slot, RinCast Streamer isn't taking frames"
+                                : "Frame dropped: couldn't open RinCast Streamer's texture");
             return;
+        }
+        // SteamVR's rendering into the layers is done once we hold the sync texture. Take it
+        // only after the slot is ours; it is held until the composite has been submitted for
+        // the GPU (Flush), so SteamVR cannot reuse the layer textures mid-draw.
+        ComPtr<ID3D11Texture2D> sync = OpenBackbuffer(syncTexture);
+        ComPtr<IDXGIKeyedMutex> syncMutex;
+        HRESULT syncAsMutexHr = E_FAIL;
+        if (sync) syncAsMutexHr = sync.As(&syncMutex);
+        if (sync && !syncMutex) {
+            // The handle SteamVR presented has no keyed mutex: every sync branch below is then
+            // skipped and the composite may read layers SteamVR is still writing. That is a
+            // legitimate configuration for a handle that isn't a keyed-mutex D3D11 texture (an
+            // older runtime, a non-D3D resource), so the frame is still sent - but never
+            // silently, because otherwise "synchronized compositing" quietly becomes decoration.
+            unsigned format = 0;
+            D3D11_TEXTURE2D_DESC sd{};
+            sync->GetDesc(&sd);  // GetDesc is void; it cannot fail
+            format = static_cast<unsigned>(sd.Format);
+            LogOnce(m_syncMutexMissingLogged,
+                    "Present's sync texture has no keyed mutex (QueryInterface 0x%08lX, format %u): "
+                    "compositing unsynchronized",
+                    static_cast<unsigned long>(syncAsMutexHr), format);
+        }
+        if (syncMutex) {
+            HRESULT hr = S_OK;
+            const rcvr::KeyedAcquire got = rcvr::AcquireKeyedResult(syncMutex.Get(), 100, &hr);
+            if (got != rcvr::KeyedAcquire::Acquired) {
+                // Not ours, so nothing to release; the guard still returns the slot. An
+                // abandoned inherit *is* ownership and lands in the Acquired branch.
+                if (got == rcvr::KeyedAcquire::DeviceLost) NoteDeviceLost(hr);
+                LogAcquireFailure("SteamVR's sync texture", got, hr);
+                return;
+            }
+            locks.HoldSync(syncMutex.Get());
+        }
+        ComPtr<IDXGIKeyedMutex> dstMutex;
+        ComPtr<ID3D11Texture2D>(dst).As(&dstMutex);
+        if (dstMutex) {
+            HRESULT hr = S_OK;
+            const rcvr::KeyedAcquire got = rcvr::AcquireKeyedResult(dstMutex.Get(), 20, &hr);
+            if (got != rcvr::KeyedAcquire::Acquired) {
+                if (got == rcvr::KeyedAcquire::DeviceLost) NoteDeviceLost(hr);
+                LogAcquireFailure("RinCast Streamer's frame texture", got, hr);
+                return;  // the guard releases SteamVR's sync mutex; dst was never ours
+            }
+            locks.HoldDst(dstMutex.Get());
         }
         float fovTan[2][4];
         {
@@ -975,11 +1225,7 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
         }
         if (validLayers.empty()) {
             LogEvery5s("Frame dropped: no submitted layer had a valid driver swap texture");
-            if (dstMutex) dstMutex->ReleaseSync(0);
-            MemoryBarrier();
-            if (ReadSharedLong(s->configGeneration) == genBefore) g_shared->bridge.AbandonSlot(slot);
-            if (syncMutex) syncMutex->ReleaseSync(0);
-            return;
+            return;  // the guard: dst -> sync -> slot
         }
         std::deque<rcvr::TrackingSnapshot> historyCopy;
         rcvr::TrackingSnapshot fallbackTracking;
@@ -990,6 +1236,33 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
         }
         const rcvr::LayerSelectionResult target =
             rcvr::SelectCompositeTargetLayer(validLayers, historyCopy, fallbackTracking);
+        // Diagnostics for the honest pose scheme: an unexplained base pose now goes out with
+        // sequence 0 (the streamer estimates the display time, the headset keeps ATW against the
+        // real render matrix), which is correct but invisible without a line here. LogEvery5s
+        // keys on the string pointer, so these have to stay literals.
+        if (!target.trackingMatched) {
+            static int64_t lastMismatchLogNs = 0;
+            static uint32_t mismatchCount = 0;
+            mismatchCount++;
+            const int64_t nowNs = rcvr::QpcNowNs();
+            if (!lastMismatchLogNs || nowNs - lastMismatchLogNs >= 5'000'000'000LL) {
+                const auto& latestHist = !historyCopy.empty() ? historyCopy.back() : fallbackTracking;
+                Log("Frame sent without a tracking sequence: no sample explains the base layer pose "
+                    "(%u times; score=%.4f, rigid=%d, identity=%d, layer=%zu/%zu, history=%zu, "
+                    "pos=%.2f,%.2f,%.2f, histSeq=%llu, histValid=%d, histPos=%.2f,%.2f,%.2f)",
+                    mismatchCount, target.matchScore, target.renderPoseValid ? 1 : 0,
+                    rcvr::IsIdentityLayerPose(target.targetPose) ? 1 : 0, target.targetIdx, layers.size(),
+                    historyCopy.size(), target.targetPose.m[0][3], target.targetPose.m[1][3],
+                    target.targetPose.m[2][3], static_cast<unsigned long long>(latestHist.sequence),
+                    (latestHist.flags & 1u) ? 1 : 0, latestHist.hmd.position[0], latestHist.hmd.position[1],
+                    latestHist.hmd.position[2]);
+                lastMismatchLogNs = nowNs;
+                mismatchCount = 0;
+            }
+        }
+        if (!target.renderPoseValid) {
+            LogEvery5s("Base layer matrix is not a rigid transform: render pose taken from tracking");
+        }
 
         D3D11_TEXTURE2D_DESC dd;
         dst->GetDesc(&dd);
@@ -1031,13 +1304,33 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
             const int64_t nowNs = rcvr::QpcNowNs();
             if (nowNs - lastReprojLogNs > 5'000'000'000LL) {
                 lastReprojLogNs = nowNs;
-                Log("Multi-layer composite: %zu layers, target layer %zu (latest pose), %d eyes reprojected",
+                Log("Multi-layer composite: %zu layers, target layer %zu (base layer pose), %d eyes reprojected",
                     layers.size(), target.targetIdx, reprojCount);
             }
         }
         m_ctx->Flush();
-        if (dstMutex) dstMutex->ReleaseSync(0);
-        if (syncMutex) syncMutex->ReleaseSync(0);
+        // Give SteamVR and the streamer their textures back before touching the frame
+        // metadata: the guard would also do this at scope end, but that would stretch the time
+        // vrcompositor waits for the sync texture across the shared-memory writes and the
+        // frame-ready event. Release order is the reverse of acquisition (dst, then sync).
+        locks.ReleaseLocks();
+        // Checked before the frame is handed over, not on the next Present: a device that died
+        // during the composite must not publish the half-written result it produced.
+        if (m_device) {
+            const HRESULT hr = m_device->GetDeviceRemovedReason();
+            if (FAILED(hr)) {
+                // Stop here: the composite this frame just drew cannot be trusted, and handing it
+                // to the streamer is what turned a TDR into a minute of black frames. NoteDeviceLost
+                // arms the bounded rebuild; the guard returns the mutexes (already released above)
+                // and the slot.
+                NoteDeviceLost(hr);
+                return;
+            }
+        }
+        if (!drewAnyFrame) {
+            LogEvery5s("Frame dropped: no submitted layer could be drawn");
+            return;
+        }
 
         MemoryBarrier();
         wchar_t currentSlotName[64]{};
@@ -1045,33 +1338,53 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
         MemoryBarrier();
         const LONG genAfterRender = ReadSharedLong(s->configGeneration);
         if (genAfterRender != genBefore || wcscmp(currentSlotName, m_slotNames[slot]) != 0) {
-            // Generation or shared texture changed while rendering: skip publishing this stale frame.
-            if (genAfterRender == genBefore) g_shared->bridge.AbandonSlot(slot);
+            // The streamer changed the display config or the shared texture under this frame:
+            // the composite is for a layout that no longer applies. The guard returns the slot
+            // unconditionally now - the previous "only if the generation is unchanged" rule
+            // leaked it whenever the bump came without new textures.
+            LogEvery5s("Frame dropped: the streamer reconfigured the display mid-frame");
             return;
         }
 
         // The size the game's eye images come in, for streaming at SteamVR's resolution.
-        const size_t sizeIdx = textures[0][0] ? 0 : target.targetIdx;
-        if (sizeIdx < textures.size() && textures[sizeIdx][0]) {
+        // Layer 0 is the game; if its left-eye texture is missing, fall back to its right
+        // eye and then to the base layer, so a partial layer still reports a size.
+        const size_t sizeIdx = (textures[0][0] || textures[0][1]) ? 0 : target.targetIdx;
+        const int sizeEye = (sizeIdx < textures.size() && textures[sizeIdx][0]) ? 0 : 1;
+        if (sizeIdx < textures.size() && textures[sizeIdx][sizeEye]) {
             D3D11_TEXTURE2D_DESC sd;
-            textures[sizeIdx][0]->GetDesc(&sd);
-            const vr::VRTextureBounds_t& b = layers[sizeIdx][0].bounds;
+            textures[sizeIdx][sizeEye]->GetDesc(&sd);
+            const vr::VRTextureBounds_t& b = layers[sizeIdx][sizeEye].bounds;
             s->renderedEyeWidth = LONG(sd.Width * std::fabs(b.uMax - b.uMin) + 0.5f);
             s->renderedEyeHeight = LONG(sd.Height * std::fabs(b.vMax - b.vMin) + 0.5f);
         }
         rcvr::FrameSlot& fs = s->slots[slot];
         fs.frameIndex = ++m_frameIndex;
+        // What the headset reprojects against has to be the pose the base layer was actually
+        // drawn in, which is the submitted matrix, not the tracking sample that happened to be
+        // nearest: see SelectCompositeTargetLayer. targetTracking then only carries the sample's
+        // time, and its sequence is 0 unless the sample really explains the layer pose, so
+        // LookupTracking falls back to the estimated display time instead of trusting a label
+        // we cannot justify.
         fs.trackingSequence = target.targetTracking.sequence;
         fs.headsetTargetNs = target.targetTracking.headsetTargetNs;
         fs.submitPcNs = rcvr::QpcNowNs();
-        fs.renderPose = target.targetTracking.hmd;
+        fs.renderPose = target.renderPose;
         std::memcpy(fs.fovTan, fovTan, sizeof(fs.fovTan));
         s->producerKind = LONG(rcvr::ProducerKind::SteamVR);
         s->producerPid = LONG(GetCurrentProcessId());
         InterlockedExchange64(&s->producerHeartbeatNs, rcvr::QpcNowNs());
         MemoryBarrier();
-        if (ReadSharedLong(s->configGeneration) != genBefore) return;
-        g_shared->bridge.PublishSlot(slot);
+        if (ReadSharedLong(s->configGeneration) != genBefore) return;  // guard returns the slot
+        // Either outcome ends our ownership: on success the streamer owns the slot, on the CAS
+        // failure the streamer already reset it (new textures) and this frame is void. Leaving
+        // it Writing here was the third leak path - the frame was neither published nor given
+        // back.
+        locks.DisownSlot();
+        if (!bridge->PublishSlot(slot)) {
+            LogEvery5s("Frame dropped: the streamer took the frame slot back before we published");
+            return;
+        }
         m_heldSlot = slot;
         m_heldFrame = fs.frameIndex;
         if (!m_framesPublished++) Log("First frame handed to RinCast Streamer (%ux%u)", dd.Width, dd.Height);
@@ -1117,7 +1430,13 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
         return true;
     }
 
-    void GetFrameTiming(vr::DriverDirectMode_FrameTiming* timing) override { timing->m_nReprojectionFlags = 0; }
+    void GetFrameTiming(vr::DriverDirectMode_FrameTiming* timing) override {
+        if (!timing) return;
+        timing->m_nNumFramePresents = 1;
+        timing->m_nNumMisPresented = 0;
+        timing->m_nNumDroppedFrames = 0;
+        timing->m_nReprojectionFlags = 0;
+    }
 
     // The first vsync after now, and at least half a period after `last`, the one used before:
     // the streamer moves the epoch a little at a time, and moved later, the vsync just passed
@@ -1154,19 +1473,141 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
     }
 
    private:
+    // ---- device-loss detection and bounded rebuild (Round 32) ----
+    // Until this existed the driver had no notion of a device going away: InitGraphics() ran
+    // once from Activate() and its failure path nulled the device with no retry, so after a TDR
+    // every Draw/Flush kept "succeeding" (they have no return value) and the stream kept
+    // publishing black frames at full rate for the rest of the session.
+    static constexpr int kMaxGraphicsRebuilds = 3;
+    static constexpr int64_t kGraphicsRebuildGapNs = 2'000'000'000LL;
+
+    static bool IsDeviceLostHr(HRESULT hr) {
+        return hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_HUNG || hr == DXGI_ERROR_DEVICE_RESET ||
+               hr == DXGI_ERROR_DRIVER_INTERNAL_ERROR;
+    }
+
+    // Idempotent: the detection logs once, the recovery attempts report their own outcome.
+    void NoteDeviceLost(HRESULT hr) {
+        if (m_deviceLost) return;
+        m_deviceLost = true;
+        m_deviceLostHr = hr;
+        m_lastRebuildNs = 0;  // first rebuild on the next Present
+        Log("Direct3D device was lost (0x%08lX): dropping frames and rebuilding the pipeline",
+            static_cast<unsigned long>(hr));
+    }
+
+    // False = drop this frame. Runs at the top of Present, on SteamVR's submit thread, and
+    // never blocks beyond the rebuild itself (see RecoverGraphics for why the rebuild happens
+    // here and not on a worker thread).
+    bool GraphicsHealthy() {
+        if (m_deviceLost) return RecoverGraphics();
+        if (!m_device) return true;  // Present reports that case with its own wording
+        // A device that dies while nothing else can fail - views and textures are cached, so a
+        // steady frame makes no call with a return value - is only visible through the device
+        // itself. GetDeviceRemovedReason() does not wait for the GPU; sampling it once per
+        // frame is cheaper than the missed detection it would buy back.
+        const HRESULT hr = m_device->GetDeviceRemovedReason();
+        if (FAILED(hr) || IsDeviceLostHr(m_lastGraphicsHr)) {
+            NoteDeviceLost(FAILED(hr) ? hr : m_lastGraphicsHr);
+            m_lastGraphicsHr = S_OK;
+            return false;
+        }
+        // Whatever else failed (a format a view rejected, a handle that closed) was reported
+        // where it happened; it is not a reason to rebuild.
+        m_lastGraphicsHr = S_OK;
+        return true;
+    }
+
+    // Releases everything that references the device. The textures SteamVR and the streamer
+    // hold are theirs; ours are the swap sets, the opened backbuffers, every cached view, and
+    // the slot textures re-opened by name. The cache-dirty flags are set too: a rebuild is the
+    // invalidation event m_backbufferCacheDirty never had a producer for.
+    void ResetGraphicsState() {
+        m_vs.Reset();
+        m_ps.Reset();
+        m_sampler.Reset();
+        m_rectBuffer.Reset();
+        m_blend.Reset();
+        m_backbuffers.clear();
+        m_srcSrvs.clear();
+        m_dstRtvs.clear();
+        for (auto& t : m_slots) t.Reset();
+        for (auto& n : m_slotNames) n[0] = L'\0';
+        m_textureGeneration = -1;
+        m_ctx.Reset();
+        m_backbufferCacheDirty.store(true, std::memory_order_release);
+        m_srvCacheDirty.store(true, std::memory_order_release);
+        ComPtr<ID3D11Device1> oldDevice;
+        std::map<vr::SharedTextureHandle_t, std::shared_ptr<SwapSet>> oldSwapSets;
+        {
+            // Swap sets are textures of the old device: they can neither be drawn from nor
+            // shared any more. SteamVR hands out new ones when its applications create new
+            // frame texture sets (see the residual risk in FIX_R32_D_DRIVER_20261222.md).
+            std::lock_guard lock(m_layerMutex);
+            m_layers.clear();
+            oldSwapSets.swap(m_swapSets);
+            oldDevice = std::move(m_device);
+            m_deviceGen++;
+        }
+        oldSwapSets.clear();
+        oldDevice.Reset();
+    }
+
+    // Bounded: one attempt per 2 s, three in total, then the driver stays degraded rather than
+    // spending D3D11CreateDevice (tens of ms) on the compositor's submit thread forever. A
+    // successful rebuild re-arms the budget. Rebuilding here instead of on a worker keeps every
+    // use of the immediate context on the thread that created it, which is what the caches and
+    // Present already assume; a worker would need the context fenced.
+    bool RecoverGraphics() {
+        if (m_rebuildAttempts >= kMaxGraphicsRebuilds) {
+            LogEvery5s("Frame dropped: the graphics device is gone and the rebuild gave up "
+                       "(restart SteamVR or re-add the headset)");
+            return false;
+        }
+        const int64_t now = rcvr::QpcNowNs();
+        if (now - m_lastRebuildNs < kGraphicsRebuildGapNs) return false;
+        m_lastRebuildNs = now;
+        m_rebuildAttempts++;
+        ResetGraphicsState();
+        if (!InitGraphics()) {
+            Log("Graphics rebuild %d of %d failed (device lost 0x%08lX)", m_rebuildAttempts, kMaxGraphicsRebuilds,
+                static_cast<unsigned long>(m_deviceLostHr));
+            return false;
+        }
+        Log("Rebuilt the graphics pipeline after the device was lost (0x%08lX); frames resume, "
+            "applications that keep their old frame textures need a new texture set",
+            static_cast<unsigned long>(m_deviceLostHr));
+        m_deviceLost = false;
+        m_deviceLostHr = S_OK;
+        m_lastGraphicsHr = S_OK;
+        m_rebuildAttempts = 0;
+        // SteamVR picked the compositor GPU from the LUID published in Activate(). A rebuild
+        // that lands on a different adapter has to republish it, or the compositor keeps
+        // submitting to a GPU that no longer owns these textures.
+        const uint32_t id = m_id.load(std::memory_order_acquire);
+        if (id != vr::k_unTrackedDeviceIndexInvalid) {
+            if (auto* props = vr::VRProperties()) {
+                const LUID activeLuid = (m_actualLuid.LowPart || m_actualLuid.HighPart) ? m_actualLuid : m_cfg.adapterLuid;
+                const uint64_t luid = (uint64_t(uint32_t(activeLuid.HighPart)) << 32) | activeLuid.LowPart;
+                if (luid) {
+                    props->SetUint64Property(props->TrackedDeviceToPropertyContainer(id),
+                                             vr::Prop_GraphicsAdapterLuid_Uint64, luid);
+                }
+            }
+        }
+        return true;
+    }
+
     bool InitGraphics() {
         auto fail = [&](const char* what, HRESULT hr = S_OK) {
             if (FAILED(hr))
                 Log("%s failed (0x%08lX)", what, static_cast<unsigned long>(hr));
             else
                 Log("%s failed", what);
-            m_vs.Reset();
-            m_ps.Reset();
-            m_sampler.Reset();
-            m_rectBuffer.Reset();
-            m_blend.Reset();
-            m_ctx.Reset();
-            m_device.Reset();
+            // One cleanup path for a half-built pipeline, shared with the device-lost rebuild:
+            // a failure after some views were cached used to leave those references behind.
+            ResetGraphicsState();
+            if (IsDeviceLostHr(hr)) NoteDeviceLost(hr);
             return false;
         };
         ComPtr<IDXGIFactory1> factory;
@@ -1185,17 +1626,28 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
         }
         const D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
         ComPtr<ID3D11Device> device;
+        ComPtr<ID3D11Device1> device1;
+        ComPtr<ID3D11DeviceContext> ctx;
         HRESULT hr = D3D11CreateDevice(adapter.Get(), adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE, nullptr,
                                        D3D11_CREATE_DEVICE_BGRA_SUPPORT, &fl, 1, D3D11_SDK_VERSION, &device, nullptr,
-                                       &m_ctx);
+                                       &ctx);
         if (FAILED(hr)) return fail("D3D11CreateDevice", hr);
-        hr = device.As(&m_device);
-        if (FAILED(hr) || !m_device) return fail("QueryInterface(ID3D11Device1)", hr);
+        hr = device.As(&device1);
+        if (FAILED(hr) || !device1) return fail("QueryInterface(ID3D11Device1)", hr);
         // The copy of each frame for RinCast Streamer queues behind the game's own GPU work
         // otherwise: with a busy GPU it waits most of a frame, and the stream loses frames.
         // A relative priority, within this process's class: no privilege needed.
         ComPtr<IDXGIDevice> dxgi;
         if (SUCCEEDED(device.As(&dxgi))) {
+            ComPtr<IDXGIAdapter> actualAdapter;
+            DXGI_ADAPTER_DESC actualDesc{};
+            if (SUCCEEDED(dxgi->GetAdapter(&actualAdapter)) && SUCCEEDED(actualAdapter->GetDesc(&actualDesc))) {
+                m_actualLuid = actualDesc.AdapterLuid;
+                Log("InitGraphics adapter: actual LUID=%08lx:%08lx, requested LUID=%08lx:%08lx",
+                    static_cast<unsigned long>(m_actualLuid.HighPart), static_cast<unsigned long>(m_actualLuid.LowPart),
+                    static_cast<unsigned long>(m_cfg.adapterLuid.HighPart),
+                    static_cast<unsigned long>(m_cfg.adapterLuid.LowPart));
+            }
             const HRESULT prioHr = dxgi->SetGPUThreadPriority(7);
             Log("GPU priority for the frame copy: %s", SUCCEEDED(prioHr) ? "raised" : "unchanged (refused)");
         }
@@ -1203,20 +1655,25 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
         D3DCompile(kBlitShader, strlen(kBlitShader), nullptr, nullptr, nullptr, "vs", "vs_5_0", 0, 0, &vs, &err);
         D3DCompile(kBlitShader, strlen(kBlitShader), nullptr, nullptr, nullptr, "ps", "ps_5_0", 0, 0, &ps, &err);
         if (!vs || !ps) return fail("Shader compile");
-        hr = m_device->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &m_vs);
-        if (FAILED(hr) || !m_vs) return fail("CreateVertexShader", hr);
-        hr = m_device->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &m_ps);
-        if (FAILED(hr) || !m_ps) return fail("CreatePixelShader", hr);
+        ComPtr<ID3D11VertexShader> vShader;
+        ComPtr<ID3D11PixelShader> pShader;
+        ComPtr<ID3D11SamplerState> sampler;
+        ComPtr<ID3D11Buffer> rectBuffer;
+        ComPtr<ID3D11BlendState> blend;
+        hr = device1->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &vShader);
+        if (FAILED(hr) || !vShader) return fail("CreateVertexShader", hr);
+        hr = device1->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &pShader);
+        if (FAILED(hr) || !pShader) return fail("CreatePixelShader", hr);
         D3D11_SAMPLER_DESC sd{};
         sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
         sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
-        hr = m_device->CreateSamplerState(&sd, &m_sampler);
-        if (FAILED(hr) || !m_sampler) return fail("CreateSamplerState", hr);
+        hr = device1->CreateSamplerState(&sd, &sampler);
+        if (FAILED(hr) || !sampler) return fail("CreateSamplerState", hr);
         D3D11_BUFFER_DESC bd{};
         bd.ByteWidth = sizeof(rcvr::LayerConstants);
         bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-        hr = m_device->CreateBuffer(&bd, nullptr, &m_rectBuffer);
-        if (FAILED(hr) || !m_rectBuffer) return fail("CreateBuffer", hr);
+        hr = device1->CreateBuffer(&bd, nullptr, &rectBuffer);
+        if (FAILED(hr) || !rectBuffer) return fail("CreateBuffer", hr);
         D3D11_BLEND_DESC bl{};
         auto& rt = bl.RenderTarget[0];
         rt.BlendEnable = TRUE;
@@ -1227,27 +1684,44 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
         rt.DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
         rt.BlendOpAlpha = D3D11_BLEND_OP_ADD;
         rt.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
-        hr = m_device->CreateBlendState(&bl, &m_blend);
-        if (FAILED(hr) || !m_blend) return fail("CreateBlendState", hr);
+        hr = device1->CreateBlendState(&bl, &blend);
+        if (FAILED(hr) || !blend) return fail("CreateBlendState", hr);
 
         // Bind pipeline state that never varies across layers on this dedicated context.
-        m_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        m_ctx->IASetInputLayout(nullptr);
-        m_ctx->VSSetShader(m_vs.Get(), nullptr, 0);
-        m_ctx->VSSetConstantBuffers(0, 1, m_rectBuffer.GetAddressOf());
-        m_ctx->PSSetShader(m_ps.Get(), nullptr, 0);
-        m_ctx->PSSetConstantBuffers(0, 1, m_rectBuffer.GetAddressOf());
-        m_ctx->PSSetSamplers(0, 1, m_sampler.GetAddressOf());
-        m_ctx->RSSetState(nullptr);
+        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ctx->IASetInputLayout(nullptr);
+        ctx->VSSetShader(vShader.Get(), nullptr, 0);
+        ctx->VSSetConstantBuffers(0, 1, rectBuffer.GetAddressOf());
+        ctx->PSSetShader(pShader.Get(), nullptr, 0);
+        ctx->PSSetConstantBuffers(0, 1, rectBuffer.GetAddressOf());
+        ctx->PSSetSamplers(0, 1, sampler.GetAddressOf());
+        ctx->RSSetState(nullptr);
+
+        m_ctx = std::move(ctx);
+        m_vs = std::move(vShader);
+        m_ps = std::move(pShader);
+        m_sampler = std::move(sampler);
+        m_rectBuffer = std::move(rectBuffer);
+        m_blend = std::move(blend);
+        {
+            std::lock_guard lock(m_layerMutex);
+            m_device = std::move(device1);
+            m_deviceGen++;
+        }
         return true;
     }
 
     ComPtr<ID3D11Texture2D> OpenBackbuffer(vr::SharedTextureHandle_t handle) {
+        if (m_backbufferCacheDirty.exchange(false, std::memory_order_acquire)) m_backbuffers.clear();
         if (auto it = m_backbuffers.find(handle); it != m_backbuffers.end()) return it->second;
         if (m_backbuffers.size() > 8) m_backbuffers.clear();
         ComPtr<ID3D11Texture2D> tex;
-        if (FAILED(m_device->OpenSharedResource(reinterpret_cast<HANDLE>(handle), IID_PPV_ARGS(&tex)))) {
-            Log("OpenSharedResource(backbuffer) failed");
+        const HRESULT hr = m_device->OpenSharedResource(reinterpret_cast<HANDLE>(handle), IID_PPV_ARGS(&tex));
+        if (FAILED(hr)) {
+            // Rate limited: this is on the per-frame path, and the old unconditional Log wrote
+            // one line per presented frame.
+            m_lastGraphicsHr = hr;  // a removed device fails here as well
+            LogEvery5s("OpenSharedResource(backbuffer) failed");
             return nullptr;
         }
         m_backbuffers[handle] = tex;
@@ -1294,9 +1768,11 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
             m_slots[slot].Reset();
             m_slotNames[slot][0] = L'\0';
             ComPtr<ID3D11Texture2D> opened;
-            if (FAILED(m_device->OpenSharedResourceByName(name, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE,
-                                                          IID_PPV_ARGS(&opened)))) {
-                Log("OpenSharedResourceByName failed");
+            const HRESULT openHr = m_device->OpenSharedResourceByName(
+                name, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, IID_PPV_ARGS(&opened));
+            if (FAILED(openHr)) {
+                m_lastGraphicsHr = openHr;
+                LogEvery5s("OpenSharedResourceByName failed");
                 return nullptr;
             }
             MemoryBarrier();
@@ -1344,7 +1820,10 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
             srvd.Format = srvFormat;
             srvd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
             srvd.Texture2D.MipLevels = 1;
-            if (FAILED(m_device->CreateShaderResourceView(src, &srvd, &srv))) return false;
+            if (const HRESULT hr = m_device->CreateShaderResourceView(src, &srvd, &srv); FAILED(hr)) {
+                m_lastGraphicsHr = hr;  // a device that is gone fails every view creation
+                return false;
+            }
             if (m_srcSrvs.size() >= 64) m_srcSrvs.clear();
             m_srcSrvs[src] = {srvFormat, srv};
         }
@@ -1358,7 +1837,10 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
             D3D11_RENDER_TARGET_VIEW_DESC rtvd{};
             rtvd.Format = rtvFormat;
             rtvd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
-            if (FAILED(m_device->CreateRenderTargetView(dst, &rtvd, &rtv))) return false;
+            if (const HRESULT rtvHr = m_device->CreateRenderTargetView(dst, &rtvd, &rtv); FAILED(rtvHr)) {
+                m_lastGraphicsHr = rtvHr;  // same reason as the SRV above
+                return false;
+            }
             if (m_dstRtvs.size() >= 16) m_dstRtvs.clear();
             m_dstRtvs[rtvKey] = rtv;
         }
@@ -1440,12 +1922,22 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
     int64_t m_holdOffUntilNs = 0;
     int64_t m_pacedVsync = 0;  // the vsync PostPresent last held SteamVR to
 
+    LUID m_actualLuid{};
     ComPtr<ID3D11Device1> m_device;
+    uint64_t m_deviceGen = 0;
     ComPtr<ID3D11DeviceContext> m_ctx;
+    // Device-loss state (all touched only from SteamVR's submit thread, like the caches below).
+    bool m_deviceLost = false;
+    HRESULT m_deviceLostHr = S_OK;
+    HRESULT m_lastGraphicsHr = S_OK;  // last failed D3D11 call that had no other outlet
+    int64_t m_lastRebuildNs = 0;
+    int m_rebuildAttempts = 0;
+    bool m_syncMutexMissingLogged = false;
     ComPtr<ID3D11VertexShader> m_vs;
     ComPtr<ID3D11PixelShader> m_ps;
     ComPtr<ID3D11SamplerState> m_sampler;
     std::map<vr::SharedTextureHandle_t, ComPtr<ID3D11Texture2D>> m_backbuffers;
+    std::atomic<bool> m_backbufferCacheDirty{false};
     std::map<ID3D11Texture2D*, std::pair<DXGI_FORMAT, ComPtr<ID3D11ShaderResourceView>>> m_srcSrvs;
     std::atomic<bool> m_srvCacheDirty{false};
     std::map<std::pair<ID3D11Texture2D*, DXGI_FORMAT>, ComPtr<ID3D11RenderTargetView>> m_dstRtvs;
@@ -1519,6 +2011,10 @@ class BodyTrackerDevice : public vr::ITrackedDeviceServerDriver {
         props->SetBoolProperty(c, vr::Prop_DeviceProvidesBatteryStatus_Bool, false);
         // SteamVR's "Manage Trackers" setting: what the tracker is worn on.
         vr::VRSettings()->SetString("trackers", ("/devices/" + registered).c_str(), m_info.role);
+        {
+            std::lock_guard lock(m_poseMutex);
+            m_lastPose = MakePose(rcvr::BridgePose{}, false, false, 0.0, false);
+        }
         m_id.store(id, std::memory_order_release);
         return vr::VRInitError_None;
     }
@@ -1579,6 +2075,17 @@ class Provider : public vr::IServerTrackedDeviceProvider {
         m_hands[0].reset();
         m_hands[1].reset();
         for (auto& t : m_trackers) t.reset();
+        for (int i = 0; i < rcvr::kBodyTrackers; i++) {
+            m_trackerAdded[i].store(false, std::memory_order_release);
+            m_trackerWasValid[i] = false;
+        }
+        for (int i = 0; i < 2; i++) {
+            m_controllerEverConnected[i] = false;
+            m_handModeActive[i] = false;
+            m_handCandidateSinceNs[i] = 0;
+        }
+        m_initialConfigGen.store(-1, std::memory_order_relaxed);
+        m_lastAttemptNs = 0;
         delete g_shared;
         g_shared = nullptr;
         timeEndPeriod(1);
@@ -1603,9 +2110,20 @@ class Provider : public vr::IServerTrackedDeviceProvider {
         }
     }
 
-    bool ShouldBlockStandbyMode() override { return false; }
-    void EnterStandby() override {}
-    void LeaveStandby() override {}
+    bool ShouldBlockStandbyMode() override {
+        const rcvr::Shared* s = g_shared ? g_shared->bridge.shared() : nullptr;
+        return s && s->headsetConnected != 0 && g_shared->bridge.StreamerAlive();
+    }
+    void EnterStandby() override {
+        const rcvr::Shared* s = g_shared ? g_shared->bridge.shared() : nullptr;
+        Log("Provider entered SteamVR standby (headsetConnected=%d, streamerAlive=%d)",
+            (s && s->headsetConnected != 0) ? 1 : 0, (g_shared && g_shared->bridge.StreamerAlive()) ? 1 : 0);
+    }
+    void LeaveStandby() override {
+        const rcvr::Shared* s = g_shared ? g_shared->bridge.shared() : nullptr;
+        Log("Provider left SteamVR standby (headsetConnected=%d, streamerAlive=%d)",
+            (s && s->headsetConnected != 0) ? 1 : 0, (g_shared && g_shared->bridge.StreamerAlive()) ? 1 : 0);
+    }
 
    private:
     void TryAddDevices() {
@@ -1636,6 +2154,7 @@ class Provider : public vr::IServerTrackedDeviceProvider {
             m_hands[i] = std::make_unique<HandDevice>(i, hand);
             vr::VRServerDriverHost()->TrackedDeviceAdded(hand.c_str(), vr::TrackedDeviceClass_Controller, m_hands[i].get());
         }
+        m_initialConfigGen.store(gen, std::memory_order_relaxed);
         m_devicesReady.store(true, std::memory_order_release);
         strncpy_s(s->applicationName, "SteamVR", _TRUNCATE);
         Log("Added HMD %s, rendering %ux%u per eye @ %.0f Hz", NamesFor(cfg.headsetModel).hmd.c_str(),
@@ -1684,6 +2203,9 @@ class Provider : public vr::IServerTrackedDeviceProvider {
             if (!m_devicesReady.load(std::memory_order_acquire) || !m_hmd || !g_shared->bridge.shared()) {
                 Sleep(50);
                 continue;
+            }
+            if (configGeneration == -1) {
+                configGeneration = m_initialConfigGen.load(std::memory_order_relaxed);
             }
             rcvr::Shared* s = g_shared->bridge.shared();
             if (const LONG gen = ReadSharedLong(s->configGeneration); gen != configGeneration) {
@@ -1752,20 +2274,46 @@ class Provider : public vr::IServerTrackedDeviceProvider {
                     while (g_shared->history.size() > 32) g_shared->history.pop_front();
                 }
                 m_hmd->Update(t, connected, clamped);
+                static constexpr int64_t kHandModeEnterNs = 350'000'000LL;
+                const int64_t sampleNowNs = rcvr::QpcNowNs();
                 for (int i = 0; i < 2; i++) {
                     if (!m_controllers[i]) continue;
                     // Bones from a hand the headset still sees; otherwise the controller's own.
                     rcvr::HandSnapshot hand;
                     const bool tracked = rcvr::ReadHand(s, i, hand) &&
-                                         rcvr::QpcNowNs() - hand.receivedPcNs < 200'000'000LL;
-                    m_controllers[i]->Update(t, tracked ? &hand : nullptr, connected, clamped);
-                    if (m_hands[i]) m_hands[i]->Update(t, tracked ? &hand : nullptr, connected, clamped);
+                                         sampleNowNs - hand.receivedPcNs < 200'000'000LL;
+                    const uint32_t flags = t.controllers[i].flags;
+                    const bool rawConnected = connected && (flags & 1u) != 0;
+                    const bool rawHandFlag = rawConnected && (flags & 4u) != 0;
+                    if (rawConnected && !rawHandFlag) {
+                        m_controllerEverConnected[i] = true;
+                        m_handModeActive[i] = false;
+                        m_handCandidateSinceNs[i] = 0;
+                    } else if (rawHandFlag && tracked) {
+                        if (!m_controllerEverConnected[i]) {
+                            m_handModeActive[i] = true;
+                        } else if (!m_handModeActive[i]) {
+                            if (m_handCandidateSinceNs[i] == 0) m_handCandidateSinceNs[i] = sampleNowNs;
+                            if (sampleNowNs - m_handCandidateSinceNs[i] >= kHandModeEnterNs) {
+                                m_handModeActive[i] = true;
+                            }
+                        }
+                    } else {
+                        m_handModeActive[i] = false;
+                        m_handCandidateSinceNs[i] = 0;
+                    }
+                    const bool holdController = rawHandFlag && !m_handModeActive[i];
+                    m_controllers[i]->Update(t, tracked ? &hand : nullptr, connected, clamped, holdController);
+                    if (m_hands[i]) m_hands[i]->Update(t, tracked ? &hand : nullptr, connected, clamped, m_handModeActive[i]);
                 }
             } else if (!connected && have) {
                 m_hmd->Update(t, false, 0);
                 for (int i = 0; i < 2; i++) {
+                    m_controllerEverConnected[i] = false;
+                    m_handModeActive[i] = false;
+                    m_handCandidateSinceNs[i] = 0;
                     if (m_controllers[i]) m_controllers[i]->Update(t, nullptr, false, 0);
-                    if (m_hands[i]) m_hands[i]->Update(t, nullptr, false, 0);
+                    if (m_hands[i]) m_hands[i]->Update(t, nullptr, false, 0, false);
                 }
             }
             UpdateBodyTrackers(s, connected);
@@ -1805,7 +2353,11 @@ class Provider : public vr::IServerTrackedDeviceProvider {
     std::unique_ptr<BodyTrackerDevice> m_trackers[rcvr::kBodyTrackers];
     std::atomic<bool> m_trackerAdded[rcvr::kBodyTrackers]{};
     bool m_trackerWasValid[rcvr::kBodyTrackers]{};
+    bool m_controllerEverConnected[2]{};
+    bool m_handModeActive[2]{};
+    int64_t m_handCandidateSinceNs[2]{};
     std::thread m_thread;
+    std::atomic<LONG> m_initialConfigGen{-1};
     std::atomic<bool> m_devicesReady{false};
     std::atomic<bool> m_running{false};
     int64_t m_lastAttemptNs = 0;

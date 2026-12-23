@@ -2,6 +2,7 @@
 
 #include "rc/audio_resampler.h"
 #include "rc/audio_aec.h"
+#include "rc/mic_gate.h"
 
 #include <algorithm>
 #include <chrono>
@@ -160,6 +161,24 @@ bool IsMicDenoiseNewEnabled() {
 #endif
 }
 
+// RNNoise (48 kHz / 10 ms) is the default microphone denoiser; it replaces the hand-written
+// NS2/legacy spectral path while noise suppression is on (strength 0 bypasses everything).
+// For A/B testing without a rebuild set debug.rincast.mic_denoise=ns2 (Android) or
+// RINCAST_MIC_DENOISE=ns2 (desktop) to fall back to the old chain; mic_ns2=0 still selects
+// the legacy spectral-subtraction fallback within the old chain.
+bool IsRnnoiseDenoiseEnabled() {
+#ifdef __ANDROID__
+    char val[PROP_VALUE_MAX] = {};
+    const int len = __system_property_get("debug.rincast.mic_denoise", val);
+    if (len <= 0) return true;
+    return !(std::strcmp(val, "ns2") == 0 || std::strcmp(val, "old") == 0 || std::strcmp(val, "0") == 0);
+#else
+    const char* val = std::getenv("RINCAST_MIC_DENOISE");
+    if (!val || !val[0]) return true;
+    return !(std::strcmp(val, "ns2") == 0 || std::strcmp(val, "old") == 0 || std::strcmp(val, "0") == 0);
+#endif
+}
+
 // Sends a 10 ms time-diverse MicToPcRedundancy copy of the previous frame right before
 // the next primary frame so single-packet/micro-burst losses decode cleanly without PLC.
 // Default on; set debug.rincast.mic_redundancy=0 to disable.
@@ -234,7 +253,9 @@ bool AudioPlayer::Start(bool lowLatencyPath) {
 void AudioPlayer::Stop() {
     std::lock_guard lock(m_mutex);
     m_enabled = false;
+    m_monitorEnabled.store(false, std::memory_order_release);
     StopLocked();
+    DrainMonitorRing();
     m_restart = false;
     m_recovery.Reset();
     m_avSyncEnabled = false;
@@ -249,9 +270,11 @@ bool AudioPlayer::Running() const {
 bool AudioPlayer::StartLocked() {
     if (!m_enabled) return false;
     StopLocked();
+    m_restart.store(false);
     m_lastSeq = 0;
     if (!m_decoder.Init(rc::kAudioSampleRate, 2)) return false;
     ConfigureJitterLocked();
+    DrainMonitorRing();
     AAudioStreamBuilder* b = nullptr;
     const aaudio_result_t bRes = AAudio_createStreamBuilder(&b);
     if (bRes != AAUDIO_OK || !b) {
@@ -269,14 +292,37 @@ bool AudioPlayer::StartLocked() {
     AAudioStreamBuilder_setDataCallback(b, Callback, this);
     AAudioStreamBuilder_setErrorCallback(b, ErrorCallback, this);
     aaudio_result_t r = AAudioStreamBuilder_openStream(b, &m_stream);
-    if (r != AAUDIO_OK) {
-        RC_LOGW("AAudio low-latency output open failed (%s), retrying without low-latency mode", AAudio_convertResultToText(r));
+    if (r != AAUDIO_OK ||
+        (m_stream && (AAudioStream_getFormat(m_stream) != AAUDIO_FORMAT_PCM_I16 ||
+                      AAudioStream_getChannelCount(m_stream) != 2 ||
+                      AAudioStream_getSampleRate(m_stream) != int32_t(rc::kAudioSampleRate)))) {
+        if (r == AAUDIO_OK && m_stream) {
+            RC_LOGW("AAudio low-latency output opened with format=%d channels=%d rate=%d "
+                    "(want format=%d channels=2 rate=%u), retrying without low-latency mode",
+                    int(AAudioStream_getFormat(m_stream)), int(AAudioStream_getChannelCount(m_stream)),
+                    int(AAudioStream_getSampleRate(m_stream)), int(AAUDIO_FORMAT_PCM_I16), rc::kAudioSampleRate);
+            AAudioStream_close(m_stream);
+            m_stream = nullptr;
+        } else {
+            RC_LOGW("AAudio low-latency output open failed (%s), retrying without low-latency mode",
+                    AAudio_convertResultToText(r));
+        }
         AAudioStreamBuilder_setPerformanceMode(b, AAUDIO_PERFORMANCE_MODE_NONE);
         r = AAudioStreamBuilder_openStream(b, &m_stream);
     }
     AAudioStreamBuilder_delete(b);
     if (r != AAUDIO_OK || !m_stream) {
         RC_LOGE("AAudio output open failed: %s", AAudio_convertResultToText(r));
+        m_stream = nullptr;
+        return false;
+    }
+    const aaudio_format_t actualFmt = AAudioStream_getFormat(m_stream);
+    const int32_t actualCh = AAudioStream_getChannelCount(m_stream);
+    const int32_t actualRate = AAudioStream_getSampleRate(m_stream);
+    if (actualFmt != AAUDIO_FORMAT_PCM_I16 || actualCh != 2 || actualRate != int32_t(rc::kAudioSampleRate)) {
+        RC_LOGE("AudioPlayer: unexpected AAudio format=%d channels=%d rate=%d", int(actualFmt), int(actualCh),
+                int(actualRate));
+        AAudioStream_close(m_stream);
         m_stream = nullptr;
         return false;
     }
@@ -309,19 +355,19 @@ aaudio_data_callback_result_t AudioPlayer::Callback(AAudioStream*, void* user, v
     auto* self = static_cast<AudioPlayer*>(user);
     auto* out = static_cast<int16_t*>(audio);
     self->m_jitter.Pop(out, frames);
-    const float rawV = self->m_volume.load();
-    const float v = std::isfinite(rawV) ? std::clamp(rawV, 0.f, 1.f) : 1.f;
-    if (v <= 0.0001f) {
-        std::memset(out, 0, size_t(frames) * 2 * sizeof(int16_t));
-    } else if (v < 0.999f) {
-        for (int i = 0; i < frames * 2; i++) out[i] = int16_t(out[i] * v);
-    }
+    self->MixAndLimitOutput(out, frames);
     return AAUDIO_CALLBACK_RESULT_CONTINUE;
 }
 
 void AudioPlayer::ErrorCallback(AAudioStream*, void* user, aaudio_result_t error) {
     auto* self = static_cast<AudioPlayer*>(user);
-    if (error == AAUDIO_ERROR_DISCONNECTED && self && self->m_enabled) self->m_restart = true;
+    if (error != AAUDIO_OK && self && self->m_enabled) {
+        if (error == AAUDIO_ERROR_DISCONNECTED)
+            RC_LOGI("AudioPlayer: stream disconnected, scheduling restart");
+        else
+            RC_LOGW("AudioPlayer: stream error (%s), scheduling restart", AAudio_convertResultToText(error));
+        self->m_restart = true;
+    }
 }
 
 #else  // PulseAudio (PipeWire on SteamOS): a thread writes 10 ms blocks; the server paces it.
@@ -362,7 +408,9 @@ bool AudioPlayer::Start(bool lowLatencyPath) {
 void AudioPlayer::Stop() {
     std::lock_guard lock(m_mutex);
     m_enabled = false;
+    m_monitorEnabled.store(false, std::memory_order_release);
     StopLocked();
+    DrainMonitorRing();
     m_restart = false;
     m_recovery.Reset();
     m_avSyncEnabled = false;
@@ -377,10 +425,11 @@ bool AudioPlayer::Running() const {
 bool AudioPlayer::StartLocked() {
     if (!m_enabled) return false;
     StopLocked();
+    m_restart.store(false);
     m_lastSeq = 0;
     if (!m_decoder.Init(rc::kAudioSampleRate, 2)) return false;
     ConfigureJitterLocked();
-    
+    DrainMonitorRing();
     m_stream = OpenPulse(PA_STREAM_PLAYBACK, 2, "PC audio", 20);
     if (!m_stream) return false;
     m_running = true;
@@ -402,13 +451,7 @@ void AudioPlayer::Run() {
     int16_t out[kFrames * 2];
     while (m_running) {
         m_jitter.Pop(out, kFrames);
-        const float rawV = m_volume.load();
-        const float v = std::isfinite(rawV) ? std::clamp(rawV, 0.f, 1.f) : 1.f;
-        if (v <= 0.0001f) {
-            std::memset(out, 0, sizeof(out));
-        } else if (v < 0.999f) {
-            for (int i = 0; i < kFrames * 2; i++) out[i] = int16_t(out[i] * v);
-        }
+        MixAndLimitOutput(out, kFrames);
         int error = 0;
         if (pa_simple_write(static_cast<pa_simple*>(m_stream), out, sizeof(out), &error) < 0) {
             RC_LOGW("PulseAudio: playback stopped: %s", pa_strerror(error));
@@ -419,6 +462,96 @@ void AudioPlayer::Run() {
 }
 
 #endif
+
+void AudioPlayer::DrainMonitorRing() {
+    int16_t discard[480];
+    while (m_monitorRing.Pop(discard, 480) > 0) {
+    }
+    m_monitorPrimed = false;
+    m_lastMonSample = 0.f;
+    m_monFade = 0.f;
+}
+
+void AudioPlayer::MixAndLimitOutput(int16_t* stereoOut, int32_t frames) {
+    if (!stereoOut || frames <= 0) return;
+    const float rawV = m_volume.load(std::memory_order_relaxed);
+    const float targetV = std::isfinite(rawV)
+                              ? std::clamp(rawV, rc::bounds::kSpeakerVolumeMin, rc::bounds::kSpeakerVolumeMax)
+                              : 1.f;
+    const bool pcAudioOn = m_pcAudioEnabled.load(std::memory_order_acquire);
+    const bool monOn = m_monitorEnabled.load(std::memory_order_acquire);
+    if (!monOn) {
+        // Drain any leftover sidetone frames so re-enabling monitor later never plays stale audio.
+        DrainMonitorRing();
+    }
+    const bool needGainOrLimit =
+        !pcAudioOn || monOn || std::fabs(targetV - 1.f) > 1e-4f || std::fabs(m_smoothVolume - 1.f) > 1e-4f;
+    if (!needGainOrLimit) {
+        NoteOutputLevel(stereoOut, frames);
+        return;
+    }
+    if (monOn && !m_monitorPrimed && m_monitorRing.AvailableFrames() >= 720) {
+        m_monitorPrimed = true;
+        m_monFade = 0.f;
+    }
+    int16_t monBuf[480];
+    int32_t offset = 0;
+    while (offset < frames) {
+        const int32_t chunk = std::min<int32_t>(frames - offset, 480);
+        size_t monGot = 0;
+        if (monOn && m_monitorPrimed) {
+            monGot = m_monitorRing.Pop(monBuf, size_t(chunk));
+            if (monGot < size_t(chunk)) {
+                m_monitorPrimed = false;
+            }
+        }
+        for (int32_t i = 0; i < chunk; ++i) {
+            // Smooth speaker gain over ~10 ms (480 samples @ 48 kHz) to prevent slider zipper noise.
+            const float diff = targetV - m_smoothVolume;
+            if (std::fabs(diff) < 1e-4f) {
+                m_smoothVolume = targetV;
+            } else {
+                m_smoothVolume += diff * 0.005f;
+            }
+            const float g = m_smoothVolume;
+            const float pcGain = pcAudioOn ? g : 0.f;
+            const float monGain = std::min(g, 1.f);
+            float mon = 0.f;
+            if (size_t(i) < monGot) {
+                if (m_monFade < 1.f) {
+                    m_monFade = std::min(1.f, m_monFade + (1.f / 64.f));
+                }
+                mon = float(monBuf[i]) * (1.f / 32768.f) * monGain * m_monFade;
+                m_lastMonSample = mon;
+            } else if (std::fabs(m_lastMonSample) > 1e-5f) {
+                m_lastMonSample *= 0.95f;
+                mon = m_lastMonSample;
+            } else {
+                m_lastMonSample = 0.f;
+            }
+            const size_t base = size_t(offset + i) * 2;
+            const float l = float(stereoOut[base]) * (1.f / 32768.f) * pcGain + mon;
+            const float r = float(stereoOut[base + 1]) * (1.f / 32768.f) * pcGain + mon;
+            const float limL = rc::SoftLimitSample(l, 0.90f);
+            const float limR = rc::SoftLimitSample(r, 0.90f);
+            stereoOut[base] = int16_t(std::clamp(int(std::lrintf(limL * 32767.f)), -32768, 32767));
+            stereoOut[base + 1] = int16_t(std::clamp(int(std::lrintf(limR * 32767.f)), -32768, 32767));
+        }
+        offset += chunk;
+    }
+    NoteOutputLevel(stereoOut, frames);
+}
+
+// The loudest sample of what went to the speaker since the last ten-second line.
+void AudioPlayer::NoteOutputLevel(const int16_t* stereo, int32_t frames) {
+    int peak = m_diagPeak.load(std::memory_order_relaxed);
+    const size_t n = size_t(frames) * 2;
+    for (size_t i = 0; i < n; ++i) peak = std::max(peak, std::abs(int(stereo[i])));
+    int seen = m_diagPeak.load(std::memory_order_relaxed);
+    // The ten-second line takes the peak on another thread; a sample read before that take
+    // simply counts for the next line.
+    while (peak > seen && !m_diagPeak.compare_exchange_weak(seen, peak, std::memory_order_relaxed)) {}
+}
 
 void AudioPlayer::ConfigureJitterLocked() {
     m_avSyncEnabled = IsAudioAvSyncEnabled();
@@ -439,6 +572,18 @@ void AudioPlayer::ConfigureJitterLocked() {
 
 int AudioPlayer::BufferedMs() { return m_jitter.BufferedFrames() * 1000 / int(rc::kAudioSampleRate); }
 
+void AudioPlayer::PollRestart() {
+    std::lock_guard lock(m_mutex);
+    if (!m_enabled) return;
+    if (m_restart.exchange(false)) m_recovery.Schedule();
+    const bool running = (m_stream != nullptr);
+    if (running && !m_recovery.retryPending) return;
+    const int64_t now = rc::NowNs();
+    if (!m_recovery.ShouldAttemptRestart(now, running)) return;
+    const bool started = StartLocked();
+    m_recovery.OnRestartResult(now, started);
+}
+
 void AudioPlayer::PushPacket(const uint8_t* data, size_t size) {
     if (!data || size < sizeof(rc::AudioPacketHeader)) return;
     if (size == sizeof(rc::AudioPacketHeader)) return;
@@ -456,6 +601,7 @@ void AudioPlayer::PushPacket(const uint8_t* data, size_t size) {
         m_recovery.OnRestartResult(now, started);
         if (!started) return;
     }
+    if (!m_pcAudioEnabled.load(std::memory_order_acquire)) return;
     // Too late (a newer packet was already played): playing it now would scramble the
     // sound. A big jump back means the PC restarted its stream.
     const AudioSeqDecision seq = ClassifyAudioSequence(m_lastSeq, h.sequence);
@@ -511,17 +657,22 @@ void AudioPlayer::PushPacket(const uint8_t* data, size_t size) {
         const uint64_t underrunsNow = m_jitter.UnderrunCount();
         const uint64_t underruns = underrunsNow >= m_lastUnderrunPrint ? underrunsNow - m_lastUnderrunPrint : 0;
         m_lastUnderrunPrint = underrunsNow;
+        // The loudest sample played, after the headset's own volume: tells sound that never
+        // arrived from sound that arrived and was turned down.
+        char levelText[16] = {};
+        const int levelPeak = m_diagPeak.exchange(0, std::memory_order_relaxed);
         if (m_avSyncEnabled) {
-            RC_LOGI("AudioPlayer 10s: rx=%llu plc=%llu late=%llu restarts=%llu xruns=%d bufMs=%d targetMs=%d videoEmaMs=%.1f driftSmooth=%d urun=%llu",
+            RC_LOGI("AudioPlayer 10s: rx=%llu plc=%llu late=%llu restarts=%llu xruns=%d bufMs=%d targetMs=%d videoEmaMs=%.1f driftSmooth=%d urun=%llu level=%s dBFS",
                     static_cast<unsigned long long>(m_rxPkts), static_cast<unsigned long long>(m_plcPkts),
                     static_cast<unsigned long long>(m_lateDrops), static_cast<unsigned long long>(m_restarts),
                     xruns, bufMs, m_jitter.TargetMs(), m_avSync.EmaVideoMs(), int(m_driftSmoothEnabled),
-                    static_cast<unsigned long long>(underruns));
+                    static_cast<unsigned long long>(underruns), PeakDbText(levelPeak, levelText, sizeof(levelText)));
         } else {
-            RC_LOGI("AudioPlayer 10s: rx=%llu plc=%llu late=%llu restarts=%llu xruns=%d bufMs=%d driftSmooth=%d urun=%llu",
+            RC_LOGI("AudioPlayer 10s: rx=%llu plc=%llu late=%llu restarts=%llu xruns=%d bufMs=%d driftSmooth=%d urun=%llu level=%s dBFS",
                     static_cast<unsigned long long>(m_rxPkts), static_cast<unsigned long long>(m_plcPkts),
                     static_cast<unsigned long long>(m_lateDrops), static_cast<unsigned long long>(m_restarts),
-                    xruns, bufMs, int(m_driftSmoothEnabled), static_cast<unsigned long long>(underruns));
+                    xruns, bufMs, int(m_driftSmoothEnabled), static_cast<unsigned long long>(underruns),
+                    PeakDbText(levelPeak, levelText, sizeof(levelText)));
         }
         m_rxPkts = m_plcPkts = m_lateDrops = m_restarts = 0;
         m_lastDiagNs = diagNow;
@@ -533,12 +684,16 @@ void AudioPlayer::PushPacket(const uint8_t* data, size_t size) {
 #ifdef __ANDROID__
 
 bool MicCapture::Start(PacketSink sink) {
+    std::lock_guard<std::mutex> lk(m_lifecycleMutex);
     m_recovery.Reset();
-    return StartImpl(std::move(sink));
+    const bool ok = StartImpl(std::move(sink));
+    if (!ok) m_recovery.OnRestartResult(rc::NowNs(), false);
+    return ok;
 }
 
 bool MicCapture::StartImpl(PacketSink sink) {
     StopImpl(false);
+    m_restart.store(false);
     m_sink = std::move(sink);
     m_enabled.store(true);
     if (!m_encoder.Init(rc::kAudioSampleRate, 1, 48000, false)) return false;
@@ -593,13 +748,26 @@ bool MicCapture::StartImpl(PacketSink sink) {
     if (m_aecFarEnd) {
         m_aecFarEnd->Reset();
     }
-    m_rate = AAudioStream_getSampleRate(m_stream);
+    const aaudio_format_t actualFmt = AAudioStream_getFormat(m_stream);
+    const int32_t actualRate = AAudioStream_getSampleRate(m_stream);
+    if ((actualFmt != AAUDIO_FORMAT_PCM_I16 && actualFmt != AAUDIO_FORMAT_PCM_FLOAT) || actualRate <= 0) {
+        RC_LOGW("MicCapture: unexpected AAudio format=%d rate=%d", int(actualFmt), int(actualRate));
+        AAudioStream_close(m_stream);
+        m_stream = nullptr;
+        return false;
+    }
+    m_rate = actualRate;
     m_channels = std::max(1, int(AAudioStream_getChannelCount(m_stream)));
-    m_float = AAudioStream_getFormat(m_stream) == AAUDIO_FORMAT_PCM_FLOAT;
+    m_float = actualFmt == AAUDIO_FORMAT_PCM_FLOAT;
     m_resamplePos = 0;
     m_prevSample = 0;
+    m_wasMuted = false;
+    const float initGain = m_gain.load(std::memory_order_relaxed);
+    m_smoothGain = std::isfinite(initGain)
+                       ? std::clamp(initGain, rc::bounds::kMicVolumeMin, rc::bounds::kMicVolumeMax)
+                       : 1.f;
     ResetDenoiseState();
-    m_prevNoiseSuppression = std::clamp(m_noiseSuppression.load(), 0, 2);
+    m_prevNoiseActive = m_noiseStrength.load(std::memory_order_relaxed) > 0.005f;
     m_pending.reserve(1920);
     m_offloadEnabled = IsMicOffloadEnabled();
     m_micRedundancy = IsMicRedundancyEnabled();
@@ -608,6 +776,7 @@ bool MicCapture::StartImpl(PacketSink sink) {
     m_lastXRunCount = AAudioStream_getXRunCount(m_stream);
     m_diagTxPkts = 0;
     m_diagRedundPkts = 0;
+    m_diagLevelPeak.store(0, std::memory_order_relaxed);
     m_lastDiagNs = 0;
     if (m_offloadEnabled) {
         const int32_t framesPerBurst = AAudioStream_getFramesPerBurst(m_stream);
@@ -638,7 +807,10 @@ bool MicCapture::StartImpl(PacketSink sink) {
     return true;
 }
 
-void MicCapture::Stop() { StopImpl(true); }
+void MicCapture::Stop() {
+    std::lock_guard<std::mutex> lk(m_lifecycleMutex);
+    StopImpl(true);
+}
 
 void MicCapture::StopWorker() {
     m_workerRunning.store(false, std::memory_order_release);
@@ -655,6 +827,7 @@ void MicCapture::StopImpl(bool disableAndReset) {
     if (disableAndReset) {
         m_enabled.store(false);
         m_restart.store(false);
+        m_monitorTarget.store(nullptr, std::memory_order_release);
         m_recovery.Reset();
     }
     {
@@ -710,16 +883,27 @@ void MicCapture::MaybeLogDiag() {
     const uint64_t dropPkts = m_offloadEnabled ? m_ring.ExchangeDroppedPackets() : 0;
     const uint64_t dropFrames = m_offloadEnabled ? m_ring.ExchangeDroppedFrames() : 0;
     const int ringHighMs = (m_rate > 0) ? int(ringHigh * 1000 / size_t(m_rate)) : 0;
-    const bool ns2Active = (std::clamp(m_noiseSuppression.load(), 0, 2) == 2) && IsMicDenoiseNewEnabled();
+    const float nsStrengthDiag = std::clamp(m_noiseStrength.load(std::memory_order_relaxed), 0.f, 1.f);
+    const bool rnActiveDiag = (nsStrengthDiag > 0.005f) && m_rnnoise.Ready() && IsRnnoiseDenoiseEnabled();
+    const bool ns2Active = (nsStrengthDiag > 0.005f) && !rnActiveDiag && IsMicDenoiseNewEnabled();
     char aecTok[96] = {};
     rc::FormatAecDiagToken(m_aecStatus, aecTok, sizeof(aecTok));
+    // The loudest sample sent in these ten seconds, after noise suppression, gate and gain: a
+    // line that says "-inf" means the PC was sent silence, whatever the PC did with it.
+    char levelText[16] = {};
+    const int levelPeak = m_diagLevelPeak.exchange(0, std::memory_order_relaxed);
     RC_LOGI("MicCapture 10s: offload=%d tx=%llu redund=%llu xruns=%d ringBuf=%zu ringHigh=%zu/%zu(%dms) "
-            "dropPkts=%llu dropFrames=%llu %s",
+            "dropPkts=%llu dropFrames=%llu %s level=%s dBFS",
             int(m_offloadEnabled), static_cast<unsigned long long>(m_diagTxPkts),
             static_cast<unsigned long long>(m_diagRedundPkts), xruns, ringBuf, ringHigh, ringCap, ringHighMs,
-            static_cast<unsigned long long>(dropPkts), static_cast<unsigned long long>(dropFrames), aecTok);
-    RC_LOGI("MicCapture 10s: ns2=%d ns2GainDb=%.1f ns2Sp=%.2f", int(ns2Active),
-            m_ns2.LastMeanGainDb(), m_ns2.LastSpeechProb());
+            static_cast<unsigned long long>(dropPkts), static_cast<unsigned long long>(dropFrames), aecTok,
+            PeakDbText(levelPeak, levelText, sizeof(levelText)));
+    RC_LOGI("MicCapture 10s: ns2=%d ns2GainDb=%.1f ns2Sp=%.2f rn=%d vad=%.2f rnGainDb=%.1f", int(ns2Active),
+            m_ns2.LastMeanGainDb(), m_ns2.LastSpeechProb(), int(rnActiveDiag), m_diagRnVadMax,
+            m_diagRnInSq > 1e-12 ? 10.0 * std::log10(std::max(1e-12, m_diagRnOutSq) / m_diagRnInSq) : 0.0);
+    m_diagRnVadMax = 0.f;
+    m_diagRnInSq = 0.0;
+    m_diagRnOutSq = 0.0;
     m_diagTxPkts = 0;
     m_diagRedundPkts = 0;
     m_lastDiagNs = now;
@@ -750,8 +934,11 @@ void MicCapture::ErrorCallback(AAudioStream*, void* user, aaudio_result_t error)
 #else  // PulseAudio: asked for 48 kHz mono 16-bit, so no conversion is needed
 
 bool MicCapture::Start(PacketSink sink) {
+    std::lock_guard<std::mutex> lk(m_lifecycleMutex);
     m_recovery.Reset();
-    return StartImpl(std::move(sink));
+    const bool ok = StartImpl(std::move(sink));
+    if (!ok) m_recovery.OnRestartResult(rc::NowNs(), false);
+    return ok;
 }
 
 bool MicCapture::StartImpl(PacketSink sink) {
@@ -766,8 +953,13 @@ bool MicCapture::StartImpl(PacketSink sink) {
     m_rate = int(rc::kAudioSampleRate);
     m_channels = 1;
     m_float = false;
+    m_wasMuted = false;
+    const float initGain = m_gain.load(std::memory_order_relaxed);
+    m_smoothGain = std::isfinite(initGain)
+                       ? std::clamp(initGain, rc::bounds::kMicVolumeMin, rc::bounds::kMicVolumeMax)
+                       : 1.f;
     ResetDenoiseState();
-    m_prevNoiseSuppression = std::clamp(m_noiseSuppression.load(), 0, 2);
+    m_prevNoiseActive = m_noiseStrength.load(std::memory_order_relaxed) > 0.005f;
     m_pending.reserve(1920);
     m_micRedundancy = IsMicRedundancyEnabled();
     RC_LOGI("Microphone: 48 kHz mono through PulseAudio (redundancy=%d)", int(m_micRedundancy));
@@ -776,12 +968,16 @@ bool MicCapture::StartImpl(PacketSink sink) {
     return true;
 }
 
-void MicCapture::Stop() { StopImpl(true); }
+void MicCapture::Stop() {
+    std::lock_guard<std::mutex> lk(m_lifecycleMutex);
+    StopImpl(true);
+}
 
 void MicCapture::StopImpl(bool disableAndReset) {
     if (disableAndReset) {
         m_enabled.store(false);
         m_restart.store(false);
+        m_monitorTarget.store(nullptr, std::memory_order_release);
         m_recovery.Reset();
     }
     m_running = false;
@@ -810,11 +1006,16 @@ void MicCapture::Run() {
 #endif
 
 void MicCapture::PollRestart() {
+    if (AudioPlayer* mon = m_monitorTarget.load(std::memory_order_acquire)) {
+        mon->PollRestart();
+    }
+    std::lock_guard<std::mutex> lk(m_lifecycleMutex);
     if (!m_enabled.load() || !m_sink) return;
     if (m_restart.exchange(false)) m_recovery.Schedule();
-    if (!m_recovery.retryPending) return;
+    const bool running = (m_stream != nullptr);
+    if (running && !m_recovery.retryPending) return;
     const int64_t now = rc::NowNs();
-    if (!m_recovery.ShouldAttemptRestart(now, Running())) return;
+    if (!m_recovery.ShouldAttemptRestart(now, running)) return;
     const bool ok = StartImpl(m_sink);
     m_recovery.OnRestartResult(now, ok);
 }
@@ -831,6 +1032,10 @@ void MicCapture::ResetDenoiseState() {
     m_specGain.fill(1.f);
     m_specInit = false;
     m_ns2.Reset();
+    m_rnnoise.Reset();
+    m_diagRnVadMax = 0.f;
+    m_diagRnInSq = 0.0;
+    m_diagRnOutSq = 0.0;
 }
 
 void MicCapture::ApplySpectralSubtraction(float* frame, int count) {
@@ -892,16 +1097,26 @@ void MicCapture::ApplyDecisionDirectedNoiseSuppression(float* frame, int count) 
 void MicCapture::OnSamples(const void* audio, int32_t frames) {
     if (!audio || frames <= 0 || m_channels <= 0 || m_rate <= 0) return;
     if (m_muted.load()) {
-        m_pending.clear();
-        m_hasPrevRedund = false;
-        m_prevRedundBytes = 0;
-        ResetDenoiseState();
-        m_hqResampler.Reset();
+        if (!m_wasMuted) {
+            m_wasMuted = true;
+            m_pending.clear();
+            m_hasPrevRedund = false;
+            m_prevRedundBytes = 0;
+            m_resamplePos = 0;
+            m_prevSample = 0;
+            const float rawG = m_gain.load(std::memory_order_relaxed);
+            m_smoothGain = std::isfinite(rawG)
+                               ? std::clamp(rawG, rc::bounds::kMicVolumeMin, rc::bounds::kMicVolumeMax)
+                               : 1.f;
+            ResetDenoiseState();
+            m_hqResampler.Reset();
+        }
 #ifdef __ANDROID__
         MaybeLogDiag();
 #endif
         return;
     }
+    m_wasMuted = false;
     const auto* in = static_cast<const int16_t*>(audio);
     const int ch = m_channels;
     if (m_rate == int(rc::kAudioSampleRate) && ch == 1 && !m_float) {
@@ -956,12 +1171,20 @@ void MicCapture::OnSamples(const void* audio, int32_t frames) {
     constexpr int kFrame = 480;  // 10 ms
     uint8_t packet[sizeof(rc::AudioPacketHeader) + 1000];
     size_t pendingOff = 0;
-    const int nsLevel = std::clamp(m_noiseSuppression.load(), 0, 2);
-    const bool ns2Enabled = (nsLevel == 2) && IsMicDenoiseNewEnabled();
-    if (nsLevel != m_prevNoiseSuppression || ns2Enabled != m_prevNs2Enabled) {
+    const float rawStrength = m_noiseStrength.load(std::memory_order_relaxed);
+    const float nsStrength = std::isfinite(rawStrength)
+                                 ? std::clamp(rawStrength, rc::bounds::kMicNoiseStrengthMin,
+                                              rc::bounds::kMicNoiseStrengthMax)
+                                 : rc::bounds::kMicNoiseStrengthDefault;
+    const bool noiseActive = nsStrength > 0.005f;
+    const bool rnnoiseActive = noiseActive && m_rnnoise.Ready() && IsRnnoiseDenoiseEnabled();
+    const bool ns2Enabled = noiseActive && !rnnoiseActive && IsMicDenoiseNewEnabled();
+    if (noiseActive != m_prevNoiseActive || ns2Enabled != m_prevNs2Enabled ||
+        rnnoiseActive != m_prevRnnoiseActive) {
         ResetDenoiseState();
-        m_prevNoiseSuppression = nsLevel;
+        m_prevNoiseActive = noiseActive;
         m_prevNs2Enabled = ns2Enabled;
+        m_prevRnnoiseActive = rnnoiseActive;
     }
     while (pendingOff + size_t(kFrame) <= m_pending.size()) {
         if (m_aecStatus.softwareRunning && m_aecProcessor) {
@@ -983,21 +1206,33 @@ void MicCapture::OnSamples(const void* audio, int32_t frames) {
             }
         }
         const float rawGain = m_gain.load();
-        const float userGain = std::isfinite(rawGain) ? std::clamp(rawGain, 0.f, 2.f) : 1.f;
-        if (nsLevel == 0) {
-            // Level 0: raw passthrough (apply user gain only when non-unity).
-            if (std::fabs(userGain - 1.f) > 1e-4f) {
+        const float userGain = std::isfinite(rawGain)
+                                   ? std::clamp(rawGain, rc::bounds::kMicVolumeMin, rc::bounds::kMicVolumeMax)
+                                   : 1.f;
+        if (!noiseActive) {
+            // Raw passthrough: ramp user gain smoothly across the 10 ms frame with soft-limiter.
+            if (std::fabs(userGain - 1.f) > 1e-4f || std::fabs(m_smoothGain - 1.f) > 1e-4f) {
+                const float startGain = m_smoothGain;
+                const float deltaGain = userGain - startGain;
                 for (int i = 0; i < kFrame; i++) {
-                    const float out = float(m_pending[pendingOff + size_t(i)]) * userGain;
-                    m_pending[pendingOff + size_t(i)] = int16_t(std::clamp(int(std::lrintf(out)), -32768, 32767));
+                    const float curGain = startGain + deltaGain * (float(i + 1) / float(kFrame));
+                    const float norm = float(m_pending[pendingOff + size_t(i)]) * (1.f / 32768.f) * curGain;
+                    const float limited = rc::SoftLimitSample(norm, 0.85f);
+                    m_pending[pendingOff + size_t(i)] =
+                        int16_t(std::clamp(int(std::lrintf(limited * 32767.f)), -32768, 32767));
                 }
             }
+            m_smoothGain = userGain;
         } else {
             // 1) 80 Hz 1-pole high-pass filter removes DC offset, breath pops, and fan rumble.
-            // 2) Level 2 adds 512-point FFT spectral subtraction; level 1 stays byte-identical to legacy.
-            // 3) Adaptive noise-floor soft-knee gate suppresses speaker bleed and steady hiss.
+            // 2) RNNoise (default, 48 kHz / 10 ms) or the old decision-directed Wiener /
+            //    spectral-subtraction chain when RNNoise is disabled via property.
+            // 3) Adaptive noise-floor soft-knee gate (old chain only; RNNoise handles noise
+            //    frames itself and gating on top would re-introduce level swings). Gate
+            //    detection uses the pre-suppression RMS so NS cannot close the gate on speech.
+            // 4) Smooth C1 soft-limiter protects int16_t output up to 300% gain boost.
             constexpr float kHpfAlpha = 0.9896f;  // 80 Hz @ 48 kHz
-            double sumSq = 0.0;
+            double preSumSq = 0.0;
             float filtered[kFrame];
             for (int i = 0; i < kFrame; i++) {
                 const float x = float(m_pending[pendingOff + size_t(i)]) * (1.f / 32768.f);
@@ -1005,52 +1240,84 @@ void MicCapture::OnSamples(const void* audio, int32_t frames) {
                 m_hpfPrevIn = x;
                 m_hpfPrevOut = y;
                 filtered[i] = y;
-                sumSq += double(y) * double(y);
+                preSumSq += double(y) * double(y);
             }
-            if (nsLevel == 2) {
-                if (ns2Enabled) {
-                    ApplyDecisionDirectedNoiseSuppression(filtered, kFrame);
-                } else {
-                    ApplySpectralSubtraction(filtered, kFrame);
-                }
-                sumSq = 0.0;
-                for (int i = 0; i < kFrame; i++) sumSq += double(filtered[i]) * double(filtered[i]);
+            const float gateRms = std::sqrt(float(preSumSq / kFrame));
+            if (rnnoiseActive) {
+                // Neural suppressor (48 kHz / 10 ms, 2-frame / 20 ms latency handled inside the
+                // wrapper together with the aligned dry path). Strength blends RNNoise with the
+                // dry signal (0 = bypass, 1 = full suppression).
+                const float vad = m_rnnoise.ProcessFrame(filtered, nsStrength);
+                if (vad > m_diagRnVadMax) m_diagRnVadMax = vad;
+                double postRnSq = 0.0;
+                for (int i = 0; i < kFrame; i++) postRnSq += double(filtered[i]) * double(filtered[i]);
+                m_diagRnInSq += preSumSq;
+                m_diagRnOutSq += postRnSq;
+            } else if (ns2Enabled) {
+                m_ns2.SetStrength(nsStrength);
+                ApplyDecisionDirectedNoiseSuppression(filtered, kFrame);
+            } else if (nsStrength >= 0.65f) {
+                ApplySpectralSubtraction(filtered, kFrame);
             }
-            const float rms = std::sqrt(float(sumSq / kFrame));
-            // Track background floor: drop quickly when quieter, creep up slowly only in quiet frames.
-            if (rms < m_noiseFloor) {
-                m_noiseFloor = m_noiseFloor * 0.90f + rms * 0.10f;
-            } else if (rms < m_noiseFloor * 2.2f) {
-                m_noiseFloor = m_noiseFloor * 0.995f + rms * 0.005f;
+            // Track background floor on the pre-suppression level: drop quickly when quieter,
+            // creep up slowly only in quiet frames.
+            if (gateRms < m_noiseFloor) {
+                m_noiseFloor = m_noiseFloor * 0.90f + gateRms * 0.10f;
+            } else if (gateRms < m_noiseFloor * 2.2f) {
+                m_noiseFloor = m_noiseFloor * 0.995f + gateRms * 0.005f;
             }
             m_noiseFloor = std::clamp(m_noiseFloor, 0.0012f, 0.012f);  // -58 dBFS .. -38.4 dBFS
-            const float openThresh = std::max(0.004f, m_noiseFloor * 1.9f);
-            const float closeThresh = openThresh * 0.65f;
-            const float gateFloor = nsLevel == 2 ? 0.03f : 0.06f;  // -30 dB strong / -24 dB light
-            float targetGate = gateFloor;  // soft floor avoids abrupt dead-air pumping
-            if (rms >= openThresh) {
-                m_gateHoldFrames = 22;  // 220 ms hold protects word endings
-                targetGate = 1.f;
-            } else if (m_gateHoldFrames > 0) {
-                m_gateHoldFrames--;
-                targetGate = 1.f;
-            } else if (rms > closeThresh) {
-                const float t = (rms - closeThresh) / std::max(1e-5f, openThresh - closeThresh);
-                targetGate = gateFloor + (1.f - gateFloor) * t;
+            float targetGate = 1.f;
+            if (!rnnoiseActive) {
+                // RNNoise already handles noise-only frames; gating on top of it would only
+                // re-introduce level swings, so the soft-knee gate stays on the old NS2 path.
+                const rc::MicGateThresholds gate = rc::MicGateThresholdsFor(m_noiseFloor, nsStrength);
+                targetGate = gate.floorGain;  // soft floor avoids abrupt dead-air pumping
+                if (gateRms >= gate.openRms) {
+                    m_gateHoldFrames = 22;  // 220 ms hold protects word endings
+                    targetGate = 1.f;
+                } else if (m_gateHoldFrames > 0) {
+                    m_gateHoldFrames--;
+                    targetGate = 1.f;
+                } else if (gateRms > gate.closeRms) {
+                    const float t = (gateRms - gate.closeRms) / std::max(1e-5f, gate.openRms - gate.closeRms);
+                    targetGate = gate.floorGain + (1.f - gate.floorGain) * t;
+                }
             }
             const bool opening = targetGate > m_gateGain;
             const float smoothCoeff = opening ? 0.85f : 0.12f;  // fast attack protects plosives, smooth release
             const float nextGain = m_gateGain + (targetGate - m_gateGain) * smoothCoeff;
             const int rampSamples = opening ? 96 : kFrame;  // 2 ms attack ramp vs 10 ms release ramp
+            const float startGain = m_smoothGain;
+            const float deltaGain = userGain - startGain;
             for (int i = 0; i < kFrame; i++) {
                 // Per-sample linear ramp prevents clicks while opening fast on consonant onsets.
                 const float frac = i < rampSamples ? (float(i + 1) / float(rampSamples)) : 1.f;
                 const float g = m_gateGain + (nextGain - m_gateGain) * frac;
-                const float out = filtered[i] * g * userGain * 32767.f;
-                m_pending[pendingOff + size_t(i)] = int16_t(std::clamp(int(std::lrintf(out)), -32768, 32767));
+                const float curGain = startGain + deltaGain * (float(i + 1) / float(kFrame));
+                const float boosted = filtered[i] * g * curGain;
+                const float limited = rc::SoftLimitSample(boosted, 0.85f);
+                m_pending[pendingOff + size_t(i)] =
+                    int16_t(std::clamp(int(std::lrintf(limited * 32767.f)), -32768, 32767));
             }
             m_gateGain = nextGain;
+            m_smoothGain = userGain;
         }
+        if (AudioPlayer* mon = m_monitorTarget.load(std::memory_order_acquire)) {
+            mon->PushMonitorPcm(m_pending.data() + pendingOff, size_t(kFrame));
+        }
+#ifdef __ANDROID__
+        {
+            // For the ten-second line: the loudest sample of this frame as it goes out, after
+            // everything done to it (noise suppression, gate, gain, limiter).
+            int peak = 0;
+            for (int i = 0; i < kFrame; i++) {
+                peak = std::max(peak, std::abs(int(m_pending[pendingOff + size_t(i)])));
+            }
+            int seen = m_diagLevelPeak.load(std::memory_order_relaxed);
+            while (peak > seen && !m_diagLevelPeak.compare_exchange_weak(seen, peak, std::memory_order_relaxed)) {}
+        }
+#endif
         rc::AudioPacketHeader h{};
         h.stream = uint8_t(rc::AudioStream::MicToPc);
         h.channels = 1;

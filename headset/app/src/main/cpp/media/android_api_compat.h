@@ -9,6 +9,68 @@
 // 29) take the direct-call path and are byte-for-byte unchanged.
 //
 // dlsym/libc: on API 21+ libdl is folded into libc, no extra link flag needed.
+//
+// Audit for the quest1 flavor (built with -DANDROID_PLATFORM=android-29, minSdk 29), round 32:
+// every NDK entry point this app calls needs API 26 or 28, never 29 or later.
+//   API 24/26: AMediaCodec_*, AMediaFormat_* (incl. setBuffer), AImageReader_newWithUsage,
+//              AImage_getHardwareBuffer/getCropRect/getTimestamp, AHardwareBuffer_describe
+//   API 28:    AMediaCodec_getName/releaseName, AAudioStreamBuilder_setUsage/setContentType/
+//              setInputPreset, AMEDIAFORMAT_KEY_PRIORITY/OPERATING_RATE (wrapped below)
+// Post-28 codec tuning uses string literals ("low-latency", "color-standard", "vendor.qti-*") and
+// the QTI component names are gated on the effective API level resolved from three sources below
+// (LegacyMediaStackLikely, review C-13), so there is no
+// hard API-29 symbol dependency. The quest1 flavor's API-29 dependency is the manifest minimum
+// itself: below API 29 the package manager refuses the install (INSTALL_FAILED_OLDER_SDK) before
+// any of this runs. Dropping that minimum is not only a gradle change: with
+// -DANDROID_PLATFORM=android-25 the wrappers below start dlsym-ing on their own
+// (RC_NDK_API_BELOW_28), but the API 26 group then becomes an undefined dynamic reference too, so
+// AImageReader_newWithUsage / AImage_getHardwareBuffer / AImage_getCropRect / AImage_getTimestamp /
+// AHardwareBuffer_describe would need the same treatment. Until a Quest 1 answers
+// `adb shell getprop ro.build.version.sdk` and `ro.product.cpu.abilist`, minSdk stays at 29.
+
+// ---------------------------------------------------------------------------
+// Round 32 (review C-13): "which API level may this codec decision trust?".
+//
+// Pure and property-free on purpose - the caller hands in the strings it read, so the offline harness
+// (tools/headset-tests) can drive every branch without a device. The bug this replaces was a single
+// source: `ro.build.version.sdk` is empty on Magisk and on some PUI builds, atoi("")==0, and the old
+// test `if (sdk > 0 && sdk < 29) return nullptr;` therefore read an unknown device as modern and
+// handed Codec2 component names to an Android 8.1 decoder, where create-by-name can only fail.
+//
+// Rule: oldest source wins. Any source that says "legacy" selects the legacy branch; an absent
+// property is not evidence of a modern device.
+// ---------------------------------------------------------------------------
+#include <cstdlib>
+#include <cstring>
+
+namespace rc::android_compat {
+
+// An Android system property that is not set reads back as "". 0 means "unknown" - it is never a
+// plausible API level, so callers can tell absence apart from a value.
+inline int ParseApiLevel(const char* sdkProp) {
+    if (!sdkProp || !*sdkProp) return 0;
+    const int value = std::atoi(sdkProp);
+    return value > 0 ? value : 0;
+}
+
+// True only when the ABI list positively names a 32-bit ABI and no arm64-v8a (the pico-legacy flavor
+// is built for exactly that: abiFilters "armeabi-v7a", android-27). Unknown/empty is not evidence.
+inline bool AbiList32BitOnly(const char* abilistProp) {
+    if (!abilistProp || !*abilistProp) return false;
+    if (std::strstr(abilistProp, "arm64-v8a") || std::strstr(abilistProp, "x86_64")) return false;
+    return std::strstr(abilistProp, "armeabi") != nullptr || std::strstr(abilistProp, "x86") != nullptr;
+}
+
+// ndkApi is __ANDROID_API__ (the flavor's compile-time floor: 27 on pico-legacy, 29 elsewhere).
+inline bool LegacyMediaStackLikely(const char* sdkProp, const char* abilistProp, int ndkApi, int minApi) {
+    const int sdk = ParseApiLevel(sdkProp);
+    if (sdk && sdk < minApi) return true;
+    if (AbiList32BitOnly(abilistProp)) return true;
+    if (ndkApi > 0 && ndkApi < minApi) return true;
+    return false;
+}
+
+}  // namespace rc::android_compat
 
 #ifdef __ANDROID__
 

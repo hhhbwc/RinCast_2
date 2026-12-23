@@ -5,6 +5,7 @@
 #include <d3d11_4.h>
 #include <dxgi1_6.h>
 
+#include <algorithm>
 #include <vector>
 
 #include "../gpu.h"
@@ -50,6 +51,17 @@ inline bool IsPreRotatedDesktopFrame(int rotation, UINT modeW, UINT modeH, UINT 
     return frameW == modeW && frameH == modeH;
 }
 
+// Progressive retry backoff for transient Desktop Duplication rebuild failures
+// (e.g. Alt-Tab mode switches or UAC desktop transitions): starts fast (20 ms for the
+// first 3 failures), steps to 50 ms (failures 4..10), and caps at 100 ms on sustained
+// unavailability (display sleep / prolonged lock screen) to keep idle CPU low.
+inline UINT ComputeDuplicationRetryDelayMs(uint32_t consecutiveFailures, UINT timeoutMs) {
+    UINT baseMs = 100u;
+    if (consecutiveFailures <= 3u) baseMs = 20u;
+    else if (consecutiveFailures <= 10u) baseMs = 50u;
+    return std::max<UINT>(timeoutMs, baseMs);
+}
+
 class DesktopCapture {
    public:
     enum class Result { NewFrame, NoChange, Lost, Error };
@@ -92,7 +104,10 @@ class DesktopCapture {
     ComPtr<ID3D11RenderTargetView> m_outputRtv;
     UINT m_outWidth = 0, m_outHeight = 0;
     bool m_haveDesktop = false;
+    bool m_monitorNotFound = false;
+    bool m_preferHdrFallback = false;
     uint32_t m_dupFailures = 0;
+    ULONGLONG m_lastDesktopCheckMs = 0;
 
     // Cursor
     ComPtr<ID3D11ShaderResourceView> m_cursorColor;   // BGRA with alpha

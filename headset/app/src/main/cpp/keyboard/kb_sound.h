@@ -34,6 +34,7 @@ class ClickPlayer {
     void Render(int16_t* out, int frames);
 #ifdef __ANDROID__
     static aaudio_data_callback_result_t Callback(AAudioStream*, void* user, void* audio, int32_t frames);
+    static void ErrorCallback(AAudioStream*, void* user, aaudio_result_t error);
     AAudioStream* m_stream = nullptr;
 #elif !defined(__linux__)
     void* m_stream = nullptr;  // (the UI preview on Windows: no sound)
@@ -42,6 +43,7 @@ class ClickPlayer {
     std::thread m_output;
     std::atomic<bool> m_running{false};
 #endif
+    std::atomic<bool> m_restart{false};
     std::vector<int16_t> m_clicks[4];  // deep key, deep big, light key, light big
     std::mutex m_lock;
     struct Voice {

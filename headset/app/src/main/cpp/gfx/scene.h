@@ -86,6 +86,7 @@ class SceneRenderer {
     bool DrawKeptMoved(GLuint dstFbo, int dstW, int dstH, float scaleX, float scaleY, float fieldU, float fieldV,
                        float u0 = 0, float v0 = 0, float u1 = 1, float v1 = 1);
     bool ExternalGenerationReady() const { return m_externalMovedReady && m_externalTexture && m_motionTexture; }
+    bool ExternalMovedReady() const { return m_externalMovedReady; }
     void RememberExternal(GLuint texture, int width, int height, const float* crop, const VideoFoveation* foveation);
     void ClearExternal();
     bool DrawExternalMoved(GLuint dstFbo, int dstW, int dstH, float scaleX, float scaleY, float fieldU, float fieldV,

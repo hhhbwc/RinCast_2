@@ -4,6 +4,9 @@
 // sync by hand.
 #pragma once
 
+#include <algorithm>
+#include <cmath>
+
 namespace rc::bounds {
 
 // Foveation (0.0 = Auto on every end). The headset is the enforcement point - it
@@ -25,5 +28,28 @@ inline constexpr int kDesktopBitrateMax = 200;
 // Color boost maxima; the headset VR UI maps its 0-100% sliders onto these.
 inline constexpr float kVibranceMax = 0.50f;
 inline constexpr float kDarkGammaMax = 0.35f;
+
+// Audio volume and microphone noise suppression bounds shared by both ends.
+inline constexpr float kSpeakerVolumeMin = 0.0f;
+inline constexpr float kSpeakerVolumeMax = 1.5f;
+inline constexpr float kMicVolumeMin = 0.0f;
+inline constexpr float kMicVolumeMax = 3.0f;
+inline constexpr float kMicNoiseStrengthMin = 0.0f;
+inline constexpr float kMicNoiseStrengthMax = 1.0f;
+inline constexpr float kMicNoiseStrengthDefault = 0.50f;
+
+// Backwards-compatible mapping between legacy 3-level micNoiseSuppression (0/1/2)
+// and continuous micNoiseStrength (0.0 .. 1.0).
+inline constexpr float LegacyNoiseLevelToStrength(int level) {
+    if (level <= 0) return 0.0f;
+    if (level == 1) return kMicNoiseStrengthDefault;
+    return 1.0f;
+}
+
+inline int NoiseStrengthToLegacyLevel(float strength) {
+    if (!std::isfinite(strength) || strength <= 0.005f) return 0;
+    if (strength < 0.65f) return 1;
+    return 2;
+}
 
 }  // namespace rc::bounds

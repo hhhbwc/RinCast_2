@@ -175,17 +175,13 @@ inline MotionDecodeResult DecodeVrMotionMetadata(bool enabled, bool foveated, ui
     state.intervalSmoothNs = SmoothMotionInterval(state.intervalSmoothNs, state.frameNs);
     res.gate = JudgeMotionField(state.grid, state.width, state.height);
     state.consistent = res.gate.worth;
-    // A rejected field keeps whatever scattered blocks block matching produced; no gate cleaned
-    // them. Filter before anything reaches the GPU, so forcing the cadence cannot upload noise.
-    if (!state.consistent)
-        FilterMotionFieldLocalConsensus(state.grid, state.width, state.height);
-    else
-        CleanMotionOutliers(state.grid, state.width, state.height);
+    // Worthwhile fields get the outlier cleaning; gate-rejected ones keep whatever scattered
+    // blocks block matching produced. DecideFrameGeneration never draws a rejected field
+    // (rejected noise must not reach the GPU even under forced cadence), so spending the
+    // audio-thread CPU on filtering it and the GL upload on sending it was pure waste (A2).
+    if (state.consistent) CleanMotionOutliers(state.grid, state.width, state.height);
     state.moves = std::any_of(state.grid.begin(), state.grid.end(), [](int8_t v) { return v != 0; });
-    // Upload whenever the field still carries motion, even if the gate calls it inconsistent:
-    // cadence-forced generation needs the real field on the GPU.  Skipping is the
-    // decision's job (DecideFrameGeneration), not the upload's.
-    res.uploadMotion = state.moves;
+    res.uploadMotion = state.consistent && state.moves;
     return res;
 }
 

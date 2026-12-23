@@ -1,3 +1,13 @@
+add_library(rincast-input-pipe-server STATIC
+  input_pipe_server.cpp
+)
+target_include_directories(rincast-input-pipe-server PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_definitions(rincast-input-pipe-server PUBLIC UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_link_libraries(rincast-input-pipe-server PUBLIC advapi32 wintrust)
+if(MSVC)
+  target_compile_options(rincast-input-pipe-server PRIVATE /W3 /utf-8 /permissive- /Zc:__cplusplus /MP)
+endif()
+
 add_executable(rincast-capture-host
   main.cpp
 )
@@ -7,4 +17,4 @@ set_target_properties(rincast-capture-host PROPERTIES
 )
 
 target_compile_definitions(rincast-capture-host PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_link_libraries(rincast-capture-host PRIVATE rincast-capture-common advapi32 user32 d3d11 dxgi wintrust)
+target_link_libraries(rincast-capture-host PRIVATE rincast-input-pipe-server rincast-capture-common advapi32 user32 d3d11 dxgi wintrust)

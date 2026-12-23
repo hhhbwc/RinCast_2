@@ -39,7 +39,11 @@
 #include "rc/hand_skeleton.h"
 #include "rc/handshake.h"
 #include "rc/motion_field.h"
+#include "rc/mic_denoise.h"
+#include "rc/mic_gate.h"
+#include "rc/rnnoise_denoise.h"
 #include "rc/music.h"
+#include "rc/settings_bounds.h"
 #include "rc/platform.h"
 // A44 (TASK-HANDSHAKE-HARDEN-2026-11-22): the low-order defense test uses a
 // frozen copy of the wire KDF as a known-answer oracle, so it calls Monocypher
@@ -1786,8 +1790,8 @@ static void TestMotionFieldLocalConsensus() {
     std::printf("noise & 2x2 cleared, 3x3 kept+clamped, eyes isolated, guards hold\n");
 }
 
-static void TestMotionFilterRunsBeforeUpload() {
-    std::printf("motion filter runs before upload: ");
+static void TestGateRejectedFieldSkipsUpload() {
+    std::printf("gate-rejected field skips filter and upload: ");
     constexpr int w = 6, h = 4;
     std::vector<int8_t> grid;
     rc::HeadsetMotionState hs;
@@ -1806,12 +1810,16 @@ static void TestMotionFilterRunsBeforeUpload() {
         return rc::DecodeVrMotionMetadata(true, false, 100, meta, hs);
     };
 
+    // Pure noise: gate rejects it, and A2 keeps it off the GPU (no filter, no upload).
     FillScatteredNoise(grid, w, h);
     auto res = decode(grid);
     CHECK(res.decoded && !res.gate.worth && !hs.consistent);
-    CHECK(!hs.moves && !res.uploadMotion);  // pure noise must never reach the GPU
+    CHECK(!res.uploadMotion);  // gate-rejected fields are never uploaded
+    CHECK(hs.grid == grid);    // CleanMotionOutliers did not mutate the rejected grid
 
-    // A real 3x3 object survives the cleaning (clamped to <= 4 units); the noise around it does not.
+    // A scattered 3x3 object that the gate still rejects must not be filtered or uploaded
+    // either: DecideFrameGeneration never draws inconsistent fields, so the CPU/GPU work
+    // would be pure waste. The raw decoded grid stays exactly as block matching produced it.
     FillScatteredNoise(grid, w, h, 0, 0);
     for (int y = 0; y < 3; y++) {
         for (int x = 0; x < 3; x++) {
@@ -1822,18 +1830,31 @@ static void TestMotionFilterRunsBeforeUpload() {
     }
     res = decode(grid);
     CHECK(res.decoded && !res.gate.worth);
-    CHECK(res.uploadMotion && hs.moves);
-    const size_t kept[5] = {
-        size_t(0) * size_t(w) + 1,
-        size_t(1) * size_t(w) + 0,
-        size_t(1) * size_t(w) + 1,
-        size_t(1) * size_t(w) + 2,
-        size_t(2) * size_t(w) + 1,
-    };
-    for (size_t block : kept) CHECK(hs.grid[block * 2] == 2 && hs.grid[block * 2 + 1] == 0);
-    CHECK(hs.grid[(size_t(3) * size_t(w) + size_t(5)) * 2] == 0);
+    CHECK(!res.uploadMotion);
+    CHECK(hs.moves);  // the raw scattered field is left as decoded (no consensus filter ran)
     CHECK(!hs.consistent);  // the gate's verdict is untouched: only the upload changed
-    std::printf("noise dropped, local 3x3 object kept, gate verdict untouched\n");
+    CHECK(hs.grid == grid);  // CleanMotionOutliers did not mutate the rejected grid
+    {
+        rc::FrameGenerationQuota quota;
+        quota.Arm(true, 2);
+        rc::GenerationInput in{};
+        in.enabled = in.vr = in.hasFrame = in.swapchain = in.externalReady = in.keptReady = true;
+        in.motionMoves = hs.moves;
+        in.motionConsistent = hs.consistent;
+        in.motionFrameNs = 22'222'222;
+        in.sinceFrameNs = 13'888'889;
+        in.displayNs = 1e9 / 72.0;
+        in.motionIntervalSmoothNs = 22'222'222.0;
+        in.fieldWidth = rc::MotionFieldExtent(uint32_t(hs.width), uint32_t(hs.block));
+        in.fieldHeight = rc::MotionFieldExtent(uint32_t(hs.height), uint32_t(hs.block));
+        for (bool force : {false, true}) {
+            in.force = force;
+            const auto d = rc::DecideFrameGeneration(quota, in);
+            CHECK(!d.draw && d.attempt && d.inconsistent &&
+                  d.reason == rc::GenerationRejectReason::InconsistentMotion && quota.credit == 2);
+        }
+    }
+    std::printf("rejected noise and rejected 3x3 object skip filter and upload ok\n");
 }
 
 static void TestMotionDiagnosticPolicy() {
@@ -4599,6 +4620,108 @@ static void TestStaleFlushChainGate() {
         std::printf("A72 C8 clock rollback (stamp 500 ms ahead): send=%d req=%d log=%d\n",
                     g.send, g.requestKeyframe, g.log);
     }
+    // C9: chain broken with active keyframeSuppressUntilNs (SocketRefused 500 ms backoff):
+    // 35 consecutive P-frames inside the window must stay held (send=false) without
+    // requesting keyframes, wiping pacer debt, or firing the A46 breaker.
+    {
+        rc::StaleFlushState s;
+        s.chainBroken = true;
+        s.keyframeSuppressUntilNs = t0 + 500 * kMs;
+        int logCount = 0;
+        for (int i = 0; i < 35; i++) {
+            const int64_t now = t0 + i * 11 * kMs;  // 0..374 ms (< 500 ms)
+            const rc::FlushGate g = rc::StaleFlushGate(false, now + 40 * kMs, now, s);
+            CHECK(!g.send && !g.requestKeyframe && !g.resetDebt && !g.breaker);
+            if (g.log) logCount++;
+        }
+        CHECK(s.chainBroken && s.dropStreak == 0 && logCount == 1);
+        std::printf("A72 C9 broken + suppress window (35 frames): held=35 req=0 debt=0 breaker=0 logs=%d\n",
+                    logCount);
+    }
+    // C10: once nowNs reaches/passes keyframeSuppressUntilNs, Rule 2 resumes normally
+    // (requestKeyframe=true, resetDebt=true).
+    {
+        rc::StaleFlushState s;
+        s.chainBroken = true;
+        s.keyframeSuppressUntilNs = t0 + 500 * kMs;
+        const int64_t atExpiry = t0 + 500 * kMs;
+        const rc::FlushGate g = rc::StaleFlushGate(false, atExpiry + 40 * kMs, atExpiry, s);
+        CHECK(!g.send && g.requestKeyframe && g.resetDebt && !g.breaker);
+        CHECK(s.chainBroken && s.dropStreak == 1 && s.lastKeyframeReqNs == atExpiry);
+        std::printf("A72 C10 suppress window expired: send=%d req=%d debt=%d streak=%u\n",
+                    g.send, g.requestKeyframe, g.resetDebt, s.dropStreak);
+    }
+    // C11: repair frame arriving inside the suppress window goes out and clears both
+    // chainBroken and keyframeSuppressUntilNs, so subsequent frames are unaffected.
+    {
+        rc::StaleFlushState s;
+        s.chainBroken = true;
+        s.keyframeSuppressUntilNs = t0 + 500 * kMs;
+        const int64_t now = t0 + 100 * kMs;
+        const rc::FlushGate repair = rc::StaleFlushGate(true, now - 40 * kMs, now, s);
+        CHECK(repair.send && !repair.requestKeyframe && !repair.resetDebt && !repair.log && !repair.breaker);
+        CHECK(!s.chainBroken && s.keyframeSuppressUntilNs == 0 && s.dropStreak == 0);
+        const int64_t nextNow = now + 11 * kMs;
+        const rc::FlushGate next = rc::StaleFlushGate(false, nextNow + 40 * kMs, nextNow, s);
+        CHECK(next.send && !next.requestKeyframe && !next.resetDebt && !next.log && !next.breaker);
+        std::printf("A72 C11 repair inside suppress window: repairSend=%d cleared=%d nextSend=%d\n",
+                    repair.send, s.keyframeSuppressUntilNs == 0, next.send);
+    }
+    // C12: isolated transient SocketRefused on a P-frame permits one immediate IDR probe
+    // and arms a 500 ms probe backoff window.
+    {
+        int64_t probeUntilNs = 0;
+        CHECK(rc::ShouldProbeSocketRefusedKeyframe(/*wasRepair=*/false, t0, probeUntilNs));
+        CHECK(probeUntilNs == t0 + rc::kSocketRefusedBackoffNs);
+        // C13: if that probe IDR itself fails SocketRefused (even after StaleFlushGate Rule 1
+        // cleared keyframeSuppressUntilNs), or a repeat P-frame fails inside 500 ms, no
+        // immediate keyframe is requested (prevents IDR storm).
+        const int64_t t1 = t0 + 15 * kMs;
+        CHECK(!rc::ShouldProbeSocketRefusedKeyframe(/*wasRepair=*/true, t1, probeUntilNs));
+        CHECK(probeUntilNs == t1 + rc::kSocketRefusedBackoffNs);
+        const int64_t t2 = t1 + 100 * kMs;
+        CHECK(!rc::ShouldProbeSocketRefusedKeyframe(/*wasRepair=*/false, t2, probeUntilNs));
+        // C13b: the window is tumbling, not sliding. A repeat P-frame refusal inside it is
+        // suppressed WITHOUT pushing the deadline out. Sliding it would re-arm the 500 ms clock on
+        // every refusal, so a fault that outlives one frame period would suppress probing forever
+        // and the broken chain could never recover; "strictly <= 1 probe per window" is what the
+        // helper promises, and a fixed deadline is what delivers it.
+        CHECK(probeUntilNs == t1 + rc::kSocketRefusedBackoffNs);
+        const int64_t t2b = probeUntilNs - 1;  // 1 ns short of the deadline: still mute
+        CHECK(!rc::ShouldProbeSocketRefusedKeyframe(/*wasRepair=*/false, t2b, probeUntilNs));
+        CHECK(probeUntilNs == t1 + rc::kSocketRefusedBackoffNs);
+        // C14: once the 500 ms window expires, a new P-frame refusal may probe once again and the
+        // window moves to that probe's own expiry; a repair-frame refusal at/after expiry never
+        // immediately re-triggers, but it does consume the window it re-arms.
+        const int64_t t3 = t1 + rc::kSocketRefusedBackoffNs;
+        CHECK(rc::ShouldProbeSocketRefusedKeyframe(/*wasRepair=*/false, t3, probeUntilNs));
+        CHECK(probeUntilNs == t3 + rc::kSocketRefusedBackoffNs);
+        const int64_t t4 = t3 + 100 * kMs;
+        CHECK(!rc::ShouldProbeSocketRefusedKeyframe(/*wasRepair=*/true, t4, probeUntilNs));
+        CHECK(probeUntilNs == t4 + rc::kSocketRefusedBackoffNs);
+        const int64_t t5 = t4 + rc::kSocketRefusedBackoffNs;
+        CHECK(rc::ShouldProbeSocketRefusedKeyframe(/*wasRepair=*/false, t5, probeUntilNs));
+        std::printf("A72 C12-C14 SocketRefused probe throttle: ok\n");
+    }
+    // C15: clock rollback resets the SocketRefused probe window (A46 defense) without
+    // allowing a repair-frame refusal to storm.
+    {
+        int64_t probeUntilNs = t0 + 2 * rc::kSocketRefusedBackoffNs;
+        CHECK(rc::ShouldProbeSocketRefusedKeyframe(/*wasRepair=*/false, t0, probeUntilNs));
+        CHECK(probeUntilNs == t0 + rc::kSocketRefusedBackoffNs);
+        std::printf("A72 C15 SocketRefused probe clock rollback: ok\n");
+    }
+    // C16: clock rollback while chainBroken + keyframeSuppressUntilNs is active must clear
+    // the stale suppress deadline and resume Rule 2 keyframe recovery instead of freezing.
+    {
+        rc::StaleFlushState s;
+        s.chainBroken = true;
+        s.keyframeSuppressUntilNs = t0 + 2 * rc::kSocketRefusedBackoffNs;
+        const rc::FlushGate g = rc::StaleFlushGate(false, t0 + 40 * kMs, t0, s);
+        CHECK(!g.send && g.requestKeyframe && g.resetDebt && !g.breaker);
+        CHECK(s.keyframeSuppressUntilNs == 0 && s.dropStreak == 1 && s.lastKeyframeReqNs == t0);
+        std::printf("A72 C16 suppress window clock rollback: ok\n");
+    }
 }
 
 // A75 (TASK-A75-FLUSH-GRACE-2026-11-22 §2.3): an offline replay of the runs the flush rule
@@ -6741,6 +6864,27 @@ static void TestLinkPolicy() {
         rc::LinkPolicyState s2{};
         m = UpdateLinkPolicy(s2, {0.f, 36.f, 36.f, false}, S);
         CHECK(m == rc::PaceMode::Full && s2.lastReason == rc::PaceReason::Ok);
+        // NaN is also an unknown signal: never act, keep counters intact.
+        // recvFps=20 on the first two ticks arms slowSamples; the NaN tick has
+        // recvFps=72, so the old `<= 0` guard (which lets NaN through) would
+        // clear slowSamples to 0 and this assertion would fail on that mutation.
+        rc::LinkPolicyState s3{};
+        const float nan = std::numeric_limits<float>::quiet_NaN();
+        m = UpdateLinkPolicy(s3, {72.f, 36.f, 20.f, false}, S);
+        m = UpdateLinkPolicy(s3, {72.f, 36.f, 20.f, false}, 2 * S);
+        CHECK(m == rc::PaceMode::Full && s3.slowGameTicks == 2 && s3.slowSamples == 2);
+        m = UpdateLinkPolicy(s3, {nan, 72.f, 72.f, false}, 3 * S);
+        CHECK(m == rc::PaceMode::Full && s3.lastReason == rc::PaceReason::Ok &&
+              s3.slowGameTicks == 2 && s3.slowSamples == 2);
+        m = UpdateLinkPolicy(s3, {72.f, 36.f, 72.f, false}, 4 * S);
+        CHECK(m == rc::PaceMode::HalfWithGeneration && s3.lastReason == rc::PaceReason::GameSlow);
+        CHECK(rc::SuggestStartFps(nan, 60) == 0.f);
+        // Unknown game rate must hold both counters even when targetFps <= kExitGapFps.
+        rc::LinkPolicyState s4{};
+        s4.smoothedGameFps = 4.f;
+        s4.mode = rc::PaceMode::HalfWithGeneration;
+        for (int64_t t = S; t <= 3 * S; t += S) UpdateLinkPolicy(s4, {4.f, 0.f, 4.f, false}, t);
+        CHECK(s4.mode == rc::PaceMode::HalfWithGeneration && s4.recoveredTicks == 0);
     }
     // 8. shortfall no longer gates entry (TASK-POLICY-FIX-TESTS-2026-11-20):
     //    recv 66 pins shortfall at exactly 6, yet the game's 3 consecutive low
@@ -7236,8 +7380,9 @@ static void TestFrameGenerationCorruptionRegressions() {
 
     // Case A: stream < 60 fps (in.force = true) + noisy/conflicting field where JudgeMotionField
     // returns !worth with high spread and only a 2x2 block-matching noise patch exists.
-    // FilterMotionFieldLocalConsensus (agree >= 4) must zero the 2x2 noise patch -> state.moves == false
-    // -> DecideFrameGeneration rejects with NoMotion (zero colored-dot artifacts).
+    // Under A2, gate-rejected fields skip CleanMotionOutliers and GPU upload (uploadMotion == false),
+    // keep the raw decoded grid intact (state.moves == true, state.consistent == false), and
+    // DecideFrameGeneration still rejects with InconsistentMotion (zero colored-dot artifacts).
     {
         constexpr int w = 16, h = 8;
         std::vector<int8_t> rawGrid(size_t(w) * size_t(h) * 2u, 0);
@@ -7282,10 +7427,10 @@ static void TestFrameGenerationCorruptionRegressions() {
         CHECK(!decoded.gate.worth);
         CHECK(decoded.gate.spread > 0);
         CHECK(!state.consistent);
-        // Local consensus (agree >= 4) zeroes both the 2x2 noise patch and isolated conflicting blocks.
-        CHECK(!state.moves);
+        // A2: gate-rejected field is neither filtered nor uploaded; raw decoded grid is preserved.
+        CHECK(state.moves);
         CHECK(!decoded.uploadMotion);
-        CHECK(std::all_of(state.grid.begin(), state.grid.end(), [](int8_t v) { return v == 0; }));
+        CHECK(state.grid == rawGrid);
 
         const double displayNs = 1e9 / 72.0;
         CHECK(rc::ShouldForceFrameGeneration(state.intervalSmoothNs, state.frameNs, displayNs));
@@ -7311,14 +7456,14 @@ static void TestFrameGenerationCorruptionRegressions() {
             const auto d = rc::DecideFrameGeneration(quota, in);
             CHECK(!d.draw);
             CHECK(d.attempt);
-            CHECK(!d.inconsistent);
-            CHECK(d.reason == rc::GenerationRejectReason::NoMotion);
+            CHECK(d.inconsistent);
+            CHECK(d.reason == rc::GenerationRejectReason::InconsistentMotion);
             CHECK(quota.credit == 2);
         }
 
-        // Case A2: real 3x3 moving object amidst scattered noise on a rejected field survives
-        // local consensus with magnitudes clamped to 4 units (~16 px) - the decoder still
-        // uploads it, but the decision must still refuse to draw a gate-rejected field.
+        // Case A2: real 3x3 moving object amidst scattered noise on a gate-rejected field is
+        // also neither filtered nor uploaded (A2), and DecideFrameGeneration must still refuse
+        // to draw it under both normal and forced cadence.
         for (int y = 2; y <= 4; y++) {
             for (int x = 2; x <= 4; x++) setBlock(x, y, 10, 0);
         }
@@ -7333,9 +7478,10 @@ static void TestFrameGenerationCorruptionRegressions() {
         rc::HeadsetMotionState state3x3{};
         const auto decoded3x3 = rc::DecodeVrMotionMetadata(true, false, trackingNs, packet3x3, state3x3);
         CHECK(decoded3x3.decoded && !decoded3x3.gate.worth && !state3x3.consistent);
-        CHECK(state3x3.moves && decoded3x3.uploadMotion);
-        CHECK(state3x3.grid[(3u * w + 3u) * 2u] == 4 && state3x3.grid[(3u * w + 3u) * 2u + 1u] == 0);
-        CHECK(state3x3.grid[(0u * w + 0u) * 2u] == 0 && state3x3.grid[(0u * w + 0u) * 2u + 1u] == 0);
+        CHECK(state3x3.moves && !decoded3x3.uploadMotion);
+        CHECK(state3x3.grid == rawGrid);
+        CHECK(state3x3.grid[(3u * w + 3u) * 2u] == 10 && state3x3.grid[(3u * w + 3u) * 2u + 1u] == 0);
+        CHECK(state3x3.grid[(0u * w + 0u) * 2u] == -6 && state3x3.grid[(0u * w + 0u) * 2u + 1u] == 5);
 
         in.motionMoves = state3x3.moves;
         in.motionConsistent = state3x3.consistent;
@@ -8422,7 +8568,10 @@ static void TestVrConfigComboSweep() {
                               slowPath, "desktop bitrate split wrong");
                     A12_CHECK(dc.fps == std::clamp(kFps, 30.f, 120.f), "A-desktop", b, n, gazeFovea, slowPath,
                               "desktop fps outside the clamp");
-                    A12_CHECK(dc.codec == codec && dc.tenBit == (st.tenBit && codec != rc::VideoCodec::H264),
+                    const bool desktopTenBit =
+                        st.tenBit && ((codec == rc::VideoCodec::HEVC && caps.hevc10) ||
+                                      (codec == rc::VideoCodec::AV1 && caps.av110));
+                    A12_CHECK(dc.codec == codec && dc.tenBit == desktopTenBit,
                               "A-desktop", b, n, gazeFovea, slowPath, "desktop codec/tenBit wrong");
                     A12_CHECK(dc.profile == rc::ProfileFromId(pc.streamProfile) && dc.pace && !dc.cheapEncode &&
                                   dc.adaptiveQuant == pc.adaptiveQuantization &&
@@ -8480,11 +8629,12 @@ static void TestConfigCouplingCases() {
         decFull.h264 = decFull.hevc = decFull.hevc10 = true;
         const auto autoCodec = rcs::ChooseStreamCodec(full, decFull, true, "auto");
         CHECK(autoCodec == rc::VideoCodec::HEVC);
-        // auto with tenBit but a headset without Main10: H264 (the codec ok() gate
-        // refuses 10-bit HEVC) - tenBit dropped at the config layer, still legal.
+        // auto with tenBit but a headset without Main10: prefers 8-bit HEVC (dropped at the config
+        // layer) over H.264 - tenBit dropped at the config layer, still legal.
         const auto autoNo10 = rcs::ChooseStreamCodec(full, decNo10, true, "auto");
-        CHECK(autoNo10 == rc::VideoCodec::H264);
-        const auto buildNo10 = rcs::BuildVrStreamConfig(pc, st, autoNo10, false, false, 100, kEyeW, kEyeH, 72.f);
+        CHECK(autoNo10 == rc::VideoCodec::HEVC);
+        const auto buildNo10 =
+            rcs::BuildVrStreamConfigGuarded(pc, st, autoNo10, false, false, 100, kEyeW, kEyeH, 72.f, full, decNo10);
         CHECK(!buildNo10.cfg.tenBit);
         const auto h264Only = rcs::ChooseStreamCodec(h264OnlyCaps, caps, true, "auto");
         CHECK(h264Only == rc::VideoCodec::H264);
@@ -8612,6 +8762,146 @@ static void TestConfigCouplingCases() {
         CHECK(snap.encoderTargetKbps <= 20000 && snap.encoderTargetKbps >= 10000);
         std::printf("A12 case 5: fec 20%% + 20 Mbps -> wire %.1f KB, encoder target %u kbps in [10000, 20000]\n",
                     wire / 1024.0, snap.encoderTargetKbps);
+    }
+
+    // 6. Desktop 10-bit positive truth table (R32 gate review P1-4): the A12 sweep always runs with
+    //    the default ClientCaps (hevc10/av110 = false), so every dc.tenBit observed there is false -
+    //    the TRUE branch of the desktop 10-bit rule had zero coverage, and the sweep's oracle
+    //    mirrors stream_config.h's formula (a tautology). The expected values below are literals
+    //    transcribed from the requirement sentence instead: "the desktop stream is 10-bit iff the
+    //    user asked for 10-bit AND the codec that actually got chosen has a 10-bit profile the
+    //    device positively reports (HEVC -> hevc10, AV1 -> av110); H.264 has no 10-bit path." The
+    //    wantCodec column is hand-derived rung-by-rung from the codec ladder.
+    {
+        rcs::Settings pc;
+        rcs::EncoderCaps full;
+        full.h264 = full.hevc = full.av1 = full.hevc10 = full.av110 = true;
+        rcs::MonitorInfo mon;
+        mon.index = 0;
+        mon.width = 2560;
+        mon.height = 1440;
+        const double totalPixels = double(mon.width) * mon.height;
+        struct Row {
+            bool ask10;
+            const char* pref;
+            bool devHevc10;
+            bool devAv110;
+            rc::VideoCodec wantCodec;
+            bool wantTenBit;
+        };
+        // dec has h264+hevc+av1 (8-bit) true in every row; only the two 10-bit bits vary - that
+        // isolates the 10-bit rule from the 8-bit ladder.
+        const Row rows[] = {
+            //  ask  pref     hevc10 av110  codec   tenBit  (why, from the requirement + ladder)
+            {true,  "hevc", true,  false, rc::VideoCodec::HEVC, true},   // pref met at 10-bit
+            {true,  "hevc", false, false, rc::VideoCodec::HEVC, false},  // no hevc10 -> 8-bit HEVC rung
+            {true,  "av1",  false, true,  rc::VideoCodec::AV1,  true},   // pref met at 10-bit
+            {true,  "av1",  false, false, rc::VideoCodec::AV1,  false},  // no av110 -> 8-bit AV1 rung
+            {true,  "av1",  true,  false, rc::VideoCodec::HEVC, true},   // av110 gone, Main10 HEVC there:
+                                                                         // the 10-bit ask survives via HEVC
+            {true,  "auto", false, true,  rc::VideoCodec::AV1,  true},   // auto: AV1 Main10 when no hevc10
+            {true,  "auto", false, false, rc::VideoCodec::HEVC, false},  // nothing 10-bit: 8-bit HEVC, never H264
+            {false, "hevc", true,  true,  rc::VideoCodec::HEVC, false},  // user OFF stays OFF on a 10-bit device
+        };
+        int rowNo = 0;
+        for (const Row& r : rows) {
+            ++rowNo;
+            rcs::ClientCaps dec;  // defaults: h264=true, hevc=true, hevc10/av1/av110=false
+            dec.av1 = true;
+            dec.hevc10 = r.devHevc10;
+            dec.av110 = r.devAv110;
+            const rc::VideoCodec codec = rcs::ChooseStreamCodec(full, dec, r.ask10, r.pref);
+            CHECK(codec == r.wantCodec);
+            if (codec != r.wantCodec)
+                std::printf("A12 case 6 row %d: codec %d, want %d\n", rowNo, int(codec), int(r.wantCodec));
+            st.tenBit = r.ask10;
+            const rcs::DesktopStreamConfig dc = rcs::BuildDesktopStreamConfig(
+                pc, st, codec, /*slowPath=*/false, /*vrInFlight=*/false, mon, totalPixels, 1, dec);
+            CHECK(dc.codec == codec);
+            CHECK(dc.tenBit == r.wantTenBit);
+            if (dc.tenBit != r.wantTenBit)
+                std::printf("A12 case 6 row %d: desktop tenBit %d, want %d\n", rowNo, int(dc.tenBit),
+                            int(r.wantTenBit));
+        }
+        st.tenBit = false;
+        std::printf("A12 case 6: desktop tenBit truth table (8 rows incl. both positive 10-bit paths) verified\n");
+    }
+
+    // 7. Explicit codec preference against a device missing that capability (R32 gate review P1-5:
+    //    these fallback rungs had zero coverage). Expected values derived rung-by-rung from the
+    //    stream_config.h ladder and written here by hand.
+    {
+        rcs::Settings pc;
+        rcs::EncoderCaps full;
+        full.h264 = full.hevc = full.av1 = full.hevc10 = full.av110 = true;
+        auto dec = [](bool hevc, bool hevc10, bool av1, bool av110) {
+            rcs::ClientCaps c;
+            c.h264 = true;
+            c.hevc = hevc;
+            c.hevc10 = hevc10;
+            c.av1 = av1;
+            c.av110 = av110;
+            return c;
+        };
+        // pref "hevc", device without HEVC at all but 8-bit AV1 there: AV1 beats the H264 floor.
+        CHECK(rcs::ChooseStreamCodec(full, dec(false, false, true, false), false, "hevc") == rc::VideoCodec::AV1);
+        CHECK(rcs::ChooseStreamCodec(full, dec(false, false, true, false), true, "hevc") == rc::VideoCodec::AV1);
+        // pref "av1", device without AV1 but HEVC there: HEVC (ask10 falls to the 8-bit rung).
+        CHECK(rcs::ChooseStreamCodec(full, dec(true, false, false, false), false, "av1") == rc::VideoCodec::HEVC);
+        CHECK(rcs::ChooseStreamCodec(full, dec(true, false, false, false), true, "av1") == rc::VideoCodec::HEVC);
+        // pref "av1", neither codec decodable: last resort H264 - never a codec the device cannot open.
+        CHECK(rcs::ChooseStreamCodec(full, dec(false, false, false, false), true, "av1") == rc::VideoCodec::H264);
+        // Encoder (GPU) without AV1: an explicit av1 ask must never pick AV1 even though the headset
+        // answers av1/av110=true; HEVC Main10 is the ladder's answer.
+        rcs::EncoderCaps noAv1;
+        noAv1.h264 = noAv1.hevc = noAv1.hevc10 = true;
+        CHECK(rcs::ChooseStreamCodec(noAv1, dec(true, true, true, true), true, "av1") == rc::VideoCodec::HEVC);
+        // pref "hevc" + ask10, device hevc10 but GPU without hevc10: 10-bit rungs miss -> 8-bit HEVC,
+        // and the guarded builder must clear tenBit (HEVC-side of the guard, encoder half).
+        rcs::EncoderCaps encNoHevc10;
+        encNoHevc10.h264 = encNoHevc10.hevc = encNoHevc10.av1 = encNoHevc10.av110 = true;
+        const auto decF = dec(true, true, false, false);
+        const auto c7 = rcs::ChooseStreamCodec(encNoHevc10, decF, true, "hevc");
+        CHECK(c7 == rc::VideoCodec::HEVC);
+        rcs::ClientStreamSettings st7 = st;
+        st7.tenBit = true;
+        const auto b7 = rcs::BuildVrStreamConfigGuarded(pc, st7, c7, false, false, 100, kEyeW, kEyeH, 72.f,
+                                                        encNoHevc10, decF);
+        CHECK(b7.cfg.codec == rc::VideoCodec::HEVC);
+        CHECK(!b7.cfg.tenBit);
+        // Positive control: same ask with an encoder that has hevc10 -> the 10-bit survives the guard.
+        const auto b7p = rcs::BuildVrStreamConfigGuarded(pc, st7, rc::VideoCodec::HEVC, false, false, 100, kEyeW,
+                                                         kEyeH, 72.f, full, decF);
+        CHECK(b7p.cfg.tenBit);
+    }
+
+    // 8. AV1 half of the guarded 10-bit clear (A15 pinned only the HEVC half; the header rule is
+    //    "clear unless BOTH enc.av110 and dec.av110"): encoder-only gap, device-only gap, positive.
+    {
+        rcs::Settings pc;
+        rcs::EncoderCaps encNoAv10;
+        encNoAv10.h264 = encNoAv10.hevc = encNoAv10.av1 = true;
+        rcs::ClientCaps decAv10;
+        decAv10.av1 = decAv10.av110 = true;
+        rcs::ClientStreamSettings st8 = st;
+        st8.tenBit = true;
+        const auto gEnc = rcs::BuildVrStreamConfigGuarded(pc, st8, rc::VideoCodec::AV1, false, false, 100, kEyeW,
+                                                          kEyeH, 72.f, encNoAv10, decAv10);
+        CHECK(gEnc.cfg.codec == rc::VideoCodec::AV1);
+        CHECK(!gEnc.cfg.tenBit);  // encoder cannot produce AV1 Main10 -> cleared
+        rcs::EncoderCaps fullEnc;
+        fullEnc.h264 = fullEnc.hevc = fullEnc.av1 = fullEnc.hevc10 = fullEnc.av110 = true;
+        rcs::ClientCaps decNoAv10;
+        decNoAv10.av1 = true;  // av110 stays false (default)
+        const auto gDec = rcs::BuildVrStreamConfigGuarded(pc, st8, rc::VideoCodec::AV1, false, false, 100, kEyeW,
+                                                          kEyeH, 72.f, fullEnc, decNoAv10);
+        CHECK(!gDec.cfg.tenBit);  // device cannot decode Main10 -> cleared even with a capable GPU
+        rcs::ClientCaps decBoth;
+        decBoth.av1 = decBoth.av110 = true;
+        const auto gOk = rcs::BuildVrStreamConfigGuarded(pc, st8, rc::VideoCodec::AV1, false, false, 100, kEyeW,
+                                                         kEyeH, 72.f, fullEnc, decBoth);
+        CHECK(gOk.cfg.tenBit);  // both sides ready -> kept
+        st.tenBit = false;      // shared st stays as the later cases expect (case 1 restored it)
     }
 
     CHECK(g_a12Fails.empty());
@@ -9675,13 +9965,14 @@ static void TestTransportRobustPacketizer() {
         const size_t sent = pkt.SendFrame(1, VideoCodec::HEVC, 0, 1, &meta, sizeof(meta), data, sizeof(data));
         CHECK(sent == 0);
         CHECK(pkt.SendFailures() == 1);
+        CHECK(!pkt.LastSendWasPartial());
         CHECK(conn.Stats().packetsSent == 0);
         CHECK(conn.Stats().bytesSent == 0);
     }
 
     // --- T-57 (2): unopened UdpSocket, multi-fragment + FEC=25 (group=4) ---
-    // Covers 6-frag/2-parity (attempted=8), 5-frag/1-parity (attempted=6), and 1-frag/0-parity (attempted=1),
-    // plus cumulative SendFailures across repeated failed frames.
+    // A refused first datagram aborts the frame, so each failed frame adds one SendFailure
+    // rather than one per fragment.
     {
         UdpSocket dead;
         CHECK(!dead.IsOpen());
@@ -9709,11 +10000,13 @@ static void TestTransportRobustPacketizer() {
             VrFrameMetadata meta{};
             const size_t bitstreamSize = c.dataFrags * fragPayload - 2 - sizeof(meta);
             std::vector<uint8_t> frame(bitstreamSize, 0x5B);
-            const size_t attempted = c.dataFrags + c.parityFrags;
             const size_t sent = pkt.SendFrame(rc::kVrStreamId, VideoCodec::HEVC, 0, 1, &meta, sizeof(meta),
                                               frame.data(), frame.size());
             CHECK(sent == 0);
-            CHECK(pkt.SendFailures() == attempted);
+            // A refused datagram aborts the rest of the frame so later fragments do not each
+            // wait out SO_SNDTIMEO. One failure is enough to prove the socket never took it.
+            CHECK(pkt.SendFailures() == 1);
+            CHECK(!pkt.LastSendWasPartial());
             CHECK(conn.Stats().packetsSent == 0);
             CHECK(conn.Stats().bytesSent == 0);
         }
@@ -9729,10 +10022,10 @@ static void TestTransportRobustPacketizer() {
             std::vector<uint8_t> frame5(5 * fragPayload - 2 - sizeof(meta), 0x5C);
             CHECK(pkt.SendFrame(rc::kVrStreamId, VideoCodec::HEVC, 0, 1, &meta, sizeof(meta), frame6.data(),
                                 frame6.size()) == 0);
-            CHECK(pkt.SendFailures() == 8);
+            CHECK(pkt.SendFailures() == 1);
             CHECK(pkt.SendFrame(rc::kVrStreamId, VideoCodec::HEVC, 0, 2, &meta, sizeof(meta), frame5.data(),
                                 frame5.size()) == 0);
-            CHECK(pkt.SendFailures() == 14);
+            CHECK(pkt.SendFailures() == 2);
             CHECK(conn.Stats().packetsSent == 0);
             CHECK(conn.Stats().bytesSent == 0);
         }
@@ -9812,7 +10105,7 @@ static void TestTransportRobustPacketizer() {
         std::vector<uint8_t> frame6(6 * fragPayload - 2 - sizeof(meta), 0x5D);
         CHECK(pkt.SendFrame(rc::kVrStreamId, VideoCodec::HEVC, 0, 2, &meta, sizeof(meta), frame6.data(),
                             frame6.size()) == 0);
-        CHECK(pkt.SendFailures() == 9);
+        CHECK(pkt.SendFailures() == 2);
         CHECK(conn.Stats().packetsSent == 0);
         CHECK(conn.Stats().bytesSent == 0);
     }
@@ -10166,6 +10459,25 @@ static void TestConnectionHardening() {
         CHECK(conn.Stats().packetsReceived == before.packetsReceived + 1);
     }
 
+    // --- 5.6: null-pointer guards and overflow-safe Pong timestamp handling. ---
+    {
+        const uint32_t sid = 0xA49'00005;
+        Connection conn(&dead, kInjectFrom, sid, keys, true, kMaxDatagramLan);
+        CHECK(!conn.HandleDatagram(nullptr, sizeof(PacketHeader) + kMacSize, kInjectFrom));
+        CHECK(!conn.Send(PacketType::Ping, nullptr, 8));
+        CHECK(!conn.Send2(PacketType::Ping, "a", 1, nullptr, 4));
+        PeerInjector in(conn, keys.clientToServer, sid);
+        // Crafted Pong with high-bit originalSenderTimeNs must be rejected without signed UB.
+        PongPayload badOrigin{uint64_t(INT64_MIN), uint64_t(NowNs()), 1};
+        CHECK(in.Send(reinterpret_cast<const uint8_t*>(&badOrigin), sizeof(badOrigin), PacketType::Pong));
+        CHECK(conn.Stats().rttMs == 0.0);
+        // Crafted Pong with valid origin but high-bit responderTimeNs updates RTT without UB.
+        const uint64_t nowU = uint64_t(std::max<int64_t>(NowNs(), 10'000'000LL));
+        PongPayload badResponder{nowU - 5'000'000ULL, uint64_t(INT64_MIN), 2};
+        CHECK(in.Send(reinterpret_cast<const uint8_t*>(&badResponder), sizeof(badResponder), PacketType::Pong));
+        CHECK(conn.Stats().rttMs > 0.0);
+    }
+
     std::printf("A49 connection hardening: chunk bounds, 4 MB cap, MTU floor, stats truth, version gate\n");
 }
 
@@ -10404,15 +10716,15 @@ static void TestAdaptiveFecClosedLoopSim() {
         // 30 s of zero loss AND zero recoveries: one rung down.
         for (int i = 0; i < 110; ++i) fb(0, 0);  // +11 s -> idle run ~31 s
         CHECK(fs.currentPercent == 2);
-        // The step interval (5 s) paces the next rung; nothing happens before it.
+        // With basePercent=5 (>0), idle decay floors at the 2% canary rung rather than dropping to 0%.
         for (int i = 0; i < 40; ++i) fb(0, 0);
         CHECK(fs.currentPercent == 2);
         for (int i = 0; i < 20; ++i) fb(0, 0);
-        CHECK(fs.currentPercent == 0);
-        // It cannot go negative, however long the link stays clean.
+        CHECK(fs.currentPercent == 2);
+        // Even after prolonged clean traffic, parity stays alive at 2%.
         for (int i = 0; i < 200; ++i) fb(0, 0);
-        CHECK(fs.currentPercent == 0);
-        // Fresh single-fragment loss from 0% escalates immediately back to 5%.
+        CHECK(fs.currentPercent == 2);
+        // Fresh single-fragment loss from 2% escalates immediately back to 5%.
         fb(0, 1);
         CHECK(fs.currentPercent == 5);
 
@@ -11055,12 +11367,53 @@ static void TestBatchCRegressions() {
 
         // Reset() allows a new encoder sequence starting at frame 0/1 to complete cleanly.
         r.Reset();
+        CHECK(!r.HasPendingLoss());
         got.clear();
         auto f1a = makeFrag(1, 0, 2, frag0);
         auto f1b = makeFrag(1, 1, 2, frag1);
         r.HandleFragment(f1a.data(), f1a.size());
         r.HandleFragment(f1b.data(), f1b.size());
         CHECK(got.size() == 1 && got[0].frameIndex == 1);
+        CHECK(!r.HasPendingLoss());
+        (void)r.TakeStats();
+
+        // P4: frame-number gap immediately sets HasPendingLoss(); Expire() consumes it once
+        //     without double-counting framesLost on subsequent Expire() calls.
+        auto f3a = makeFrag(3, 0, 2, frag0);
+        auto f3b = makeFrag(3, 1, 2, frag1);
+        r.HandleFragment(f3a.data(), f3a.size());
+        CHECK(!r.HasPendingLoss());
+        r.HandleFragment(f3b.data(), f3b.size());
+        CHECK(r.HasPendingLoss());
+        const int64_t now0 = NowNs();
+        CHECK(r.Expire(now0, 80'000'000LL));
+        CHECK(!r.HasPendingLoss());
+        CHECK(!r.Expire(now0 + 20'000'000LL, 80'000'000LL));
+        const auto gapStats = r.TakeStats();
+        CHECK(gapStats.framesLost == 1);
+
+        // P4: partial frame timeout detected at 81 ms by Expire(); follow-up Expire() at 100 ms
+        //     does not double-count the expired frame.
+        auto f4a = makeFrag(4, 0, 2, frag0);
+        r.HandleFragment(f4a.data(), f4a.size());
+        CHECK(!r.HasPendingLoss());
+        const int64_t tPartial = NowNs();
+        CHECK(!r.Expire(tPartial + 70'000'000LL, 80'000'000LL));
+        CHECK(r.Expire(tPartial + 85'000'000LL, 80'000'000LL));
+        CHECK(!r.HasPendingLoss());
+        CHECK(!r.Expire(tPartial + 105'000'000LL, 80'000'000LL));
+        const auto expStats = r.TakeStats();
+        CHECK(expStats.framesLost == 1);
+        CHECK(expStats.fragmentsLost == 1);
+
+        // Reset() clears an unconsumed pending loss flag.
+        auto f6a = makeFrag(6, 0, 2, frag0);
+        auto f6b = makeFrag(6, 1, 2, frag1);
+        r.HandleFragment(f6a.data(), f6a.size());
+        r.HandleFragment(f6b.data(), f6b.size());
+        CHECK(r.HasPendingLoss());
+        r.Reset();
+        CHECK(!r.HasPendingLoss());
     }
 
     // 2. MotionField even-grid invariant via production rc::StereoMotionGridWidth:
@@ -11468,6 +11821,315 @@ static void TestExtremeFuzzAndThroughputStress() {
 #endif
 }
 
+void TestMicDenoiseAndSoftLimiter() {
+    // SoftLimitSample: exact linear inside knee, strictly monotonic C1 shoulder past 300% boost.
+    CHECK(rc::SoftLimitSample(0.0f) == 0.0f);
+    CHECK(std::fabs(rc::SoftLimitSample(0.85f, 0.85f) - 0.85f) < 1e-6f);
+    CHECK(std::fabs(rc::SoftLimitSample(-0.5f, 0.85f) + 0.5f) < 1e-6f);
+    const float s15 = rc::SoftLimitSample(1.5f, 0.85f);
+    const float s25 = rc::SoftLimitSample(2.5f, 0.85f);
+    const float s30 = rc::SoftLimitSample(3.0f, 0.85f);
+    CHECK(s15 > 0.85f && s15 < s25 && s25 < s30 && s30 < 1.0f);
+    CHECK(rc::SoftLimitSample(std::numeric_limits<float>::quiet_NaN()) == 0.0f);
+    CHECK(rc::SoftLimitSample(std::numeric_limits<float>::infinity()) == 0.0f);
+    CHECK(rc::SoftLimitSample(-std::numeric_limits<float>::infinity()) == 0.0f);
+
+    // Legacy noise level <-> continuous strength round-trip.
+    CHECK(rc::bounds::LegacyNoiseLevelToStrength(0) == 0.0f);
+    CHECK(std::fabs(rc::bounds::LegacyNoiseLevelToStrength(1) - 0.50f) < 1e-6f);
+    CHECK(rc::bounds::LegacyNoiseLevelToStrength(2) == 1.0f);
+    CHECK(rc::bounds::NoiseStrengthToLegacyLevel(0.0f) == 0);
+    CHECK(rc::bounds::NoiseStrengthToLegacyLevel(0.50f) == 1);
+    CHECK(rc::bounds::NoiseStrengthToLegacyLevel(0.90f) == 2);
+
+    // MicDenoiseDd: stronger suppression cuts stationary fan/AC noise more deeply
+    // while preserving a sudden speech-band onset.
+    constexpr int kSr = 48000;
+    constexpr int kFrames = 240;  // 2.4s @ 10ms frames
+    constexpr int kFrameLen = 480;
+    std::vector<float> baseNoise(kFrames * kFrameLen);
+    std::mt19937 rng(42);
+    std::normal_distribution<float> dist(0.0f, 1.0f);
+    float lp = 0.0f;
+    for (size_t i = 0; i < baseNoise.size(); ++i) {
+        lp = 0.85f * lp + 0.15f * dist(rng);
+        float t = static_cast<float>(i) / static_cast<float>(kSr);
+        float hum = 0.04f * std::sin(2.0f * 3.14159265f * 180.0f * t);
+        baseNoise[i] = 0.08f * lp + hum;
+    }
+    auto measure = [&](float strength, float& noiseDb, float& onsetRatio) {
+        rc::MicDenoiseDd dd;
+        dd.SetStrength(strength);
+        std::vector<float> buf = baseNoise;
+        const int speechStart = 180 * kFrameLen;
+        const int speechLen = 20 * kFrameLen;
+        for (int i = 0; i < speechLen; ++i) {
+            float t = static_cast<float>(i) / static_cast<float>(kSr);
+            float env = std::min(1.0f, static_cast<float>(i) / 480.0f);
+            buf[speechStart + i] += env * (0.28f * std::sin(2.0f * 3.14159265f * 650.0f * t) +
+                                           0.18f * std::sin(2.0f * 3.14159265f * 1400.0f * t));
+        }
+        std::vector<float> out = buf;
+        for (int f = 0; f < kFrames; ++f)
+            dd.Process(out.data() + f * kFrameLen);
+        double inNoise = 0.0, outNoise = 0.0;
+        for (int i = 100 * kFrameLen; i < 170 * kFrameLen; ++i) {
+            inNoise += baseNoise[i] * baseNoise[i];
+            outNoise += out[i] * out[i];
+        }
+        noiseDb = static_cast<float>(10.0 * std::log10((outNoise + 1e-12) / (inNoise + 1e-12)));
+        double inOnset = 0.0, outOnset = 0.0;
+        for (int i = speechStart + 240; i < speechStart + 240 + 4 * kFrameLen; ++i) {
+            inOnset += buf[i] * buf[i];
+            outOnset += out[i] * out[i];
+        }
+        onsetRatio = static_cast<float>(std::sqrt((outOnset + 1e-12) / (inOnset + 1e-12)));
+    };
+    float db0 = 0.f, onset0 = 0.f, db50 = 0.f, onset50 = 0.f, db100 = 0.f, onset100 = 0.f;
+    measure(0.0f, db0, onset0);
+    measure(0.5f, db50, onset50);
+    measure(1.0f, db100, onset100);
+    CHECK(std::fabs(db0) < 0.1f);
+    CHECK(db50 < -10.0f);
+    CHECK(db100 < db50 - 4.0f);
+    CHECK(onset50 > 0.65f && onset100 > 0.60f);
+
+    // 100% suppression must not behave like a 30 dB on/off gate: modulated syllables stay within
+    // a tight level band and the attenuation depth is bounded (the old floor/overSub reached
+    // -28..-39 dB and let a soft word collapse while the next louder one came back at full gain).
+    {
+        constexpr int kModFrames = 300;
+        std::vector<float> mod(size_t(kModFrames) * kFrameLen);
+        for (size_t i = 0; i < mod.size(); ++i) mod[i] = baseNoise[i % baseNoise.size()] * 0.85f;
+        struct Seg { int a, b; };
+        std::vector<Seg> syl;
+        int pos = 90 * kFrameLen;
+        for (int s = 0; s < 6; ++s) {
+            const int len = 18 * kFrameLen;
+            for (int i = 0; i < len; ++i) {
+                const float t = static_cast<float>(pos + i) / static_cast<float>(kSr);
+                const float env = std::min(1.0f, static_cast<float>(i) / 480.0f) *
+                                  std::min(1.0f, static_cast<float>(len - i) / 960.0f);
+                mod[size_t(pos + i)] += env * (0.20f * std::sin(2.0f * 3.14159265f * 220.0f * t) +
+                                               0.16f * std::sin(2.0f * 3.14159265f * 660.0f * t) +
+                                               0.10f * std::sin(2.0f * 3.14159265f * 1540.0f * t));
+            }
+            syl.push_back({pos, pos + len});
+            pos += len + 7 * kFrameLen;  // 70 ms gap
+        }
+        rc::MicDenoiseDd dd;
+        dd.SetStrength(1.0f);
+        std::vector<float> out = mod;
+        for (int f = 0; f < kModFrames; ++f) dd.Process(out.data() + size_t(f) * kFrameLen);
+        auto segRms = [](const std::vector<float>& v, int a, int b) {
+            double s = 0.0;
+            for (int i = a; i < b; ++i) s += double(v[size_t(i)]) * v[size_t(i)];
+            return std::sqrt(s / std::max(1, b - a));
+        };
+        float gmin = 99.f, gmax = -99.f, gsum = 0.f;
+        for (const auto& s : syl) {
+            const float g = static_cast<float>(20.0 * std::log10(std::max(
+                1e-9, segRms(out, s.a, s.b) / std::max(1e-9, segRms(mod, s.a, s.b)))));
+            gmin = std::min(gmin, g);
+            gmax = std::max(gmax, g);
+            gsum += g;
+        }
+        const float gmean = gsum / 6.0f;
+        const float gapGain = static_cast<float>(20.0 * std::log10(std::max(
+            1e-9, segRms(out, syl[2].b, syl[2].b + 6 * kFrameLen) /
+                      std::max(1e-9, segRms(mod, syl[2].b, syl[2].b + 6 * kFrameLen)))));
+        CHECK(gmean > -6.0f && gmean <= 0.05f);
+        CHECK(gmin > -6.5f);
+        CHECK(gmax - gmin < 4.0f);
+        CHECK(gapGain > -20.0f);
+        std::printf("mic denoise modulated speech @100%%: mean=%.1f dB range=[%.1f..%.1f] gap=%.1f dB ok\n",
+                    gmean, gmin, gmax, gapGain);
+    }
+
+    // Noise gate thresholds: measured on pre-suppression RMS (caller contract), bounded depth.
+    {
+        const auto g0 = rc::MicGateThresholdsFor(0.006f, 0.0f);
+        const auto g25 = rc::MicGateThresholdsFor(0.006f, 0.25f);
+        const auto g50 = rc::MicGateThresholdsFor(0.006f, 0.5f);
+        const auto g100 = rc::MicGateThresholdsFor(0.006f, 1.0f);
+        CHECK(g0.openRms < g25.openRms && g25.openRms < g50.openRms && g100.openRms > g50.openRms);
+        CHECK(g50.closeRms < g50.openRms && g100.closeRms < g100.openRms);
+        CHECK(g50.floorGain > 0.30f && g50.floorGain < 0.34f);
+        CHECK(g100.floorGain > 0.099f && g100.floorGain < 0.101f);
+        CHECK(g0.floorGain <= 0.6001f);
+        CHECK(rc::MicGateThresholdsFor(0.05f, 1.0f).openRms == rc::MicGateThresholdsFor(0.012f, 1.0f).openRms);
+        CHECK(rc::MicGateThresholdsFor(-1.0f, 1.0f).openRms >= 0.0032f);
+    }
+
+    std::printf("mic denoise & soft limiter: 50%%=%.1fdB (onset=%.2f) 100%%=%.1fdB (onset=%.2f) ok\n",
+                db50, onset50, db100, onset100);
+}
+
+void TestRnNoiseDenoiser() {
+    static constexpr int kF = rc::RnNoiseDenoiser::kFrameSamples;
+    static constexpr double kPi = 3.14159265358979323846;
+    CHECK(kF == 480);
+    CHECK(rc::RnNoiseDenoiser::kDelayFrames == 2);
+    rc::RnNoiseDenoiser den;
+    CHECK(den.Ready());
+
+    // Latency contract: RNNoise has TWO frames (20 ms) of algorithmic latency (50% overlap
+    // analysis/synthesis with a one-frame delayed spectrum). After cold start the first
+    // output frame is exactly zero and the second carries only attenuated lookahead residue
+    // (< -20 dB); the cross-correlation peak of the wet output sits at 2 frames.
+    {
+        float frame[kF];
+        for (int pass = 0; pass < 2; ++pass) {
+            double inSq = 0.0;
+            for (int i = 0; i < kF; ++i) {
+                frame[i] = 0.1f * std::sin(float(i) * 0.05f) + 0.05f * pass;
+                inSq += double(frame[i]) * double(frame[i]);
+            }
+            const float inRms = float(std::sqrt(inSq / kF));
+            const float vad = den.ProcessFrame(frame, 1.f);
+            CHECK(vad >= 0.f && vad <= 1.f);
+            double outSq = 0.0;
+            for (int i = 0; i < kF; ++i) outSq += double(frame[i]) * double(frame[i]);
+            const float outRms = float(std::sqrt(outSq / kF));
+            if (pass == 0) CHECK(outRms < 1e-9f);
+            else CHECK(outRms < 0.10f * inRms);  // frame 1: attenuated pre-roll residue only
+        }
+    }
+    // mix = 0 is the dry input delayed by exactly two frames (wet/dry stay time-aligned).
+    {
+        rc::RnNoiseDenoiser dryDen;
+        float f0[kF], f1[kF], f2[kF];
+        for (int i = 0; i < kF; ++i) {
+            f0[i] = 0.25f * std::sin(float(i) * 0.1f);
+            f1[i] = 0.4f * std::sin(float(i) * 0.07f + 0.3f);
+            f2[i] = 0.15f * std::cos(float(i) * 0.13f);
+        }
+        float out0[kF], out1[kF], out2[kF];
+        for (int i = 0; i < kF; ++i) {
+            out0[i] = f0[i];
+            out1[i] = f1[i];
+            out2[i] = f2[i];
+        }
+        dryDen.ProcessFrame(out0, 0.f);  // zeros, dry line: [0, f0]
+        dryDen.ProcessFrame(out1, 0.f);  // zeros, dry line: [f0, f1]
+        dryDen.ProcessFrame(out2, 0.f);  // emits f0, dry line: [f1, f2]
+        float maxDiff = 0.f;
+        for (int i = 0; i < kF; ++i) {
+            CHECK(out0[i] == 0.f);
+            CHECK(out1[i] == 0.f);
+            maxDiff = std::max(maxDiff, std::fabs(out2[i] - f0[i]));
+        }
+        CHECK(maxDiff == 0.f);
+    }
+
+    // Glottal-pulse train through three formant resonators (speech-like syllables) in faint noise.
+    constexpr int kFrames = 420;
+    std::vector<float> in(size_t(kFrames) * kF);
+    std::mt19937 rng(42);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    float lp = 0.f;
+    for (size_t i = 0; i < in.size(); ++i) {
+        lp = 0.85f * lp + 0.15f * nd(rng);
+        in[i] = 0.030f * lp;  // noise rms ~0.008 (-42 dBFS)
+    }
+    struct Seg { int a, b; };
+    std::vector<Seg> syl;
+    static const float formants[4][3] = {
+        {730, 1090, 2440}, {270, 2290, 3010}, {300, 870, 2240}, {530, 1840, 2480}};
+    int pos = 90 * kF;
+    for (int sIdx = 0; sIdx < 4; ++sIdx) {
+        const int len = 22 * kF;
+        double y1[3] = {0.0, 0.0, 0.0}, y2[3] = {0.0, 0.0, 0.0};
+        double phase = 0.0;
+        for (int i = 0; i < len; ++i) {
+            const double t = double(i) / 48000.0;
+            const double f0 = 118.0 + 8.0 * std::sin(2 * kPi * 3.1 * t);
+            phase += f0 / 48000.0;
+            double pulse = 0.0;
+            if (phase >= 1.0) {
+                phase -= 1.0;
+                pulse = 1.0;
+            }
+            double src = pulse;
+            if (t < 0.025) src += 0.6 * nd(rng);
+            const double env = std::min(1.0, t / 0.012) *
+                               std::min(1.0, (double(len) / 48000.0 - t) / 0.03);
+            double sum = 0.0;
+            for (int k = 0; k < 3; ++k) {
+                const double rr = 0.965;
+                const double w = 2 * kPi * formants[sIdx % 4][k] / 48000.0;
+                const double y = (1 - rr) * src + 2 * rr * std::cos(w) * y1[k] - rr * rr * y2[k];
+                y2[k] = y1[k];
+                y1[k] = y;
+                sum += y * (k == 0 ? 1.0 : 0.6);
+            }
+            in[size_t(pos + i)] += float(env * 0.5 * sum);
+        }
+        syl.push_back({pos, pos + len});
+        pos += len + 8 * kF;
+    }
+    std::vector<float> out = in;
+    std::vector<float> vad(kFrames, 0.f);
+    for (int f = 0; f < kFrames; ++f) vad[size_t(f)] = den.ProcessFrame(out.data() + size_t(f) * kF, 1.f);
+    auto segRms = [](const std::vector<float>& v, int a, int b) {
+        double sum = 0.0;
+        for (int i = a; i < b; ++i) sum += double(v[size_t(i)]) * v[size_t(i)];
+        return std::sqrt(sum / std::max(1, b - a));
+    };
+    CHECK(segRms(out, 20 * kF, 85 * kF) < segRms(in, 20 * kF, 85 * kF) * 0.30f);   // noise cut >= 10 dB
+    CHECK(segRms(out, 240 * kF, 400 * kF) < segRms(in, 240 * kF, 400 * kF) * 0.30f);  // tail noise cut
+    float minGainDb = 99.f;
+    float maxVad = 0.f;
+    for (const auto& sg : syl) {
+        const int a = sg.a + 3 * kF;
+        const float gainDb = float(20.0 * std::log10(std::max(
+            1e-9, double(segRms(out, a, sg.b)) / std::max(1e-9, double(segRms(in, a, sg.b))))));
+        minGainDb = std::min(minGainDb, gainDb);
+        for (int f = sg.a / kF + 1; f < sg.b / kF; ++f) maxVad = std::max(maxVad, vad[size_t(f)]);
+    }
+    CHECK(minGainDb > -15.0f && minGainDb < 1.0f);  // speech passes, not crushed to silence
+    CHECK(maxVad > 0.5f);
+    int tailVad = 0;
+    for (int f = 260; f < kFrames; ++f) tailVad = std::max(tailVad, int(vad[size_t(f)] > 0.5f));
+    CHECK(tailVad == 0);
+
+    // Wet/dry blend with aligned dry: mix 0.5 == 0.5 * wet + 0.5 * input frame from two frames ago.
+    {
+        rc::RnNoiseDenoiser wetDen, mixDen;
+        std::vector<float> wet = in, mix = in;
+        const int kMixFrames = 60;
+        float maxErr = 0.f;
+        for (int f = 0; f < kMixFrames; ++f) {
+            float* pw = wet.data() + size_t(f) * kF;
+            float* pm = mix.data() + size_t(f) * kF;
+            wetDen.ProcessFrame(pw, 1.f);
+            mixDen.ProcessFrame(pm, 0.5f);
+            for (int i = 0; i < kF; ++i) {
+                const float dryDelayed = f >= 2 ? in[size_t(f - 2) * kF + i] : 0.f;
+                const float expect = 0.5f * pw[i] + 0.5f * dryDelayed;
+                maxErr = std::max(maxErr, std::fabs(pm[i] - expect));
+            }
+        }
+        CHECK(maxErr < 1e-6f);
+    }
+
+    // Reset clears the RNN state and the delay line: first frame after reset is zeros again.
+    {
+        rc::RnNoiseDenoiser resetDen;
+        float frame[kF];
+        for (int i = 0; i < kF; ++i) frame[i] = 0.2f;
+        resetDen.ProcessFrame(frame, 1.f);
+        resetDen.Reset();
+        for (int i = 0; i < kF; ++i) frame[i] = 0.2f;
+        resetDen.ProcessFrame(frame, 1.f);
+        double sq = 0.0;
+        for (int i = 0; i < kF; ++i) sq += double(frame[i]) * double(frame[i]);
+        CHECK(std::sqrt(sq / kF) < 1e-9);
+    }
+    std::printf("rnnoise denoiser: frame=480 delay=2, noise cut ok, speech gain >= %.1f dB, vad max %.2f ok\n",
+                minGainDb, maxVad);
+}
+
 int main() {
     setvbuf(stdout, nullptr, _IONBF, 0);
     TestLinkLocalDiscovery();
@@ -11480,7 +12142,7 @@ int main() {
     TestMotionMailboxIdentity();
     TestMotionHeaderFailureDiagnostics();
     TestMotionFieldLocalConsensus();
-    TestMotionFilterRunsBeforeUpload();
+    TestGateRejectedFieldSkipsUpload();
     TestMotionDiagnosticPolicy();
     TestMotionProductionAttachmentPath();
     TestMotionFrameGapReset();
@@ -11571,6 +12233,8 @@ int main() {
     TestLatencyQualityAuditRegressions();
     TestFoveaPlacement();  // A61: the fovea square's placement rule
     TestFoveaQpDelta();  // A62: the foveated QP ramp's NaN rule
+    TestMicDenoiseAndSoftLimiter();
+    TestRnNoiseDenoiser();
     TestFpsLadder();
     TestFillFloorByTier();
     TestPercentile();  // TASK-DEC-PERCENTILE-2026-11-20 §1.2

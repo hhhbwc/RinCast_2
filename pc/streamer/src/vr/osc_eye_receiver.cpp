@@ -36,8 +36,7 @@ constexpr ULONG kMaxAdapterBufBytes = 16u * 1024u * 1024u;
 constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
 constexpr float kRadToDeg = 180.0f / 3.14159265358979323846f;
 constexpr float kBlinkHoldThreshold = 0.85f;
-constexpr int64_t kActiveTimeoutNs = 500'000'000LL;
-constexpr int64_t kSubscribeRenewNs = 1'000'000'000LL;
+constexpr int64_t kActiveTimeoutNs = OscSubscribeScheduler::kActiveTimeoutNs;
 
 // PaperTracker gaze export v1: argument-free OSC messages sent to 127.0.0.1:<port>
 constexpr uint8_t kSubscribeMsg[36] = {
@@ -113,7 +112,8 @@ bool PitchYawToVec(float pitchDeg, float yawDeg, bool invertX, bool invertY,
     gainX = SanitizeGain(gainX);
     gainY = SanitizeGain(gainY);
     const float adjYaw = (yawDeg + offsetX) * gainX;
-    const float adjPitch = (pitchDeg + offsetY) * gainY;
+    // pitchDeg is +down (y = -sin(pr)), whereas offsetY is +up across CalibrateGazeVec / TangentAnglesToVec.
+    const float adjPitch = (pitchDeg - offsetY) * gainY;
     if (!std::isfinite(adjYaw) || !std::isfinite(adjPitch)) return false;
     float yDeg = std::clamp(adjYaw, -55.0f, 55.0f);
     float pDeg = std::clamp(adjPitch, -45.0f, 45.0f);
@@ -506,7 +506,7 @@ void OscEyeReceiver::Configure(bool enabled, uint16_t port, bool invertX, bool i
     m_offsetY.store(SanitizeOffset(offsetY), std::memory_order_relaxed);
     m_gainX.store(SanitizeGain(gainX), std::memory_order_relaxed);
     m_gainY.store(SanitizeGain(gainY), std::memory_order_relaxed);
-    if (enabled == m_enabled && (!enabled || port == m_port)) return;
+    if (enabled == m_enabled && (!enabled || (port == m_port && m_workerAlive.load(std::memory_order_acquire)))) return;
 
     StopLocked();
     m_enabled = enabled;
@@ -522,9 +522,11 @@ void OscEyeReceiver::Configure(bool enabled, uint16_t port, bool invertX, bool i
     if (!enabled) return;
 
     m_running.store(true, std::memory_order_release);
+    m_workerAlive.store(true, std::memory_order_release);
     try {
         m_thread = std::thread([this, port] { WorkerLoop(port); });
     } catch (...) {
+        m_workerAlive.store(false, std::memory_order_release);
         m_running.store(false, std::memory_order_release);
         m_enabled = false;
         std::lock_guard lock(m_statusMutex);
@@ -575,33 +577,53 @@ bool OscEyeReceiver::ParsePacket(const uint8_t* data, size_t len, bool invertX, 
 }
 
 void OscEyeReceiver::WorkerLoop(uint16_t port) {
+    struct AliveGuard {
+        std::atomic<bool>& flag;
+        ~AliveGuard() { flag.store(false, std::memory_order_release); }
+    } aliveGuard{m_workerAlive};
+
     rc::NetInit();
-    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    if (s == INVALID_SOCKET) {
-        const int err = WSAGetLastError();
-        RC_LOGW("OSC eye receiver: socket() failed (%d)", err);
+    auto openAndBind = [](SOCKET& outSock, uint16_t& outLocalPort, int& outErr) -> bool {
+        outSock = INVALID_SOCKET;
+        outLocalPort = 0;
+        outErr = 0;
+        SOCKET sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (sock == INVALID_SOCKET) {
+            outErr = WSAGetLastError();
+            return false;
+        }
+        DWORD timeoutMs = 50;
+        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeoutMs), sizeof(timeoutMs));
+
+        // Bind an ephemeral UDP port on all interfaces so replies arrive whether the tracker
+        // sends from 127.0.0.1 or a local adapter address while subscribing to 127.0.0.1:port.
+        sockaddr_in local{};
+        local.sin_family = AF_INET;
+        local.sin_addr.s_addr = htonl(INADDR_ANY);
+        local.sin_port = 0;
+        if (bind(sock, reinterpret_cast<const sockaddr*>(&local), sizeof(local)) == SOCKET_ERROR) {
+            outErr = WSAGetLastError();
+            closesocket(sock);
+            return false;
+        }
+        sockaddr_in bound{};
+        int boundLen = sizeof(bound);
+        if (getsockname(sock, reinterpret_cast<sockaddr*>(&bound), &boundLen) == 0 &&
+            boundLen >= int(sizeof(sockaddr_in))) {
+            outLocalPort = ntohs(bound.sin_port);
+        }
+        outSock = sock;
+        return true;
+    };
+
+    SOCKET s = INVALID_SOCKET;
+    uint16_t localPort = 0;
+    int bindErr = 0;
+    if (!openAndBind(s, localPort, bindErr)) {
+        RC_LOGW("OSC eye receiver: socket()/bind() failed (WSA %d)", bindErr);
         std::lock_guard lock(m_statusMutex);
         m_status.listening = false;
-        m_status.bindError = err;
-        return;
-    }
-
-    DWORD timeoutMs = 50;
-    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeoutMs), sizeof(timeoutMs));
-
-    // Bind an ephemeral UDP port on all interfaces so replies arrive whether the tracker
-    // sends from 127.0.0.1 or a local adapter address while subscribing to 127.0.0.1:port.
-    sockaddr_in local{};
-    local.sin_family = AF_INET;
-    local.sin_addr.s_addr = htonl(INADDR_ANY);
-    local.sin_port = 0;
-    if (bind(s, reinterpret_cast<const sockaddr*>(&local), sizeof(local)) == SOCKET_ERROR) {
-        const int err = WSAGetLastError();
-        RC_LOGW("OSC eye receiver: bind loopback failed (%d)", err);
-        closesocket(s);
-        std::lock_guard lock(m_statusMutex);
-        m_status.listening = false;
-        m_status.bindError = err;
+        m_status.bindError = bindErr;
         return;
     }
 
@@ -615,15 +637,26 @@ void OscEyeReceiver::WorkerLoop(uint16_t port) {
         m_status.listening = true;
         m_status.bindError = 0;
     }
-    RC_LOGI("OSC eye receiver subscribing to PaperTracker at 127.0.0.1:%u", unsigned(port));
+    RC_LOGI("OSC eye receiver bound ephemeral port %u, subscribing to PaperTracker at 127.0.0.1:%u",
+            unsigned(localPort), unsigned(port));
 
     OscEyeParserState parserState;
+    OscSubscribeScheduler scheduler;
     uint8_t buf[4096];
     int64_t rateWindowStartNs = rc::NowNs();
-    int64_t nextSubscribeNs = 0;
     int64_t lastUnrecognizedLogNs = 0;
     int64_t lastForeignDropLogNs = 0;
     int64_t lastRecvErrorLogNs = 0;
+    int64_t lastSendErrorLogNs = 0;
+    int64_t lastConnResetLogNs = 0;
+    int64_t lastRebindLogNs = 0;
+    int64_t lastStatsLogNs = rateWindowStartNs;
+    int64_t lastStateTransitionLogNs = 0;
+    uint64_t subscribeSentCount = 0;
+    uint64_t subscribeFailCount = 0;
+    uint64_t connResetCount = 0;
+    uint64_t foreignDropCount = 0;
+    uint64_t rebindCount = 0;
     std::unordered_set<uint32_t> localIps = CollectLocalIpv4Addresses();
     int64_t lastLocalIpRefreshNs = rateWindowStartNs;
     uint32_t ratePackets = 0;
@@ -633,10 +666,64 @@ void OscEyeReceiver::WorkerLoop(uint16_t port) {
 
     while (m_running.load(std::memory_order_acquire)) {
         const int64_t nowBefore = rc::NowNs();
-        if (port != 0 && nowBefore >= nextSubscribeNs) {
-            sendto(s, reinterpret_cast<const char*>(kSubscribeMsg), sizeof(kSubscribeMsg), 0,
-                   reinterpret_cast<const sockaddr*>(&target), sizeof(target));
-            nextSubscribeNs = nowBefore + kSubscribeRenewNs;
+        if (scheduler.OnTimeoutCheck(nowBefore)) {
+            parserState = {};
+            {
+                std::lock_guard lock(m_statusMutex);
+                m_status.active = false;
+                m_status.rateHz = 0.0f;
+            }
+            if (lastStateTransitionLogNs == 0 || (nowBefore - lastStateTransitionLogNs) >= 5'000'000'000LL) {
+                lastStateTransitionLogNs = nowBefore;
+                RC_LOGW("OSC eye receiver inactive: no packets for >%lld ms, resubscribing to 127.0.0.1:%u",
+                        static_cast<long long>(OscSubscribeScheduler::kActiveTimeoutNs / 1'000'000LL), unsigned(port));
+            }
+        }
+
+        if (port != 0 && scheduler.ShouldRebindSocket(nowBefore)) {
+            SOCKET newSock = INVALID_SOCKET;
+            uint16_t newLocalPort = 0;
+            int rebindErr = 0;
+            if (!openAndBind(newSock, newLocalPort, rebindErr)) {
+                scheduler.waitingSinceNs = nowBefore;  // keep existing socket alive, retry next cycle
+                if ((nowBefore - lastRebindLogNs) >= 60'000'000'000LL) {
+                    lastRebindLogNs = nowBefore;
+                    RC_LOGW("OSC eye receiver: socket rebind failed (WSA %d), keeping port %u",
+                            rebindErr, unsigned(localPort));
+                }
+            } else {
+                sendto(s, reinterpret_cast<const char*>(kUnsubscribeMsg), sizeof(kUnsubscribeMsg), 0,
+                       reinterpret_cast<const sockaddr*>(&target), sizeof(target));
+                closesocket(s);
+                s = newSock;
+                localPort = newLocalPort;
+                ++rebindCount;
+                scheduler.OnSocketRebound(nowBefore);
+                parserState = {};
+                if (rebindCount == 1 || (nowBefore - lastRebindLogNs) >= 60'000'000'000LL) {
+                    lastRebindLogNs = nowBefore;
+                    RC_LOGI("OSC eye receiver: waiting on 127.0.0.1:%u, rotated ephemeral port to %u (rebind #%llu)",
+                            unsigned(port), unsigned(localPort), static_cast<unsigned long long>(rebindCount));
+                }
+            }
+        }
+
+        if (port != 0 && scheduler.ShouldSubscribe(nowBefore)) {
+            const int sent = sendto(s, reinterpret_cast<const char*>(kSubscribeMsg), sizeof(kSubscribeMsg), 0,
+                                    reinterpret_cast<const sockaddr*>(&target), sizeof(target));
+            scheduler.OnSubscribeSent(nowBefore);
+            if (sent == SOCKET_ERROR) {
+                const int err = WSAGetLastError();
+                ++subscribeFailCount;
+                if (subscribeFailCount == 1 || (nowBefore - lastSendErrorLogNs) >= 5'000'000'000LL) {
+                    lastSendErrorLogNs = nowBefore;
+                    RC_LOGW("OSC eye receiver: subscribe sendto(127.0.0.1:%u) from port %u failed (WSA %d, total=%llu)",
+                            unsigned(port), unsigned(localPort), err,
+                            static_cast<unsigned long long>(subscribeFailCount));
+                }
+            } else {
+                ++subscribeSentCount;
+            }
         }
 
         sockaddr_in fromAddr{};
@@ -649,16 +736,47 @@ void OscEyeReceiver::WorkerLoop(uint16_t port) {
             currentRateHz = sec > 0.0 ? float(double(ratePackets) / sec) : 0.0f;
             ratePackets = 0;
             rateWindowStartNs = nowNs;
-            std::lock_guard lock(m_statusMutex);
-            m_status.rateHz = currentRateHz;
+            uint64_t unrecSnapshot = 0;
+            std::string addrSnapshot;
+            {
+                std::lock_guard lock(m_statusMutex);
+                m_status.rateHz = scheduler.active ? currentRateHz : 0.0f;
+                unrecSnapshot = m_status.unrecognizedPackets;
+                addrSnapshot = m_status.lastAddress;
+            }
+            if (scheduler.active && (nowNs - lastStatsLogNs) >= 60'000'000'000LL) {
+                lastStatsLogNs = nowNs;
+                const std::string safeAddr = SanitizeForLog(addrSnapshot);
+                RC_LOGI("OSC eye receiver stats: %.1f Hz, addr='%s', unrecognized=%llu, foreignDrops=%llu",
+                        currentRateHz, safeAddr.c_str(), static_cast<unsigned long long>(unrecSnapshot),
+                        static_cast<unsigned long long>(foreignDropCount));
+            }
         }
         if (n == SOCKET_ERROR) {
             const int err = WSAGetLastError();
             if (err == WSAETIMEDOUT) continue;
             if (err == WSAECONNRESET) {
-                std::lock_guard lock(m_statusMutex);
-                m_status.active = false;
-                m_status.rateHz = 0.0f;
+                ++connResetCount;
+                const bool wasActive = scheduler.OnConnReset(nowNs);
+                parserState = {};
+                {
+                    std::lock_guard lock(m_statusMutex);
+                    m_status.active = false;
+                    m_status.rateHz = 0.0f;
+                }
+                // Peer port is closed (ICMP unreachable); ephemeral port rotation cannot help here.
+                scheduler.waitingSinceNs = nowNs;
+                if (wasActive || connResetCount == 1) {
+                    lastConnResetLogNs = nowNs;
+                    RC_LOGW("OSC eye receiver: 127.0.0.1:%u returned WSAECONNRESET (%s, count=%llu)",
+                            unsigned(port),
+                            wasActive ? "active stream interrupted, resubscribing" : "waiting for PaperTracker",
+                            static_cast<unsigned long long>(connResetCount));
+                } else if ((nowNs - lastConnResetLogNs) >= 60'000'000'000LL) {
+                    lastConnResetLogNs = nowNs;
+                    RC_LOGI("OSC eye receiver: still waiting for PaperTracker on 127.0.0.1:%u (WSAECONNRESET count=%llu)",
+                            unsigned(port), static_cast<unsigned long long>(connResetCount));
+                }
                 continue;
             }
             if (nowNs - lastRecvErrorLogNs >= 5'000'000'000LL) {
@@ -677,12 +795,14 @@ void OscEyeReceiver::WorkerLoop(uint16_t port) {
                 lastLocalIpRefreshNs = nowNs;
             }
             if (localIps.find(fromIp) == localIps.end()) {
+                ++foreignDropCount;
                 if (nowNs - lastForeignDropLogNs >= 5'000'000'000LL) {
                     lastForeignDropLogNs = nowNs;
                     char ipBuf[INET_ADDRSTRLEN]{};
                     inet_ntop(AF_INET, &fromAddr.sin_addr, ipBuf, sizeof(ipBuf));
-                    RC_LOGW("OSC eye receiver: ignoring non-local packet from %s:%u",
-                            ipBuf[0] ? ipBuf : "?", unsigned(ntohs(fromAddr.sin_port)));
+                    RC_LOGW("OSC eye receiver: ignoring non-local packet from %s:%u (total=%llu)",
+                            ipBuf[0] ? ipBuf : "?", unsigned(ntohs(fromAddr.sin_port)),
+                            static_cast<unsigned long long>(foreignDropCount));
                 }
                 continue;
             }
@@ -700,6 +820,20 @@ void OscEyeReceiver::WorkerLoop(uint16_t port) {
                                     m_offsetY.load(std::memory_order_relaxed),
                                     m_gainX.load(std::memory_order_relaxed),
                                     m_gainY.load(std::memory_order_relaxed));
+        if (ok) {
+            if (scheduler.OnPacketReceived(nowNs)) {
+                lastStatsLogNs = nowNs;
+                if (lastStateTransitionLogNs == 0 || (nowNs - lastStateTransitionLogNs) >= 5'000'000'000LL) {
+                    lastStateTransitionLogNs = nowNs;
+                    char ipBuf[INET_ADDRSTRLEN]{};
+                    inet_ntop(AF_INET, &fromAddr.sin_addr, ipBuf, sizeof(ipBuf));
+                    const std::string safeAddr = SanitizeForLog(lastAddr);
+                    RC_LOGI("OSC eye receiver active: receiving '%s' from %s:%u (local port %u, subscribes=%llu)",
+                            safeAddr.c_str(), ipBuf[0] ? ipBuf : "?", unsigned(ntohs(fromAddr.sin_port)),
+                            unsigned(localPort), static_cast<unsigned long long>(subscribeSentCount));
+                }
+            }
+        }
         if (ok && updatedGaze) {
             ++ratePackets;
             GazeCallback cb;
@@ -718,6 +852,7 @@ void OscEyeReceiver::WorkerLoop(uint16_t port) {
         } else if (ok && parserState.isRepeatedGaze && parserState.hasValidGaze) {
             // Valid repeated PaperTracker gaze sequence (stationary fixation):
             // safely invoke callback OUTSIDE status lock and keep heartbeat alive
+            ++ratePackets;
             GazeCallback cb;
             {
                 std::lock_guard cbLock(m_cbMutex);
@@ -755,11 +890,13 @@ void OscEyeReceiver::WorkerLoop(uint16_t port) {
 
     // Unsubscribe cleanly from the sole owning thread right before closing the socket:
     // guarantees unsubscribe always follows the last subscribe and prevents WSAENOTSOCK.
-    if (port != 0) {
-        sendto(s, reinterpret_cast<const char*>(kUnsubscribeMsg), sizeof(kUnsubscribeMsg), 0,
-               reinterpret_cast<const sockaddr*>(&target), sizeof(target));
+    if (s != INVALID_SOCKET) {
+        if (port != 0) {
+            sendto(s, reinterpret_cast<const char*>(kUnsubscribeMsg), sizeof(kUnsubscribeMsg), 0,
+                   reinterpret_cast<const sockaddr*>(&target), sizeof(target));
+        }
+        closesocket(s);
     }
-    closesocket(s);
     RC_LOGI("OSC eye receiver stopped");
 }
 

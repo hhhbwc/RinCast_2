@@ -12,45 +12,81 @@
 namespace rv {
 
 namespace theme {
-// Black panels and white text. Grey only sets a control or a selected row apart from the black.
-inline Color kPanel = Color::Hex(0x000000);
-inline Color kPanelBorder = Color::Hex(0x4A4A4A);
-inline Color kText = Color::Hex(0xFFFFFF);
-inline Color kMuted = Color::Hex(0xC8C8C8);
-inline Color kFaint = Color::Hex(0xA6A6A6);
-inline Color kEdge = Color::Hex(0x8C8C8C);        // outlines of controls: 6:1 on black
-inline constexpr Color kAccent = Color::Hex(0x2EC4FF);        // RinCast's color. Black on it is 10:1
-inline constexpr Color kAccentHover = Color::Hex(0x8ADFFF);
-inline constexpr Color kOnAccent = Color::Hex(0x000000);
-inline constexpr Color kGood = Color::Hex(0x4ADE80);
-inline constexpr Color kWarn = Color::Hex(0xFFB84D);
-inline constexpr Color kDanger = Color::Hex(0xFF6B63);
-inline constexpr Color kDangerFill = Color::Hex(0xA8201A);
-inline constexpr Color kDangerHover = Color::Hex(0xC62B24);
-inline Color kControl = Color::Hex(0x3A3A3A);
-inline Color kControlHover = Color::Hex(0x4D4D4D);
-inline constexpr Color kControlPress = Color::Hex(0x5A5A5A);
-inline Color kSelected = Color::Hex(0x4D4D4D);    // a chosen row, set apart from buttons
-inline constexpr Color kQuiet = Color::Hex(0x262626);
-inline Color kHover = Color::Hex(0x333333);          // under the pointer: rows, checkboxes, icon buttons
-inline Color kSelectedHover = Color::Hex(0x5C5C5C);  // a chosen row under the pointer
-inline Color kSelectedPress = Color::Hex(0x6B6B6B);
-inline Color kLine = Color::Hex(0x4A4A4A);
+// Aero Paper light surfaces with one cobalt accent (matching PC Streamer).
+// SetHighContrast(true) switches to the pure-black high-contrast dark palette.
+inline Color kPanel = Color::Hex(0xF2F6FA);            // window canvas; scroll fades blend into it
+inline Color kPanelTop = Color::Hex(0xF7FAFD);         // window canvas gradient top
+inline Color kSidebar = Color::Hex(0xEBF1F8);          // navigation rail and status strips
+inline Color kSurface = Color::Hex(0xFAFDFE);          // floating paper cards
+inline Color kSurfaceElevated = Color::Hex(0xE8F0F8);  // wells, pills, inputs, slider tracks
+inline Color kPanelBorder = Color::Hex(0xC5D3E3);
+inline Color kBorderSubtle = Color::Hex(0xDCE5F0);
+inline Color kText = Color::Hex(0x132030);
+inline Color kMuted = Color::Hex(0x485B70);
+inline Color kFaint = Color::Hex(0x64778B);            // AA on kSurface; softer than kMuted for disabled/placeholders
+inline Color kEdge = Color::Hex(0x7388A0);             // outlines of controls
+inline Color kAccent = Color::Hex(0x0C63D6);           // cobalt signal colour (5.45:1 on kSurface)
+inline Color kAccentHover = Color::Hex(0x0952B5);
+inline Color kOnAccent = Color::Hex(0xFAFDFE);
+inline Color kOnDanger = Color::Hex(0xFAFDFE);
+inline Color kGood = Color::Hex(0x137A4B);
+inline Color kWarn = Color::Hex(0xA65208);
+inline Color kDanger = Color::Hex(0xC42B35);
+inline Color kDangerFill = Color::Hex(0xC42B35);
+inline Color kDangerHover = Color::Hex(0xA62029);
+inline Color kControl = Color::Hex(0xE6EEF7);
+inline Color kControlHover = Color::Hex(0xD8E5F4);
+inline Color kControlPress = Color::Hex(0xC8DAF0);
+inline Color kSelected = Color::Hex(0xDFECFD);         // a chosen row, set apart from buttons
+inline Color kQuiet = Color::Hex(0xEDF3FA);
+inline Color kHover = Color::Hex(0xEBF2FA);            // under the pointer: rows, switches, icon buttons
+inline Color kSelectedHover = Color::Hex(0xD1E3FB);    // a chosen row under the pointer
+inline Color kSelectedPress = Color::Hex(0xC1D8F9);
+inline Color kLine = Color::Hex(0xDCE5F0);
+inline Color kAccentSubtle = Color::Hex(0xDFECFD);     // active chips, toggles, dock slots (opaque pastel)
+inline Color kGoodBg = Color::Hex(0xE3F4EC);
+inline Color kWarnBg = Color::Hex(0xFDF1E3);
+inline Color kDangerBg = Color::Hex(0xFCEBEC);
+inline Color kHoverOverlay = Color::Hex(0x0C63D6, 0.14f);  // hover wash over thumbnails
 inline void SetHighContrast(bool on) {
-    kPanelBorder = Color::Hex(on ? 0xFFFFFF : 0x4A4A4A);
-    kMuted = Color::Hex(on ? 0xFFFFFF : 0xC8C8C8);
-    kFaint = Color::Hex(on ? 0xE6E6E6 : 0xA6A6A6);
-    kEdge = Color::Hex(on ? 0xFFFFFF : 0x8C8C8C);
-    kControl = Color::Hex(on ? 0x4A4A4A : 0x3A3A3A);
-    kControlHover = Color::Hex(on ? 0x666666 : 0x4D4D4D);
-    kSelected = Color::Hex(on ? 0x666666 : 0x4D4D4D);
-    kHover = Color::Hex(on ? 0x4D4D4D : 0x333333);
-    kSelectedHover = Color::Hex(on ? 0x7A7A7A : 0x5C5C5C);
-    kSelectedPress = Color::Hex(on ? 0x8C8C8C : 0x6B6B6B);
-    kLine = Color::Hex(on ? 0xBDBDBD : 0x4A4A4A);
+    kPanel = Color::Hex(on ? 0x000000 : 0xF2F6FA);
+    kPanelTop = Color::Hex(on ? 0x000000 : 0xF7FAFD);
+    kSidebar = Color::Hex(on ? 0x000000 : 0xEBF1F8);
+    kSurface = Color::Hex(on ? 0x0D0D0D : 0xFAFDFE);
+    kSurfaceElevated = Color::Hex(on ? 0x1A1A1A : 0xE8F0F8);
+    kPanelBorder = Color::Hex(on ? 0xFFFFFF : 0xC5D3E3);
+    kBorderSubtle = Color::Hex(on ? 0xBDBDBD : 0xDCE5F0);
+    kText = Color::Hex(on ? 0xFFFFFF : 0x132030);
+    kMuted = Color::Hex(on ? 0xFFFFFF : 0x485B70);
+    kFaint = Color::Hex(on ? 0xE6E6E6 : 0x64778B);
+    kEdge = Color::Hex(on ? 0xFFFFFF : 0x7388A0);
+    kAccent = Color::Hex(on ? 0x2EC4FF : 0x0C63D6);
+    kAccentHover = Color::Hex(on ? 0x8ADFFF : 0x0952B5);
+    kOnAccent = Color::Hex(on ? 0x000000 : 0xFAFDFE);
+    kOnDanger = Color::Hex(on ? 0xFFFFFF : 0xFAFDFE);
+    kGood = Color::Hex(on ? 0x4ADE80 : 0x137A4B);
+    kWarn = Color::Hex(on ? 0xFFB84D : 0xA65208);
+    kDanger = Color::Hex(on ? 0xFF6B63 : 0xC42B35);
+    kDangerFill = Color::Hex(on ? 0xC62B24 : 0xC42B35);
+    kDangerHover = Color::Hex(on ? 0xE03E36 : 0xA62029);
+    kControl = Color::Hex(on ? 0x333333 : 0xE6EEF7);
+    kControlHover = Color::Hex(on ? 0x525252 : 0xD8E5F4);
+    kControlPress = Color::Hex(on ? 0x6B6B6B : 0xC8DAF0);
+    kSelected = Color::Hex(on ? 0x284057 : 0xDFECFD);
+    kQuiet = Color::Hex(on ? 0x1F1F1F : 0xEDF3FA);
+    kHover = Color::Hex(on ? 0x404040 : 0xEBF2FA);
+    kSelectedHover = Color::Hex(on ? 0x345270 : 0xD1E3FB);
+    kSelectedPress = Color::Hex(on ? 0x406488 : 0xC1D8F9);
+    kLine = Color::Hex(on ? 0xBDBDBD : 0xDCE5F0);
+    kAccentSubtle = on ? Color::Hex(0x2EC4FF, 0.28f) : Color::Hex(0xDFECFD);
+    kGoodBg = on ? Color::Hex(0x4ADE80, 0.24f) : Color::Hex(0xE3F4EC);
+    kWarnBg = on ? Color::Hex(0xFFB84D, 0.24f) : Color::Hex(0xFDF1E3);
+    kDangerBg = on ? Color::Hex(0xFF6B63, 0.28f) : Color::Hex(0xFCEBEC);
+    kHoverOverlay = on ? Color::Hex(0xFFFFFF, 0.25f) : Color::Hex(0x0C63D6, 0.14f);
 }
-inline constexpr float kRadius = 4.f;
-inline constexpr float kPanelRadius = 10.f;
+inline constexpr float kRadius = 10.f;      // buttons, rows, chips, inputs
+inline constexpr float kCardRadius = 16.f;  // cards, callouts
+inline constexpr float kPanelRadius = 16.f; // window and floating panel frames
 }  // namespace theme
 
 struct PointerState {
@@ -74,6 +110,8 @@ class Ui {
     float Time() const { return m_time; }
     float Dt() const { return m_dt; }
     bool WantsRedraw() const { return m_animating; }
+    // Keeps the canvas redrawing every frame while it shows something that moves on its own.
+    void RequestRedraw() { m_animating = true; }
     bool PointerCaptured() const { return m_active != 0; }
     // Fires once when a widget was clicked (for haptic feedback).
     bool ConsumeClick() {
@@ -102,9 +140,9 @@ class Ui {
                 ButtonStyle style = ButtonStyle::Secondary, bool enabled = true, float textSize = 21.f);
     bool IconButton(const char* id, const Rect& r, const char* icon, bool active = false, const char* label = nullptr,
                     bool enabled = true, bool danger = false);
-    // A checkbox and its label on one line, 48 px high. r can be taller, to take in a hint below.
+    // An on/off switch and its label on one line, 48 px high. r can be taller, to take in a hint below.
     bool Check(const char* id, const Rect& r, const std::string& label, bool& value, bool enabled = true);
-    // One option of a group, with an optional note at the right. True when it was newly chosen.
+    // One chip of an option group, with an optional note at the right. True when it was newly chosen.
     bool Radio(const char* id, const Rect& r, const std::string& label, bool selected, const std::string& note = {}, bool enabled = true);
     // A slider that's a bar with its value written in it.
     // mark: a value to show a tick at, such as a slider's normal setting.
@@ -140,6 +178,7 @@ class Ui {
 
     UiRenderer& m_r;
     std::string m_scope;
+    uint64_t m_scopeHash = 0x44bd54d473cd3d44ULL;  // FNV-1a of the empty scope + '/'
     PointerState m_p;
     float m_dt = 0, m_time = 0;
     uint64_t m_hot = 0, m_lastHot = 0;
@@ -157,6 +196,9 @@ class Ui {
         bool visible = false;
         bool hovered = false;
         bool dragging = false;
+        bool hasMoreAbove = false;
+        bool hasMoreBelow = false;
+        Rect viewport;
         Rect track;
         Rect thumb;
     };

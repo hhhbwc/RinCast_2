@@ -44,11 +44,16 @@ bool g_trayHintShown = false;
 UINT g_taskbarCreated = 0;
 
 void ApplyWindowStyle(HWND hwnd) {
-    BOOL dark = TRUE;
+    // Aero Paper light chrome: disable dark mode and blend the native title bar with the rail.
+    // Attributes 33-36 are Windows 11 (build 22000+); older Windows builds safely ignore them.
+    BOOL dark = FALSE;
     DwmSetWindowAttribute(hwnd, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &dark, sizeof(dark));
-    // The title bar belongs to the page: black, without a line between them (Windows 11).
-    COLORREF black = RGB(0, 0, 0);
-    DwmSetWindowAttribute(hwnd, 35 /*DWMWA_CAPTION_COLOR*/, &black, sizeof(black));
+    COLORREF caption = RGB(0xEB, 0xF1, 0xF8);  // #EBF1F8 (--rail-bg)
+    DwmSetWindowAttribute(hwnd, 35 /*DWMWA_CAPTION_COLOR*/, &caption, sizeof(caption));
+    COLORREF text = RGB(0x13, 0x20, 0x30);  // #132030 (--text)
+    DwmSetWindowAttribute(hwnd, 36 /*DWMWA_TEXT_COLOR*/, &text, sizeof(text));
+    COLORREF border = RGB(0xDC, 0xE5, 0xF0);  // #DCE5F0 (--line)
+    DwmSetWindowAttribute(hwnd, 34 /*DWMWA_BORDER_COLOR*/, &border, sizeof(border));
     int corner = 2;  // DWMWCP_ROUND
     DwmSetWindowAttribute(hwnd, 33 /*DWMWA_WINDOW_CORNER_PREFERENCE*/, &corner, sizeof(corner));
 }
@@ -171,7 +176,8 @@ void InitWebView(HWND hwnd) {
 
                                   ComPtr<ICoreWebView2Controller2> c2;
                                   if (SUCCEEDED(g_controller.As(&c2))) {
-                                      c2->put_DefaultBackgroundColor(COREWEBVIEW2_COLOR{255, 0, 0, 0});
+                                      // Match Aero Paper canvas (#F2F6FA) before first paint (A, R, G, B).
+                                      c2->put_DefaultBackgroundColor(COREWEBVIEW2_COLOR{255, 0xF2, 0xF6, 0xFA});
                                   }
                                   ComPtr<ICoreWebView2Settings> settings;
                                   if (SUCCEEDED(g_webview->get_Settings(&settings)) && settings) {
@@ -448,20 +454,8 @@ static int RunStreamer(HINSTANCE instance, PWSTR cmdLine) {
             LocalFree(argv);
         }
     }
-    if (supervisedByService && (capturePipeName.empty() || captureNonceHex.empty())) {
-        std::vector<uint8_t> bytes;
-        if (ReadFileBytes(DataDir() / L"capture-pipe.json", bytes)) {
-            try {
-                const json j = json::parse(bytes.begin(), bytes.end());
-                if (j.is_object() && j.contains("pipe") && j["pipe"].is_string() && j.contains("nonce") &&
-                    j["nonce"].is_string()) {
-                    capturePipeName = Widen(j["pipe"].get<std::string>());
-                    captureNonceHex = Widen(j["nonce"].get<std::string>());
-                }
-            } catch (...) {
-            }
-        }
-    }
+    // Discover CaptureHost pipe info from capture-pipe.json both when service-supervised and
+    // when manually launched while RinCastService is already running (configured below).
     HANDLE singleton = CreateMutexW(nullptr, TRUE, L"Local\\RinCast.Streamer.Singleton");
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         if (singleton) CloseHandle(singleton);
@@ -477,6 +471,8 @@ static int RunStreamer(HINSTANCE instance, PWSTR cmdLine) {
 
     if (!capturePipeName.empty() && !captureNonceHex.empty()) {
         input::ConfigureCaptureHost(capturePipeName, captureNonceHex);
+    } else {
+        input::TryConfigureCaptureHostFromDisk(supervisedByService);
     }
     App::Get().SetSupervised(supervisedByService);
 
@@ -494,21 +490,25 @@ static int RunStreamer(HINSTANCE instance, PWSTR cmdLine) {
     wc.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(IDI_APP));
     wc.hIconSm = wc.hIcon;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hbrBackground = CreateSolidBrush(RGB(0, 0, 0));
+    wc.hbrBackground = CreateSolidBrush(RGB(0xF2, 0xF6, 0xFA));  // #F2F6FA (--bg) prevents black flash on startup/resize
     wc.lpszClassName = kWindowClass;
     RegisterClassExW(&wc);
     g_taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
 
     const UINT dpi = GetDpiForSystem();
     // The size of what's inside the window: Streaming fits without scrolling, status bar included.
-    RECT size{0, 0, MulDiv(900, dpi, 96), MulDiv(690, dpi, 96)};
+    RECT size{0, 0, MulDiv(1120, dpi, 96), MulDiv(740, dpi, 96)};
     AdjustWindowRectExForDpi(&size, WS_OVERLAPPEDWINDOW, FALSE, 0, dpi);
-    const int w = size.right - size.left, h = size.bottom - size.top;
-    RECT work;
+    const int rawW = size.right - size.left, rawH = size.bottom - size.top;
+    RECT work{};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+    const int workW = work.right - work.left;
+    const int workH = work.bottom - work.top;
+    const int w = rawW > workW ? workW : rawW;
+    const int h = rawH > workH ? workH : rawH;
     g_hwnd = CreateWindowExW(0, kWindowClass, L"RinCast Streamer", WS_OVERLAPPEDWINDOW,
-                             work.left + (work.right - work.left - w) / 2,
-                             work.top + (work.bottom - work.top - h) / 2, w, h, nullptr, nullptr, instance, nullptr);
+                             work.left + (workW - w) / 2,
+                             work.top + (workH - h) / 2, w, h, nullptr, nullptr, instance, nullptr);
     if (!g_hwnd) {
         RC_LOGE("CreateWindowExW failed: %lu", GetLastError());
         App::Get().Shutdown();

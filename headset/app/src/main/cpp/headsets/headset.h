@@ -3,6 +3,7 @@
 // the permissions they need. A runtime that isn't a known family gets the plain OpenXR parts.
 #pragma once
 
+#include <cstring>
 #include <memory>
 #include <string>
 #include <vector>
@@ -36,7 +37,11 @@ class Headset {
 
     virtual const char* Family() const { return "OpenXR"; }
     // Where the user allows permissions, for hints: "Quest settings".
-    virtual const char* SettingsName() const { return "the headset's settings"; }
+    virtual const char* SettingsName() const {
+        static constexpr const char* kKey = "device.headset.settings";
+        const char* localized = Tr(kKey);
+        return (localized && std::strcmp(localized, kKey) != 0) ? localized : "the headset's settings";
+    }
 
     // The panel's pixels per eye: what 100% of the VR resolution means. False where the
     // headset isn't known; then it's the runtime's recommended size, which is well below the

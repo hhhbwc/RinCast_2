@@ -23,8 +23,11 @@ public class RinCastModule : ExtTrackingModule
     const uint FaceValid = 1, LeftEyeValid = 4, RightEyeValid = 8;
     const long StaleNs = 500_000_000;  // the headset stopped sending
 
+    readonly object _lock = new();
     MemoryMappedFile? _file;
     MemoryMappedViewAccessor? _view;
+    bool _active;
+    bool _eyeEnabled, _expressionEnabled;
     readonly float[] _w = new float[ExpressionCount];
     readonly float[] _left = new float[3], _right = new float[3];
 
@@ -33,28 +36,59 @@ public class RinCastModule : ExtTrackingModule
     public override (bool eyeSuccess, bool expressionSuccess) Initialize(bool eyeAvailable, bool expressionAvailable)
     {
         ModuleInformation.Name = "RinCast";
+        _eyeEnabled = eyeAvailable;
+        _expressionEnabled = expressionAvailable;
         // The block appears when a headset first sends its face; until then, keep looking.
-        TryOpen();
+        lock (_lock)
+        {
+            _active = true;
+            TryOpenLocked();
+        }
         return (eyeAvailable, expressionAvailable);
     }
 
     public override void Update()
     {
         Thread.Sleep(10);
-        if (_view == null && !TryOpen())
+        uint flags;
+        long updatedNs;
+        bool notReady = false;
+        lock (_lock)
+        {
+            if (!_active) return;
+            if (_view == null && !TryOpenLocked())
+            {
+                notReady = true;
+                flags = 0;
+                updatedNs = 0;
+            }
+            else if (!ReadLocked(out flags, out updatedNs))
+            {
+                return;
+            }
+        }
+        if (notReady)
         {
             Thread.Sleep(1000);
             return;
         }
-        if (!Read(out uint flags, out long updatedNs)) return;
         if (NowNs() - updatedNs > StaleNs) return;  // keeps the last face rather than snapping it shut
 
         if ((flags & FaceValid) != 0) MapExpressions();
-        if ((flags & LeftEyeValid) != 0) UnifiedTracking.Data.Eye.Left.Gaze = Gaze(_left);
-        if ((flags & RightEyeValid) != 0) UnifiedTracking.Data.Eye.Right.Gaze = Gaze(_right);
+        if (_eyeEnabled && (flags & LeftEyeValid) != 0) UnifiedTracking.Data.Eye.Left.Gaze = Gaze(_left);
+        if (_eyeEnabled && (flags & RightEyeValid) != 0) UnifiedTracking.Data.Eye.Right.Gaze = Gaze(_right);
     }
 
     public override void Teardown()
+    {
+        lock (_lock)
+        {
+            _active = false;
+            DisposeMappingLocked();
+        }
+    }
+
+    void DisposeMappingLocked()
     {
         _view?.Dispose();
         _file?.Dispose();
@@ -62,8 +96,9 @@ public class RinCastModule : ExtTrackingModule
         _file = null;
     }
 
-    bool TryOpen()
+    bool TryOpenLocked()
     {
+        DisposeMappingLocked();
         try
         {
             _file = MemoryMappedFile.OpenExisting(BlockName, MemoryMappedFileRights.Read);
@@ -71,7 +106,7 @@ public class RinCastModule : ExtTrackingModule
             if (_view.ReadUInt32(OffMagic) != Magic || _view.ReadUInt32(OffVersion) != Version)
             {
                 Logger.LogWarning("RinCast: the shared face tracking has another layout; update the module or the streamer");
-                Teardown();
+                DisposeMappingLocked();
                 return false;
             }
             Logger.LogInformation("RinCast: connected to RinCast Streamer");
@@ -79,25 +114,35 @@ public class RinCastModule : ExtTrackingModule
         }
         catch (FileNotFoundException)
         {
+            DisposeMappingLocked();
             return false;  // RinCast Streamer isn't running, or no face sent yet
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or ArgumentOutOfRangeException)
+        {
+            Logger.LogWarning(ex, "RinCast: could not open shared face tracking memory");
+            DisposeMappingLocked();
+            return false;
         }
     }
 
     // A consistent copy: the streamer makes the sequence odd while it writes.
-    bool Read(out uint flags, out long updatedNs)
+    bool ReadLocked(out uint flags, out long updatedNs)
     {
         flags = 0;
         updatedNs = 0;
-        var v = _view!;
+        var v = _view;
+        if (v == null) return false;
         for (int attempt = 0; attempt < 4; attempt++)
         {
             long before = v.ReadInt64(OffSequence);
+            Thread.MemoryBarrier();
             if ((before & 1) != 0) continue;
             flags = v.ReadUInt32(OffFlags);
             updatedNs = v.ReadInt64(OffUpdated);
             v.ReadArray(OffExpressions, _w, 0, ExpressionCount);
             v.ReadArray(OffLeftGaze, _left, 0, 3);
             v.ReadArray(OffRightGaze, _right, 0, 3);
+            Thread.MemoryBarrier();
             if (v.ReadInt64(OffSequence) == before) return true;
         }
         return false;
@@ -105,8 +150,11 @@ public class RinCastModule : ExtTrackingModule
 
     static long NowNs() => (long)(Stopwatch.GetTimestamp() * (1e9 / Stopwatch.Frequency));
 
+    static float ClampUnit(float x) => float.IsFinite(x) ? Math.Clamp(x, 0f, 1f) : 0f;
+    static float ClampSigned(float x) => float.IsFinite(x) ? Math.Clamp(x, -1f, 1f) : 0f;
+
     // Head-space direction (-z ahead) to VRCFaceTracking's gaze: left/right and up/down.
-    static Vector2 Gaze(float[] d) => new(d[0], d[1]);
+    static Vector2 Gaze(float[] d) => new(ClampSigned(d[0]), ClampSigned(d[1]));
 
     // XR_FB_face_tracking2's expressions, in its order.
     enum Fb
@@ -123,15 +171,19 @@ public class RinCastModule : ExtTrackingModule
         TongueFrontDorsalPalate, TongueMidDorsalPalate, TongueBackDorsalVelar, TongueOut, TongueRetreat,
     }
 
-    float W(Fb e) => _w[(int)e];
+    float W(Fb e) => ClampUnit(_w[(int)e]);
 
     static void Set(UnifiedExpressions u, float weight) => UnifiedTracking.Data.Shapes[(int)u].Weight = weight;
 
     void MapExpressions()
     {
-        // Written in full: the eye data may be structs, and a copy would change nothing.
-        UnifiedTracking.Data.Eye.Left.Openness = 1f - W(Fb.EyesClosedL);
-        UnifiedTracking.Data.Eye.Right.Openness = 1f - W(Fb.EyesClosedR);
+        if (_eyeEnabled)
+        {
+            // Written in full: the eye data may be structs, and a copy would change nothing.
+            UnifiedTracking.Data.Eye.Left.Openness = 1f - W(Fb.EyesClosedL);
+            UnifiedTracking.Data.Eye.Right.Openness = 1f - W(Fb.EyesClosedR);
+        }
+        if (!_expressionEnabled) return;
 
         Set(UnifiedExpressions.EyeWideLeft, W(Fb.UpperLidRaiserL));
         Set(UnifiedExpressions.EyeWideRight, W(Fb.UpperLidRaiserR));

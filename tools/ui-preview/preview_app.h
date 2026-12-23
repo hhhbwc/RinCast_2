@@ -47,11 +47,16 @@ struct Notice {
     float life = 6;
 };
 
+struct PreviewNetAddress {
+    std::string IpString() const { return {}; }
+};
+
 struct DiscoveredPc {
     std::string serverId, name, gpu;
     bool busy = false;
     bool viaVpn = false;
     bool viaUsb = false;
+    PreviewNetAddress address;
 };
 
 struct CloudPc {
@@ -153,6 +158,7 @@ class App {
     Headset device;
     XrInput input;
     std::string problem;
+    std::string diag;
     bool reconnecting = false, canRetry = true;
     float noPcsFor = 0, gamesAgo = 0, time = 100;
     bool gamesAnswered = true, monitorsVisible = true;
@@ -205,6 +211,9 @@ class App {
     void ConnectCloud(const CloudPc&) {}
     void Disconnect() {}
     void LaunchSteamVr() {}
+    void StopSteamVr() {}
+    void ApplyAudioRuntimeFromSettings() {}
+    std::string CompatibilityDiagnostic() const { return diag; }
     void LaunchGame(const std::string&) {}
     void ExitVr(bool = false) {}
     void Recenter() {}

@@ -66,10 +66,32 @@ std::vector<const char*> Headset::Extensions() {
 
 std::vector<ControllerProfile> Headset::Controllers() const {
     // Return standard Touch-compatible layouts in order of preference.
-    // XrInput gracefully binds whichever profile the runtime supports.
+    // XrInput gracefully binds whichever profile the runtime supports: every entry is suggested and
+    // the ones the runtime refuses are logged and skipped (xr_input.cpp), so a candidate that does
+    // not exist costs a log line and nothing else. That is why the PICO 4 Ultra is listed twice
+    // below rather than guessed at once - see the comment there.
     return {
         {"/interaction_profiles/oculus/touch_controller", nullptr, true, true},
+        // ROUND32 H4 (review C-4): the Ultra's interaction path, newest spelling first.
+        // XR_BD_ultra_controller_interaction is Bytedance's own extension, but in the vendored header
+        // (third_party/openxr/openxr/openxr.h:9838-9841) it is a preprocessor-guard-only extension:
+        // no struct, no function, and therefore no published profile path to copy. Evidence for the
+        // spelling, weakest last:
+        //  - the "_bd" suffix is the only such suffix in this tree's 17 profile strings and appears in
+        //    no reachable registry/doc => suspect a typo, but it may be a private-loader variant, so it
+        //    stays as the second candidate ("H°ç", as the review asks);
+        //  - NVIDIA CloudXR (docs.nvidia.com/cloudxr-sdk/latest/usr_guide/cloudxr_runtime/
+        //    controller_hand_tracking.html, fetched 2026-12-22) maps a PICO 4 Ultra client to
+        //    "/interaction_profiles/bytedance/pico4_controller" - no Ultra-only path at all;
+        //  - PICO's own reply on the Epic OpenXR PR thread (forums.unrealengine.com topic 2704893,
+        //    2026-01-27) keeps "2 Interaction profiles, pico4 and ultra" and says the runtime
+        //    auto-maps pico4 bindings onto Ultra/PICO 5, so the next entry is the fallback that must
+        //    work even if both Ultra strings are rejected.
+        // Every entry is suggested and rejected ones only cost a WARN (xr_input.cpp:281-299), so the
+        // order cannot break a working device; which Ultra path a real 4U accepts is a device check.
+        {"/interaction_profiles/bytedance/pico_ultra_controller", XR_BD_ULTRA_CONTROLLER_INTERACTION_EXTENSION_NAME, false, true},
         {"/interaction_profiles/bytedance/pico_ultra_controller_bd", XR_BD_ULTRA_CONTROLLER_INTERACTION_EXTENSION_NAME, false, true},
+        {"/interaction_profiles/bytedance/pico4s_controller", XR_BD_CONTROLLER_INTERACTION_EXTENSION_NAME, false, true},
         {"/interaction_profiles/bytedance/pico4_controller", XR_BD_CONTROLLER_INTERACTION_EXTENSION_NAME, false, true},
         {"/interaction_profiles/bytedance/pico_neo3_controller", XR_BD_CONTROLLER_INTERACTION_EXTENSION_NAME, false, true},
         {"/interaction_profiles/htc/vive_focus3_controller", XR_HTC_VIVE_FOCUS3_CONTROLLER_INTERACTION_EXTENSION_NAME, false, true},
@@ -93,8 +115,8 @@ std::unique_ptr<Headset> Headset::Create(XrContext& xr) {
     if (has("pico") || has("bytedance") || xr.HasExtension(XR_BD_CONTROLLER_INTERACTION_EXTENSION_NAME) ||
         xr.HasExtension(XR_BD_ULTRA_CONTROLLER_INTERACTION_EXTENSION_NAME))
         return CreatePicoHeadset(xr);
-    if (has("android") || xr.HasExtension(kAndroidXrMarkerExtension)) return CreateAndroidXrHeadset();
     if (has("htc") || has("vive") || xr.HasExtension(XR_HTC_VIVE_FOCUS3_CONTROLLER_INTERACTION_EXTENSION_NAME)) return CreateHtcHeadset();
+    if (has("android xr") || has("androidxr") || xr.HasExtension(kAndroidXrMarkerExtension)) return CreateAndroidXrHeadset();
     RC_LOGI("Unknown OpenXR runtime \"%s\": plain OpenXR only", xr.RuntimeName().c_str());
     return std::make_unique<Headset>();
 }
@@ -103,13 +125,20 @@ std::unique_ptr<Headset> Headset::Create(XrContext& xr) {
 namespace {
 class PicoNeo2Headset final : public Headset {
    public:
+    explicit PicoNeo2Headset(PicoLegacyBackend& xr) : m_xr(xr) {}
+    ~PicoNeo2Headset() override { StopGaze(); }
     const char* Family() const override { return "PICO"; }
-    const char* SettingsName() const override { return "PICO settings"; }
+    const char* SettingsName() const override {
+        static constexpr const char* kKey = "device.pico.settings";
+        const char* localized = Tr(kKey);
+        return (localized && std::strcmp(localized, kKey) != 0) ? localized : "PICO settings";
+    }
     bool PanelSize(uint32_t& width, uint32_t& height) const override {
         width = pico_legacy::kNeo2EyeWidth;
         height = pico_legacy::kNeo2EyeHeight;
         return true;
     }
+    std::vector<std::string> StartupPermissions() const override { return {}; }
     bool GazeSupported(const PicoLegacyBackend& xr) const override { return xr.GazeSupported(); }
     bool ReadGaze(PicoLegacyBackend& xr, XrTime, rc::GazePayload& out) override {
         out = {};
@@ -132,9 +161,13 @@ class PicoNeo2Headset final : public Headset {
         }
         return true;
     }
+    void StopGaze() override { m_xr.SetEyeTrackingEnabled(false); }
     std::vector<std::string> GazePermissions() const override {
         return {"com.picovr.permission.EYE_TRACKING"};
     }
+
+   private:
+    PicoLegacyBackend& m_xr;
 };
 }  // namespace
 
@@ -144,9 +177,9 @@ void Headset::FullResolution(const PicoLegacyBackend& xr, uint32_t& width, uint3
     height = xr.RecommendedHeight();
 }
 
-std::unique_ptr<Headset> Headset::Create(PicoLegacyBackend&) {
+std::unique_ptr<Headset> Headset::Create(PicoLegacyBackend& xr) {
     RC_LOGI("Neo 2: using PicoNeo2Headset (legacy PVR backend)");
-    return std::make_unique<PicoNeo2Headset>();
+    return std::make_unique<PicoNeo2Headset>(xr);
 }
 #endif
 

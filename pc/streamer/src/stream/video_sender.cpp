@@ -4,6 +4,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
+#include <memory>
+#include <mutex>
 
 #include "rc/platform.h"
 
@@ -11,9 +14,37 @@ namespace rcs {
 
 namespace {
 
-bool ReadEnvFlag(const char* name) {
+// Default-on knobs with an env opt-out: only "0" disables; unset (or any other value) keeps on.
+bool ReadEnvFlagDefaultOn(const char* name) {
     const char* val = std::getenv(name);
-    return val && val[0] == '1' && val[1] == '\0';
+    return !(val && val[0] == '0' && val[1] == '\0');
+}
+
+struct PacingSync {
+    std::mutex mutex;
+    uint64_t epoch = 0;
+};
+
+std::mutex& PacingSyncTableMutex() {
+    static std::mutex m;
+    return m;
+}
+
+std::map<const VideoSender*, std::shared_ptr<PacingSync>>& PacingSyncTable() {
+    static std::map<const VideoSender*, std::shared_ptr<PacingSync>> table;
+    return table;
+}
+
+std::shared_ptr<PacingSync> GetPacingSync(const VideoSender* self) {
+    std::lock_guard lock(PacingSyncTableMutex());
+    auto& entry = PacingSyncTable()[self];
+    if (!entry) entry = std::make_shared<PacingSync>();
+    return entry;
+}
+
+void ErasePacingSync(const VideoSender* self) {
+    std::lock_guard lock(PacingSyncTableMutex());
+    PacingSyncTable().erase(self);
 }
 
 }  // namespace
@@ -27,8 +58,10 @@ VideoSender::VideoSender(rc::Connection* connection, uint8_t streamId, rc::Video
       m_targetKbps(maxBitrateKbps),
       m_maxKbps(maxBitrateKbps),
       m_adaptive(adaptive) {
-    m_jointFecBudget = ReadEnvFlag("RINCAST_FEC_JOINT_BUDGET");
-    m_queuePacing = ReadEnvFlag("RINCAST_QUEUE_PACING");
+    // On by default (see video_sender.h for the math); RINCAST_FEC_JOINT_BUDGET=0 /
+    // RINCAST_QUEUE_PACING=0 turn either knob off for A/B.
+    m_jointFecBudget = ReadEnvFlagDefaultOn("RINCAST_FEC_JOINT_BUDGET");
+    m_queuePacing = ReadEnvFlagDefaultOn("RINCAST_QUEUE_PACING");
     m_baseFecPercent = fecPercent;
     const int64_t initNow = rc::NowNs();
     if (fecPercent >= 0) {
@@ -51,19 +84,20 @@ void VideoSender::SetProfile(rc::StreamProfile profile) {
     // The user's "how much delay do I accept" is the brake line, not an arbitrary
     // constant. The device's own idle queue is still added on top inside the guard.
     rc::QueueGuardConfig cfg = rc::GuardConfigFor(profile);
-    // Adaptive explores up to the maximum, so its ceiling rises quickly (10% per clean 5 s);
-    // fixed bitrate only re-tests the setting, so it creeps (3% a minute). Same controller.
-    if (m_adaptive) {
-        cfg.ceilingRiseNs = 5'000'000'000LL;
-        cfg.ceilingRisePercent = 10;
-    }
+    // Adaptive explores quickly before the first congestion dip (10% per clean 5 s), then
+    // settles into soft-ceiling hysteresis (5% per clean 30 s) to avoid periodic overshoot
+    // around real link capacity; fixed bitrate creeps at 3% per minute.
     std::lock_guard lock(m_guardMutex);
     m_profile = profile;
+    if (m_adaptive) {
+        ApplyAdaptiveCeilingRiseConfig(cfg, m_adaptiveCeilingFound);
+    }
     m_guard.Configure(cfg);
 }
 
 VideoSender::~VideoSender() {
     RequestStop();
+    ErasePacingSync(this);
 }
 
 void VideoSender::StartAt(uint32_t kbps) {
@@ -73,11 +107,24 @@ void VideoSender::StartAt(uint32_t kbps) {
 }
 
 void VideoSender::SetMaxBitrate(uint32_t kbps) {
-    m_maxKbps.store(kbps, std::memory_order_relaxed);
+    // The whole transition (new ceiling + guard config) runs under m_guardMutex so an
+    // OnFeedback tick cannot overwrite the slow-probe reset with a state computed from the
+    // previous ceiling.
+    std::lock_guard lock(m_guardMutex);
+    const uint32_t oldMax = m_maxKbps.exchange(kbps, std::memory_order_relaxed);
     m_targetKbps.store(kbps, std::memory_order_relaxed);
+    if (m_adaptive && kbps > oldMax) {
+        m_adaptiveCeilingFound = false;
+        rc::QueueGuardConfig cfg = m_guard.Config();
+        ApplyAdaptiveCeilingRiseConfig(cfg, false);
+        m_guard.Configure(cfg);
+    }
 }
 
 void VideoSender::SetPacingMode(int mode, int64_t frameBudgetNs) {
+    auto pacing = GetPacingSync(this);
+    std::lock_guard lock(pacing->mutex);
+    ++pacing->epoch;
     m_pacingMode.store(mode, std::memory_order_relaxed);
     m_pacingBudgetNs.store(frameBudgetNs, std::memory_order_relaxed);
     switch (mode) {
@@ -98,7 +145,10 @@ void VideoSender::SetPacingMode(int mode, int64_t frameBudgetNs) {
 
 bool VideoSender::Send(const EncodedFrame& frame, const void* metadata, uint16_t metadataSize, uint8_t extraFlags,
                        double encodeMs, bool lossAnswer) {
-    if (m_stopping.load(std::memory_order_acquire)) return false;
+    if (m_stopping.load(std::memory_order_acquire)) {
+        m_lastSendFailure.store(SendFailureKind::Stopping, std::memory_order_relaxed);
+        return false;
+    }
     uint8_t flags = extraFlags;
     if (frame.keyframe) flags |= rc::kVideoKeyframe;
     const bool recovery = lossAnswer && !frame.keyframe;
@@ -119,39 +169,54 @@ bool VideoSender::Send(const EncodedFrame& frame, const void* metadata, uint16_t
     // pure + tested); the legacy follow modes keep pacing from TargetBitrateKbps() so
     // remote paths and the follow control retain the old behavior. The encoder's
     // budget still obeys the guard in both modes.
-    if (m_pace) {
-        const int mode = m_pacingMode.load(std::memory_order_relaxed);
-        const uint32_t paceBase = PaceBaseKbps(mode, m_maxKbps.load(), TargetBitrateKbps());
-        const double measuredOverhead = mode == 3 ? m_wireCeiling.Overhead() : 0.0;
-        uint32_t paceWireKbps = PaceWireRateKbps(paceBase, CurrentFecPercent(), measuredOverhead);
-        if (m_queuePacing) {
-            const double scale = QueuePacingScale(m_queueMs.load(std::memory_order_relaxed),
-                                                  m_queueFloorMs.load(std::memory_order_relaxed));
-            paceWireKbps = std::max<uint32_t>(1000u, uint32_t(double(paceWireKbps) * scale + 0.5));
-        }
-        m_packetizer.SetPacingKbps(paceWireKbps);
-        if (mode == 3) {
-            int64_t budgetNs = m_pacingBudgetNs.load(std::memory_order_relaxed);
-            if (budgetNs <= 0) {
-                const double fps = m_measuredFps.load(std::memory_order_relaxed);
-                budgetNs = fps > 1.0 ? int64_t(1e9 / fps) : 11'100'000LL;
+    auto pacing = GetPacingSync(this);
+    int paceMode = 0;
+    uint64_t paceEpoch = 0;
+    {
+        std::lock_guard lock(pacing->mutex);
+        paceMode = m_pacingMode.load(std::memory_order_relaxed);
+        paceEpoch = pacing->epoch;
+        if (m_pace) {
+            const uint32_t paceBase = PaceBaseKbps(paceMode, m_maxKbps.load(), TargetBitrateKbps());
+            const double measuredOverhead = paceMode == 3 ? m_wireCeiling.Overhead() : 0.0;
+            uint32_t paceWireKbps = PaceWireRateKbps(paceBase, CurrentFecPercent(), measuredOverhead);
+            if (m_queuePacing) {
+                const double scale = QueuePacingScale(m_queueMs.load(std::memory_order_relaxed),
+                                                      m_queueFloorMs.load(std::memory_order_relaxed));
+                paceWireKbps = std::max<uint32_t>(1000u, uint32_t(double(paceWireKbps) * scale + 0.5));
             }
-            m_packetizer.SetPacingFrameBudgetNs(budgetNs);
+            m_packetizer.SetPacingKbps(paceWireKbps);
+            if (paceMode == 3) {
+                int64_t budgetNs = m_pacingBudgetNs.load(std::memory_order_relaxed);
+                if (budgetNs <= 0) {
+                    const double fps = m_measuredFps.load(std::memory_order_relaxed);
+                    budgetNs = fps > 1.0 ? int64_t(1e9 / fps) : 11'100'000LL;
+                }
+                m_packetizer.SetPacingFrameBudgetNs(budgetNs);
+            }
         }
     }
     // R4.2 & T-59: 1 s sliding-window wire-byte ceiling (burst mode only). The window
     // counts wire bytes (headers + FEC parity), returned directly from SendFrame under the
     // same single fecPct snapshot used to emit datagrams on the path.
-    const int paceMode = m_pacingMode.load(std::memory_order_relaxed);
     const uint32_t capKbps = m_maxKbps.load();
     const uint32_t refusedBefore = m_packetizer.SendFailures();
     size_t frameWireBytes = 0;
     const size_t sent = m_packetizer.SendFrame(m_streamId, m_codec, flags, nextIndex, metadata, metadataSize,
                                                frame.data.data(), frame.data.size(), &frameWireBytes);
     if (sent == 0) {
-        if (!m_stopping.load(std::memory_order_relaxed)) {
+        if (!m_stopping.load(std::memory_order_acquire)) {
             const bool socketRefused = m_packetizer.SendFailures() != refusedBefore;
             if (!socketRefused) m_keyframeRequested = true;
+            if (frame.keyframe || lossAnswer) {
+                // The recovery frame left the pipeline without being committed: let the
+                // next feedback arm a fresh episode instead of waiting out the window.
+                std::lock_guard lossLock(m_lossMutex);
+                m_recoveryArmedNs = 0;
+            }
+            m_lastSendFailure.store(
+                socketRefused ? SendFailureKind::SocketRefused : SendFailureKind::OversizeOrInvalid,
+                std::memory_order_relaxed);
             const int64_t now = rc::NowNs();
             if (now - m_lastSendFailLogNs > 5'000'000'000LL) {
                 m_lastSendFailLogNs = now;
@@ -163,7 +228,12 @@ bool VideoSender::Send(const EncodedFrame& frame, const void* metadata, uint16_t
                             m_streamId, frame.data.size(), int(frame.keyframe), frameWireBytes);
                 }
             }
+        } else {
+            m_lastSendFailure.store(SendFailureKind::Stopping, std::memory_order_relaxed);
         }
+        // A later fragment can fail after earlier ones already left. The headset keeps
+        // assembling that index, so the next frame must not reuse it.
+        if (m_packetizer.LastSendWasPartial()) ++m_frameIndex;
         return false;
     }
     m_frameIndex = nextIndex;
@@ -177,6 +247,7 @@ bool VideoSender::Send(const EncodedFrame& frame, const void* metadata, uint16_t
         if (frame.keyframe || lossAnswer) {
             m_lastRecovery = nextIndex;
             m_lastRecoveryNs = rc::NowNs();
+            m_recoveryArmedNs = 0;
         }
     }
     // R4.2 (D-026): the ceiling acts on the ENCODER TARGET, never on already-encoded
@@ -277,6 +348,7 @@ bool VideoSender::Send(const EncodedFrame& frame, const void* metadata, uint16_t
         m_windowEncodeMs = 0;
         m_windowStartNs = now;
     }
+    m_lastSendFailure.store(SendFailureKind::None, std::memory_order_relaxed);
     m_lastFrameNs.store(now, std::memory_order_release);
     return true;
 }
@@ -347,11 +419,19 @@ void VideoSender::OnFeedback(const rc::VideoFeedbackPayload& rawFb, int64_t nowO
                 inFlightWindowNs = std::clamp(int64_t((rttMs * 3.0 + 60.0) * 1e6), 80'000'000LL, 300'000'000LL);
             }
         }
-        const bool inFlight = m_lastRecovery != 0 && int32_t(fb.lastCompleteFrame - m_lastRecovery) < 0 &&
-                              now - m_lastRecoveryNs < inFlightWindowNs;
+        // While the accepted recovery is still pending, being encoded or on the wire its
+        // frame has not been committed yet (m_lastRecovery/m_lastRecoveryNs only move in
+        // Send), so the armed timestamp covers that gap; repeats in it are the same
+        // episode and must not arm a second recovery or feed the guard again.
+        const bool pendingOrEncoding = m_lossPending ||
+                                       (m_recoveryArmedNs != 0 && now - m_recoveryArmedNs < inFlightWindowNs);
+        const bool inFlight = pendingOrEncoding ||
+                              (m_lastRecovery != 0 && int32_t(fb.lastCompleteFrame - m_lastRecovery) < 0 &&
+                               now - m_lastRecoveryNs < inFlightWindowNs);
         if (!inFlight) {
             m_lossPending = true;
             m_lossGoodFrame = fb.lastGoodFrame;
+            m_recoveryArmedNs = now;
             keyframeEpisode = true;
         }
     }
@@ -369,8 +449,10 @@ void VideoSender::OnFeedback(const rc::VideoFeedbackPayload& rawFb, int64_t nowO
     const double lossRate = total ? std::clamp(double(fb.fragmentsLost) / double(total), 0.0, 1.0) : 0.0;
     const bool measured = fb.queueDelayMs >= 0;
     if (measured) {
+        const double queueDtSec = FeedbackDtSec(m_lastQueueStepNs, now);
+        if (m_lastQueueStepNs <= 0 || now > m_lastQueueStepNs) m_lastQueueStepNs = now;
         const double prev = m_queueMs.load(std::memory_order_relaxed);
-        m_queueMs.store((prev < 0 || !std::isfinite(prev)) ? fb.queueDelayMs : prev * 0.6 + fb.queueDelayMs * 0.4,
+        m_queueMs.store(UpdateQueueEmaMs(prev, double(fb.queueDelayMs), queueDtSec),
                         std::memory_order_relaxed);
     }
     // Without frames in this report (a still desktop) there is nothing to judge by.
@@ -380,7 +462,9 @@ void VideoSender::OnFeedback(const rc::VideoFeedbackPayload& rawFb, int64_t nowO
     // baseline jumps down instantly with q, and creeps up very slowly if a queue
     // stays high (a sustained floor raise is real, just slow to accept).
     if (q >= 0) {
-        m_queueBaselineMs = (q < m_queueBaselineMs || m_queueBaselineMs < 0) ? q : m_queueBaselineMs + 0.01;
+        const double baselineDtSec = FeedbackDtSec(m_lastBaselineStepNs, now);
+        if (m_lastBaselineStepNs <= 0 || now > m_lastBaselineStepNs) m_lastBaselineStepNs = now;
+        m_queueBaselineMs = StepQueueBaselineMs(m_queueBaselineMs, q, baselineDtSec);
     }
     const double queueFloor = m_queueBaselineMs < 0 ? 0 : m_queueBaselineMs;
     // A81 M2: publish the exact value Update() below receives, for the send thread's
@@ -394,8 +478,10 @@ void VideoSender::OnFeedback(const rc::VideoFeedbackPayload& rawFb, int64_t nowO
     // Wi-Fi and mobile links lose the odd packet without being full: only sustained or
     // heavy loss counts. (Headsets that measure no delay have nothing better than lost frames.)
     const double prevLoss = m_lossAvg.load(std::memory_order_relaxed);
-    const double safePrevLoss = std::isfinite(prevLoss) ? std::clamp(prevLoss, 0.0, 1.0) : 0.0;
-    const double lossAvg = safePrevLoss * 0.8 + lossRate * 0.2;
+    // P3-1: short empty urgent windows freeze lossAvg (dt 0); after kLossIdleHoldSec of
+    // idle the clock hands over incremental idle time so stale loss decays slowly.
+    const double lossDtSec = AdvanceLossClock(m_lossClock, total > 0 || fb.framesLost > 0, now);
+    const double lossAvg = UpdateLossAvg(prevLoss, total, fb.fragmentsLost, fb.framesLost, lossDtSec);
     m_lossAvg.store(lossAvg, std::memory_order_relaxed);
     // Loss-coupled parity (rc/adaptive_fec.h): guards the initial SteamVR/stream-start
     // burst, escalates immediately on even sub-1% fragment loss, and steps down with
@@ -418,21 +504,38 @@ void VideoSender::OnFeedback(const rc::VideoFeedbackPayload& rawFb, int64_t nowO
     // it drops under 5") is gone: on a device whose own queue runs at 10-30 ms the grow
     // condition never came true, so it cut forever and sank to its floor, and its cuts were
     // sized by the arrival rate - the spiral that walked 119 Mb/s to 17.5 in four steps.
-    const uint32_t aim = m_adaptive ? m_maxKbps.load() : m_targetKbps.load();
-    rc::QueueGuard::Result res{};
-    uint32_t minDivisor = 8;
-    {
-        std::lock_guard guardLock(m_guardMutex);
-        res = m_guard.Update(aim, q, queueFloor, keyframeEpisode, now);
-        minDivisor = std::max<uint32_t>(m_guard.Config().minDivisor, 1u);
-    }
     // The loss brake runs beside the guard: whichever cap is lower wins, and neither
     // side's climb can override the other's hold (the real link oscillated 88 <-> 99
     // Mbps for 12 minutes on loss-driven dips that the climb instantly undid).
     const uint32_t prevBrakeCap = m_brake.capKbps;
-    const auto brake = rc::LossBrakeStep(m_brake, lossAvg, aim, now);
+    rc::LossBrakeResult brake{};
+    rc::QueueGuard::Result res{};
+    uint32_t aim = 0;
+    uint32_t minDivisor = 8;
+    {
+        std::lock_guard guardLock(m_guardMutex);
+        // Read the ceiling under the same lock SetMaxBitrate writes it with, then step the
+        // brake and guard from that snapshot: a concurrent SetMaxBitrate reset can no longer
+        // be overwritten by a tick computed from the previous ceiling.
+        aim = m_adaptive ? m_maxKbps.load(std::memory_order_relaxed) : m_targetKbps.load(std::memory_order_relaxed);
+        brake = rc::LossBrakeStep(m_brake, lossAvg, aim, now);
+        res = m_guard.Update(aim, q, queueFloor, keyframeEpisode, now);
+        if (m_adaptive) {
+            const bool guardActive = res.capKbps > 0;
+            const bool brakeActive = !brake.released && brake.capKbps > 0;
+            const bool nextFound =
+                NextAdaptiveCeilingFound(m_adaptiveCeilingFound, res.action, guardActive, brakeActive, brake.released);
+            if (nextFound != m_adaptiveCeilingFound) {
+                m_adaptiveCeilingFound = nextFound;
+                rc::QueueGuardConfig cfg = m_guard.Config();
+                ApplyAdaptiveCeilingRiseConfig(cfg, m_adaptiveCeilingFound);
+                m_guard.Configure(cfg);
+            }
+        }
+        minDivisor = std::max<uint32_t>(m_guard.Config().minDivisor, 1u);
+    }
     const uint32_t guardCap = res.capKbps ? res.capKbps : UINT32_MAX;
-    const uint32_t brakeCap = brake.capKbps ? brake.capKbps : UINT32_MAX;
+    const uint32_t brakeCap = (!brake.released && brake.capKbps) ? brake.capKbps : UINT32_MAX;
     const uint32_t finalCap = guardCap < brakeCap ? guardCap : brakeCap;
     // R4.2 (D-026): the wire ceiling is NOT folded in here. The congestion cap stays
     // exactly what it was - the guard's cap and the brake's cap - so the follow modes
@@ -495,7 +598,9 @@ VideoSenderStats VideoSender::Stats() {
     s.lastFrameNs = m_lastFrameNs.load(std::memory_order_acquire);
     s.lastFeedbackNs = m_lastFeedbackNs.load(std::memory_order_acquire);
     s.lossAvg = m_lossAvg.load(std::memory_order_relaxed);  // PLAN-AUTO-TUNE: the same read the throughput log already makes
-    m_stats.framesLost = 0;
+    // framesLost stays a monotonic count of this sender's session; the one consumer that
+    // shows it as a per-report delta (ClientSession's _tick) subtracts it there, so the
+    // other Stats() readers (status JSON, auto-tune, 1 s diagnostics) no longer steal it.
     return s;
 }
 

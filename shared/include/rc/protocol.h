@@ -536,6 +536,8 @@ inline constexpr const char* kMouseWheel = "input.mouseWheel";
 inline constexpr const char* kKey = "input.key";
 inline constexpr const char* kText = "input.text";
 inline constexpr const char* kPcKeyboard = "input.pcKeyboard";
+// The headset's keyboard switches the input method of the window in front over.
+inline constexpr const char* kImeToggle = "input.imeToggle";
 inline constexpr const char* kGamepad = "input.gamepad";
 inline constexpr const char* kRecenter = "vr.recenter";
 inline constexpr const char* kStats = "stats.client";
@@ -560,6 +562,10 @@ inline constexpr const char* kNotice = "notice";
 // one vsync period), "lowNs" for the 2% that waited least (below 0: missed it), "periodNs".
 // A headset may hold its poses back by up to that much less a margin, and sample them later.
 inline constexpr const char* kVrPoseWait = "vr.poseWait";
+// Whether the input method of the window in front is turning letters into another script:
+// "mode" is native, alphanumeric or unknown, "lang" the layout's language (zh, ja, ko, or
+// empty). Sent when it changes, while the headset may type.
+inline constexpr const char* kImeState = "input.imeState";
 }  // namespace msg
 
 // Settings both ends can change and both ends show: the PC pushes its value, the headset

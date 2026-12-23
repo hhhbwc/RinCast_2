@@ -9,12 +9,15 @@
 #pragma once
 
 #include <atomic>
+#include <mutex>
 #include <string>
 #include <thread>
 
 #include "rc/audio_codec.h"
 #include "rc/connection.h"
 #include "rc/mic_redundancy.h"
+
+#include "level_meter.h"
 
 namespace rcs {
 
@@ -50,8 +53,16 @@ Route ResolveRoute(const std::string& preference);
 // Makes the route's endpoints the Windows defaults (remembering the previous
 // ones, also on disk) and restores them later. RestoreDefaults at start-up puts
 // back what a killed streamer couldn't.
-void SwitchDefaults(const Route& route, bool speaker, bool microphone);
+void SwitchDefaults(const Route& route, bool speaker, bool microphone,
+                    const std::atomic<bool>* abortFlag = nullptr);
 void RestoreDefaults();
+
+// Level meters for the UI's Audio page. The audio threads measure nothing until the meters
+// are switched on; while they are on, they raise a peak and the reader takes it.
+void SetLevelMetersEnabled(bool enabled);
+void ResetLevelMeters();
+float TakeSpeakerPeak();  // 0..1 since the last take, then starts over
+float TakeMicPeak();
 
 }  // namespace audio
 
@@ -86,6 +97,7 @@ class MicPlayer {
    private:
     void Run();
     std::wstring m_feedName, m_micName;
+    std::mutex m_pushMutex;  // serializes PushPacket/PushRedundancy against Start/Stop
     rc::AudioDecoder m_decoder;
     rc::JitterBuffer m_jitter;
     std::thread m_thread;

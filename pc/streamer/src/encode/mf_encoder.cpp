@@ -7,8 +7,10 @@
 #include <mfidl.h>
 #include <mftransform.h>
 
+#include <atomic>
 #include <deque>
 #include <iterator>
+#include <mutex>
 
 #include "encoder.h"
 #include "rc/platform.h"
@@ -174,12 +176,16 @@ ComPtr<IMFTransform> FindEncoder(ID3D11Device* device, rc::VideoCodec codec, boo
 
 class MfEncoder final : public VideoEncoder {
    public:
-    ~MfEncoder() override { Shutdown(); }
+    ~MfEncoder() override {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        ShutdownLocked();
+    }
 
     const char* Name() const override { return "MediaFoundation"; }
 
     bool Init(ID3D11Device* device, const EncoderConfig& config) override {
-        Shutdown();
+        std::lock_guard<std::mutex> lock(m_mutex);
+        ShutdownLocked();
         EncoderConfig sanitized = config;
         if (!device || !ValidateAndSanitizeEncoderConfig(sanitized)) {
             RC_LOGE("MF: invalid device or dimensions (%ux%u)", config.width, config.height);
@@ -193,7 +199,7 @@ class MfEncoder final : public VideoEncoder {
             return false;
         }
         ComPtr<IMFAttributes> attrs;
-        if (SUCCEEDED(m_transform->GetAttributes(&attrs))) {
+        if (SUCCEEDED(m_transform->GetAttributes(&attrs)) && attrs) {
             attrs->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE);
             attrs->SetUINT32(MF_LOW_LATENCY, TRUE);
         }
@@ -201,23 +207,23 @@ class MfEncoder final : public VideoEncoder {
         m_transform.As(&m_codecApi);
         if (!m_events) {
             RC_LOGE("MF: the %s encoder gives no event generator (synchronous MFT)", CodecName(m_config.codec));
-            Shutdown();
+            ShutdownLocked();
             return false;
         }
 
         UINT token = 0;
         if (FAILED(MFCreateDXGIDeviceManager(&token, &m_deviceManager))) {
-            Shutdown();
+            ShutdownLocked();
             return false;
         }
         if (FAILED(m_deviceManager->ResetDevice(device, token))) {
             RC_LOGE("MF: the DXGI device manager rejected the device");
-            Shutdown();
+            ShutdownLocked();
             return false;
         }
         if (FAILED(m_transform->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, ULONG_PTR(m_deviceManager.Get())))) {
             RC_LOGE("MF: encoder rejected D3D manager");
-            Shutdown();
+            ShutdownLocked();
             return false;
         }
 
@@ -275,7 +281,7 @@ class MfEncoder final : public VideoEncoder {
         }
         if (FAILED(hr)) {
             RC_LOGE("MF: SetOutputType failed %s", HResultString(hr).c_str());
-            Shutdown();
+            ShutdownLocked();
             return false;
         }
         auto makeInType = [&](bool withColor) -> ComPtr<IMFMediaType> {
@@ -305,7 +311,7 @@ class MfEncoder final : public VideoEncoder {
         }
         if (FAILED(hr)) {
             RC_LOGE("MF: SetInputType failed %s", HResultString(hr).c_str());
-            Shutdown();
+            ShutdownLocked();
             return false;
         }
         MFT_OUTPUT_STREAM_INFO info{};
@@ -326,9 +332,10 @@ class MfEncoder final : public VideoEncoder {
     }
 
     bool Encode(ID3D11Texture2D* input, bool forceKeyframe, EncodedFrame& out) override {
+        std::lock_guard<std::mutex> lock(m_mutex);
         if (!input || !m_transform || !m_events) return false;
-        const bool wantKeyframe = forceKeyframe || m_frameCount == 0;
-        if (wantKeyframe && m_codecApi) SetCodecValue(CODECAPI_AVEncVideoForceKeyFrame, 1, VT_UI4);
+        ApplyPendingBitrateLocked();
+        if (forceKeyframe) m_forceNextKeyframe = true;
 
         auto makeSample = [&](int64_t sampleTime) -> ComPtr<IMFSample> {
             ComPtr<IMFMediaBuffer> buffer;
@@ -353,10 +360,23 @@ class MfEncoder final : public VideoEncoder {
         const uint64_t ts = m_frameCount;
 
         // Wait until the MFT asks for input (buffering any output meanwhile without dropping it).
+        // Both waits are bounded well below a frame-time stall budget: a hung MFT used to
+        // block the encode thread for up to two seconds before the caller reset the encoder.
+        const int64_t inputDeadlineNs = rc::NowNs() + kInputDeadlineNs;
         while (m_needInput == 0) {
-            if (!PumpEvent(1000)) return false;
+            const int64_t remMs = (inputDeadlineNs - rc::NowNs() + 999'999LL) / 1'000'000LL;
+            if (remMs <= 0 || !PumpEvent(int(remMs))) {
+                RecoverAfterStall();
+                return false;
+            }
         }
-        if (FAILED(m_transform->ProcessInput(0, sample.Get(), 0))) return false;
+        const bool wantKeyframe = m_frameCount == 0 || m_forceNextKeyframe;
+        if (wantKeyframe && m_codecApi) SetCodecValue(CODECAPI_AVEncVideoForceKeyFrame, 1, VT_UI4);
+        if (FAILED(m_transform->ProcessInput(0, sample.Get(), 0))) {
+            RecoverAfterStall();
+            return false;
+        }
+        m_forceNextKeyframe = false;
         m_frameCount++;
         m_timestamp += m_frameDuration;
         m_needInput--;
@@ -364,32 +384,72 @@ class MfEncoder final : public VideoEncoder {
 
         // Low-latency encoders emit one output per input; some Intel QSV/Arc and AMD MFTs
         // require 1-2 priming frames before emitting the first METransformHaveOutput.
+        const int64_t outputDeadlineNs = rc::NowNs() + kOutputDeadlineNs;
         for (int i = 0; i < 200 && m_readyOutputs.empty(); i++) {
+            const int64_t remMs = (outputDeadlineNs - rc::NowNs() + 999'999LL) / 1'000'000LL;
+            if (remMs <= 0) {
+                RecoverAfterStall();
+                return false;
+            }
             const bool canPrime = (!m_hasEmittedOutput && m_needInput > 0 && m_primingSubmitted < 2);
-            const int waitBudgetMs = canPrime ? 15 : 1000;
+            const int waitBudgetMs = canPrime ? int(std::min<int64_t>(15, remMs)) : int(remMs);
             bool timedOut = false;
             if (!PumpEvent(waitBudgetMs, &timedOut)) {
                 if (timedOut && canPrime) {
                     const int64_t primeTime = m_timestamp;
                     ComPtr<IMFSample> prime = makeSample(primeTime);
-                    if (!prime || FAILED(m_transform->ProcessInput(0, prime.Get(), 0))) return false;
+                    if (!prime || FAILED(m_transform->ProcessInput(0, prime.Get(), 0))) {
+                        RecoverAfterStall();
+                        return false;
+                    }
                     m_timestamp += m_frameDuration;
                     m_needInput--;
                     m_primingSubmitted++;
-                    m_pendingInputs.push_back({primeTime, ~uint64_t(0), true, false});
+                    m_pendingInputs.push_back({primeTime, ts == 0 ? ~uint64_t(0) : ts, true, false});
                     continue;
                 }
+                RecoverAfterStall();
                 return false;
             }
         }
-        if (m_readyOutputs.empty()) return false;
+        if (m_readyOutputs.empty()) {
+            RecoverAfterStall();
+            return false;
+        }
         out = std::move(m_readyOutputs.front());
         m_readyOutputs.pop_front();
         return true;
     }
 
     void SetBitrate(uint32_t kbps) override {
-        m_config.bitrateKbps = std::min<uint32_t>(kbps, 4'000'000u);
+        if (kbps == 0) return;
+        m_pendingBitrateKbps.store(std::min<uint32_t>(kbps, 4'000'000u), std::memory_order_relaxed);
+    }
+
+   private:
+    // Steady-state waits for one frame; a healthy low-latency MFT answers in a few ms.
+    static constexpr int64_t kInputDeadlineNs = 200'000'000LL;
+    static constexpr int64_t kOutputDeadlineNs = 200'000'000LL;
+
+    // A timed-out MFT still holds the samples it never returned: flush discards them,
+    // START_OF_STREAM resumes the pipeline, and the next frame is forced to IDR so the
+    // decoder can resynchronise. Priming is re-armed because the pipeline is cold again.
+    void RecoverAfterStall() {
+        if (!m_transform) return;
+        m_transform->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+        m_transform->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+        m_pendingInputs.clear();
+        m_readyOutputs.clear();
+        m_needInput = 0;
+        m_hasEmittedOutput = false;
+        m_primingSubmitted = 0;
+        m_forceNextKeyframe = true;
+    }
+
+    void ApplyPendingBitrateLocked() {
+        const uint32_t kbps = m_pendingBitrateKbps.exchange(0, std::memory_order_relaxed);
+        if (kbps == 0) return;
+        m_config.bitrateKbps = kbps;
         if (m_codecApi) {
             const MfEncoderParams rate = DeriveMfParams(m_config);
             SetCodecValue(CODECAPI_AVEncCommonMeanBitRate, rate.meanBitRate, VT_UI4);
@@ -397,8 +457,7 @@ class MfEncoder final : public VideoEncoder {
         }
     }
 
-   private:
-    void Shutdown() {
+    void ShutdownLocked() {
         if (m_transform) {
             m_transform->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
             m_transform->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
@@ -415,6 +474,8 @@ class MfEncoder final : public VideoEncoder {
         m_hasEmittedOutput = false;
         m_timestamp = 0;
         m_frameCount = 0;
+        m_forceNextKeyframe = false;
+        m_pendingBitrateKbps.store(0, std::memory_order_relaxed);
         m_pendingInputs.clear();
         m_readyOutputs.clear();
     }
@@ -482,6 +543,7 @@ class MfEncoder final : public VideoEncoder {
             HRESULT hr = m_transform->ProcessOutput(0, 1, &output, &status);
             if (output.pEvents) output.pEvents->Release();
             if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
+                if (m_providesSamples && output.pSample) output.pSample->Release();
                 ComPtr<IMFMediaType> type;
                 if (FAILED(m_transform->GetOutputAvailableType(0, 0, &type)) ||
                     FAILED(m_transform->SetOutputType(0, type.Get(), 0))) {
@@ -494,7 +556,10 @@ class MfEncoder final : public VideoEncoder {
                 m_outputBufferSize = std::max<DWORD>(info.cbSize, m_config.width * m_config.height);
                 continue;
             }
-            if (FAILED(hr)) return hr == MF_E_TRANSFORM_NEED_MORE_INPUT;
+            if (FAILED(hr)) {
+                if (m_providesSamples && output.pSample) output.pSample->Release();
+                return hr == MF_E_TRANSFORM_NEED_MORE_INPUT;
+            }
             IMFSample* s = output.pSample;
             if (s) {
                 LONGLONG outSampleTime = 0;
@@ -528,8 +593,7 @@ class MfEncoder final : public VideoEncoder {
                         contiguous->Unlock();
                     }
                     if (!frame.data.empty()) {
-                        frame.timestamp = matched ? (meta.isPriming ? ~uint64_t(0) : meta.frameTs)
-                                                  : (m_frameCount > 0 ? m_frameCount - 1 : 0);
+                        frame.timestamp = matched ? meta.frameTs : (m_frameCount > 0 ? m_frameCount - 1 : 0);
                         UINT32 clean = 0;
                         if (SUCCEEDED(s->GetUINT32(MFSampleExtension_CleanPoint, &clean)))
                             frame.keyframe = clean != 0;
@@ -553,6 +617,8 @@ class MfEncoder final : public VideoEncoder {
         bool wantKeyframe = false;
     };
 
+    std::mutex m_mutex;
+    std::atomic<uint32_t> m_pendingBitrateKbps{0};
     ComPtr<IMFTransform> m_transform;
     ComPtr<IMFMediaEventGenerator> m_events;
     ComPtr<ICodecAPI> m_codecApi;
@@ -562,6 +628,7 @@ class MfEncoder final : public VideoEncoder {
     int m_needInput = 0;
     int m_primingSubmitted = 0;
     bool m_hasEmittedOutput = false;
+    bool m_forceNextKeyframe = false;
     int64_t m_timestamp = 0;
     uint64_t m_frameCount = 0;
     int64_t m_frameDuration = 111111;

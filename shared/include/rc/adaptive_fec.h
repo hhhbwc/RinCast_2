@@ -114,6 +114,15 @@ inline AdaptiveFecResult AdaptiveFecStep(AdaptiveFecState& state, double lossAvg
                                          uint32_t windowFragmentsRecovered, int64_t nowNs) {
     if (!state.initialized) state.Init(state.basePercent, nowNs);
 
+    // Rebase timestamps on clock rollback so startup guard, holds, and decay timers cannot stall.
+    if (nowNs < state.startNs) state.startNs = nowNs;
+    if (state.lastLossNs > nowNs) state.lastLossNs = nowNs;
+    if (state.lastStepDownNs > nowNs) state.lastStepDownNs = nowNs;
+    if (state.idleParitySinceNs > nowNs) state.idleParitySinceNs = nowNs;
+    if (state.holdUntilNs > 0 && nowNs < state.holdUntilNs - kAdaptiveFecHeavyHoldNs) {
+        state.holdUntilNs = nowNs;
+    }
+
     const int prev = state.currentPercent;
     const bool anyLoss = (windowFragmentsLost > 0) || (windowFramesLost > 0) || (windowLossRate > 0.0);
     if (anyLoss) state.lastLossNs = nowNs;
@@ -152,11 +161,10 @@ inline AdaptiveFecResult AdaptiveFecStep(AdaptiveFecState& state, double lossAvg
     const bool parityIdle = !inStartupGuard && lossAvg <= 0.002 && state.idleParitySinceNs != 0 &&
                             (nowNs - state.idleParitySinceNs) >= kAdaptiveFecIdleParityNs;
     // Only an idle path may fall through the user's floor, and it does so one rung at a
-    // time. Default/low bases (<= 5%) may descend all the way to 0%; an explicitly high user
-    // base (> 5%, e.g. 15% for intermittent interference) stops at 2% so parity stays alive as
-    // a canary (fragmentsRecovered can still rescue isolated drops and snap back to base).
+    // time. Any non-zero base keeps at least a 2% canary floor (capped at basePercent) so
+    // parity stays alive (fragmentsRecovered can still rescue isolated drops and snap back to base).
     const int idleFloor =
-        state.basePercent > kAdaptiveFecMicroPercent ? kAdaptiveFecIdleParityPercent : 0;
+        state.basePercent > 0 ? std::min(state.basePercent, kAdaptiveFecIdleParityPercent) : 0;
     const int decayFloor = parityIdle ? idleFloor : state.basePercent;
     const int effRequired = parityIdle && required > decayFloor ? decayFloor : required;
 

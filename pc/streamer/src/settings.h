@@ -43,7 +43,8 @@ inline constexpr const char* kSessionSyncedKeys[] = {
     rc::synced::kCodec,      rc::synced::kTenBit,     rc::synced::kAdaptiveBitrate,
     rc::synced::kDesktopFps, "gazeFoveation",         "foveaSize",
     "foveaPeriphery",        "streamAudio",           "micPassthrough",
-    "micNoiseSuppression",
+    "micNoiseSuppression",   "micNoiseStrength",      "micVolume",
+    "micMonitor",
 };
 
 struct Settings {
@@ -136,7 +137,10 @@ struct Settings {
     // Audio
     bool streamAudio = true;
     bool micPassthrough = true;
-    int micNoiseSuppression = 1;  // 0 = off, 1 = light (default), 2 = strong
+    int micNoiseSuppression = 1;     // 0 = off, 1 = light (default), 2 = strong (legacy compat)
+    float micNoiseStrength = 0.50f;  // 0.0 .. 1.0 smooth noise suppression strength
+    float micVolume = 1.0f;          // 0.0 .. 3.0 (0% .. 300%)
+    bool micMonitor = false;         // local headset sidetone of processed mic audio
     bool switchDefaultAudio = true;
     bool playOnPcToo = false;
     std::string audioDevices = "auto";  // auto | rincast | steam | system

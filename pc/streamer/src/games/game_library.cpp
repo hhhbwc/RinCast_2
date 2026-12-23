@@ -6,7 +6,6 @@
 #include <cctype>
 #include <fstream>
 #include <map>
-#include <sstream>
 
 #include "../vr/steamvr.h"
 #include "rc/platform.h"
@@ -15,23 +14,66 @@ namespace rcs {
 
 namespace fs = std::filesystem;
 
+static bool IsRegularNonSymlinkFile(const fs::path& p) {
+    std::error_code ec;
+    const auto st = fs::symlink_status(p, ec);
+    return !ec && fs::is_regular_file(st);
+}
+
+static bool IsNonSymlinkDirectory(const fs::path& p) {
+    std::error_code ec;
+    const auto st = fs::symlink_status(p, ec);
+    return !ec && fs::is_directory(st);
+}
+
+static bool HasSafeJsonDepth(const std::vector<uint8_t>& bytes, size_t maxDepth) {
+    size_t depth = 0;
+    bool inString = false;
+    bool escaped = false;
+    for (uint8_t b : bytes) {
+        if (inString) {
+            if (escaped) {
+                escaped = false;
+            } else if (b == '\\') {
+                escaped = true;
+            } else if (b == '"') {
+                inString = false;
+            }
+            continue;
+        }
+        if (b == '"') {
+            inString = true;
+        } else if (b == '{' || b == '[') {
+            if (++depth > maxDepth) return false;
+        } else if (b == '}' || b == ']') {
+            if (depth > 0) --depth;
+        }
+    }
+    return true;
+}
+
 static fs::path FindArt(const fs::path& steam, const std::string& appId) {
-    if (!IsAsciiDigits(appId)) return {};
-    const fs::path cache = steam / "appcache" / "librarycache";
+    if (appId.empty() || appId.size() > 16 || !IsAsciiDigits(appId)) return {};
+    const fs::path appcache = steam / "appcache";
+    const fs::path cache = appcache / "librarycache";
+    if (!IsNonSymlinkDirectory(appcache) || !IsNonSymlinkDirectory(cache)) return {};
     std::error_code ec;
     // Classic layout: <appid>_library_600x900.jpg, newer: <appid>/library_600x900.jpg (possibly nested).
     for (const char* name : {"_library_600x900.jpg", "_header.jpg"}) {
         const fs::path p = cache / (appId + name);
-        if (fs::exists(p, ec)) return p;
+        if (IsRegularNonSymlinkFile(p)) return p;
     }
     const fs::path dir = cache / appId;
-    if (fs::is_directory(dir, ec)) {
+    if (IsNonSymlinkDirectory(dir)) {
         fs::path header;
+        size_t visited = 0;
         fs::recursive_directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec);
         for (const fs::recursive_directory_iterator end; !ec && it != end; it.increment(ec)) {
-            const auto fn = it->path().filename().string();
-            if (fn == "library_600x900.jpg") return it->path();
-            if (fn == "header.jpg") header = it->path();
+            if (++visited > 512) break;
+            if (it.depth() >= 4) it.disable_recursion_pending();
+            const fs::path fn = it->path().filename();
+            if (fn == L"library_600x900.jpg" && IsRegularNonSymlinkFile(it->path())) return it->path();
+            if (fn == L"header.jpg" && IsRegularNonSymlinkFile(it->path())) header = it->path();
         }
         if (!header.empty()) return header;
     }
@@ -40,14 +82,29 @@ static fs::path FindArt(const fs::path& steam, const std::string& appId) {
 
 static std::map<std::string, int64_t> LastPlayedTimes(const fs::path& steam) {
     // userdata/<id>/config/localconfig.vdf contains "LastPlayed" per app.
+    constexpr uintmax_t kMaxVdfBytes = 32ull * 1024ull * 1024ull;
+    constexpr size_t kMaxBackscanBytes = 64ull * 1024ull;
     std::map<std::string, int64_t> out;
+    const fs::path userdata = steam / "userdata";
+    if (!IsNonSymlinkDirectory(userdata)) return out;
     std::error_code ec;
-    for (const auto& user : fs::directory_iterator(steam / "userdata", ec)) {
-        std::ifstream f(user.path() / "config" / "localconfig.vdf");
+    fs::directory_iterator userIt(userdata, fs::directory_options::skip_permission_denied, ec);
+    for (const fs::directory_iterator end; !ec && userIt != end; userIt.increment(ec)) {
+        std::error_code fileEc;
+        const auto userSt = fs::symlink_status(userIt->path(), fileEc);
+        if (fileEc || !fs::is_directory(userSt)) continue;
+        const fs::path configDir = userIt->path() / "config";
+        if (!IsNonSymlinkDirectory(configDir)) continue;
+        const fs::path vdfPath = configDir / "localconfig.vdf";
+        if (!IsRegularNonSymlinkFile(vdfPath)) continue;
+        const uintmax_t fileSize = fs::file_size(vdfPath, fileEc);
+        if (fileEc || fileSize == 0 || fileSize > kMaxVdfBytes) continue;
+        std::ifstream f(vdfPath, std::ios::binary);
         if (!f) continue;
-        std::stringstream ss;
-        ss << f.rdbuf();
-        const std::string text = ss.str();
+        std::string text(static_cast<size_t>(fileSize), '\0');
+        f.read(text.data(), static_cast<std::streamsize>(text.size()));
+        text.resize(static_cast<size_t>(f.gcount()));
+        if (text.empty()) continue;
         // Hand-rolled scan (the file can be several MB; std::regex would be slow).
         static const std::string kKey = "\"LastPlayed\"";
         for (size_t pos = text.find(kKey); pos != std::string::npos; pos = text.find(kKey, pos + 1)) {
@@ -59,14 +116,20 @@ static std::map<std::string, int64_t> LastPlayedTimes(const fs::path& steam) {
             // Walk back to the '{' opening this block, skipping nested blocks.
             int depth = 0;
             size_t i = pos;
-            while (i > 0) {
+            const size_t minI = (pos > kMaxBackscanBytes) ? (pos - kMaxBackscanBytes) : 0;
+            bool foundBrace = false;
+            while (i > minI) {
                 i--;
                 if (text[i] == '}') depth++;
                 if (text[i] == '{') {
-                    if (depth == 0) break;
+                    if (depth == 0) {
+                        foundBrace = true;
+                        break;
+                    }
                     depth--;
                 }
             }
+            if (!foundBrace) continue;
             size_t q2 = text.rfind('"', i);
             if (q2 == std::string::npos || q2 == 0) continue;
             size_t q1 = text.rfind('"', q2 - 1);
@@ -87,6 +150,10 @@ std::vector<Game> GameLibrary::Scan() {
     if (!steam) return games;
     std::vector<uint8_t> bytes;
     if (!ReadFileBytes(*steam / "config" / "steamapps.vrmanifest", bytes)) return games;
+    if (!HasSafeJsonDepth(bytes, 32)) {
+        RC_LOGW("steamapps.vrmanifest exceeds max JSON nesting depth");
+        return games;
+    }
     const auto lastPlayed = LastPlayedTimes(*steam);
     try {
         const json j = json::parse(bytes.begin(), bytes.end());
@@ -161,8 +228,12 @@ bool GameLibrary::Launch(const std::string& id) {
 std::vector<uint8_t> GameLibrary::Image(const std::string& id) {
     if (m_cache.empty()) Scan();
     std::vector<uint8_t> bytes;
-    for (const auto& g : m_cache)
-        if (g.id == id && !g.image.empty()) ReadFileBytes(g.image, bytes);
+    for (const auto& g : m_cache) {
+        if (g.id == id && !g.image.empty()) {
+            if (IsRegularNonSymlinkFile(g.image)) ReadFileBytes(g.image, bytes);
+            break;
+        }
+    }
     return bytes;
 }
 

@@ -2,6 +2,8 @@
 
 #include <winhttp.h>
 
+#include <chrono>
+
 #pragma comment(lib, "winhttp.lib")
 
 namespace rcs {
@@ -50,28 +52,45 @@ HttpResponse HttpRequest(const std::string& method, const std::string& url, cons
         // Never follow HTTP redirects for bearer-authenticated cloud calls or LAN UPnP endpoints
         // so tokens cannot be leaked and SSDP/UPnP cannot redirect into loopback/metadata services.
         DWORD disableRedirects = WINHTTP_DISABLE_REDIRECTS;
-        WinHttpSetOption(request, WINHTTP_OPTION_DISABLE_FEATURE, &disableRedirects, sizeof(disableRedirects));
+        BOOL ok = WinHttpSetOption(request, WINHTTP_OPTION_DISABLE_FEATURE, &disableRedirects, sizeof(disableRedirects));
         std::wstring headers = extraHeaders.empty() ? std::wstring(L"Content-Type: application/json\r\nAccept: application/json\r\n")
                                                     : Widen(extraHeaders);
         if (!bearer.empty()) headers += L"Authorization: Bearer " + Widen(bearer) + L"\r\n";
-        BOOL ok = WinHttpSendRequest(request, headers.c_str(), DWORD(-1), body.empty() ? nullptr : (LPVOID)body.data(),
-                                     DWORD(body.size()), DWORD(body.size()), 0);
+        if (ok) ok = WinHttpSendRequest(request, headers.c_str(), DWORD(-1), body.empty() ? nullptr : (LPVOID)body.data(),
+                                        DWORD(body.size()), DWORD(body.size()), 0);
         if (ok) ok = WinHttpReceiveResponse(request, nullptr);
         if (ok) {
             DWORD status = 0, size = sizeof(status);
-            WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr, &status, &size,
-                                nullptr);
+            bool readError = !WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                                  nullptr, &status, &size, nullptr);
             res.status = int(status);
-            for (;;) {
+            const auto readDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(safeTimeout) * 2;
+            while (!readError) {
+                if (std::chrono::steady_clock::now() >= readDeadline) {
+                    readError = true;
+                    break;
+                }
                 DWORD avail = 0;
-                if (!WinHttpQueryDataAvailable(request, &avail) || avail == 0) break;
+                if (!WinHttpQueryDataAvailable(request, &avail)) {
+                    readError = true;
+                    break;
+                }
+                if (avail == 0) break;
                 const size_t toRead = ClampHttpReadSize(res.body.size(), avail, kMaxHttpBodyBytes);
                 if (toRead == 0) break;
                 std::string chunk(toRead, '\0');
                 DWORD read = 0;
-                if (!WinHttpReadData(request, chunk.data(), DWORD(toRead), &read) || read == 0) break;
+                if (!WinHttpReadData(request, chunk.data(), DWORD(toRead), &read)) {
+                    readError = true;
+                    break;
+                }
+                if (read == 0) break;
                 res.body.append(chunk.data(), read);
                 if (res.body.size() >= kMaxHttpBodyBytes) break;
+            }
+            if (readError) {
+                res.status = 0;
+                res.body.clear();
             }
         }
         WinHttpCloseHandle(request);

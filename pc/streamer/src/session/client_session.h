@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "../capture/monitors.h"
+#include "../input/ime_state.h"
 #include "../net/stream_server.h"
 #include "../settings.h"  // A84: EffectiveSettings works on a Settings snapshot
 #include "../util.h"
@@ -60,17 +61,30 @@ struct ClientStreamSettings {
     int streamProfile = 1;             // Legacy wire field; A86: ignored, tuner owns the live rung.
     bool streamAudio = true;
     bool micPassthrough = true;
-    int micNoiseSuppression = 1;  // 0 = off, 1 = light (default), 2 = strong
+    int micNoiseSuppression = 1;     // 0 = off, 1 = light (default), 2 = strong
+    float micNoiseStrength = 0.50f;  // 0.0 .. 1.0
+    float micVolume = 1.0f;          // 0.0 .. 3.0
+    bool micMonitor = false;
 };
 
 class ClientSession : public std::enable_shared_from_this<ClientSession> {
    public:
+    // streamSocket: R32 P0-4. rc::Connection stores a raw UdpSocket* (shared/ is frozen), and the
+    // streams that transmit on it outlive Close through the retire pool, so the session holds one
+    // counted reference and the socket object cannot be freed underneath them.
     ClientSession(std::unique_ptr<rc::Connection> connection, const HelloInfo& hello, std::string clientPkHex,
-                  std::vector<uint8_t> welcome, bool remote, bool vpn);
+                  std::vector<uint8_t> welcome, bool remote, bool vpn,
+                  std::shared_ptr<rc::UdpSocket> streamSocket);
     ~ClientSession();
 
     void Start();
     void Close(const std::string& reason);
+    // R32 P1-6 (report P1-G): the headset did not go away, another session took it over. The
+    // disconnect-only global side effects (bridge headset flag, default audio devices, released keys)
+    // belong to whoever owns the headset next, so a replaced session must not run them: the new
+    // session's Start is queued right behind this Close and would otherwise be undone.
+    void MarkReplaced() { m_replaced.store(true, std::memory_order_relaxed); }
+    bool Replaced() const { return m_replaced.load(std::memory_order_relaxed); }
 
     void HandleDatagram(const uint8_t* data, size_t size, const rc::NetAddress& from);
     void Tick(int64_t nowNs);
@@ -102,7 +116,7 @@ class ClientSession : public std::enable_shared_from_this<ClientSession> {
     // climbs back to 100 %; the rebuilt stream picks the new level up on the hot path.
     void ResetAutoscale();
 
-    rc::VideoCodec ChooseCodec(bool forVr) const;
+    rc::VideoCodec ChooseCodec(bool forVr, const Settings& pc) const;
     ClientCaps Caps();
     ClientStreamSettings StreamSettings();
     // The synced values the PC UI should show: PC-owned keys come from the saved
@@ -122,6 +136,28 @@ class ClientSession : public std::enable_shared_from_this<ClientSession> {
     void SendMonitors();
     void StartDesktop(const json& m);
     void StopDesktop();
+    // Tears old desktop streams down off the session worker thread: DesktopStream::Stop joins
+    // its capture/encode thread, which can take seconds after a GPU device loss.
+    void RetireDesktopStreams(std::map<uint8_t, std::shared_ptr<DesktopStream>> old);
+    // R32: one lifetime rule for every subsystem (desktop/VR/audio/microphone).
+    //  - Quiet(): flags + wake-ups only, no join, so a thread that is about to block for seconds
+    //    never runs inside the session's FIFO teardown queue (P0-C).
+    //  - Retire(): hands the object to a pool thread that owns it (plus the session, hence the
+    //    connection its streams transmit on) until its blocking destructor is done (P0-1).
+    //  - Adopt*(): installs into the member only while the session is still open, re-checking
+    //    m_closed inside the same m_mutex section; a closed session refuses, so a worker that woke
+    //    after Close can never leave a live stream nobody owns (P0-2).
+    template <typename T>
+    void Retire(std::shared_ptr<T> obj) {
+        RetireObject(std::static_pointer_cast<void>(std::move(obj)));
+    }
+    void RetireObject(std::shared_ptr<void> obj);
+    bool AdoptVr(const std::shared_ptr<VrStream>& vr);
+    bool AdoptAudio(const std::shared_ptr<AudioStreamer>& audio, const std::shared_ptr<MicPlayer>& mic);
+    bool AdoptDesktops(const std::map<uint8_t, std::shared_ptr<DesktopStream>>& created);
+    // A copy of m_vr taken under m_mutex, for the call sites that run without the lock (the read
+    // itself must not be done on the member: Close may swap it out at any instant).
+    std::shared_ptr<VrStream> VrOf();
     void StartVr();
     void StopVr();
     void RestartVr();
@@ -132,19 +168,23 @@ class ClientSession : public std::enable_shared_from_this<ClientSession> {
     bool AdoptHeadsetOwnedSettingsLocked(const ClientStreamSettings& settings,
                                          const std::map<std::string, json>& owned);
     void LoadPersistedPcOwnership();
-    void EnableAutoFoveationLocked();
+    // Caller holds m_syncMutex, not m_mutex: the store write runs before m_mutex is
+    // taken for the short member updates.
+    bool EnableAutoFoveationLocked();
     void HandleHmdLog(const json& m);
     void CloseHmdLogs();
     // PLAN-AUTO-TUNE P1: the one-per-session capability summary (read-only) and
     // the decision layer behind Settings::autoTune (A84: default ON - settings.h;
     // an install that turns it off is the pre-A84 branch, in which nothing here
     // runs). RunAutoTune
-    // runs under m_mutex from the kStats handler; LogAutoCapability from the
+    // runs from the kStats handler, which passes its m_mutex unique_lock and the
+    // settings snapshot taken before locking; LogAutoCapability from the
     // kClientInfo handler. A84b §1: the enable decision is stored in rc::AutoTune
     // (fed here from the settings snapshot), and the kStats handler calls
-    // RunAutoTune on every tick whatever the switch says.
+    // RunAutoTune on every tick whatever the switch says. Any settings-store write
+    // inside RunAutoTune releases m_mutex first (then takes m_syncMutex).
     void LogAutoCapability();
-    void RunAutoTune();
+    void RunAutoTune(std::unique_lock<std::mutex>& lock, const Settings& pc);
     // A86b: the picture tier is session state owned by the tuner - no slider, no
     // floor, no settings write-back. The Locked variant runs with m_mutex held
     // (RunAutoTune); the other takes it (the stream builds). -1 means "not chosen
@@ -183,10 +223,17 @@ class ClientSession : public std::enable_shared_from_this<ClientSession> {
     bool m_remote;    // through the account, with its proof
     bool m_vpn;       // no account, but through a tunnel
     bool m_slowPath;  // either way: smaller packets, a careful bitrate
+    // R32 P0-4: counted reference to the stream socket rc::Connection sends on. It is what lets
+    // StreamServer::Stop leave the handle open when a retired stream thread is still transmitting.
+    std::shared_ptr<rc::UdpSocket> m_streamSocket;
     std::atomic<bool> m_closed{false};
+    std::atomic<bool> m_replaced{false};  // R32 P1-6: Close skips the disconnect-only globals
     std::mutex m_lifecycleMutex;
     std::condition_variable m_lifecycleCv;
     bool m_closeDone = false;
+    // Set by WorkerLoop's exit guard. Close waits for it with a bound instead of joining a worker
+    // that is stuck inside a message handler forever.
+    bool m_workerDone = false;
     std::thread::id m_closingThread;
     std::thread::id m_workerThreadId;
     // AUTO LogOnly line throttle (same classification flapping across a tier edge).
@@ -197,6 +244,11 @@ class ClientSession : public std::enable_shared_from_this<ClientSession> {
     std::atomic<bool> m_inputAllowed{true};
     std::atomic<int64_t> m_lastExternalGazeNs{0};
     void ApplyInputSetting(bool announce);
+    // While the headset may type, it is told when the input method of the window in front
+    // changes (rc::msg::kImeState).
+    void StartImeWatch();
+    void StopImeWatch();
+    input::ImeWatcher m_imeWatcher;
 
     // Control work happens off the network thread.
     std::thread m_worker;
@@ -206,7 +258,14 @@ class ClientSession : public std::enable_shared_from_this<ClientSession> {
     bool m_restartVr = false, m_restartDesktop = false;
     int64_t m_restartDueNs = 0, m_lastSettingsRestartNs = 0;
 
-    std::mutex m_mutex;  // protects everything below
+    // Serializes settings-store writes and synced-settings ownership transitions
+    // (OwnSyncedSettings, EnableAutoFoveationLocked, AdoptHeadsetOwnedSettings, the
+    // settings half of ApplyClientInfo, SyncedSettingsForUi). m_mutex is never held
+    // across SettingsStore calls: Snapshot/Update share the store mutex, and Update
+    // holds it across the settings.json write, while the UDP receive thread locks
+    // m_mutex for every pose/audio packet. Lock order: m_syncMutex before m_mutex.
+    std::mutex m_syncMutex;
+    std::mutex m_mutex;  // protects everything below; never held across SettingsStore I/O
     ClientCaps m_caps;
     ClientStreamSettings m_settings;
     rc::L7Autoscale m_autoscale;  // ROUND19 T3: stepped down by decode pressure, reset by hand
@@ -231,10 +290,14 @@ class ClientSession : public std::enable_shared_from_this<ClientSession> {
     // that just moved stays quiet for 10 s so a settings batch can't spam notices.
     std::map<std::string, int64_t> m_ownershipNoticeNs;
     std::vector<MonitorInfo> m_monitors;
-    std::map<uint8_t, std::unique_ptr<DesktopStream>> m_desktop;  // by stream id
-    std::unique_ptr<VrStream> m_vr;
-    std::unique_ptr<AudioStreamer> m_audio;
-    std::unique_ptr<MicPlayer> m_mic;
+    // R32 P0-1: shared_ptr, not unique_ptr. The receive thread (feedback, gaze, mic packets), the
+    // OSC thread and the session worker read these under m_mutex while a teardown swaps them out;
+    // a strong reference is what keeps an object alive for exactly as long as any thread may still
+    // be inside one of its methods. The last holder is always a RetirePool task, never a reader.
+    std::map<uint8_t, std::shared_ptr<DesktopStream>> m_desktop;  // by stream id
+    std::shared_ptr<VrStream> m_vr;
+    std::shared_ptr<AudioStreamer> m_audio;
+    std::shared_ptr<MicPlayer> m_mic;
     std::string m_vrState = "idle";
     std::string m_vrProducer;
     std::string m_vrApp;
@@ -249,6 +312,7 @@ class ClientSession : public std::enable_shared_from_this<ClientSession> {
     void FollowSteamVrResolution();
     int64_t m_connectedAtNs = 0;
     json m_clientStats;
+    uint32_t m_lastFramesLostSent = 0;  // sender's cumulative framesLost at the previous _tick report
     uint32_t m_lastMouseMonitor = 0;
 };
 

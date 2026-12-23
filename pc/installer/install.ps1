@@ -1,14 +1,17 @@
 <#
   RinCast PC installer: the steps RinCast-<version>-Setup.exe runs, and what a manual install
-  from the unpacked release zip or a staged package (dist\RinCast) runs. It installs for the
-  current user without requesting administrator rights.
+  from the unpacked release zip or a staged package (dist\RinCast) runs.
 
       powershell -ExecutionPolicy Bypass -File install.ps1 [-InstallDir <path>] [-SkipAudio] [-NoStart] [-AllowPublic]
 
   What it does:
-    1. Copies RinCast Streamer and the SteamVR driver to %LOCALAPPDATA%\Programs\RinCast.
-    2. Registers the SteamVR driver with vrpathreg (if SteamVR is installed).
-    3. Creates a per-user Start menu shortcut and uninstaller entry.
+    1. Copies RinCast Streamer, the service and the SteamVR driver to -InstallDir
+       (default %ProgramFiles%\RinCast; a legacy per-user install in %LOCALAPPDATA%\Programs
+       is migrated there when run elevated).
+    2. Adds firewall rules, registers the OpenXR runtime and the audio driver - admin only.
+    3. Registers the SteamVR driver with vrpathreg (if SteamVR is installed).
+    4. Creates a Start menu shortcut and an uninstall entry (HKLM when admin, HKCU otherwise).
+    5. Registers and starts RinCastService when admin, and cleans up the legacy per-user folder.
 
   Firewall rules, the system-wide OpenXR runtime and the optional audio driver need
   administrator rights. They are skipped in per-user mode and left for a later setup path.
@@ -93,8 +96,52 @@ function Wait-ProcessesExit {
     return (-not @(Get-Process -Name $Names -ErrorAction SilentlyContinue))
 }
 
+$script:serviceDisabledByInstall = $false
+$script:serviceOrigStartType = $null
+
+function Get-ServiceScStartType([string]$Name) {
+    try {
+        $qc = (& sc.exe qc $Name 2>$null) -join "`n"
+        if ($LASTEXITCODE -eq 0 -and $qc) {
+            if ($qc -match 'START_TYPE\s*:\s*2\b.*DELAYED') { return 'delayed-auto' }
+            if ($qc -match 'START_TYPE\s*:\s*2\b') { return 'auto' }
+            if ($qc -match 'START_TYPE\s*:\s*3\b') { return 'demand' }
+            if ($qc -match 'START_TYPE\s*:\s*4\b') { return 'disabled' }
+        }
+    } catch {}
+    try {
+        $s = Get-Service -Name $Name -ErrorAction SilentlyContinue
+        if ($s -and $s.PSObject.Properties['StartType']) {
+            switch ("$($s.StartType)") {
+                'Automatic' { return 'auto' }
+                'Manual'    { return 'demand' }
+                'Disabled'  { return 'disabled' }
+            }
+        }
+    } catch {}
+    return $null
+}
+
+function Restore-ServiceStartType {
+    if ($script:serviceDisabledByInstall -and $script:serviceOrigStartType) {
+        $restored = $false
+        try {
+            $global:LASTEXITCODE = 0
+            & sc.exe config RinCastService start= $script:serviceOrigStartType 2>$null | Out-Null
+            $restored = ($LASTEXITCODE -eq 0)
+        } catch {}
+        if ($restored) {
+            $script:serviceDisabledByInstall = $false
+        } else {
+            Write-Warning "Could not restore RinCastService start type to $($script:serviceOrigStartType)."
+        }
+    }
+}
+
 trap {
-    Write-Host "`nRinCast was not installed: $($_.Exception.Message) [at $(Get-ErrorAt $_), $($_.Exception.GetType().Name), $(Get-ErrorDetail $_.Exception)]" -ForegroundColor Red
+    $err = $_
+    Restore-ServiceStartType
+    Write-Host "`nRinCast was not installed: $($err.Exception.Message) [at $(Get-ErrorAt $err), $($err.Exception.GetType().Name), $(Get-ErrorDetail $err.Exception)]" -ForegroundColor Red
     exit 1
 }
 
@@ -122,7 +169,7 @@ if ($InstallDir -eq [IO.Path]::GetPathRoot($InstallDir).TrimEnd('\')) {
 if (Test-Path -LiteralPath $InstallDir) {
     $known = $packageItems + @($sentinelName, $tempSentinelName, 'desktop.ini', 'Thumbs.db')
     $existing = @(Get-ChildItem -LiteralPath $InstallDir -Force)
-    $unknown = @($existing | Where-Object { $known -notcontains $_.Name })
+    $unknown = @($existing | Where-Object { ($known -notcontains $_.Name) -and ($_.Name -notlike '*.in-use-*') })
     if ($unknown.Count -gt 0) {
         $names = ($unknown | Select-Object -First 5 -ExpandProperty Name) -join ', '
         throw "$InstallDir already contains other files ($names). Move them out, or choose an empty folder."
@@ -150,7 +197,7 @@ function Assert-AdminOnlyPathAcl([string]$path, [switch]$WalkParents) {
     # which cannot rename/delete existing protected folders like C:\Program Files.
     $rootWriteMask = 0x500D0042
     $checkOne = {
-        param([string]$target, [bool]$isRoot)
+        param([string]$target, [bool]$isRoot, [bool]$checkInheritable)
         $item = Get-Item -LiteralPath $target -Force -ErrorAction Stop
         if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
             throw "Refusing to install LocalSystem service in '$target' (path is a reparse point). Please install to '$env:ProgramFiles\RinCast'."
@@ -165,10 +212,18 @@ function Assert-AdminOnlyPathAcl([string]$path, [switch]$WalkParents) {
         if (-not $ownerSid -or ($trustedSids -notcontains $ownerSid)) {
             throw "Refusing to install LocalSystem service in '$target' (owner is '$($acl.Owner)', not Administrators/SYSTEM). Please install to '$env:ProgramFiles\RinCast'."
         }
+        $rules = @($acl.Access)
+        if ($rules.Count -eq 0) {
+            throw "Refusing to install LocalSystem service in '$target' (missing or empty DACL). Please install to '$env:ProgramFiles\RinCast'."
+        }
         $mask = if ($isRoot) { $rootWriteMask } else { $writeMask }
-        foreach ($rule in $acl.Access) {
+        foreach ($rule in $rules) {
             if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) { continue }
-            if (($rule.PropagationFlags -band [System.Security.AccessControl.PropagationFlags]::InheritOnly) -ne 0) { continue }
+            $isInheritOnly = (($rule.PropagationFlags -band [System.Security.AccessControl.PropagationFlags]::InheritOnly) -ne 0)
+            if ($isInheritOnly) {
+                $inheritable = (($rule.InheritanceFlags -band ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit)) -ne 0)
+                if (-not $checkInheritable -or -not $inheritable) { continue }
+            }
             $sid = $null
             try {
                 $sid = $rule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value
@@ -176,7 +231,8 @@ function Assert-AdminOnlyPathAcl([string]$path, [switch]$WalkParents) {
                 $sid = $null
             }
             if ($sid -eq 'S-1-3-0') { continue } # CREATOR OWNER (inherit-only placeholder)
-            if ((-not $sid -or ($trustedSids -notcontains $sid)) -and (([int]$rule.FileSystemRights -band $mask) -ne 0)) {
+            $effectiveMask = if ($isInheritOnly) { $writeMask } else { $mask }
+            if ((-not $sid -or ($trustedSids -notcontains $sid)) -and (([int]$rule.FileSystemRights -band $effectiveMask) -ne 0)) {
                 throw "Refusing to install LocalSystem service in '$target' (writable by $($rule.IdentityReference)). Please install to '$env:ProgramFiles\RinCast'."
             }
         }
@@ -184,20 +240,26 @@ function Assert-AdminOnlyPathAcl([string]$path, [switch]$WalkParents) {
 
     $cur = $resolved
     if (-not $WalkParents) {
-        if (Test-Path -LiteralPath $cur) { & $checkOne $cur $false }
+        if (Test-Path -LiteralPath $cur) { & $checkOne $cur $false $false }
         return
     }
+    $targetExists = Test-Path -LiteralPath $resolved
     # Walk up to the first existing directory, then validate every directory up to drive root.
-    while ($cur -and -not (Test-Path -LiteralPath $cur)) {
+    while ($cur) {
+        $probe = if ($cur -match '^[A-Za-z]:$') { "$cur\" } else { $cur }
+        if (Test-Path -LiteralPath $probe) { break }
         $parent = Split-Path -Parent $cur
         if (-not $parent -or $parent -eq $cur) { break }
         $cur = $parent.TrimEnd('\')
     }
     $root = [IO.Path]::GetPathRoot($resolved).TrimEnd('\')
+    $firstExisting = $true
     while ($cur) {
         $isRoot = ($cur -ieq $root)
         $probe = if ($isRoot) { "$root\" } else { $cur }
-        if (Test-Path -LiteralPath $probe) { & $checkOne $probe $isRoot }
+        $checkInheritable = (-not $targetExists) -and $firstExisting
+        if (Test-Path -LiteralPath $probe) { & $checkOne $probe $isRoot $checkInheritable }
+        $firstExisting = $false
         if ($isRoot) { break }
         $parent = Split-Path -Parent $cur
         if (-not $parent -or $parent -eq $cur) { break }
@@ -227,7 +289,9 @@ function Test-AdminOnlyPathAcl([string]$Path) {
         if (-not $ownerSid -or ($allowedOwners -notcontains $ownerSid)) { return $false }
         $isRoot = ($cur.TrimEnd('\') -ieq $root.TrimEnd('\'))
         $writeMask = if ($isRoot) { 0x500D0042 } else { 0x500D0156 }
-        foreach ($rule in $acl.Access) {
+        $rules = @($acl.Access)
+        if ($rules.Count -eq 0) { return $false }
+        foreach ($rule in $rules) {
             if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) { continue }
             if ($rule.PropagationFlags -band [System.Security.AccessControl.PropagationFlags]::InheritOnly) { continue }
             $sid = try { $rule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value } catch { '' }
@@ -243,7 +307,7 @@ function Test-AdminOnlyPathAcl([string]$Path) {
 }
 
 # Pre-flight ACL check BEFORE stopping services or copying any files.
-if ($isAdmin -and (Test-Path -LiteralPath (Join-Path $source 'RinCast Service.exe'))) {
+if ($isAdmin) {
     Assert-AdminOnlyPathAcl $InstallDir -WalkParents
 }
 
@@ -251,6 +315,9 @@ if ($isAdmin -and (Test-Path -LiteralPath (Join-Path $source 'RinCast Service.ex
 $legacyUserUn = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\RinCast'
 $legacyInstallDir = (Get-ItemProperty $legacyUserUn -ErrorAction SilentlyContinue).InstallLocation
 if ($legacyInstallDir) { $legacyInstallDir = $legacyInstallDir.TrimEnd('\') }
+$prevMachineUn = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\RinCast'
+$prevMachineInstallDir = (Get-ItemProperty $prevMachineUn -ErrorAction SilentlyContinue).InstallLocation
+if ($prevMachineInstallDir) { $prevMachineInstallDir = $prevMachineInstallDir.TrimEnd('\') }
 
 # 1. Files -------------------------------------------------------------------
 Step "Copying files to $InstallDir"
@@ -265,6 +332,16 @@ if ($isAdmin) {
         }
         $svc = Get-Service -Name 'RinCastService' -ErrorAction SilentlyContinue
         if ($svc -and $svc.Status -ne 'Stopped') {
+            # Disable auto-start before force-kill so SCM recovery cannot respawn the service mid-copy.
+            $script:serviceOrigStartType = Get-ServiceScStartType 'RinCastService'
+            $global:LASTEXITCODE = 0
+            & sc.exe config RinCastService start= disabled | Out-Null
+            if ($LASTEXITCODE -eq 0) {
+                if (-not $script:serviceOrigStartType) { $script:serviceOrigStartType = 'delayed-auto' }
+                if ($script:serviceOrigStartType -ne 'disabled') {
+                    $script:serviceDisabledByInstall = $true
+                }
+            }
             $svcProcs = @(Get-Process -Name 'RinCast Service' -ErrorAction SilentlyContinue)
             if ($svcProcs) {
                 $svcProcs | Stop-Process -Force -ErrorAction SilentlyContinue
@@ -283,7 +360,7 @@ if ($isAdmin) {
 }
 # SteamVR keeps RinCast's driver loaded, so it has to close too, or copying the driver fails
 # halfway through and leaves old and new files mixed.
-$killNames = @('RinCast Streamer', 'RinCast Capture', 'vrserver', 'vrmonitor', 'vrcompositor', 'vrdashboard', 'vrwebhelper', 'vrstartup')
+$killNames = @('RinCast Service', 'RinCast Streamer', 'RinCast Capture', 'vrserver', 'vrmonitor', 'vrcompositor', 'vrdashboard', 'vrwebhelper', 'vrstartup')
 $running = @(Get-Process -Name $killNames -ErrorAction SilentlyContinue)
 if ($running | Where-Object ProcessName -like 'vr*') { Write-Host '   SteamVR is closing to update its RinCast driver.' }
 if ($running) {
@@ -308,10 +385,49 @@ if (-not (Test-Path -LiteralPath $sentinel)) {
     Set-Content -LiteralPath $tempSentinel -Value 'RinCast installation in progress.' -Encoding Ascii
 }
 if ($source.TrimEnd('\') -ine $InstallDir) {
+    # Clean up any prior .in-use-* leftovers that are no longer locked.
+    Get-ChildItem -LiteralPath $InstallDir -Recurse -File -Filter '*.in-use-*' -ErrorAction SilentlyContinue |
+        ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
+    if ($isAdmin) {
+        Add-Type -Namespace 'RinCastSetup' -Name 'NativeMove' -MemberDefinition @'
+            [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+            public static extern bool MoveFileExW(string lpExistingFileName, string lpNewFileName, int dwFlags);
+'@ -ErrorAction SilentlyContinue
+    }
+    $script:scheduledInUseCleanup = $false
+    function Copy-FileSafe([string]$srcFile, [string]$dstFile) {
+        $dstParent = Split-Path -Parent $dstFile
+        if (-not (Test-Path -LiteralPath $dstParent)) { [System.IO.Directory]::CreateDirectory($dstParent) | Out-Null }
+        try {
+            Copy-Item -LiteralPath $srcFile -Destination $dstFile -Force -ErrorAction Stop
+        } catch {
+            if (-not (Test-Path -LiteralPath $dstFile)) { throw }
+            $inUse = "$dstFile.in-use-$PID-$([Environment]::TickCount)"
+            Move-Item -LiteralPath $dstFile -Destination $inUse -Force -ErrorAction Stop
+            $scheduled = $false
+            if ($isAdmin -and ('RinCastSetup.NativeMove' -as [type])) {
+                try {
+                    $scheduled = [bool][RinCastSetup.NativeMove]::MoveFileExW($inUse, $null, 4) # MOVEFILE_DELAY_UNTIL_REBOOT
+                } catch {}
+            }
+            Copy-Item -LiteralPath $srcFile -Destination $dstFile -Force -ErrorAction Stop
+            if ($scheduled) { $script:scheduledInUseCleanup = $true }
+        }
+    }
     foreach ($item in $packageItems) {
         $from = Join-Path $source $item
-        if (Test-Path -LiteralPath $from) { Copy-Item -LiteralPath $from -Destination $InstallDir -Recurse -Force }
+        if (-not (Test-Path -LiteralPath $from)) { continue }
+        $dst = Join-Path $InstallDir $item
+        if (Test-Path -LiteralPath $from -PathType Container) {
+            Get-ChildItem -LiteralPath $from -Recurse -File | ForEach-Object {
+                $rel = $_.FullName.Substring($from.Length).TrimStart('\')
+                Copy-FileSafe $_.FullName (Join-Path $dst $rel)
+            }
+        } else {
+            Copy-FileSafe $from $dst
+        }
     }
+    if ($isAdmin -and $script:scheduledInUseCleanup) { Warn 'Some files were in use during update and were scheduled for cleanup on next restart.' }
 }
 Set-Content -LiteralPath $sentinel -Value 'Created by the RinCast installer. uninstall.ps1 removes this folder only if this file exists.' -Encoding Ascii
 if (Test-Path -LiteralPath $tempSentinel) {
@@ -398,9 +514,22 @@ if ($isAdmin -and (Test-Path -LiteralPath (Join-Path $source 'openxr\rincast-ope
     Step 'Registering the RinCast XR OpenXR runtime'
     $null = Invoke-Guarded 'Registering the RinCast XR OpenXR runtime' {
         $manifest = Join-Path $InstallDir 'openxr\rincast-openxr.json'
-        $xrKey = 'HKLM:\SOFTWARE\Khronos\OpenXR\1\AvailableRuntimes'
+        $xrRoot = 'HKLM:\SOFTWARE\Khronos\OpenXR\1'
+        $xrKey = "$xrRoot\AvailableRuntimes"
         New-Item -Force $xrKey -ErrorAction Stop | Out-Null
         New-ItemProperty -Path $xrKey -Name $manifest -Value 0 -PropertyType DWord -Force -ErrorAction Stop | Out-Null
+        foreach ($oldDir in (@($legacyInstallDir, $prevMachineInstallDir) | Where-Object { $_ -and ($_ -ine $InstallDir) } | Select-Object -Unique)) {
+            $legacyManifest = Join-Path $oldDir 'openxr\rincast-openxr.json'
+            if ($legacyManifest -ine $manifest) {
+                # -LiteralPath takes the value name as-is; a [WildcardPattern]::Escape here would
+                # turn it into a wrong literal name and the stale value would survive.
+                Remove-ItemProperty -LiteralPath $xrKey -Name $legacyManifest -ErrorAction SilentlyContinue
+                $activeXr = (Get-ItemProperty -LiteralPath $xrRoot -ErrorAction SilentlyContinue).ActiveRuntime
+                if ($activeXr -and ($activeXr -ieq $legacyManifest)) {
+                    Set-ItemProperty -LiteralPath $xrRoot -Name ActiveRuntime -Value $manifest -ErrorAction Stop
+                }
+            }
+        }
     }
 }
 
@@ -414,6 +543,10 @@ $null = Invoke-Guarded 'Registering the SteamVR driver' {
             Write-Host '   Skipping elevated vrpathreg; RinCast Streamer registers the driver when launched.' -ForegroundColor DarkGray
         } else {
             Step 'Registering the SteamVR driver'
+            foreach ($oldDir in (@($legacyInstallDir, $prevMachineInstallDir) | Where-Object { $_ -and ($_ -ine $InstallDir) } | Select-Object -Unique)) {
+                $legacyDriverDir = Join-Path $oldDir 'driver\rincast'
+                if ($legacyDriverDir -ine $driverDir) { & $vrpathreg removedriver $legacyDriverDir | Out-Null }
+            }
             $global:LASTEXITCODE = 0
             & $vrpathreg adddriver $driverDir | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "vrpathreg adddriver exited with code $LASTEXITCODE" }
@@ -495,7 +628,7 @@ if (-not $SkipAudio) {
                 }
                 $global:LASTEXITCODE = 0
                 $bcd = (bcdedit /enum '{current}' 2>$null) -join "`n"
-                if ($LASTEXITCODE -ne 0 -or ($bcd -notmatch 'testsigning\s+(Yes|是|はい|Ja|Oui|Sí|Sim|Да|예|Tak|Ano|Sì)\b')) {
+                if ($LASTEXITCODE -ne 0 -or ($bcd -notmatch 'testsigning\s+(Yes|\u662F|\u306F\u3044|Ja|Oui|S\u00ED|Sim|\u0414\u0430|\uC608|Tak|Ano|S\u00EC)(?:\s|$)')) {
                     Warn ('The audio driver is test-signed. Enable test signing with "bcdedit /set testsigning on", ' +
                         'reboot, and run "rincast-audio-setup.exe install audio\RinCastAudio.inf" again.')
                 }
@@ -568,6 +701,25 @@ if ($isAdmin -and (Test-Path -LiteralPath $serviceExe)) {
         $global:LASTEXITCODE = 0
         & $serviceExe --install
         if ($LASTEXITCODE -ne 0) { throw "RinCast Service --install exited with code $LASTEXITCODE" }
+        if ($script:serviceDisabledByInstall) {
+            if ((Get-ServiceScStartType 'RinCastService') -eq 'disabled' -and $script:serviceOrigStartType) {
+                $global:LASTEXITCODE = 0
+                $restored = $false
+                try {
+                    & sc.exe config RinCastService start= $script:serviceOrigStartType 2>$null | Out-Null
+                    $restored = ($LASTEXITCODE -eq 0)
+                } catch {
+                    $restored = $false
+                }
+                if ($restored) {
+                    $script:serviceDisabledByInstall = $false
+                } else {
+                    Restore-ServiceStartType
+                }
+            } else {
+                $script:serviceDisabledByInstall = $false
+            }
+        }
         # Remove per-user HKCU\Run autostart so it does not race the service-managed instance.
         Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'RinCast Streamer' -ErrorAction SilentlyContinue
         if (-not $NoServiceStart) {
@@ -597,6 +749,9 @@ if ($isAdmin -and (Test-Path -LiteralPath $serviceExe)) {
             }
         }
     }
+}
+if ($script:serviceDisabledByInstall) {
+    Restore-ServiceStartType
 }
 
 # Clean up legacy per-user program folder and shortcut only if service registration succeeded
@@ -685,8 +840,11 @@ if ($issues) {
     Write-Host "`nRinCast $version is installed." -ForegroundColor Green
 }
 if (-not $NoStart -and ($AllowPartial -or -not $issues) -and (-not ($isAdmin -and (Test-Path -LiteralPath $serviceExe)))) {
-    if ($isAdmin) { Start-Process explorer.exe -ArgumentList "`"$exe`"" }
-    else { Start-Process -FilePath $exe }
+    # No service in this package and -NoStart wasn't given: start the streamer directly.
+    # (An earlier "Start-Process explorer.exe <exe>" was wrong: explorer.exe opens the folder
+    # around a file path, it does not run it, so nothing launched. The normal Setup path passes
+    # -NoStart and wakes the service-owned streamer itself.)
+    Start-Process -FilePath $exe
 }
 if ($issues -and -not $AllowPartial) {
     exit 2

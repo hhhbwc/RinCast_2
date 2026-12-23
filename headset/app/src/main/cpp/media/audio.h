@@ -22,9 +22,12 @@
 #include "rc/audio_resampler.h"
 #include "rc/audio_aec.h"
 
+#include "audio_level.h"
 #include "audio_recovery.h"
 #include "rc/audio_codec.h"
 #include "rc/mic_denoise.h"
+#include "rc/rnnoise_denoise.h"
+#include "rc/settings_bounds.h"
 
 namespace rv {
 
@@ -107,58 +110,6 @@ class AudioAvSyncController {
     bool m_hasVideoSample = false;
     int64_t m_lastSampleNs = 0;
     int64_t m_lastAdjustNs = 0;
-};
-
-class AudioPlayer {
-   public:
-    ~AudioPlayer() { Stop(); }
-    bool Start(bool lowLatencyPath = false);
-    void Stop();
-    bool Running() const;
-    // AudioPacketHeader + Opus payload from the network thread.
-    void PushPacket(const uint8_t* data, size_t size);
-    void SetVolume(float v) { m_volume = std::isfinite(v) ? std::clamp(v, 0.f, 1.f) : 1.f; }
-    int BufferedMs();
-
-    // Lock-free hint from the video/render loop (m_pipelineLatencyMs). Ignored when A/V sync is off.
-    void SetVideoPipelineLatencyMs(float latencyMs) {
-        m_videoPipelineLatencyMs.store(latencyMs, std::memory_order_relaxed);
-    }
-
-   private:
-    bool StartLocked();
-    void ConfigureJitterLocked();
-    void StopLocked();
-#ifdef __ANDROID__
-    static aaudio_data_callback_result_t Callback(AAudioStream*, void* user, void* audio, int32_t frames);
-    static void ErrorCallback(AAudioStream*, void* user, aaudio_result_t error);
-    AAudioStream* m_stream = nullptr;
-    int32_t m_lastXRunCount = 0;
-#else
-    void Run();
-    void* m_stream = nullptr;  // pa_simple
-    std::thread m_thread;
-    std::atomic<bool> m_running{false};
-#endif
-    rc::AudioDecoder m_decoder;
-    rc::JitterBuffer m_jitter;
-    std::atomic<float> m_volume{1.f};
-    std::atomic<bool> m_restart{false};
-    std::atomic<bool> m_enabled{false};
-    AudioRestartBackoff m_recovery{500'000'000LL, 5'000'000'000LL};
-    bool m_lowLatencyPath = false;
-    AudioAvSyncController m_avSync;
-    bool m_avSyncEnabled = false;
-    bool m_driftSmoothEnabled = false;  // smooth jitter drift correction, default off
-    std::atomic<float> m_videoPipelineLatencyMs{0.f};
-    uint32_t m_lastSeq = 0;
-    uint64_t m_rxPkts = 0;
-    uint64_t m_plcPkts = 0;
-    uint64_t m_lateDrops = 0;
-    uint64_t m_restarts = 0;
-    uint64_t m_lastUnderrunPrint = 0;  // UnderrunCount() at the last 10 s line
-    int64_t m_lastDiagNs = 0;
-    mutable std::mutex m_mutex;
 };
 
 // Fixed-capacity, wait-free SPSC ring buffer for raw microphone PCM frames.
@@ -270,20 +221,124 @@ class MicPcmRingBuffer {
     std::atomic<uint64_t> m_droppedFrames{0};
 };
 
+class AudioPlayer {
+   public:
+    AudioPlayer() { m_monitorRing.Configure(4096, sizeof(int16_t)); }
+    ~AudioPlayer() { Stop(); }
+    bool Start(bool lowLatencyPath = false);
+    void Stop();
+    bool Running() const;
+    void PollRestart();
+    // AudioPacketHeader + Opus payload from the network thread.
+    void PushPacket(const uint8_t* data, size_t size);
+    void SetVolume(float v) {
+        m_volume = std::isfinite(v)
+                       ? std::clamp(v, rc::bounds::kSpeakerVolumeMin, rc::bounds::kSpeakerVolumeMax)
+                       : 1.f;
+    }
+    // Gate PC->headset playback independently from m_enabled so micMonitor works when streamAudio=false.
+    void SetPcAudioEnabled(bool enabled) { m_pcAudioEnabled.store(enabled, std::memory_order_release); }
+    // Wait-free local microphone sidetone monitor (processed mono 48 kHz int16 PCM).
+    void SetMonitorEnabled(bool enabled) { m_monitorEnabled.store(enabled, std::memory_order_release); }
+    bool MonitorEnabled() const { return m_monitorEnabled.load(std::memory_order_acquire); }
+    void PushMonitorPcm(const int16_t* monoPcm, size_t frames) {
+        if (!m_monitorEnabled.load(std::memory_order_acquire) || !monoPcm || frames == 0) return;
+        // Cap queued sidetone latency at ~40 ms (1920 frames @ 48 kHz) to prevent stale backlog.
+        if (m_monitorRing.AvailableFrames() > 1920) return;
+        m_monitorRing.Push(monoPcm, frames);
+    }
+    int BufferedMs();
+
+    // Lock-free hint from the video/render loop (m_pipelineLatencyMs). Ignored when A/V sync is off.
+    void SetVideoPipelineLatencyMs(float latencyMs) {
+        m_videoPipelineLatencyMs.store(latencyMs, std::memory_order_relaxed);
+    }
+
+   private:
+    void MixAndLimitOutput(int16_t* stereoOut, int32_t frames);
+    // For the ten-second line: keeps the loudest sample handed to the speaker.
+    void NoteOutputLevel(const int16_t* stereo, int32_t frames);
+    void DrainMonitorRing();
+    bool StartLocked();
+    void ConfigureJitterLocked();
+    void StopLocked();
+#ifdef __ANDROID__
+    static aaudio_data_callback_result_t Callback(AAudioStream*, void* user, void* audio, int32_t frames);
+    static void ErrorCallback(AAudioStream*, void* user, aaudio_result_t error);
+    AAudioStream* m_stream = nullptr;
+    int32_t m_lastXRunCount = 0;
+#else
+    void Run();
+    void* m_stream = nullptr;  // pa_simple
+    std::thread m_thread;
+    std::atomic<bool> m_running{false};
+#endif
+    rc::AudioDecoder m_decoder;
+    rc::JitterBuffer m_jitter;
+    std::atomic<float> m_volume{1.f};
+    float m_smoothVolume = 1.f;
+    std::atomic<bool> m_pcAudioEnabled{true};
+    std::atomic<bool> m_monitorEnabled{false};
+    MicPcmRingBuffer m_monitorRing;
+    bool m_monitorPrimed = false;
+    float m_lastMonSample = 0.f;
+    float m_monFade = 0.f;
+    std::atomic<bool> m_restart{false};
+    std::atomic<bool> m_enabled{false};
+    AudioRestartBackoff m_recovery{500'000'000LL, 5'000'000'000LL};
+    bool m_lowLatencyPath = false;
+    AudioAvSyncController m_avSync;
+    bool m_avSyncEnabled = false;
+    bool m_driftSmoothEnabled = false;  // smooth jitter drift correction, default off
+    std::atomic<float> m_videoPipelineLatencyMs{0.f};
+    uint32_t m_lastSeq = 0;
+    uint64_t m_rxPkts = 0;
+    uint64_t m_plcPkts = 0;
+    uint64_t m_lateDrops = 0;
+    uint64_t m_restarts = 0;
+    uint64_t m_lastUnderrunPrint = 0;  // UnderrunCount() at the last 10 s line
+    std::atomic<int> m_diagPeak{0};  // loudest sample played since the last 10 s line
+    int64_t m_lastDiagNs = 0;
+    mutable std::mutex m_mutex;
+};
+
 class MicCapture {
    public:
     using PacketSink = std::function<void(const uint8_t* data, size_t size)>;
     ~MicCapture() { Stop(); }
     bool Start(PacketSink sink);
     void Stop();
-    bool Running() const { return m_stream != nullptr; }
+    bool Running() const {
+        std::lock_guard<std::mutex> lk(m_lifecycleMutex);
+        return m_stream != nullptr;
+    }
     void PollRestart();
     void ScheduleRestart() { m_restart.store(true); }
     void SetMuted(bool m) { m_muted = m; }
-    void SetGain(float g) { m_gain = std::isfinite(g) ? std::clamp(g, 0.f, 2.f) : 1.f; }  // microphone volume, 0 .. 2
-    // 0 = off (raw passthrough), 1 = light (HPF + soft-knee gate, default), 2 = strong (+ spectral subtraction)
-    void SetNoiseSuppression(int level) { m_noiseSuppression.store(std::clamp(level, 0, 2)); }
-    int NoiseSuppression() const { return m_noiseSuppression.load(); }
+    void SetGain(float g) {
+        m_gain = std::isfinite(g)
+                     ? std::clamp(g, rc::bounds::kMicVolumeMin, rc::bounds::kMicVolumeMax)
+                     : 1.f;
+    }  // microphone volume, 0 .. 3
+    // Continuous noise suppression strength in [0.0, 1.0].
+    void SetNoiseStrength(float strength) {
+        const float clamped = std::isfinite(strength)
+                                  ? std::clamp(strength, rc::bounds::kMicNoiseStrengthMin,
+                                               rc::bounds::kMicNoiseStrengthMax)
+                                  : rc::bounds::kMicNoiseStrengthDefault;
+        m_noiseStrength.store(clamped, std::memory_order_relaxed);
+        m_noiseSuppression.store(rc::bounds::NoiseStrengthToLegacyLevel(clamped), std::memory_order_relaxed);
+    }
+    float NoiseStrength() const { return m_noiseStrength.load(std::memory_order_relaxed); }
+    // Legacy 3-level compatibility: 0 = off, 1 = light (50%), 2 = strong (100%).
+    void SetNoiseSuppression(int level) {
+        const int clamped = std::clamp(level, 0, 2);
+        m_noiseSuppression.store(clamped, std::memory_order_relaxed);
+        m_noiseStrength.store(rc::bounds::LegacyNoiseLevelToStrength(clamped), std::memory_order_relaxed);
+    }
+    int NoiseSuppression() const { return m_noiseSuppression.load(std::memory_order_relaxed); }
+    // Lock-free local sidetone target (must outlive active capture or be cleared before destruction).
+    void SetMonitorPlayer(AudioPlayer* player) { m_monitorTarget.store(player, std::memory_order_release); }
 
    private:
     bool StartImpl(PacketSink sink);
@@ -310,6 +365,7 @@ class MicCapture {
     int32_t m_lastXRunCount = 0;
     uint64_t m_diagTxPkts = 0;
     uint64_t m_diagRedundPkts = 0;
+    std::atomic<int> m_diagLevelPeak{0};  // loudest sample sent since the last 10 s line
     int64_t m_lastDiagNs = 0;
 #else
     void Run();
@@ -349,14 +405,23 @@ class MicCapture {
     std::atomic<bool> m_muted{false};
     std::atomic<float> m_gain{1.f};
     std::atomic<int> m_noiseSuppression{1};
+    std::atomic<float> m_noiseStrength{rc::bounds::kMicNoiseStrengthDefault};
+    std::atomic<AudioPlayer*> m_monitorTarget{nullptr};
     // Voice cleanup: 80 Hz high-pass filter + adaptive soft-knee noise gate.
     float m_hpfPrevIn = 0.f;
     float m_hpfPrevOut = 0.f;
     float m_noiseFloor = 0.004f;  // ~ -48 dBFS initial estimate
     float m_gateGain = 1.f;
+    float m_smoothGain = 1.f;
     int m_gateHoldFrames = 0;
-    int m_prevNoiseSuppression = 1;
+    bool m_wasMuted = false;
+    bool m_prevNoiseActive = false;
     bool m_prevNs2Enabled = false;
+    bool m_prevRnnoiseActive = false;
+    // 10 s diagnostic window for the RNNoise path: max VAD and wet/dry energy ratio.
+    float m_diagRnVadMax = 0.f;
+    double m_diagRnInSq = 0.0;
+    double m_diagRnOutSq = 0.0;
     // Strong-mode (level 2) 512-point FFT spectral subtraction with 240-sample (5 ms) 50% OLA.
     std::array<float, 240> m_specPrevIn{};
     std::array<float, 240> m_specOlaTail{};
@@ -364,6 +429,8 @@ class MicCapture {
     std::array<float, 257> m_specGain{};
     bool m_specInit = false;
     rc::MicDenoiseDd m_ns2;
+    rc::RnNoiseDenoiser m_rnnoise;
+    mutable std::mutex m_lifecycleMutex;
 };
 
 }  // namespace rv

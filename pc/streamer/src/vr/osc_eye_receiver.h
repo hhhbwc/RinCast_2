@@ -1,6 +1,7 @@
 // PC-side localhost UDP/OSC receiver for external eye tracking (e.g. PaperTracker / VRCFT).
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -42,6 +43,71 @@ struct OscEyeParserState {
     bool isRepeatedGaze = false;
 };
 
+struct OscSubscribeScheduler {
+    static constexpr int64_t kFastSubscribeIntervalNs = 200'000'000LL;     // 200 ms while waiting / after reset
+    static constexpr int64_t kRenewSubscribeIntervalNs = 1'000'000'000LL;  // 1 s renewal while active
+    static constexpr int64_t kActiveTimeoutNs = 500'000'000LL;             // 500 ms signal-loss threshold
+    static constexpr int64_t kSocketRebindIdleNs = 15'000'000'000LL;       // 15 s idle -> rotate ephemeral port
+
+    bool active = false;
+    int64_t lastSubscribeNs = 0;
+    int64_t nextSubscribeNs = 0;
+    int64_t lastPacketNs = 0;
+    int64_t waitingSinceNs = 0;
+
+    bool ShouldSubscribe(int64_t nowNs) const { return nextSubscribeNs == 0 || nowNs >= nextSubscribeNs; }
+
+    void OnSubscribeSent(int64_t nowNs) {
+        lastSubscribeNs = nowNs;
+        if (!active && waitingSinceNs == 0) waitingSinceNs = nowNs;
+        nextSubscribeNs = nowNs + (active ? kRenewSubscribeIntervalNs : kFastSubscribeIntervalNs);
+    }
+
+    // Returns true on inactive -> active transition.
+    bool OnPacketReceived(int64_t nowNs) {
+        const bool becameActive = !active;
+        active = true;
+        lastPacketNs = nowNs;
+        waitingSinceNs = 0;
+        if (becameActive && lastSubscribeNs > 0) {
+            const int64_t renewAt = lastSubscribeNs + kRenewSubscribeIntervalNs;
+            if (nextSubscribeNs < renewAt) nextSubscribeNs = renewAt;
+        }
+        return becameActive;
+    }
+
+    // Returns true on active -> inactive timeout transition.
+    bool OnTimeoutCheck(int64_t nowNs) {
+        if (!active || lastPacketNs <= 0 || (nowNs - lastPacketNs) <= kActiveTimeoutNs) return false;
+        active = false;
+        waitingSinceNs = nowNs;
+        const int64_t minRetryAt = lastSubscribeNs > 0 ? (lastSubscribeNs + kFastSubscribeIntervalNs) : nowNs;
+        nextSubscribeNs = std::max(nowNs, minRetryAt);
+        return true;
+    }
+
+    // Returns true if the receiver was active before WSAECONNRESET.
+    bool OnConnReset(int64_t nowNs) {
+        const bool wasActive = active;
+        active = false;
+        if (waitingSinceNs == 0) waitingSinceNs = nowNs;
+        const int64_t minRetryAt = lastSubscribeNs > 0 ? (lastSubscribeNs + kFastSubscribeIntervalNs) : nowNs;
+        nextSubscribeNs = std::max(nowNs, minRetryAt);
+        return wasActive;
+    }
+
+    bool ShouldRebindSocket(int64_t nowNs) const {
+        return !active && waitingSinceNs > 0 && (nowNs - waitingSinceNs) >= kSocketRebindIdleNs;
+    }
+
+    void OnSocketRebound(int64_t nowNs) {
+        active = false;
+        lastSubscribeNs = 0;
+        nextSubscribeNs = nowNs;
+        waitingSinceNs = nowNs;
+    }
+};
+
 class OscEyeReceiver {
    public:
     using GazeCallback = std::function<void(const rc::GazePayload&)>;
@@ -75,6 +141,7 @@ class OscEyeReceiver {
 
     std::mutex m_lifecycleMutex;
     std::atomic<bool> m_running{false};
+    std::atomic<bool> m_workerAlive{false};
     std::atomic<bool> m_invertX{false};
     std::atomic<bool> m_invertY{false};
     std::atomic<float> m_offsetX{0.0f};

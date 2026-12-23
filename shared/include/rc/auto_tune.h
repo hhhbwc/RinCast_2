@@ -56,6 +56,7 @@ struct BottleneckSignal {
     double gameFps = 0;          // upstream game's 10 s average, 0 unknown
     double nominalFps = 0;       // the rate the stream requests, >0 known
     double qp = -1;              // encoder rolling QP mean (valid samples only), <0 unknown
+    bool av1Qp = false;          // true when qp is on AV1's 0..255 scale (4x H.264/HEVC in NVENC)
     double mbps = 0;             // measured wire rate, >=0
     uint32_t ceilingKbps = 0;    // the user's ceiling (pre-guard), 0 unknown
     double queueMs = -1;         // queue the headset reports, <0 unknown
@@ -76,6 +77,7 @@ struct BottleneckSignal {
 constexpr double kClassifyLossMax = 1.0;
 constexpr double kClassifyQpMaxH264Hevc = 51.0;
 constexpr double kClassifyQpMaxAv1 = 255.0;
+constexpr double kClassifyQpScaleAv1 = 4.0;
 
 // Pure, ordered (DECISION-TABLE §2). The qp [16, 20) band with low fill is a
 // deliberate dead zone: no real-device evidence for it yet, so no action.
@@ -149,16 +151,17 @@ inline Bottleneck ClassifyBottleneck(const BottleneckSignal& s) {
     // profile's dip line (the highest is Quality's 60 + 12 = 72 ms).
     if ((s.queueMs >= 0 && s.queueMs > 100.0) || s.loss > 0.05)
         return Bottleneck::LinkBound;
+    const double qpScale = s.av1Qp ? kClassifyQpScaleAv1 : 1.0;
     // R3 rate-control: starving signature - wire well under the ceiling while
     // the QP is high (the frozen per-frame budget at low fps with CBR and no
     // QP floor; the 02:29 log line reads fill 0.53 / qp 23.8).
-    if (s.ceilingKbps > 0 && s.mbps >= 0 && s.qp >= 20.0) {
+    if (s.ceilingKbps > 0 && s.mbps >= 0 && s.qp >= 20.0 * qpScale) {
         const double fill = s.mbps / (double(s.ceilingKbps) / 1000.0);
         if (fill < 0.70) return Bottleneck::RateControl;
     }
     // R4 game-bound: the game is slow but the picture is cheap - the encoder
     // has room, so no PC-side action can help.
-    if (s.gameFps > 0 && s.nominalFps > 0 && s.gameFps < 0.75 * s.nominalFps && s.qp >= 0 && s.qp < 16.0)
+    if (s.gameFps > 0 && s.nominalFps > 0 && s.gameFps < 0.75 * s.nominalFps && s.qp >= 0 && s.qp < 16.0 * qpScale)
         return Bottleneck::GameBound;
     return Bottleneck::Ok;
 }
@@ -404,10 +407,10 @@ class AutoTune {
                 // no longer the user's slider. Going below the floor is allowed here
                 // (a link-bound stream must still be able to save itself) and is the
                 // deviation the climb below is obliged to undo.
-                if (!m_manual.count(AutoDim::Profile) && in.profileId > 0) {
+                if (!m_manual.count(AutoDim::Profile) && ClampProfileId(in.profileId) > 0) {
                     m_lastActionNs = nowNs;
                     r.action = AutoAction::ProfileDown;
-                    r.profileId = in.profileId - 1;
+                    r.profileId = ClampProfileId(in.profileId) - 1;
                     r.evidenceNs = nowNs - m_overSinceNs;
                     r.reason = "link-bound: profile down one rung (the guard brakes earlier)";
                 }

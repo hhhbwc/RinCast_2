@@ -105,6 +105,9 @@ void PicoBody::Stop() {
     m_body = XR_NULL_HANDLE;
     m_retryFrames = 0;
     m_originSet = false;
+    // ROUND32 H6: a restart asks for the tracking origin at once; the old process-wide stamp could
+    // hold the first attempt of a new session for up to a second.
+    m_lastOriginAttemptNs.store(0, std::memory_order_relaxed);
     // Turned on again, the trackers may be worn somewhere else.
     for (Assigned& a : m_assigned) {
         a.serial.clear();
@@ -186,11 +189,11 @@ int PicoBody::AssignRole(XrContext& xr, XrTime time, const XrPosef& pose) const 
 bool PicoBody::LocateTrackers(XrContext& xr, XrTime time, rc::BodyTrackingPayload& out) {
     if (!m_connectState || !m_locations || !m_setConfig || xr.Instance() == XR_NULL_HANDLE) return false;
     if (!m_originSet && xr.Session() != XR_NULL_HANDLE) {
-        static std::atomic<int64_t> lastAttemptNs{0};
         const int64_t now = rc::NowNs();
-        const int64_t prev = lastAttemptNs.load(std::memory_order_relaxed);
+        // ROUND32 H6 (review C-11): per-instance gate (m_lastOriginAttemptNs), not a process static.
+        const int64_t prev = m_lastOriginAttemptNs.load(std::memory_order_relaxed);
         if (prev == 0 || now < prev || now - prev >= 1'000'000'000) {
-            lastAttemptNs.store(now, std::memory_order_relaxed);
+            m_lastOriginAttemptNs.store(now, std::memory_order_relaxed);
             // Puts the trackers' poses in the stage, the app's space on PICO (see PreferStageSpace).
             const XrResult r = m_setConfig(xr.Session(), kPicoConfigTrackingOrigin, "1");
             if (XR_SUCCEEDED(r)) {

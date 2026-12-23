@@ -116,10 +116,10 @@ inline PaceMode UpdateLinkPolicy(LinkPolicyState& s, const LinkPolicyInput& in, 
     // Rule 1: smooth the game rate (only real samples update it). Kept for the
     // log line ONLY - no decision reads it any more (see the revision note).
     if (in.gameFps > 0)
-        s.smoothedGameFps = s.smoothedGameFps <= 0 ? in.gameFps : s.smoothedGameFps + 0.25f * (in.gameFps - s.smoothedGameFps);
+        s.smoothedGameFps = !(s.smoothedGameFps > 0) ? in.gameFps : s.smoothedGameFps + 0.25f * (in.gameFps - s.smoothedGameFps);
     // Rule 9: not enough signal - never act (also the NaN guard). An unknown
     // tick advances and clears nothing: both counters below are kept.
-    if (in.targetFps <= 0 || s.smoothedGameFps <= 0) {
+    if (!(in.targetFps > 0) || !(s.smoothedGameFps > 0)) {
         s.lastReason = PaceReason::Ok;
         return PaceMode::Full;  // a guard, not a decision: s.mode is kept for when signals return
     }
@@ -132,7 +132,7 @@ inline PaceMode UpdateLinkPolicy(LinkPolicyState& s, const LinkPolicyInput& in, 
     // per tick. At/above the exit line the recovered count builds and the slow
     // count clears; below the enter line the other way round; the 60-67 middle
     // band and an unknown (<= 0) game rate HOLD both counters.
-    if (in.gameFps >= in.targetFps - kExitGapFps) {
+    if (in.gameFps > 0 && in.gameFps >= in.targetFps - kExitGapFps) {
         ++s.recoveredTicks;
         s.slowGameTicks = 0;
     } else if (in.gameFps > 0 && in.gameFps < in.targetFps - kEnterGapFps) {
@@ -191,7 +191,7 @@ inline PaceMode UpdateLinkPolicy(LinkPolicyState& s, const LinkPolicyInput& in, 
 // 能同时满足——72×0.98=70.56，70 并不在 0.98 的吸附带内（70 < 70.56）。本实现
 // 按用例为准取 0.97，请终验裁决。71.9 这类"面板少测两帧"仍被吸附（71.9 > 69.84）。
 inline float SuggestStartFps(float targetFps, int maxFpsAtMaxRes) {
-    if (targetFps <= 0 || maxFpsAtMaxRes <= 0) return 0;
+    if (!(targetFps > 0) || maxFpsAtMaxRes <= 0) return 0;
     if (float(maxFpsAtMaxRes) > targetFps * 0.97f) return 0;
     // 低于阶梯最低档时落到最低档；否则取不高于该值的最大一档。
     for (int i = int(sizeof(kFpsLadder) / sizeof(kFpsLadder[0])) - 1; i >= 0; --i)

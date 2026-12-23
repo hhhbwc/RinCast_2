@@ -9,6 +9,22 @@
       "simulate_HMD": true,
       "autoremappings": [
         {
+          "from": "/user/hand/left/input/system",
+          "to": "/user/hand/left/input/system"
+        },
+        {
+          "from": "/user/hand/left/input/trigger",
+          "to": "/user/hand/left/input/trigger"
+        },
+        {
+          "from": "/user/hand/left/input/grip",
+          "to": "/user/hand/left/input/grip"
+        },
+        {
+          "from": "/user/hand/left/input/skeleton/left",
+          "to": "/user/hand/left/input/skeleton/left"
+        },
+        {
           "from": "/user/hand/right/input/trigger",
           "to": "/user/hand/right/input/trigger"
         },
@@ -29,6 +45,22 @@
       "simulate_render_model": true,
       "simulate_HMD": true,
       "autoremappings": [
+        {
+          "from": "/user/hand/left/input/system",
+          "to": "/user/hand/left/input/system"
+        },
+        {
+          "from": "/user/hand/left/input/trigger",
+          "to": "/user/hand/left/input/trigger"
+        },
+        {
+          "from": "/user/hand/left/input/grip",
+          "to": "/user/hand/left/input/grip"
+        },
+        {
+          "from": "/user/hand/left/input/skeleton/left",
+          "to": "/user/hand/left/input/skeleton/left"
+        },
         {
           "from": "/user/hand/right/input/trigger",
           "to": "/user/hand/right/input/trigger"

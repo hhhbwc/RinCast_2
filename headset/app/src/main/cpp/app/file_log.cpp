@@ -65,6 +65,7 @@ void WriteHeaderLocked() {
 // file a tester pulls always starts at a session boundary.
 void RotateLocked() {
     std::fclose(g_file);
+    g_file = nullptr;
     const std::string old = g_path + ".old";
     std::remove(old.c_str());
     std::rename(g_path.c_str(), old.c_str());
@@ -75,22 +76,23 @@ void RotateLocked() {
 }
 
 void Sink(rc::LogLevel level, const char* message) {
+    const char* msg = message ? message : "";
     std::lock_guard lock(g_mutex);
     if (g_file) {
         char stamp[40];
         Stamp(stamp, sizeof(stamp));
-        const int n = std::fprintf(g_file, "[%s] [%s] %s\n", stamp, LevelTag(level), message);
+        const int n = std::fprintf(g_file, "[%s] [%s] %s\n", stamp, LevelTag(level), msg);
         if (n > 0) g_written += size_t(n);
         std::fflush(g_file);  // crash evidence beats write throughput here
         if (g_written >= kRotateBytes) RotateLocked();
     }
-    __android_log_write(Prio(level), "RinCast", message);
+    __android_log_write(Prio(level), "RinCast", msg);
 }
 
 }  // namespace
 
 void StartFileLog(const std::string& dir) {
-    std::lock_guard lock(g_mutex);
+    std::unique_lock lock(g_mutex);
     if (g_file) return;
     g_path = dir + "/rincast-hmd.log";
     g_prevPath = g_path + ".old";
@@ -108,6 +110,7 @@ void StartFileLog(const std::string& dir) {
         return;  // keep the default sink rather than losing output entirely
     }
     WriteHeaderLocked();
+    lock.unlock();
     rc::SetLogSink(&Sink);
 }
 

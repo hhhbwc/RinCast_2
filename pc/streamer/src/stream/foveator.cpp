@@ -41,7 +41,13 @@ float2 EyeUv(float2 p, float eye) {
 }
 float3 ToSdrSrgb(float3 c) {
     c = (isnan(c) || c <= 0.0) ? 0.0 : min(c, 65504.0);
-    c = c / (1.0 + c);
+    // Preserve SDR [0, 0.8] linearly and roll off HDR highlights (> 0.8) smoothly to 1.0
+    // with C1 continuity instead of crushing SDR white (1.0) to 0.5 linear.
+    const float kKnee = 0.8;
+    const float kHeadroom = 1.0 - kKnee;
+    float3 d = max(c - kKnee, 0.0);
+    float3 shoulder = kKnee + (kHeadroom * d) / (kHeadroom + d);
+    c = lerp(c, shoulder, step(kKnee, c));
     float3 lo = c * 12.92;
     float3 hi = 1.055 * pow(max(c, 1e-6), 1.0 / 2.4) - 0.055;
     return saturate(lerp(lo, hi, step(0.0031308, c)));
@@ -111,6 +117,26 @@ struct SrvCache final : public IUnknown {
     }
 };
 
+class D3D11ContextLock {
+   public:
+    explicit D3D11ContextLock(ID3D11DeviceContext* ctx) {
+        if (!ctx) return;
+        if (SUCCEEDED(ctx->QueryInterface(IID_PPV_ARGS(&m_mt))) && m_mt && m_mt->GetMultithreadProtected()) {
+            m_mt->Enter();
+            m_locked = true;
+        }
+    }
+    ~D3D11ContextLock() {
+        if (m_locked && m_mt) m_mt->Leave();
+    }
+    D3D11ContextLock(const D3D11ContextLock&) = delete;
+    D3D11ContextLock& operator=(const D3D11ContextLock&) = delete;
+
+   private:
+    ComPtr<ID3D11Multithread> m_mt;
+    bool m_locked = false;
+};
+
 }  // namespace
 
 // Foveator::EncodedSize moved inline into foveator.h (TASK-COMBO-SWEEP-2026-11-21):
@@ -159,10 +185,16 @@ bool Foveator::Init(ID3D11Device* device, uint32_t eyeWidth, uint32_t eyeHeight,
     ComPtr<SrvCache> cache;
     cache.Attach(new SrvCache());
     m_output->SetPrivateDataInterface(kFoveatorSrvCacheGuid, cache.Get());
+    auto fail = [&]() {
+        m_rtv.Reset();
+        m_output.Reset();
+        m_eyeWidth = m_eyeHeight = m_encodedWidth = m_encodedHeight = 0;
+        return false;
+    };
     if (!m_vs || !m_ps) {
         auto vs = CompileShader(kShader, "vs", "vs_5_0");
         auto ps = CompileShader(kShader, "ps", "ps_5_0");
-        if (!vs || !ps) return false;
+        if (!vs || !ps) return fail();
         device->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &m_vs);
         device->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &m_ps);
     }
@@ -178,9 +210,10 @@ bool Foveator::Init(ID3D11Device* device, uint32_t eyeWidth, uint32_t eyeHeight,
         bd.Usage = D3D11_USAGE_DYNAMIC;
         bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
         bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-        if (FAILED(device->CreateBuffer(&bd, nullptr, &m_params))) return false;
+        if (FAILED(device->CreateBuffer(&bd, nullptr, &m_params))) return fail();
     }
-    return m_vs && m_ps && m_sampler && m_params;
+    if (!m_vs || !m_ps || !m_sampler || !m_params) return fail();
+    return true;
 }
 
 bool Foveator::Squeeze(ID3D11DeviceContext* ctx, ID3D11Texture2D* frame, const float foveaStart[2][2]) {
@@ -188,6 +221,16 @@ bool Foveator::Squeeze(ID3D11DeviceContext* ctx, ID3D11Texture2D* frame, const f
         !m_eyeHeight || !m_encodedWidth || !m_encodedHeight) {
         return false;
     }
+    const HRESULT removedReason = m_device->GetDeviceRemovedReason();
+    if (FAILED(removedReason)) {
+        m_inputSrv.Reset();
+        m_lastInput = nullptr;
+        m_inputIsHdrFloat = false;
+        if (m_output) m_output->SetPrivateDataInterface(kFoveatorSrvCacheGuid, nullptr);
+        RC_LOGE("Foveated encoding: D3D11 device lost (%s)", HResultString(removedReason).c_str());
+        return false;
+    }
+    D3D11ContextLock contextLock(ctx);
     if (frame != m_lastInput || !m_inputSrv) {
         ComPtr<SrvCache> cache;
         if (m_output) {
@@ -277,6 +320,9 @@ bool Foveator::Squeeze(ID3D11DeviceContext* ctx, ID3D11Texture2D* frame, const f
     ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     ctx->IASetInputLayout(nullptr);
     ctx->VSSetShader(m_vs.Get(), nullptr, 0);
+    ctx->GSSetShader(nullptr, nullptr, 0);
+    ctx->HSSetShader(nullptr, nullptr, 0);
+    ctx->DSSetShader(nullptr, nullptr, 0);
     ctx->PSSetShader(m_ps.Get(), nullptr, 0);
     ctx->PSSetShaderResources(0, 1, m_inputSrv.GetAddressOf());
     ctx->PSSetSamplers(0, 1, m_sampler.GetAddressOf());

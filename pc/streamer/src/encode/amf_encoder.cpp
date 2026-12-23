@@ -1,8 +1,9 @@
 // AMD AMF encoder (runtime amfrt64.dll ships with the Radeon driver).
 #include <atomic>
 #include <cstring>
+#include <deque>
 #include <limits>
-#include <thread>
+#include <mutex>
 
 #include "amf/include/components/VideoEncoderAV1.h"
 #include "amf/include/components/VideoEncoderHEVC.h"
@@ -65,12 +66,16 @@ std::atomic<bool>& RoiDisabledForCodec(rc::VideoCodec codec) {
 
 class AmfEncoder final : public VideoEncoder {
    public:
-    ~AmfEncoder() override { Shutdown(); }
+    ~AmfEncoder() override {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        ShutdownLocked();
+    }
 
     const char* Name() const override { return "AMF"; }
 
     bool Init(ID3D11Device* device, const EncoderConfig& config) override {
-        Shutdown();
+        std::lock_guard<std::mutex> lock(m_mutex);
+        ShutdownLocked();
         EncoderConfig sanitized = config;
         if (!device || !ValidateAndSanitizeEncoderConfig(sanitized)) {
             RC_LOGE("AMF: invalid device or dimensions (%ux%u)", config.width, config.height);
@@ -79,15 +84,15 @@ class AmfEncoder final : public VideoEncoder {
         m_config = sanitized;
         auto& lib = AmfLib::Get();
         if (!lib.factory) return false;
-        if (lib.factory->CreateContext(&m_context) != AMF_OK) return false;
+        if (lib.factory->CreateContext(&m_context) != AMF_OK || !m_context) return false;
         if (m_context->InitDX11(device) != AMF_OK) {
             RC_LOGE("AMF: InitDX11 failed");
-            Shutdown();
+            ShutdownLocked();
             return false;
         }
-        if (lib.factory->CreateComponent(m_context, ComponentId(m_config.codec), &m_encoder) != AMF_OK) {
+        if (lib.factory->CreateComponent(m_context, ComponentId(m_config.codec), &m_encoder) != AMF_OK || !m_encoder) {
             RC_LOGE("AMF: codec %s not supported", CodecName(m_config.codec));
-            Shutdown();
+            ShutdownLocked();
             return false;
         }
         const AMFSize size = AMFConstructSize(int32_t(m_config.width), int32_t(m_config.height));
@@ -233,7 +238,7 @@ class AmfEncoder final : public VideoEncoder {
         const AMF_RESULT res = m_encoder->Init(fmt, int32_t(m_config.width), int32_t(m_config.height));
         if (res != AMF_OK) {
             RC_LOGE("AMF: encoder init failed (%d)", int(res));
-            Shutdown();
+            ShutdownLocked();
             return false;
         }
         m_foveated = m_config.foveated && !m_config.desktop;
@@ -264,11 +269,13 @@ class AmfEncoder final : public VideoEncoder {
     }
 
     bool Encode(ID3D11Texture2D* input, bool forceKeyframe, EncodedFrame& out) override {
+        std::lock_guard<std::mutex> lock(m_mutex);
         if (!input || !m_encoder || !m_context) return false;
+        ApplyPendingBitrateLocked();
         if (forceKeyframe) m_forceNextKeyframe = true;
         amf::AMFSurfacePtr surface;
-        if (m_context->CreateSurfaceFromDX11Native(input, &surface, nullptr) != AMF_OK) return false;
-        const bool requestedKeyframe = m_frames == 0 || m_forceNextKeyframe;
+        if (m_context->CreateSurfaceFromDX11Native(input, &surface, nullptr) != AMF_OK || !surface) return false;
+        bool requestedKeyframe = m_frames == 0 || m_forceNextKeyframe;
         if (requestedKeyframe) ApplyKeyframeProperties(surface);
         bool attachedRoi = false;
         const wchar_t* roiProp = RoiPropertyName(m_config.codec);
@@ -282,32 +289,78 @@ class AmfEncoder final : public VideoEncoder {
         }
         const uint64_t ts = m_frames;
         AMF_RESULT res = m_encoder->SubmitInput(surface);
-        if (attachedRoi && res != AMF_OK && res != AMF_NEED_MORE_INPUT) {
+        if (attachedRoi && res != AMF_OK && res != AMF_NEED_MORE_INPUT && res != AMF_INPUT_FULL) {
             // Older Radeon drivers often accept SetProperty on the host surface and only fail
             // SubmitInput; trip the circuit breaker and retry this frame without ROI.
             RC_LOGW("AMF: SubmitInput failed with %ls (%d); disabling ROI foveation and retrying frame",
                     roiProp, int(res));
             DisableRoi(true);
             surface = nullptr;
-            if (m_context->CreateSurfaceFromDX11Native(input, &surface, nullptr) != AMF_OK) return false;
+            if (m_context->CreateSurfaceFromDX11Native(input, &surface, nullptr) != AMF_OK || !surface)
+                return false;
             if (requestedKeyframe) ApplyKeyframeProperties(surface);
+            res = m_encoder->SubmitInput(surface);
+        }
+        if (res == AMF_INPUT_FULL) {
+            // The input queue is full because the driver still holds outputs from earlier
+            // frames. Drain them (they can no longer be delivered on the wire), make this
+            // frame an IDR so the decoder resynchronises, and retry SubmitInput once.
+            RC_LOGW("AMF: SubmitInput input queue full; draining pending output and retrying as IDR");
+            DrainPendingOutputs();
+            if (!requestedKeyframe) {
+                requestedKeyframe = true;
+                ApplyKeyframeProperties(surface);
+            }
             res = m_encoder->SubmitInput(surface);
         }
         if (res != AMF_OK && res != AMF_NEED_MORE_INPUT) {
             RC_LOGW("AMF: SubmitInput failed (%d)", int(res));
+            m_encoder->Flush();
+            DrainAfterFlush();
+            m_forceNextKeyframe = true;
             return false;
         }
         m_frames++;
+        m_pendingTs.push_back(ts);
         if (res == AMF_NEED_MORE_INPUT) {
-            m_forceNextKeyframe = false;
-            return false;
+            // Startup-only priming (ts == 0): VrStream::RunEncoder maps the ~0ULL sentinel
+            // to firstJobMeta (frame 0). Running priming mid-stream (e.g. after AMF_INPUT_FULL
+            // drain) would stamp a live frame with stale startup pose/display timestamps and
+            // allow m_pendingTs to grow beyond the startup priming depth (<= 3).
+            if (ts == 0) {
+                for (int prime = 0; prime < 2 && res == AMF_NEED_MORE_INPUT; prime++) {
+                    amf::AMFSurfacePtr primeSurface;
+                    if (m_context->CreateSurfaceFromDX11Native(input, &primeSurface, nullptr) != AMF_OK ||
+                        !primeSurface) {
+                        res = AMF_FAIL;
+                        break;
+                    }
+                    res = m_encoder->SubmitInput(primeSurface);
+                    if (res == AMF_OK || res == AMF_NEED_MORE_INPUT) {
+                        m_pendingTs.push_back(~uint64_t(0));
+                    }
+                }
+            } else if (m_pendingTs.size() < 3) {
+                // Mid-stream pipeline refill (e.g. after a flush): let the next live frame
+                // complete priming without flushing back to empty or emitting ~0ULL.
+                if (requestedKeyframe) m_forceNextKeyframe = false;
+                return false;
+            }
+            if (res != AMF_OK) {
+                RC_LOGW("AMF: priming after AMF_NEED_MORE_INPUT did not produce output (%d)", int(res));
+                m_encoder->Flush();
+                DrainAfterFlush();
+                m_forceNextKeyframe = true;
+                return false;
+            }
         }
         // Ultra-low-latency usage produces output for each input without lookahead.
         // QueryOutput blocks for up to kQueryTimeoutMs on drivers that support it, which
         // returns the moment the frame is done; older drivers return AMF_REPEAT at once,
         // so poll those against a deadline (a fixed spin count can run out before a
         // large frame is finished).
-        const int64_t deadline = rc::NowNs() + int64_t(kQueryTimeoutMs) * 1'000'000;
+        const int64_t startNs = rc::NowNs();
+        const int64_t deadline = startNs + int64_t(kQueryTimeoutMs) * 1'000'000;
         while (rc::NowNs() < deadline) {
             amf::AMFDataPtr data;
             res = m_encoder->QueryOutput(&data);
@@ -321,7 +374,12 @@ class AmfEncoder final : public VideoEncoder {
                 }
                 const auto* p = static_cast<const uint8_t*>(buffer->GetNative());
                 out.data.assign(p, p + buffer->GetSize());
-                out.timestamp = ts;
+                if (!m_pendingTs.empty()) {
+                    out.timestamp = m_pendingTs.front();
+                    m_pendingTs.pop_front();
+                } else {
+                    out.timestamp = ts;
+                }
                 int64_t type = -1;
                 switch (m_config.codec) {
                     case rc::VideoCodec::H264: {
@@ -352,7 +410,13 @@ class AmfEncoder final : public VideoEncoder {
                 m_forceNextKeyframe = true;
                 return false;
             }
-            std::this_thread::yield();
+            // Yield briefly for fast encodes (Sleep(1) can add a full millisecond per frame),
+            // then back off to Sleep(1) so an older driver that returns AMF_REPEAT at once
+            // does not spin a core for the rest of the timeout.
+            if (rc::NowNs() - startNs < kFastYieldNs)
+                SwitchToThread();
+            else
+                rc::SleepMs(1);
         }
         RC_LOGW("AMF: no output within %d ms; flushing encoder to prevent frame desync", kQueryTimeoutMs);
         m_encoder->Flush();
@@ -362,33 +426,15 @@ class AmfEncoder final : public VideoEncoder {
     }
 
     void SetBitrate(uint32_t kbps) override {
-        m_config.bitrateKbps = std::min<uint32_t>(kbps, 4'000'000u);
-        if (!m_encoder) return;
-        const AmfRateParams amfRate = DeriveAmfParams(m_config);
-        const int64_t bps = amfRate.targetBps;
-        // The VBV follows the bitrate, or a lowered bitrate would still allow frames
-        // sized for the old one.
-        const int64_t vbv = amfRate.vbvBufferBytes;
-        switch (m_config.codec) {
-            case rc::VideoCodec::H264:
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_TARGET_BITRATE, bps);
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_PEAK_BITRATE, bps);
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_VBV_BUFFER_SIZE, vbv);
-                break;
-            case rc::VideoCodec::HEVC:
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_TARGET_BITRATE, bps);
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_PEAK_BITRATE, bps);
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_VBV_BUFFER_SIZE, vbv);
-                break;
-            case rc::VideoCodec::AV1:
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_TARGET_BITRATE, bps);
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_PEAK_BITRATE, bps);
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_VBV_BUFFER_SIZE, vbv);
-                break;
-        }
+        if (kbps == 0) return;
+        const uint32_t clamped = std::min<uint32_t>(kbps, 4'000'000u);
+        m_pendingBitrateKbps.store(clamped, std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_config.bitrateKbps = clamped;
     }
 
     void SetFoveation(const float fovTan[2][4]) override {
+        std::lock_guard<std::mutex> lock(m_mutex);
         if (!m_foveated || !m_roiSupported || !fovTan ||
             (!m_dynFoveaValid && std::memcmp(fovTan, m_fov, sizeof(m_fov)) == 0))
             return;
@@ -404,6 +450,7 @@ class AmfEncoder final : public VideoEncoder {
 
     void SetDynamicFoveation(const float foveaStart[2][2], float foveaSize, float densityX, float densityY,
                              uint32_t bitrateKbps) override {
+        std::lock_guard<std::mutex> lock(m_mutex);
         if (!m_foveated || !m_roiSupported || !foveaStart || m_config.width == 0 || m_config.height == 0) return;
         const int tier = bitrateKbps <= 100000 ? 2 : (bitrateKbps <= 160000 ? 1 : 0);
         if (m_dynFoveaValid && std::memcmp(foveaStart, m_dynFoveaStart, sizeof(m_dynFoveaStart)) == 0 &&
@@ -430,24 +477,87 @@ class AmfEncoder final : public VideoEncoder {
    private:
     static constexpr int kQueryTimeoutMs = 100;
     static constexpr int64_t kFlushDrainTimeoutNs = 200'000'000LL;
+    static constexpr int64_t kFastYieldNs = 1'500'000LL;
     static constexpr size_t kRoiPoolSize = 3;
+
+    // Discards whatever outputs the encoder already has ready without blocking; used when
+    // SubmitInput reports a full input queue and those older outputs can no longer be
+    // delivered in order.
+    void DrainPendingOutputs() {
+        if (!m_encoder) return;
+        // With QUERY_TIMEOUT at 100 ms the final QueryOutput on the emptied queue waits the
+        // full budget; drop it to 0 just for the drain and restore it afterwards.
+        const wchar_t* timeoutProp = QueryTimeoutProperty();
+        if (timeoutProp) m_encoder->SetProperty(timeoutProp, int64_t(0));
+        for (int i = 0; i < 8; i++) {
+            amf::AMFDataPtr pending;
+            if (m_encoder->QueryOutput(&pending) != AMF_OK || !pending) break;
+        }
+        if (timeoutProp) m_encoder->SetProperty(timeoutProp, int64_t(kQueryTimeoutMs));
+        m_pendingTs.clear();
+    }
+
+    const wchar_t* QueryTimeoutProperty() const {
+        switch (m_config.codec) {
+            case rc::VideoCodec::H264: return AMF_VIDEO_ENCODER_QUERY_TIMEOUT;
+            case rc::VideoCodec::HEVC: return AMF_VIDEO_ENCODER_HEVC_QUERY_TIMEOUT;
+            case rc::VideoCodec::AV1: return AMF_VIDEO_ENCODER_AV1_QUERY_TIMEOUT;
+        }
+        return nullptr;
+    }
 
     void DrainAfterFlush() {
         if (!m_encoder) return;
+        // Drop QUERY_TIMEOUT to 0 for the flush drain so the final empty QueryOutput
+        // does not stall for another full kQueryTimeoutMs (100 ms).
+        const wchar_t* timeoutProp = QueryTimeoutProperty();
+        if (timeoutProp) m_encoder->SetProperty(timeoutProp, int64_t(0));
         const int64_t drainDeadline = rc::NowNs() + kFlushDrainTimeoutNs;
         while (rc::NowNs() < drainDeadline) {
             amf::AMFDataPtr stale;
             const AMF_RESULT dr = m_encoder->QueryOutput(&stale);
             if (dr != AMF_OK || !stale) break;
         }
+        if (timeoutProp) m_encoder->SetProperty(timeoutProp, int64_t(kQueryTimeoutMs));
+        m_pendingTs.clear();
     }
 
-    void Shutdown() {
+    void ApplyPendingBitrateLocked() {
+        const uint32_t kbps = m_pendingBitrateKbps.exchange(0, std::memory_order_relaxed);
+        if (kbps == 0 || !m_encoder) return;
+        m_config.bitrateKbps = kbps;
+        const AmfRateParams amfRate = DeriveAmfParams(m_config);
+        const int64_t bps = amfRate.targetBps;
+        // The VBV follows the bitrate, or a lowered bitrate would still allow frames
+        // sized for the old one.
+        const int64_t vbv = amfRate.vbvBufferBytes;
+        switch (m_config.codec) {
+            case rc::VideoCodec::H264:
+                m_encoder->SetProperty(AMF_VIDEO_ENCODER_TARGET_BITRATE, bps);
+                m_encoder->SetProperty(AMF_VIDEO_ENCODER_PEAK_BITRATE, bps);
+                m_encoder->SetProperty(AMF_VIDEO_ENCODER_VBV_BUFFER_SIZE, vbv);
+                break;
+            case rc::VideoCodec::HEVC:
+                m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_TARGET_BITRATE, bps);
+                m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_PEAK_BITRATE, bps);
+                m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_VBV_BUFFER_SIZE, vbv);
+                break;
+            case rc::VideoCodec::AV1:
+                m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_TARGET_BITRATE, bps);
+                m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_PEAK_BITRATE, bps);
+                m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_VBV_BUFFER_SIZE, vbv);
+                break;
+        }
+    }
+
+    void ShutdownLocked() {
         for (auto& s : m_roiPool) s = nullptr;
         m_roiActive = false;
         m_dynFoveaValid = false;
         m_frames = 0;
+        m_pendingTs.clear();
         m_forceNextKeyframe = false;
+        m_pendingBitrateKbps.store(0, std::memory_order_relaxed);
         if (m_encoder) {
             m_encoder->Terminate();
             m_encoder = nullptr;
@@ -523,6 +633,8 @@ class AmfEncoder final : public VideoEncoder {
         return true;
     }
 
+    std::mutex m_mutex;
+    std::atomic<uint32_t> m_pendingBitrateKbps{0};
     amf::AMFContextPtr m_context;
     amf::AMFComponentPtr m_encoder;
     amf::AMFSurfacePtr m_roiPool[kRoiPoolSize];
@@ -541,6 +653,7 @@ class AmfEncoder final : public VideoEncoder {
     float m_dynDensityY = 0.0f;
     int m_dynBitrateTier = -1;
     uint64_t m_frames = 0;
+    std::deque<uint64_t> m_pendingTs;
     bool m_forceNextKeyframe = false;
 };
 

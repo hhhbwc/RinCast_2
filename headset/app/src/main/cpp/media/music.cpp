@@ -49,7 +49,10 @@ void MusicPlayer::Load(const Assets& assets) {
 void MusicPlayer::Update(bool wanted) {
     if (!m_loaded) return;
     m_mixer.SetActive(wanted);
-    if (m_restart.exchange(false)) Close();  // output device changed: reopen below
+    if (m_restart.exchange(false)) {
+        Close();  // output device changed: reopen below
+        m_openDelay = 0;
+    }
     if (wanted && !m_stream) {
         // Without an output now, try again in a while rather than every frame.
         if (m_openDelay > 0) m_openDelay--;
@@ -78,10 +81,24 @@ bool MusicPlayer::Open() {
     rc::android_compat::AudioSetContentType(b, AAUDIO_CONTENT_TYPE_MUSIC);
     AAudioStreamBuilder_setDataCallback(b, Callback, this);
     AAudioStreamBuilder_setErrorCallback(b, ErrorCallback, this);
-    const aaudio_result_t r = AAudioStreamBuilder_openStream(b, &m_stream);
+    m_restart.store(false);
+    aaudio_result_t r = AAudioStreamBuilder_openStream(b, &m_stream);
+    if (r != AAUDIO_OK || !m_stream) {
+        // Fallback for older AAudio HALs (e.g. Android 8.1) that reject POWER_SAVING mode.
+        AAudioStreamBuilder_setPerformanceMode(b, AAUDIO_PERFORMANCE_MODE_NONE);
+        r = AAudioStreamBuilder_openStream(b, &m_stream);
+    }
     AAudioStreamBuilder_delete(b);
     if (r != AAUDIO_OK || !m_stream) {
         RC_LOGW("Music: no audio output: %s", AAudio_convertResultToText(r));
+        m_stream = nullptr;
+        return false;
+    }
+    const aaudio_format_t actualFmt = AAudioStream_getFormat(m_stream);
+    const int32_t actualCh = AAudioStream_getChannelCount(m_stream);
+    if (actualFmt != AAUDIO_FORMAT_PCM_I16 || actualCh != 2) {
+        RC_LOGW("Music: unexpected AAudio format=%d channels=%d, disabling output", int(actualFmt), int(actualCh));
+        AAudioStream_close(m_stream);
         m_stream = nullptr;
         return false;
     }
@@ -96,10 +113,14 @@ bool MusicPlayer::Open() {
 }
 
 void MusicPlayer::Close() {
-    if (!m_stream) return;
+    if (!m_stream) {
+        m_restart.store(false);
+        return;
+    }
     AAudioStream_requestStop(m_stream);
     AAudioStream_close(m_stream);
     m_stream = nullptr;
+    m_restart.store(false);
 }
 
 aaudio_data_callback_result_t MusicPlayer::Callback(AAudioStream*, void* user, void* audio, int32_t frames) {
@@ -126,6 +147,7 @@ bool MusicPlayer::Open() {
         return false;
     }
     m_stream = s;
+    m_restart.store(false);
     m_running = true;
     m_output = std::thread([this] {
         int16_t block[960 * 2];
@@ -142,11 +164,15 @@ bool MusicPlayer::Open() {
 }
 
 void MusicPlayer::Close() {
-    if (!m_stream) return;
+    if (!m_stream) {
+        m_restart.store(false);
+        return;
+    }
     m_running = false;
     if (m_output.joinable()) m_output.join();
     pa_simple_free(static_cast<pa_simple*>(m_stream));
     m_stream = nullptr;
+    m_restart.store(false);
 }
 
 #endif

@@ -44,7 +44,25 @@ const char* Mime(rc::VideoCodec c) {
     return "video/hevc";
 }
 
+std::string Prop(const char* key);  // defined further down; same unnamed namespace, same TU
+
 const char* QtiLowLatencyDecoderName(rc::VideoCodec c) {
+    char sdkProp[PROP_VALUE_MAX] = {};
+    __system_property_get("ro.build.version.sdk", sdkProp);
+    char abiProp[PROP_VALUE_MAX] = {};
+    __system_property_get("ro.product.cpu.abilist", abiProp);
+    // ROUND32 H5 (review C-13): three sources, oldest wins - see android_api_compat.h. The old
+    // single-source test (atoi of an absent ro.build.version.sdk is 0) read "unknown" as "modern"
+    // and offered c2.qti.* names to an Android 8.1 device, where create-by-name always fails.
+    // __ANDROID_API__ makes the pico-legacy flavor (android-27) decide this at compile time.
+    if (rc::android_compat::LegacyMediaStackLikely(sdkProp, abiProp, __ANDROID_API__, 29))
+        return nullptr;  // Android 8.1/9 (e.g. Neo 2) uses OMX, not Codec2
+    // ROUND32 H5: and a table row that documents an OMX-generation part denies the c2 names outright,
+    // whatever the properties say - the property gate above only catches "old", not "known old part
+    // whose ROM reports a modern API". Only Quest 1 and Neo 2 carry the flag today.
+    if (DecodeProfileFor(RecognizeVrDevice(Prop("ro.product.model"), Prop("ro.product.device"),
+                                          Prop("ro.product.name"))).legacyOmx)
+        return nullptr;
     switch (c) {
         case rc::VideoCodec::H264: return "c2.qti.avc.decoder.low_latency";
         case rc::VideoCodec::HEVC: return "c2.qti.hevc.decoder.low_latency";
@@ -78,17 +96,43 @@ int NalType(const std::vector<uint8_t>& d, size_t start, rc::VideoCodec codec) {
 
 }  // namespace
 
+namespace {
+
+std::string Prop(const char* key) {
+    char buf[PROP_VALUE_MAX] = {};
+    __system_property_get(key, buf);
+    return buf;
+}
+
+// A decoder component exists for this mime and it is not a software one. Only used as a second
+// opinion when the MediaCodecList probe (Java) is unavailable.
+bool HasHardwareDecoderComponent(const char* mime) {
+    AMediaCodec* c = AMediaCodec_createDecoderByType(mime);
+    if (!c) return false;
+    char* name = nullptr;
+    const media_status_t st = rc::android_compat::MediaCodecGetName(c, &name);
+    const bool software = (st != AMEDIA_OK) || !name || !*name || IsSoftwareDecoderName(name);
+    if (st == AMEDIA_OK && name) rc::android_compat::MediaCodecReleaseName(c, name);
+    AMediaCodec_delete(c);
+    if (st != AMEDIA_OK) RC_LOGW("AMediaCodec_getName for %s failed (%d); treating it as software", mime, int(st));
+    return !software;
+}
+
+}  // namespace
+
 VideoDecoder::~VideoDecoder() { Shutdown(); }
 
+// ROUND32 H3 rework: which device this is comes from media/device_caps_logic.h (a pure, testable
+// table matched over ro.product.model / .device / .name, most specific first), and that table only
+// ever *removes* capability claims and sizes - the Java MediaCodecList probe stays the authority on
+// what components exist. Every number the table adds on top carries a confidence level there.
 DecoderCaps VideoDecoder::Capabilities() {
-    DecoderCaps caps;
-    caps.h264 = true;
-    caps.hevc = true;
-    caps.hevc10 = false;
-    caps.av1 = false;
-    caps.av110 = false;
-    caps.maxWidth = 4096;
-    caps.maxHeight = 2160;
+    DecoderCaps caps;  // h264/hevc on, 10-bit and AV1 off, 4096x4096, "generic"
+
+    const VrDevice kind = RecognizeVrDevice(Prop("ro.product.model"), Prop("ro.product.device"),
+                                           Prop("ro.product.name"));
+    const DeviceDecodeProfile prof = DecodeProfileFor(kind);
+    caps.deviceClass = prof.name;
 
     auto jniCaps = Platform::VideoDecoderCaps();
     if (jniCaps.valid) {
@@ -99,60 +143,74 @@ DecoderCaps VideoDecoder::Capabilities() {
         caps.av110 = jniCaps.av110;
         caps.maxWidth = jniCaps.maxWidth;
         caps.maxHeight = jniCaps.maxHeight;
-        RC_LOGI("Decoder dynamic caps (from MediaCodecList): hevc10=%d av1=%d av110=%d max=%dx%d",
-                caps.hevc10, caps.av1, caps.av110, caps.maxWidth, caps.maxHeight);
+        RC_LOGI("Decoder dynamic caps (from MediaCodecList): hevc10=%d av1=%d av110=%d max=%dx%d", caps.hevc10,
+                caps.av1, caps.av110, caps.maxWidth, caps.maxHeight);
     } else {
-        // Fallback for native/Linux or if JNI query failed
-        caps.hevc10 = true;
-        if (AMediaCodec* av1 = AMediaCodec_createDecoderByType("video/av01")) {
-            char* name = nullptr;
-            rc::android_compat::MediaCodecGetName(av1, &name);
-            const bool software = IsSoftwareDecoderName(name);
-            caps.av1 = caps.av110 = !software;
-            RC_LOGI("AV1 decoder: %s%s", name ? name : "?", software ? " (software, not used)" : "");
-            if (name) rc::android_compat::MediaCodecReleaseName(av1, name);
-            AMediaCodec_delete(av1);
-        }
-        char device[PROP_VALUE_MAX] = {};
-        __system_property_get("ro.product.device", device);
-        const bool quest1 = !strcmp(device, "monterey");
-        const bool neo2 = !strcmp(device, "PICOA7B10") || !strncmp(device, "A7B10", 5);
-        if (neo2) {
-            // Verified from Neo 2 PUI 4.1.3 /vendor/etc/media_codecs.xml (SD845 OMX).
-            caps.hevc10 = false;
-            caps.maxWidth = 4096;
-            caps.maxHeight = 2304;
-        } else {
-            caps.maxWidth = quest1 ? 4096 : 8192;
-            caps.maxHeight = quest1 ? 2160 : 4096;
-        }
+        // The probe was unavailable. The old code guessed generously here (10-bit on, 8192 wide on),
+        // which is precisely the claim that gets a stream configured the hardware then refuses to
+        // decode. Guess the safe way round instead: the table's documented floor, plus a live
+        // component check for AV1 (which the probe would have reported).
+        caps.hevc10 = false;
+        caps.av1 = caps.av110 = false;
+        caps.maxWidth = prof.fallbackWidth;
+        caps.maxHeight = prof.fallbackHeight;
+        if (!prof.denyAv1 && HasHardwareDecoderComponent("video/av01")) caps.av1 = caps.av110 = true;
+        RC_LOGW("MediaCodecList probe unavailable; %s caps reported conservatively: hevc10=0 av1=%d max=%dx%d",
+                prof.name, int(caps.av1), caps.maxWidth, caps.maxHeight);
     }
 
-    // ROUND18 L3: report a frame-rate ceiling for devices where we MEASURED a
-    // decode wall (our own PICO 4: HEVC 2688x2688 topped out near 45 fps; Neo 2
-    // SD845 OMX caps at 2,073,600 macroblocks/s = 64 fps at 3840x2160). This is
-    // a hint, not a hard cap; the PC only warns / adjusts auto periphery.
-    char model[PROP_VALUE_MAX] = {};
-    char deviceProp[PROP_VALUE_MAX] = {};
-    __system_property_get("ro.product.model", model);
-    __system_property_get("ro.product.device", deviceProp);
-    const bool pico4 = !strcmp(model, "Phoenix") || !strcmp(model, "A8110") || !strcmp(model, "A8110 Pro") ||
-                       !strncmp(model, "PICO 4", 6);
-    const bool picoNeo2 = !strcmp(deviceProp, "PICOA7B10") || !strncmp(model, "Pico Neo 2", 10) ||
-                          !strncmp(model, "PICO Neo 2", 10);
-    if (pico4) caps.maxFpsAtMaxRes = 45;
-    else if (picoNeo2) caps.maxFpsAtMaxRes = 60;
-    RC_LOGI("Decoder caps: %dx%d, max fps at max res %d", caps.maxWidth, caps.maxHeight, caps.maxFpsAtMaxRes);
+    // What the SoC demonstrably cannot do wins over whatever a vendor XML advertises: a listed AV1
+    // block on an XR2 Gen 1 / XR1 part is an alias for a software decoder, and 10-bit HEVC on the
+    // OMX generation smears instead of decoding. Denying is also the conservative direction for the
+    // PC: it falls back to 8-bit HEVC/H.264, which every one of these machines decodes.
+    if (prof.denyHevc10 && caps.hevc10) {
+        RC_LOGI("%s: 10-bit HEVC denied by the device table (probe said yes)", prof.name);
+        caps.hevc10 = false;
+    }
+    if (prof.denyAv1 && (caps.av1 || caps.av110)) {
+        RC_LOGI("%s: AV1 denied by the device table (probe said av1=%d av110=%d)", prof.name, int(caps.av1),
+                int(caps.av110));
+        caps.av1 = caps.av110 = false;
+    }
+    if (caps.av110 && !caps.av1) caps.av1 = true;  // a 10-bit AV1 block decodes 8-bit AV1 too
+    // Verified ceilings, enforced even against a generous probe (Quest 1, Neo 2).
+    if (prof.ceilingWidth > 0) caps.maxWidth = std::min(caps.maxWidth, prof.ceilingWidth);
+    if (prof.ceilingHeight > 0) caps.maxHeight = std::min(caps.maxHeight, prof.ceilingHeight);
+    if (caps.maxWidth <= 0 || caps.maxHeight <= 0) {
+        caps.maxWidth = prof.fallbackWidth;
+        caps.maxHeight = prof.fallbackHeight;
+        RC_LOGW("%s: probe reported an empty decode size; using %dx%d", prof.name, caps.maxWidth, caps.maxHeight);
+    }
+
+    // maxFpsAtMaxRes is a capability *claim*, not a statistic: nonzero makes the PC encode
+    // single-slice (stream_config.h:167) and lets the Auto fovea solver tighten the periphery when
+    // the hint is under the requested rate (foveator.h:39). It is therefore only set where a decode
+    // wall was established (measured on our own PICO 4, or read off a vendor media_codecs.xml);
+    // everywhere else it stays 0 = "no wall found", which keeps multi-slice and the default density.
+    // The one exception is the Unknown row of the table, which deliberately claims 60 because an
+    // unnamed part may be a legacy-OMX machine - see the comment on that row.
+    // A hint above the panel rate would be a table error, so it is clamped rather than trusted.
+    caps.maxFpsAtMaxRes = ClampFpsHint(prof.fpsHintAtMaxRes, prof.panelMaxFps);
+
+    RC_LOGI("Decoder caps [%s, source confidence %d%s]: h264=%d hevc=%d hevc10=%d av1=%d av110=%d, %dx%d, "
+            "%d fps at max res",
+            prof.name, prof.confidence, prof.legacyOmx ? ", legacy OMX" : "", int(caps.h264), int(caps.hevc),
+            int(caps.hevc10), int(caps.av1), int(caps.av110), caps.maxWidth, caps.maxHeight, caps.maxFpsAtMaxRes);
     return caps;
 }
 
+// What both decoders share (CachedCapabilities, Fail, Submit, ...) is in video_decoder_common.cpp:
+// the Linux/Steam Frame build compiles that file and its own Capabilities(), so the cache lives there.
+
+
 bool VideoDecoder::Init(rc::VideoCodec codec, int width, int height, float fps) {
+    Shutdown();
     LoadEglProcs();
-    ResetTextureGeometry();
     m_codec = codec;
     m_width = width;
     m_height = height;
-    m_fps = fps > 1 ? fps : 72;  // ROUND18 L4 fallback
+    m_failed = false;
+    m_fps = fps > 1 ? fps : 120;  // fallback when panel refresh rate is unknown
     m_reader = nullptr;
     m_readerMaxImages = 4;
     media_status_t st = AMEDIA_ERROR_UNKNOWN;
@@ -215,17 +273,37 @@ void VideoDecoder::Shutdown() {
         m_codecHandle = nullptr;
     }
     m_configured = false;
+    m_consecutiveInputStalls = 0;
     {
         std::lock_guard lock(m_mutex);
         m_queue.clear();
         m_infos.clear();
         m_chain.Reset();
     }
+    m_needKeyframe = false;
+    m_decoded = 0;
+    m_skipped = 0;
+    m_staleDropped.store(0, std::memory_order_relaxed);
+    m_catchUpDropped.store(0, std::memory_order_relaxed);
+    m_lastQueued = 0;
     {
         std::lock_guard lock(m_statsMutex);
         m_inputTimes.clear();
+        m_decodeMsSum = 0;
+        m_decodeMsMax = 0;
+        m_decodeCount = 0;
+        m_pendingSinceNs.store(0, std::memory_order_relaxed);
+        m_configuredNs.store(0, std::memory_order_relaxed);
+        m_fedNs.store(0, std::memory_order_relaxed);
+        m_firstFedNs.store(0, std::memory_order_relaxed);
+        m_progressNs.store(0, std::memory_order_relaxed);
+        m_firstPictureNs.store(0, std::memory_order_relaxed);
+        m_polled.store(0, std::memory_order_relaxed);
+        m_readable.store(0, std::memory_order_relaxed);
+        m_lastReadableNs.store(0, std::memory_order_relaxed);
     }
-    if (m_image || !m_retired.empty()) glFinish();
+    const bool hasGlContext = (eglGetCurrentContext() != EGL_NO_CONTEXT);
+    if (hasGlContext && (m_image || !m_retired.empty())) glFinish();
     ReleaseImage(m_image, m_eglImage);
     m_image = nullptr;
     m_eglImage = EGL_NO_IMAGE_KHR;
@@ -240,7 +318,7 @@ void VideoDecoder::Shutdown() {
     }
     auto geometry = Geometry();
     ResetTextureGeometry();
-    if (geometry.texture) glDeleteTextures(1, &geometry.texture);
+    if (hasGlContext && geometry.texture) glDeleteTextures(1, &geometry.texture);
 }
 
 bool VideoDecoder::Configure(const std::vector<uint8_t>& keyframe) {
@@ -286,14 +364,31 @@ bool VideoDecoder::Configure(const std::vector<uint8_t>& keyframe) {
         __system_property_get("ro.board.platform", boardProp);
         std::string boardLower = boardProp;
         std::transform(boardLower.begin(), boardLower.end(), boardLower.begin(), [](unsigned char c) { return char(std::tolower(c)); });
-        const bool isQualcomm = (compLower.find("qti") != std::string::npos || compLower.find("qcom") != std::string::npos);
+        char sdkProp[PROP_VALUE_MAX] = {};
+        __system_property_get("ro.build.version.sdk", sdkProp);
+        char abiListProp[PROP_VALUE_MAX] = {};
+        __system_property_get("ro.product.cpu.abilist", abiListProp);
+        const bool boardQualcomm = (boardLower.rfind("sdm", 0) == 0 || boardLower.rfind("sda", 0) == 0 ||
+                                    boardLower.rfind("msm", 0) == 0 || boardLower == "kona" ||
+                                    boardLower == "lahaina" || boardLower == "taro" ||
+                                    boardLower == "kalama" || boardLower == "pineapple" ||
+                                    boardLower.find("qcom") != std::string::npos);
+        const bool isQualcomm = (compLower.find("qti") != std::string::npos || compLower.find("qcom") != std::string::npos ||
+                                 (compName.empty() && boardQualcomm));
         const bool isMediatek = (compLower.find("mtk") != std::string::npos || compLower.find("mediatek") != std::string::npos ||
                                  boardLower.rfind("mt", 0) == 0);
         const bool isRockchip = (compLower.find("rk.") != std::string::npos || compLower.find("rockchip") != std::string::npos ||
                                  boardLower.rfind("rk", 0) == 0);
         const bool isExynos = (compLower.find("exynos") != std::string::npos || compLower.find("sec.") != std::string::npos ||
                                boardLower.rfind("exynos", 0) == 0 || boardLower.rfind("s5e", 0) == 0);
-        const bool isLegacyOmx = (compLower.rfind("omx.", 0) == 0);
+        // On API < 28 (e.g. Neo 2 Android 8.1), AMediaCodec_getName is unavailable and returns empty;
+        // Android 8.1/9 devices use legacy OMX codecs rather than Codec2.
+        // ROUND32 H5 (review C-13): that level now comes from the same three sources as the QTI name
+        // gate (ro.build.version.sdk, ro.product.cpu.abilist, and the flavor's own __ANDROID_API__),
+        // oldest wins - an empty property no longer reads as "modern" on this path either.
+        const bool legacyMediaStack =
+                rc::android_compat::LegacyMediaStackLikely(sdkProp, abiListProp, __ANDROID_API__, 29);
+        const bool isLegacyOmx = (compLower.rfind("omx.", 0) == 0) || (compName.empty() && legacyMediaStack);
         const bool isSoftware = IsSoftwareDecoderName(compName.c_str());
         const char* attemptLabel = tier == 0 ? "optimized" : (tier == 1 ? "std-low-latency" : "safe-fallback");
 
@@ -315,6 +410,11 @@ bool VideoDecoder::Configure(const std::vector<uint8_t>& keyframe) {
         AMediaFormat_setString(fmt, AMEDIAFORMAT_KEY_MIME, Mime(m_codec));
         AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_WIDTH, m_width);
         AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_HEIGHT, m_height);
+        // Fallback colorimetry for streams without VUI (e.g. AMF/MF): BT.709 limited SDR.
+        // Bitstream VUI overrides these defaults when present.
+        AMediaFormat_setInt32(fmt, "color-standard", 1);  // COLOR_STANDARD_BT709
+        AMediaFormat_setInt32(fmt, "color-range", 2);     // COLOR_RANGE_LIMITED
+        AMediaFormat_setInt32(fmt, "color-transfer", 3);  // COLOR_TRANSFER_SDR_VIDEO
 
         const int64_t rawInputSize = static_cast<int64_t>(m_width) * m_height / 2;
         const int32_t clampedInputSize =
@@ -410,6 +510,16 @@ bool VideoDecoder::Configure(const std::vector<uint8_t>& keyframe) {
     }
     m_consecutiveInputStalls = 0;
     m_pendingSinceNs.store(0, std::memory_order_relaxed);
+    // ROUND32 H1: the watchdog deadlines run from this configure, and its counters describe this
+    // component instance only - a rebuild must not inherit "already produced pictures".
+    m_configuredNs.store(rc::NowNs(), std::memory_order_relaxed);
+    m_fedNs.store(0, std::memory_order_relaxed);
+    m_firstFedNs.store(0, std::memory_order_relaxed);
+    m_progressNs.store(0, std::memory_order_relaxed);
+    m_firstPictureNs.store(0, std::memory_order_relaxed);
+    m_polled.store(0, std::memory_order_relaxed);
+    m_readable.store(0, std::memory_order_relaxed);
+    m_lastReadableNs.store(0, std::memory_order_relaxed);
     m_configured = true;
     m_failed = false;  // a later keyframe got it going after all
     m_outputThread = std::thread([this] { OutputLoop(); });
@@ -420,6 +530,7 @@ bool VideoDecoder::Configure(const std::vector<uint8_t>& keyframe) {
 
 void VideoDecoder::InputLoop() {
     setpriority(PRIO_PROCESS, gettid(), -10);  // best effort
+    int consecutiveInputBufferErrors = 0;
     while (m_running) {
         Pending p;
         {
@@ -466,6 +577,8 @@ void VideoDecoder::InputLoop() {
                 break;
             }
             // This frame never reaches the decoder, so force a full IDR before resuming.
+            // Do not arm fedNs/firstFedNs here: the watchdog treats a never-fed decoder as
+            // innocent, and 15 consecutive input timeouts already Fail() a stuck input path.
             std::lock_guard lock(m_mutex);
             m_queue.clear();
             m_chain.OnQueueEviction();
@@ -476,6 +589,7 @@ void VideoDecoder::InputLoop() {
         uint8_t* buf = AMediaCodec_getInputBuffer(m_codecHandle, size_t(index), &capacity);
         const size_t n = std::min(capacity, p.data.size());
         if (!buf || capacity == 0 || p.data.size() > capacity) {
+            consecutiveInputBufferErrors++;
             Warn(!buf || capacity == 0 ? "queue-in empty input buffer" : "queue-in bitstream exceeds input buffer",
                  rc::StrFormat("frame=%u index=%zu buffer=%p capacity=%zu data=%zu copied=%zu", p.frameIndex,
                                size_t(index), static_cast<void*>(buf), capacity, p.data.size(), n)
@@ -485,6 +599,14 @@ void VideoDecoder::InputLoop() {
             if (returnStatus != AMEDIA_OK) {
                 Fail("queueInputBuffer empty-buffer return failed",
                      rc::StrFormat("status=%d frame=%u index=%zu", int(returnStatus), p.frameIndex, size_t(index)).c_str());
+                break;
+            }
+            if (consecutiveInputBufferErrors >= 3) {
+                Fail(!buf || capacity == 0 ? "decoder repeatedly returned empty input buffer"
+                                           : "bitstream repeatedly exceeds decoder input buffer",
+                     rc::StrFormat("errors=%d frame=%u capacity=%zu data=%zu", consecutiveInputBufferErrors,
+                                   p.frameIndex, capacity, p.data.size())
+                         .c_str());
                 break;
             }
             std::lock_guard lock(m_mutex);
@@ -504,7 +626,13 @@ void VideoDecoder::InputLoop() {
             break;
         }
         m_consecutiveInputStalls = 0;
+        consecutiveInputBufferErrors = 0;
         const int64_t queuedNs = rc::NowNs();
+        // ROUND32 H1: "the stream is live" for the watchdog - a decoder nobody fed recently is idle,
+        // not broken, and must not be rebuilt on a timer.
+        m_fedNs.store(queuedNs, std::memory_order_relaxed);
+        int64_t firstFedExpected = 0;
+        m_firstFedNs.compare_exchange_strong(firstFedExpected, queuedNs, std::memory_order_relaxed);
         const uint32_t prevQueued = m_lastQueued.load(std::memory_order_relaxed);
         const bool frameIndexRewound = (prevQueued != 0 && p.frameIndex <= prevQueued);
         {
@@ -532,9 +660,8 @@ void VideoDecoder::OutputLoop() {
     while (m_running) {
         AMediaCodecBufferInfo info;
         const ssize_t index = AMediaCodec_dequeueOutputBuffer(m_codecHandle, &info, 10000);
+        const int64_t now = rc::NowNs();
         if (index >= 0) {
-            const int64_t now = rc::NowNs();
-            lastOutputNs = now;
             double frameDecodeMs = -1;
             {
                 std::lock_guard lock(m_statsMutex);
@@ -546,7 +673,7 @@ void VideoDecoder::OutputLoop() {
                     m_decodeMsMax = std::max(m_decodeMsMax, frameDecodeMs);
                     m_decodeCount++;
                     m_inputTimes.erase(m_inputTimes.begin(), std::next(it));
-                } else if (info.size != 0) {
+                } else if (info.size != 0 && !m_inputTimes.empty() && decodedKey <= m_inputTimes.rbegin()->first) {
                     m_inputTimes.erase(m_inputTimes.begin(), m_inputTimes.upper_bound(decodedKey));
                 }
                 m_pendingSinceNs.store(m_inputTimes.empty() ? 0 : m_inputTimes.begin()->second,
@@ -560,8 +687,18 @@ void VideoDecoder::OutputLoop() {
                 if (it != m_infos.end()) it->second.decodedNs = now;
             }
             if (info.size != 0) {
+                lastOutputNs = now;
+                m_progressNs.store(now, std::memory_order_relaxed);
                 std::lock_guard lock(m_heldMutex);
                 m_held.push_back(size_t(index));
+                // ROUND32 H1: only a buffer that carries a picture counts as an output. An empty or
+                // end-of-stream buffer is not a picture, and counting one used to disarm the
+                // "no first picture" watchdog - which is the state where the component was
+                // configured and never decoded anything at all.
+                if (!m_decoded.fetch_add(1, std::memory_order_relaxed)) {
+                    m_firstPictureNs.store(now, std::memory_order_relaxed);
+                    RC_LOGI("Decoder %s %dx%d: first frame decoded", Mime(m_codec), m_width, m_height);
+                }
             } else {
                 const media_status_t releaseStatus =
                     AMediaCodec_releaseOutputBuffer(m_codecHandle, size_t(index), false);
@@ -575,7 +712,6 @@ void VideoDecoder::OutputLoop() {
                     break;
                 }
             }
-            if (!m_decoded++) RC_LOGI("Decoder %s %dx%d: first frame decoded", Mime(m_codec), m_width, m_height);
         } else if (index == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED) {
             AMediaFormat* f = AMediaCodec_getOutputFormat(m_codecHandle);
             if (!f) {
@@ -586,11 +722,10 @@ void VideoDecoder::OutputLoop() {
                 AMediaFormat_delete(f);
             }
         } else if (index == AMEDIACODEC_INFO_TRY_AGAIN_LATER) {
-            const int64_t now = rc::NowNs();
             const int64_t pendingSince = m_pendingSinceNs.load(std::memory_order_relaxed);
             const int64_t stallBase = lastOutputNs > 0 ? std::max(pendingSince, lastOutputNs) : pendingSince;
-            if (pendingSince > 0 && (now - stallBase) > 2'000'000'000LL) {
-                Fail("decoder stalled (no output frames for 2s)",
+            if (pendingSince > 0 && (now - stallBase) > kDecoderNoProgressNs) {
+                Fail(DecoderStallReason(DecoderStall::NoProgress),
                      rc::StrFormat("queuedFrame=%u decoded=%u pendingMs=%lld", m_lastQueued.load(), m_decoded.load(),
                                    static_cast<long long>(rc::NsToMs(now - pendingSince)))
                          .c_str());
@@ -601,9 +736,45 @@ void VideoDecoder::OutputLoop() {
                  rc::StrFormat("status=%lld queuedFrame=%u", static_cast<long long>(index), m_lastQueued.load()).c_str());
             break;
         }
+        // ROUND32 H1: the stall verdict on every pass, not only on TRY_AGAIN_LATER. The old check sat
+        // in that one branch, so a component that loops on OUTPUT_FORMAT_CHANGED /
+        // OUTPUT_BUFFERS_CHANGED - or one that hands back empty buffers forever, which is what a
+        // refused profile looks like - was never evaluated: the decoder sat configured, black, and
+        // App::RecoverFailedDecoders() (which needs Failed()) never ran the downgrade chain.
+        CheckDecoderStall(now);
+        if (!m_running || Failed()) break;
         std::lock_guard lock(m_heldMutex);
         HandOver();
+        if (Failed()) break;
     }
+}
+
+// The counters, the pure verdict (media/decoder_watchdog.h) and Fail(). Bounded deadlines only; no
+// wall-clock read or lock when nothing is wrong beyond the one this loop already took.
+void VideoDecoder::CheckDecoderStall(int64_t nowNs) {
+    DecoderStallState s;
+    s.nowNs = nowNs;
+    s.configuredNs = m_configuredNs.load(std::memory_order_relaxed);
+    s.fedNs = m_fedNs.load(std::memory_order_relaxed);
+    s.queuedSinceNs = m_pendingSinceNs.load(std::memory_order_relaxed);
+    s.lastProgressNs = m_progressNs.load(std::memory_order_relaxed);
+    s.pictures = m_decoded.load(std::memory_order_relaxed);
+    s.polled = m_polled.load(std::memory_order_relaxed);
+    s.readable = m_readable.load(std::memory_order_relaxed);
+    s.firstPictureNs = m_firstPictureNs.load(std::memory_order_relaxed);
+    s.lastReadableNs = m_lastReadableNs.load(std::memory_order_relaxed);
+    s.firstFedNs = m_firstFedNs.load(std::memory_order_relaxed);
+    const DecoderStallVerdict v = DecideDecoderStall(s);
+    if (v.stall == DecoderStall::None) return;
+    // m_failed is what App::RecoverFailedDecoders() waits for: codec/bitrate/10-bit downgrade,
+    // decoder rebuild and a keyframe request. Without this the first-frame case had no path out.
+    Fail(DecoderStallReason(v.stall),
+         rc::StrFormat("stall=%d elapsedMs=%lld codec=%s %dx%d queuedFrame=%u pictures=%u polled=%u readable=%u "
+                       "pendingMs=%lld",
+                       int(v.stall), static_cast<long long>(rc::NsToMs(v.elapsedNs)), CodecName(m_codec), m_width,
+                       m_height, m_lastQueued.load(), s.pictures, s.polled, s.readable,
+                       static_cast<long long>(s.queuedSinceNs > 0 ? rc::NsToMs(nowNs - s.queuedSinceNs) : 0))
+             .c_str());
 }
 
 // Decoded pictures go to the image reader one at a time, in order, each once the one before
@@ -614,14 +785,13 @@ void VideoDecoder::OutputLoop() {
 // That keeps the stream a frame behind until a display comes without a new picture; Latch
 // skips one to catch up when that lasts. Called with m_heldMutex held.
 void VideoDecoder::HandOver() {
-    const int64_t now = rc::NowNs();
-    // A picture handed over but never taken (the reader dropped it): don't wait for it forever.
-    if (m_inReaderSinceNs && now - m_inReaderSinceNs > 100'000'000LL) m_inReaderSinceNs = 0;
-    if (m_inReaderSinceNs || m_held.empty()) return;
+    if (m_held.empty()) return;
     // ROUND18 L5: the depth at which the oldest decoded pictures are dropped.
     // Configurable; default 2 = the behaviour before this field. Dropping from the
     // OUTPUT side (already-decoded pictures) cannot break the reference chain, so
     // it never smears the picture - the cost is only a skipped/held frame.
+    // Evict excess held buffers even while AImageReader holds a pending frame so the
+    // MediaCodec output pool stays bounded and never back-pressures InputLoop().
     while (m_held.size() > StaleDropThreshold()) {
         const size_t index = m_held.front();
         const media_status_t releaseStatus = AMediaCodec_releaseOutputBuffer(m_codecHandle, index, false);
@@ -633,8 +803,13 @@ void VideoDecoder::HandOver() {
             return;
         }
         m_held.pop_front();
+        m_staleDropped.fetch_add(1, std::memory_order_relaxed);
         m_skipped++;
     }
+    const int64_t now = rc::NowNs();
+    // A picture handed over but never taken (the reader dropped it): don't wait for it forever.
+    if (m_inReaderSinceNs && now - m_inReaderSinceNs > 100'000'000LL) m_inReaderSinceNs = 0;
+    if (m_inReaderSinceNs) return;
     const size_t index = m_held.front();
     const media_status_t releaseStatus = AMediaCodec_releaseOutputBuffer(m_codecHandle, index, true);
     if (releaseStatus != AMEDIA_OK) {
@@ -649,9 +824,11 @@ void VideoDecoder::HandOver() {
 }
 
 void VideoDecoder::ReleaseImage(AImage* image, EGLImageKHR egl, GLsync fence) {
-    if (fence) glDeleteSync(fence);
+    if (fence && eglGetCurrentContext() != EGL_NO_CONTEXT) glDeleteSync(fence);
     if (egl != EGL_NO_IMAGE_KHR && pDestroyImage) {
-        if (const EGLDisplay display = eglGetCurrentDisplay(); display != EGL_NO_DISPLAY)
+        EGLDisplay display = eglGetCurrentDisplay();
+        if (display == EGL_NO_DISPLAY) display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+        if (display != EGL_NO_DISPLAY)
             pDestroyImage(display, egl);
     }
     if (image) AImage_delete(image);
@@ -693,6 +870,9 @@ bool VideoDecoder::Latch(DecodedFrameInfo& out) {
         }
     };
     drainRetired(true);
+    // ROUND32 H1: the watchdog only judges "pictures never reached the reader" while somebody is
+    // actually asking for frames, so count the polls here rather than assume a display loop.
+    m_polled.fetch_add(1, std::memory_order_relaxed);
     AImage* image = nullptr;
     const media_status_t acquireStatus = AImageReader_acquireLatestImage(m_reader, &image);
     if (acquireStatus != AMEDIA_OK) {
@@ -734,6 +914,7 @@ bool VideoDecoder::Latch(DecodedFrameInfo& out) {
                     break;
                 }
                 m_held.pop_front();
+                m_catchUpDropped.fetch_add(1, std::memory_order_relaxed);
                 m_skipped++;
             }
             m_behindSinceNs = 0;
@@ -815,6 +996,10 @@ bool VideoDecoder::Latch(DecodedFrameInfo& out) {
                 crop.right, crop.bottom);
     }
     PublishTextureGeometry(Texture(), int(desc.width), int(desc.height), nextCrop);
+    // Count a picture as readable only after the EGL import succeeded. An acquire that
+    // later fails import must not disarm the NotReadable watchdog.
+    m_lastReadableNs.store(rc::NowNs(), std::memory_order_relaxed);
+    m_readable.fetch_add(1, std::memory_order_relaxed);
 
     // Keep previously bound images alive until the GPU has finished sampling them.
     // On Adreno / QCOM OMX (UBWC 10-bit), returning an AImage before GPU reads complete

@@ -127,6 +127,19 @@ bool XrContext::HasExtension(const char* name) const {
 }
 
 bool XrContext::InitEgl() {
+    const auto cleanupEgl = [&]() {
+        if (m_display != EGL_NO_DISPLAY) {
+            eglMakeCurrent(m_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+            if (m_surface != EGL_NO_SURFACE) eglDestroySurface(m_display, m_surface);
+            if (m_context != EGL_NO_CONTEXT) eglDestroyContext(m_display, m_context);
+            eglTerminate(m_display);
+        }
+        m_surface = EGL_NO_SURFACE;
+        m_context = EGL_NO_CONTEXT;
+        m_config = nullptr;
+        m_display = EGL_NO_DISPLAY;
+        return false;
+    };
     m_display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
     if (m_display == EGL_NO_DISPLAY) {
         RC_LOGE("eglGetDisplay failed: 0x%x", eglGetError());
@@ -134,6 +147,7 @@ bool XrContext::InitEgl() {
     }
     if (!eglInitialize(m_display, nullptr, nullptr)) {
         RC_LOGE("eglInitialize failed: 0x%x", eglGetError());
+        m_display = EGL_NO_DISPLAY;
         return false;
     }
     const EGLint attribsES3[] = {EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
@@ -147,7 +161,7 @@ bool XrContext::InitEgl() {
                                      EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT, EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_NONE};
         if (!eglChooseConfig(m_display, attribsES2, &m_config, 1, &count) || count == 0) {
             RC_LOGE("eglChooseConfig failed for both ES3 and ES2");
-            return false;
+            return cleanupEgl();
         }
     }
     const EGLint ctxAttribs31[] = {EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, 1, EGL_NONE};
@@ -159,17 +173,17 @@ bool XrContext::InitEgl() {
     }
     if (m_context == EGL_NO_CONTEXT) {
         RC_LOGE("eglCreateContext failed: 0x%x", eglGetError());
-        return false;
+        return cleanupEgl();
     }
     const EGLint pbAttribs[] = {EGL_WIDTH, 16, EGL_HEIGHT, 16, EGL_NONE};
     m_surface = eglCreatePbufferSurface(m_display, m_config, pbAttribs);
     if (m_surface == EGL_NO_SURFACE) {
         RC_LOGE("eglCreatePbufferSurface failed: 0x%x", eglGetError());
-        return false;
+        return cleanupEgl();
     }
     if (!eglMakeCurrent(m_display, m_surface, m_surface, m_context)) {
         RC_LOGE("eglMakeCurrent failed: 0x%x", eglGetError());
-        return false;
+        return cleanupEgl();
     }
     const auto* glRenderer = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
     const auto* glVersion = reinterpret_cast<const char*>(glGetString(GL_VERSION));
@@ -190,8 +204,8 @@ bool XrContext::CreateInstance(android_app* app, const std::vector<const char*>&
         auto initLoader = GetProc<PFN_xrInitializeLoaderKHR>(XR_NULL_HANDLE, "xrInitializeLoaderKHR");
         if (initLoader) {
             XrLoaderInitInfoAndroidKHR info{XR_TYPE_LOADER_INIT_INFO_ANDROID_KHR};
-            info.applicationVM = app ? app->activity->vm : nullptr;
-            info.applicationContext = app ? app->activity->clazz : nullptr;
+            info.applicationVM = (app && app->activity) ? app->activity->vm : nullptr;
+            info.applicationContext = (app && app->activity) ? app->activity->clazz : nullptr;
             const XrResult r = initLoader(reinterpret_cast<XrLoaderInitInfoBaseHeaderKHR*>(&info));
             if (XR_FAILED(r)) {
                 RC_LOGW("OpenXR candidate %s: xrInitializeLoaderKHR failed: %s", xrloader::Name(), XrResultString(r));
@@ -294,8 +308,8 @@ bool XrContext::CreateInstance(android_app* app, const std::vector<const char*>&
         XrInstanceCreateInfo ci{XR_TYPE_INSTANCE_CREATE_INFO};
 #ifdef __ANDROID__
         XrInstanceCreateInfoAndroidKHR android{XR_TYPE_INSTANCE_CREATE_INFO_ANDROID_KHR};
-        android.applicationVM = app ? app->activity->vm : nullptr;
-        android.applicationActivity = app ? app->activity->clazz : nullptr;
+        android.applicationVM = (app && app->activity) ? app->activity->vm : nullptr;
+        android.applicationActivity = (app && app->activity) ? app->activity->clazz : nullptr;
         ci.next = &android;
 #else
         (void)app;
@@ -403,6 +417,7 @@ bool XrContext::CreateSession(bool preferStage) {
     sci.next = &binding;
     sci.systemId = m_system;
     XR_CHECK(xrCreateSession(m_instance, &sci, &m_session));
+    m_sessionEnded = true;  // ROUND32 H1: nothing to end until xrBeginSession (READY) has run
 
     m_preferStage = preferStage;
     if (!CreateAppSpace()) return false;
@@ -468,8 +483,20 @@ bool XrContext::CreateSession(bool preferStage) {
     m_maxSwapchainWidth = sysMaxW > 0 ? std::min(sysMaxW, viewMaxW) : viewMaxW;
     m_maxSwapchainHeight = sysMaxH > 0 ? std::min(sysMaxH, viewMaxH) : viewMaxH;
     // Supersample the UI slightly for crisper text (within runtime limits, even-aligned).
-    const int w = std::max(2, int(std::min<float>(float(m_maxSwapchainWidth), m_recommendedWidth * 1.2f)) & ~1);
-    const int h = std::max(2, int(std::min<float>(float(m_maxSwapchainHeight), m_recommendedHeight * 1.2f)) & ~1);
+    // Keep 1.0x on Quest 1 (Snapdragon XR1 / Adreno 615 - ROUND32 H6 corrected the SD835/Adreno 540
+    // note here, review C-17; the GPU tier match in app.cpp keys on "adreno 61") to avoid the 44%
+    // extra UI/desktop fill rate on the weakest machine we still support.
+    bool isQuest1 = false;
+#ifdef __ANDROID__
+    {
+        char devProp[PROP_VALUE_MAX] = {};
+        __system_property_get("ro.product.device", devProp);
+        isQuest1 = (strcmp(devProp, "monterey") == 0);
+    }
+#endif
+    const float uiSupersample = isQuest1 ? 1.0f : 1.2f;
+    const int w = std::max(2, int(std::min<float>(float(m_maxSwapchainWidth), m_recommendedWidth * uiSupersample)) & ~1);
+    const int h = std::max(2, int(std::min<float>(float(m_maxSwapchainHeight), m_recommendedHeight * uiSupersample)) & ~1);
     if (w <= 0 || h <= 0) {
         RC_LOGE("Eye buffer size %dx%d is invalid (recommended %ux%u, max %ux%u)", w, h, m_recommendedWidth,
                 m_recommendedHeight, viewMaxW, viewMaxH);
@@ -619,6 +646,10 @@ bool XrContext::StartSession(bool preferStage, bool velocitiesFromPoses) {
 }
 
 void XrContext::Shutdown() {
+    if (m_display != EGL_NO_DISPLAY && m_context != EGL_NO_CONTEXT && m_surface != EGL_NO_SURFACE &&
+        eglGetCurrentContext() != m_context) {
+        eglMakeCurrent(m_display, m_surface, m_surface, m_context);
+    }
     for (auto& e : m_eyes) DestroySwapchain(e);
     RetryRetiredSwapchains();
     if (m_passthroughLayer) {
@@ -643,22 +674,48 @@ void XrContext::Shutdown() {
         m_viewSpace = XR_NULL_HANDLE;
     }
     if (m_session) {
-        xrDestroySession(m_session);
+        // ROUND32 H1 (review C-6): destroying a session that still runs fails, and the failure used
+        // to be thrown away with the return value - so a lost or exiting session leaked right up to
+        // xrDestroyInstance. End it first when the state change did not (or could not).
+        if (!m_sessionEnded) {
+            const XrResult ended = xrEndSession(m_session);
+            if (XR_FAILED(ended)) RC_LOGW("xrEndSession during shutdown failed: %s", XrResultString(ended));
+            m_sessionEnded = true;
+        }
+        m_running = false;
+        const XrResult destroyed = xrDestroySession(m_session);
+        if (XR_FAILED(destroyed)) RC_LOGW("xrDestroySession failed: %s", XrResultString(destroyed));
         m_session = XR_NULL_HANDLE;
     }
     if (m_instance) {
         xrDestroyInstance(m_instance);
         m_instance = XR_NULL_HANDLE;
     }
+    m_system = XR_NULL_SYSTEM_ID;
+    m_fromTimespec = nullptr;
+    m_toTimespec = nullptr;
+    m_state = XR_SESSION_STATE_UNKNOWN;
+    m_sessionEnded = true;
     m_running = false;
+    m_perfSet = false;
+    m_perfHigh = false;
+    m_requestedHz = 0.f;
+    m_targetHz = 0.f;
+    m_measuredPeriodNs = 0;
+    m_rateLoweredBySystem = false;
     m_passthroughActive = false;
     m_alphaBlend = false;
     m_alphaBlendSupported = false;
     m_passthroughFallbackAlpha = false;
+    m_extensions.clear();
+    m_refreshRates.clear();
     if (m_display != EGL_NO_DISPLAY) {
-        const auto deleteGl = [](XrSwapchainGl& sc) {
-            if (!sc.fbos.empty()) glDeleteFramebuffers(GLsizei(sc.fbos.size()), sc.fbos.data());
-            if (sc.depth) glDeleteRenderbuffers(1, &sc.depth);
+        const bool hasGl = (eglGetCurrentContext() != EGL_NO_CONTEXT);
+        const auto deleteGl = [hasGl](XrSwapchainGl& sc) {
+            if (hasGl) {
+                if (!sc.fbos.empty()) glDeleteFramebuffers(GLsizei(sc.fbos.size()), sc.fbos.data());
+                if (sc.depth) glDeleteRenderbuffers(1, &sc.depth);
+            }
             sc = {};
         };
         for (auto& e : m_eyes) deleteGl(e);
@@ -692,7 +749,10 @@ void XrContext::HandleStateChange(XrSessionState state) {
     if (state == XR_SESSION_STATE_READY) {
         XrSessionBeginInfo bi{XR_TYPE_SESSION_BEGIN_INFO};
         bi.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
-        if (XR_SUCCEEDED(xrBeginSession(m_session, &bi))) m_running = true;
+        if (XR_SUCCEEDED(xrBeginSession(m_session, &bi))) {
+            m_running = true;
+            m_sessionEnded = false;  // ROUND32 H1: it has to be ended again before it can be destroyed
+        }
 #ifdef __ANDROID__
         if (HasExtension(XR_KHR_ANDROID_THREAD_SETTINGS_EXTENSION_NAME)) {
             if (auto set = GetProc<PFN_xrSetAndroidApplicationThreadKHR>(m_instance, "xrSetAndroidApplicationThreadKHR"))
@@ -705,8 +765,20 @@ void XrContext::HandleStateChange(XrSessionState state) {
         if (m_running && m_refreshRates.size() <= 1) EnumerateRefreshRates();
         if (m_requestedHz > 0) SetRefreshRate(m_requestedHz);
         SetPerformanceLevels();
-    } else if (state == XR_SESSION_STATE_STOPPING) {
-        xrEndSession(m_session);
+    } else if (state == XR_SESSION_STATE_STOPPING || state == XR_SESSION_STATE_LOSS_PENDING ||
+               state == XR_SESSION_STATE_EXITING) {
+        // ROUND32 H1 (review C-6): the spec ends the session from the app on all three. Only STOPPING
+        // used to, so a lost or exiting session stayed "running" as far as the loader was concerned:
+        // the xrDestroySession() in Shutdown() then fails (it is only legal on a session that is not
+        // running) and the instance teardown runs on a session the runtime still owns. On
+        // LOSS_PENDING, xrEndSession answers XR_SESSION_LOSS_PENDING - a success-class code - and the
+        // session ends the same way; the guard keeps a second STOPPING from ending it twice.
+        if (m_session && !m_sessionEnded) {
+            const XrResult ended = xrEndSession(m_session);
+            if (XR_FAILED(ended))
+                RC_LOGW("xrEndSession on %s failed: %s", SessionStateString(state), XrResultString(ended));
+            m_sessionEnded = true;
+        }
         m_running = false;
         m_perfSet = false;
     }
@@ -864,14 +936,25 @@ static void WarnSwapchain(const char* operation, const XrSwapchainGl& sc, XrResu
 
 bool XrContext::DestroySwapchain(XrSwapchainGl& sc) {
     if (!sc.handle) return true;
-    if (sc.imageAcquired && !ReleaseImage(sc)) return false;
+    // ROUND32 H2: an image whose wait is still satisfiable is handed back before destroying, as the
+    // spec wants (and a failed hand-back keeps the swapchain alive so the caller keeps its resources).
+    // With `needsRecreate` that release is exactly what is impossible - the wait timed out repeatedly -
+    // and refusing to destroy here would strand the swapchain forever, which is the leak the rebuild
+    // path exists to end. Destroy anyway; the runtime takes its images back with it.
+    if (sc.imageAcquired && MayDestroyWithImageHeld(sc.imageAcquired, sc.needsRecreate)) {
+        RC_LOGW("Swapchain destroy with image %u still held role=%s (the wait gave up); the runtime takes the "
+                "buffers back with the swapchain",
+                sc.acquired, sc.role.c_str());
+    } else if (sc.imageAcquired && !ReleaseImage(sc)) return false;
     const XrResult result = xrDestroySwapchain(sc.handle);
     if (XR_FAILED(result)) {
         WarnSwapchain("destroy failed", sc, result);
         return false;
     }
-    if (!sc.fbos.empty()) glDeleteFramebuffers(GLsizei(sc.fbos.size()), sc.fbos.data());
-    if (sc.depth) glDeleteRenderbuffers(1, &sc.depth);
+    if (eglGetCurrentContext() != EGL_NO_CONTEXT) {
+        if (!sc.fbos.empty()) glDeleteFramebuffers(GLsizei(sc.fbos.size()), sc.fbos.data());
+        if (sc.depth) glDeleteRenderbuffers(1, &sc.depth);
+    }
     sc = {};
     return true;
 }
@@ -895,6 +978,16 @@ static void WarnSwapchain(const char* operation, const XrSwapchainGl& sc, XrResu
 
 GLuint XrContext::AcquireImage(XrSwapchainGl& sc) {
     if (!sc.handle || sc.fbos.empty()) return 0;
+    // ROUND32 H2: a swapchain whose wait stopped being satisfiable holds an image the runtime will
+    // not hand back until it is destroyed. Don't acquire another one on top of it - the app rebuilds
+    // this swapchain (see VrSwapchainReady / the layer loops) - until the give-up expires.
+    if (sc.needsRecreate) {
+        if (!SwapchainGiveUpExpired(sc.gaveUpNs, rc::NowNs())) return 0;
+        RC_LOGW("Swapchain role=%s: retrying the image wait after giving up on it", sc.role.c_str());
+        sc.needsRecreate = false;
+        sc.waitFailed = 0;
+        sc.gaveUpNs = 0;
+    }
     if (sc.imageAcquired && !ReleaseImage(sc)) return 0;
     XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
     uint32_t index = 0;
@@ -905,17 +998,39 @@ GLuint XrContext::AcquireImage(XrSwapchainGl& sc) {
     }
     sc.acquired = index;
     sc.imageAcquired = true;
-    if (index >= sc.fbos.size() || !sc.fbos[index]) {
-        ReleaseImage(sc);
-        WarnSwapchain("returned an invalid image index", sc, XR_SUCCESS);
+    sc.imageWaited = false;
+    // Wait must succeed before the image may be released. Deferring the release to the next
+    // entry (instead of releasing here) keeps the swapchain recoverable: xrReleaseSwapchainImage
+    // before a successful wait returns XR_ERROR_CALL_ORDER_INVALID and would strand imageAcquired.
+    //
+    // ROUND32 H2: the wait is bounded (xr_session_logic.h kSwapchainWaitNs). XR_INFINITE_DURATION
+    // here meant a compositor that never signalled the fence parked the render thread inside the
+    // driver forever - no dropped frame, no log, nothing to recover. A timeout is a dropped frame.
+    XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+    wi.timeout = XrDuration(kSwapchainWaitNs);
+    result = xrWaitSwapchainImage(sc.handle, &wi);
+    // XR_TIMEOUT_EXPIRED is a positive value (XR_SUCCEEDED), so XR_FAILED alone misses it.
+    if (result != XR_SUCCESS) {
+        WarnSwapchain("wait failed", sc, result);  // rate-limited (5 s/role/op) inside WarnSwapchain
+        const SwapchainWait action = DecideSwapchainWait(false, sc.waitFailed);
+        sc.waitFailed++;
+        if (action == SwapchainWait::Rebuild) {
+            sc.needsRecreate = true;
+            sc.gaveUpNs = rc::NowNs();
+            RC_LOGW("Swapchain wait: %s role=%s images=%zu image=%u outstanding=1 gave up after %d waits; "
+                    "the app will rebuild this swapchain",
+                    XrResultString(result), sc.role.c_str(), sc.fbos.size(), sc.acquired, sc.waitFailed);
+        }
+        // imageAcquired stays true and imageWaited stays false: the spec has no way to cancel an
+        // acquire, so the image is only freeable by a successful wait or by destroying the swapchain.
+        // Returning 0 makes every caller drop the frame; it never submits to an unwaited image.
         return 0;
     }
-    XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
-    wi.timeout = XR_INFINITE_DURATION;
-    result = xrWaitSwapchainImage(sc.handle, &wi);
-    if (XR_FAILED(result)) {
+    sc.imageWaited = true;
+    sc.waitFailed = 0;
+    if (index >= sc.fbos.size() || !sc.fbos[index]) {
+        WarnSwapchain("returned an invalid image index", sc, XR_SUCCESS);
         ReleaseImage(sc);
-        WarnSwapchain("wait failed", sc, result);
         return 0;
     }
     return sc.fbos[index];
@@ -923,10 +1038,38 @@ GLuint XrContext::AcquireImage(XrSwapchainGl& sc) {
 
 bool XrContext::ReleaseImage(XrSwapchainGl& sc) {
     if (!sc.handle || !sc.imageAcquired) return true;
+    // A prior AcquireImage may have acquired the image but not completed the wait. Finish the
+    // wait here so the release is spec-legal; otherwise xrReleaseSwapchainImage returns
+    // XR_ERROR_CALL_ORDER_INVALID and the swapchain would be stranded forever.
+    if (!sc.imageWaited) {
+        if (sc.needsRecreate) return false;  // bounded wait already gave up; only a rebuild frees it
+        XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+        wi.timeout = XrDuration(kSwapchainWaitNs);  // ROUND32 H2: never XR_INFINITE_DURATION
+        const XrResult wr = xrWaitSwapchainImage(sc.handle, &wi);
+        if (wr != XR_SUCCESS) {
+            const SwapchainWait action = DecideSwapchainWait(false, sc.waitFailed);
+            sc.waitFailed++;
+            if (action == SwapchainWait::Rebuild) {
+                sc.needsRecreate = true;
+                sc.gaveUpNs = rc::NowNs();
+                RC_LOGW("Swapchain wait-before-release: %s role=%s image=%u gave up after %d waits; the app will "
+                        "rebuild this swapchain",
+                        XrResultString(wr), sc.role.c_str(), sc.acquired, sc.waitFailed);
+            } else {
+                WarnSwapchain("wait-before-release failed", sc, wr);
+            }
+            return false;
+        }
+        sc.imageWaited = true;
+        sc.waitFailed = 0;
+    }
     XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
     const XrResult result = xrReleaseSwapchainImage(sc.handle, &ri);
+    // A release can only be attempted after a successful wait (the block above), and a successful
+    // wait already cleared sc.waitFailed - so ownership is the only state to reset here.
     if (XR_SUCCEEDED(result)) {
         sc.imageAcquired = false;
+        sc.imageWaited = false;
         return true;
     }
     WarnSwapchain("release failed", sc, result);
@@ -992,11 +1135,17 @@ bool XrContext::BeginFrame(FrameState& frame) {
     XrViewLocateInfo vli{XR_TYPE_VIEW_LOCATE_INFO};
     vli.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
     vli.displayTime = fs.predictedDisplayTime;
-    vli.space = m_appSpace;
     XrViewState vs{XR_TYPE_VIEW_STATE};
     XrView views[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
     uint32_t count = 0;
-    const XrResult located = xrLocateViews(m_session, &vli, &vs, 2, &count, views);
+    XrResult located = XR_ERROR_HANDLE_INVALID;
+    {
+        std::lock_guard lock(m_spaceMutex);
+        if (m_appSpace != XR_NULL_HANDLE) {
+            vli.space = m_appSpace;
+            located = xrLocateViews(m_session, &vli, &vs, 2, &count, views);
+        }
+    }
     // TASK-A80 M2: the runtime's own field of view is only a trustworthy reading if this call
     // filled the views. It used to be ignored: on a failure the two XrView stay zeroed, e.fov
     // becomes 0/0/0/0, and the app's new fov comparison line would then read as a contract
@@ -1036,6 +1185,7 @@ bool XrContext::BeginFrame(FrameState& frame) {
 }
 
 bool XrContext::BindEye(int eye) {
+    if (eye < 0 || eye >= 2) return false;
     const GLuint fbo = AcquireImage(m_eyes[eye]);
     if (!fbo) return false;
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
@@ -1077,50 +1227,56 @@ void XrContext::EndFrame(const FrameState& frame, const std::vector<const XrComp
         pv[eye].subImage.imageRect.extent = {m_eyes[eye].width, m_eyes[eye].height};
     }
     XrCompositionLayerProjection proj{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
-    proj.space = m_appSpace;
     proj.viewCount = 2;
     proj.views = pv;
     if (projectionHasAlpha) proj.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
 
-    std::vector<const XrCompositionLayerBaseHeader*> layers;
-    XrCompositionLayerPassthroughFB pt{XR_TYPE_COMPOSITION_LAYER_PASSTHROUGH_FB};
-    if (frame.shouldRender && m_passthroughActive && m_passthroughLayer && !m_passthroughFallbackAlpha) {
-        pt.layerHandle = m_passthroughLayer;
-        pt.flags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
-        layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&pt));
-    }
-    if (frame.shouldRender && frame.viewsValid) {
-        layers.insert(layers.end(), underlays.begin(), underlays.end());
-        if (projectionReady) layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&proj));
-        layers.insert(layers.end(), overlays.begin(), overlays.end());
-    }
-    if (m_maxLayerCount > 0 && layers.size() > m_maxLayerCount) {
-        static int64_t s_lastLayerWarnNs = 0;
-        const int64_t now = rc::NowNs();
-        const size_t dropped = layers.size() - m_maxLayerCount;
-        if (!s_lastLayerWarnNs || now - s_lastLayerWarnNs >= 5'000'000'000LL) {
-            s_lastLayerWarnNs = now;
-            RC_LOGW("OpenXR layer count %zu exceeds runtime maxLayerCount %u; dropped %zu trailing overlays",
-                    layers.size(), m_maxLayerCount, dropped);
+    {
+        std::lock_guard lock(m_spaceMutex);
+        proj.space = m_appSpace;
+        if (proj.space == XR_NULL_HANDLE) projectionReady = false;
+
+        std::vector<const XrCompositionLayerBaseHeader*> layers;
+        XrCompositionLayerPassthroughFB pt{XR_TYPE_COMPOSITION_LAYER_PASSTHROUGH_FB};
+        if (frame.shouldRender && m_passthroughActive && m_passthroughLayer && !m_passthroughFallbackAlpha) {
+            pt.layerHandle = m_passthroughLayer;
+            pt.flags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+            layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&pt));
         }
-        layers.resize(m_maxLayerCount);
-    }
-    XrFrameEndInfo fei{XR_TYPE_FRAME_END_INFO};
-    // ROUND19 E1 probe: a negative delta asks the compositor to light this frame that many frame
-    // periods earlier than the predicted slot; 0 multiplies out to +0, bit-identical to the old
-    // assignment.
-    const int delta = std::clamp(displayDeltaFrames, -3, 0);
-    fei.displayTime = frame.predictedDisplayTime + (int64_t)delta * frame.period;
-    const bool useAlphaBlend =
-        m_passthroughActive && ((m_alphaBlend && !m_passthroughLayer) || m_passthroughFallbackAlpha);
-    fei.environmentBlendMode = useAlphaBlend ? XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND : m_defaultBlendMode;
-    fei.layerCount = uint32_t(layers.size());
-    fei.layers = layers.data();
-    const XrResult r = xrEndFrame(m_session, &fei);
-    if (XR_FAILED(r)) {
-        RC_LOGW("xrEndFrame: %s (layers=%zu underlays=%zu overlays=%zu projReady=%d alpha=%d blend=%d)",
-                XrResultString(r), layers.size(), underlays.size(), overlays.size(), int(projectionReady),
-                int(projectionHasAlpha), int(fei.environmentBlendMode));
+        if (frame.shouldRender && frame.viewsValid) {
+            layers.insert(layers.end(), underlays.begin(), underlays.end());
+            if (projectionReady) layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&proj));
+            layers.insert(layers.end(), overlays.begin(), overlays.end());
+        }
+        if (m_maxLayerCount > 0 && layers.size() > m_maxLayerCount) {
+            static int64_t s_lastLayerWarnNs = 0;
+            const int64_t now = rc::NowNs();
+            const size_t dropped = layers.size() - m_maxLayerCount;
+            if (!s_lastLayerWarnNs || now - s_lastLayerWarnNs >= 5'000'000'000LL) {
+                s_lastLayerWarnNs = now;
+                RC_LOGW("OpenXR layer count %zu exceeds runtime maxLayerCount %u; dropped %zu trailing overlays",
+                        layers.size(), m_maxLayerCount, dropped);
+            }
+            layers.resize(m_maxLayerCount);
+        }
+        XrFrameEndInfo fei{XR_TYPE_FRAME_END_INFO};
+        // ROUND19 E1 probe: a negative delta asks the compositor to light this frame that many frame
+        // periods earlier than the predicted slot; 0 multiplies out to +0, bit-identical to the old
+        // assignment.
+        const int delta = std::clamp(displayDeltaFrames, -3, 0);
+        const XrTime adjustedTime = frame.predictedDisplayTime + (int64_t)delta * frame.period;
+        fei.displayTime = adjustedTime > 0 ? adjustedTime : frame.predictedDisplayTime;
+        const bool useAlphaBlend =
+            m_passthroughActive && ((m_alphaBlend && !m_passthroughLayer) || m_passthroughFallbackAlpha);
+        fei.environmentBlendMode = useAlphaBlend ? XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND : m_defaultBlendMode;
+        fei.layerCount = uint32_t(layers.size());
+        fei.layers = layers.data();
+        const XrResult r = xrEndFrame(m_session, &fei);
+        if (XR_FAILED(r)) {
+            RC_LOGW("xrEndFrame: %s (layers=%zu underlays=%zu overlays=%zu projReady=%d alpha=%d blend=%d)",
+                    XrResultString(r), layers.size(), underlays.size(), overlays.size(), int(projectionReady),
+                    int(projectionHasAlpha), int(fei.environmentBlendMode));
+        }
     }
     RetryRetiredSwapchains();
 }
@@ -1131,7 +1287,7 @@ float XrContext::RefreshRate() const {
             float measured = std::round(1e9f / float(m_measuredPeriodNs));
             return std::clamp(measured, 45.f, 144.f);
         }
-        return 72.f;
+        return 0.f;
     }
     auto get = GetProc<PFN_xrGetDisplayRefreshRateFB>(m_instance, "xrGetDisplayRefreshRateFB");
     // 0 when it can't be read: a failed read reported as 72 would send the PC to 72 for nothing.

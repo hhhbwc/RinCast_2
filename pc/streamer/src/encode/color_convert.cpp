@@ -1,5 +1,7 @@
 #include "color_convert.h"
 
+#include <atomic>
+
 #include "../gpu.h"
 #include "rc/platform.h"
 
@@ -28,6 +30,42 @@ class D3D11ContextLock {
    private:
     ComPtr<ID3D11Multithread> m_mt;
     bool m_locked = false;
+};
+
+// {4A8B1C72-2F9E-4C1A-9E35-7B6D0C5F2A11}
+const GUID kColorConvertSrvCacheGuid = {
+    0x4a8b1c72, 0x2f9e, 0x4c1a, {0x9e, 0x35, 0x7b, 0x6d, 0x0c, 0x5f, 0x2a, 0x11}};
+
+// Lifetime-bound to ColorConverter::m_yuv via SetPrivateDataInterface so cached input SRVs
+// cover the 3-texture VR swapchain without per-frame CreateShaderResourceView thrash and
+// release automatically on Init() resize, device-lost, or ~ColorConverter().
+struct SrvCache final : public IUnknown {
+    static constexpr size_t kCapacity = 3;
+    struct Entry {
+        ID3D11Texture2D* key = nullptr;
+        ComPtr<ID3D11ShaderResourceView> srv;
+        bool isHdrFloat = false;
+    };
+    Entry entries[kCapacity]{};
+    size_t nextEvict = 0;
+    std::atomic<ULONG> refs{1};
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == __uuidof(IUnknown)) {
+            *ppv = static_cast<IUnknown*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return refs.fetch_add(1, std::memory_order_relaxed) + 1; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG n = refs.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (n == 0) delete this;
+        return n;
+    }
 };
 
 }  // namespace
@@ -59,7 +97,13 @@ float Ign(float2 pos) {
 
 float3 ToSdrSrgb(float3 c) {
     c = (isnan(c) || c <= 0.0) ? 0.0 : min(c, 65504.0);
-    c = c / (1.0 + c);
+    // Preserve SDR [0, 0.8] linearly and roll off HDR highlights (> 0.8) smoothly to 1.0
+    // with C1 continuity instead of crushing SDR white (1.0) to 0.5 linear.
+    const float kKnee = 0.8;
+    const float kHeadroom = 1.0 - kKnee;
+    float3 d = max(c - kKnee, 0.0);
+    float3 shoulder = kKnee + (kHeadroom * d) / (kHeadroom + d);
+    c = lerp(c, shoulder, step(kKnee, c));
     float3 lo = c * 12.92;
     float3 hi = 1.055 * pow(max(c, 1e-6), 1.0 / 2.4) - 0.055;
     return saturate(lerp(lo, hi, step(0.0031308, c)));
@@ -72,7 +116,12 @@ float3 SampleSdrRgb(float2 uv) {
 }
 
 float psY(V i) : SV_Target {
-    float3 rgb = SampleSdrRgb(i.uv);
+    float2 uv = i.uv;
+    if (isStereo > 0.5) {
+        float eye = step(0.5, uv.x);
+        uv.x = clamp(uv.x, eye * 0.5 + 0.5 * invSize.x, eye * 0.5 + 0.5 - 0.5 * invSize.x);
+    }
+    float3 rgb = SampleSdrRgb(uv);
     float y = dot(rgb, kY) * rangeParams.x + rangeParams.y;
     if (ditherAmp > 0.0) {
         float n = (Ign(i.pos.xy) + Ign(i.pos.xy + float2(17.0, 31.0)) - 1.0) * 0.5;
@@ -150,6 +199,11 @@ bool ColorConverter::Init(ID3D11Device* device, UINT width, UINT height, bool te
         RC_LOGE("Create YUV texture failed: %s", HResultString(hr).c_str());
         resetAll();
         return false;
+    }
+    {
+        ComPtr<SrvCache> cache;
+        cache.Attach(new SrvCache());
+        m_yuv->SetPrivateDataInterface(kColorConvertSrvCacheGuid, cache.Get());
     }
     D3D11_RENDER_TARGET_VIEW_DESC rd{};
     rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
@@ -259,6 +313,22 @@ bool ColorConverter::Init(ID3D11Device* device, UINT width, UINT height, bool te
     return true;
 }
 
+void ColorConverter::ResetInputCache() {
+    m_inputSrv.Reset();
+    m_lastInput = nullptr;
+    m_inputIsHdrFloat = false;
+    if (m_yuv) {
+        SrvCache* rawCache = nullptr;
+        UINT cacheSize = sizeof(rawCache);
+        if (SUCCEEDED(m_yuv->GetPrivateData(kColorConvertSrvCacheGuid, &cacheSize, &rawCache)) && rawCache) {
+            ComPtr<SrvCache> cache;
+            cache.Attach(rawCache);
+            for (auto& entry : cache->entries) entry = {};
+            cache->nextEvict = 0;
+        }
+    }
+}
+
 bool ColorConverter::Convert(ID3D11DeviceContext* ctx, ID3D11Texture2D* rgb) {
     if (!ctx || !rgb || !m_device || !m_rtvY || !m_rtvUV || !m_vs || !m_psY || !m_psUV || !m_sampler || !m_raster ||
         !m_params || !m_paramsHdr || m_width < 2 || m_height < 2) {
@@ -275,6 +345,7 @@ bool ColorConverter::Convert(ID3D11DeviceContext* ctx, ID3D11Texture2D* rgb) {
         m_inputSrv.Reset();
         m_lastInput = nullptr;
         m_inputIsHdrFloat = false;
+        if (m_yuv) m_yuv->SetPrivateDataInterface(kColorConvertSrvCacheGuid, nullptr);
         RC_LOGE("Colour conversion: D3D11 device lost (%s)", HResultString(removedReason).c_str());
         return false;
     }
@@ -289,37 +360,70 @@ bool ColorConverter::Convert(ID3D11DeviceContext* ctx, ID3D11Texture2D* rgb) {
     // an InvalidateInputCache() on texture rebuild. The failure-path inconsistency
     // below is fixed regardless.
     if (rgb != m_lastInput || !m_inputSrv) {
-        // A47: Reset the cached pointer together with the SRV. Otherwise a failed
-        // CreateShaderResourceView below leaves m_lastInput on the OLD texture; the
-        // next call passing that same pointer skips this block and binds an empty
-        // m_inputSrv -> silent all-black frames.
-        m_inputSrv.Reset();
-        m_lastInput = nullptr;
-        m_inputIsHdrFloat = false;
-        D3D11_TEXTURE2D_DESC desc{};
-        rgb->GetDesc(&desc);
-        D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
-        sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-        sd.Texture2D.MipLevels = 1;
-        // Shared VR textures are typeless; read the raw (gamma-encoded) values.
-        // A47: 10-bit / HDR typeless sources must be given a concrete UNORM view
-        // or CreateShaderResourceView returns E_INVALIDARG.
-        sd.Format = desc.Format == DXGI_FORMAT_R8G8B8A8_TYPELESS      ? DXGI_FORMAT_R8G8B8A8_UNORM
-                    : desc.Format == DXGI_FORMAT_B8G8R8A8_TYPELESS    ? DXGI_FORMAT_B8G8R8A8_UNORM
-                    : desc.Format == DXGI_FORMAT_B8G8R8X8_TYPELESS    ? DXGI_FORMAT_B8G8R8X8_UNORM
-                    : desc.Format == DXGI_FORMAT_R10G10B10A2_TYPELESS ? DXGI_FORMAT_R10G10B10A2_UNORM
-                    : desc.Format == DXGI_FORMAT_R16G16B16A16_TYPELESS
-                        ? DXGI_FORMAT_R16G16B16A16_FLOAT
-                        : desc.Format;
-        const HRESULT hr = m_device->CreateShaderResourceView(rgb, &sd, &m_inputSrv);
-        if (FAILED(hr) || !m_inputSrv) {
-            m_inputSrv.Reset();
-            RC_LOGE("Colour conversion: source view creation failed (format %u): %s", unsigned(desc.Format),
-                    HResultString(hr).c_str());
-            return false;
+        ComPtr<SrvCache> cache;
+        if (m_yuv) {
+            SrvCache* rawCache = nullptr;
+            UINT cacheSize = sizeof(rawCache);
+            if (SUCCEEDED(m_yuv->GetPrivateData(kColorConvertSrvCacheGuid, &cacheSize, &rawCache)) && rawCache) {
+                cache.Attach(rawCache);
+            }
         }
-        m_inputIsHdrFloat = (sd.Format == DXGI_FORMAT_R16G16B16A16_FLOAT);
-        m_lastInput = rgb;
+        bool cacheHit = false;
+        if (cache) {
+            for (const auto& entry : cache->entries) {
+                if (entry.key == rgb && entry.srv) {
+                    m_inputSrv = entry.srv;
+                    m_inputIsHdrFloat = entry.isHdrFloat;
+                    m_lastInput = rgb;
+                    cacheHit = true;
+                    break;
+                }
+            }
+        }
+        if (!cacheHit) {
+            // A47: Reset the cached pointer together with the SRV. Otherwise a failed
+            // CreateShaderResourceView below leaves m_lastInput on the OLD texture; the
+            // next call passing that same pointer skips this block and binds an empty
+            // m_inputSrv -> silent all-black frames.
+            m_inputSrv.Reset();
+            m_lastInput = nullptr;
+            m_inputIsHdrFloat = false;
+            D3D11_TEXTURE2D_DESC desc{};
+            rgb->GetDesc(&desc);
+            D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
+            sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+            sd.Texture2D.MipLevels = 1;
+            // Shared VR textures are typeless; read the raw (gamma-encoded) values.
+            // A47: 10-bit / HDR typeless sources must be given a concrete UNORM view
+            // or CreateShaderResourceView returns E_INVALIDARG.
+            sd.Format = desc.Format == DXGI_FORMAT_R8G8B8A8_TYPELESS      ? DXGI_FORMAT_R8G8B8A8_UNORM
+                        : desc.Format == DXGI_FORMAT_B8G8R8A8_TYPELESS    ? DXGI_FORMAT_B8G8R8A8_UNORM
+                        : desc.Format == DXGI_FORMAT_B8G8R8X8_TYPELESS    ? DXGI_FORMAT_B8G8R8X8_UNORM
+                        : desc.Format == DXGI_FORMAT_R10G10B10A2_TYPELESS ? DXGI_FORMAT_R10G10B10A2_UNORM
+                        : desc.Format == DXGI_FORMAT_R16G16B16A16_TYPELESS
+                            ? DXGI_FORMAT_R16G16B16A16_FLOAT
+                            : desc.Format;
+            const HRESULT hr = m_device->CreateShaderResourceView(rgb, &sd, &m_inputSrv);
+            if (FAILED(hr) || !m_inputSrv) {
+                m_inputSrv.Reset();
+                RC_LOGE("Colour conversion: source view creation failed (format %u): %s", unsigned(desc.Format),
+                        HResultString(hr).c_str());
+                return false;
+            }
+            m_inputIsHdrFloat = (sd.Format == DXGI_FORMAT_R16G16B16A16_FLOAT);
+            m_lastInput = rgb;
+            if (cache) {
+                size_t slot = cache->nextEvict;
+                for (size_t i = 0; i < SrvCache::kCapacity; ++i) {
+                    if (!cache->entries[i].srv) {
+                        slot = i;
+                        break;
+                    }
+                }
+                cache->entries[slot] = {rgb, m_inputSrv, m_inputIsHdrFloat};
+                cache->nextEvict = (slot + 1) % SrvCache::kCapacity;
+            }
+        }
     }
     // The input may still be bound as a render target (e.g. by the capture
     // compositor); D3D11 would silently drop the SRV binding in that case.

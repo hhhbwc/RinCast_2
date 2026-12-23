@@ -9,6 +9,8 @@
 #pragma once
 
 #include <array>
+#include <atomic>
+#include <cstdint>
 #include <string>
 
 #include "../../xr/xr_context.h"
@@ -42,6 +44,11 @@ class PicoBody {
     PFN_xrSetConfigPICO m_setConfig = nullptr;
     bool m_trackers = false;
     bool m_originSet = false;
+    // ROUND32 H6 (review C-11): the once-a-second gate for xrSetConfigPICO. It used to be a
+    // function-local static, i.e. shared by every PicoBody in the process, so a second session (or a
+    // reconnect while the first object was still alive) had its first attempt swallowed by the
+    // previous object's stamp. Per-instance is what the 1 s intent actually means.
+    std::atomic<int64_t> m_lastOriginAttemptNs{0};
     struct Assigned {
         std::string serial;
         int role = -1;  // rc::BodyTracker

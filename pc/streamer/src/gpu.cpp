@@ -230,6 +230,33 @@ float4 psHdr(V i) : SV_Target {
     float a = isnan(c.a) ? 0.0 : saturate(c.a);
     return float4(saturate(rgb), a);
 }
+float4 psPq(V i) : SV_Target {
+    float4 c = tex.Sample(samp, i.uv);
+    // ST.2084 (PQ) BT.2020 -> linear nits -> BT.709 -> normalize by Windows HDR SDR
+    // white level (rot.z = 1 / sdrWhiteLevel, where 1.0 = 80 nits) -> Reinhard -> sRGB OETF.
+    // Keep in sync with capture/pq10_tonemap.h.
+    float3 sig = (isnan(c.rgb) || c.rgb <= 0.0) ? 0.0 : saturate(c.rgb);
+    const float m1 = 0.1593017578125;
+    const float m2 = 78.84375;
+    const float c1 = 0.8359375;
+    const float c2 = 18.8515625;
+    const float c3 = 18.6875;
+    float3 p = (sig > 0.0) ? pow(max(sig, 1e-6), 1.0 / m2) : 0.0;
+    float3 num = max(p - c1, 0.0);
+    float3 den = max(c2 - c3 * p, 1e-6);
+    float3 nits = (num > 0.0) ? pow(max(num / den, 1e-6), 1.0 / m1) * 10000.0 : 0.0;
+    float3 rgb = float3(
+         1.6604910 * nits.r - 0.5876411 * nits.g - 0.0728499 * nits.b,
+        -0.1245505 * nits.r + 1.1328999 * nits.g - 0.0083494 * nits.b,
+        -0.0181508 * nits.r - 0.1005789 * nits.g + 1.1187297 * nits.b);
+    rgb = (isnan(rgb) || isinf(rgb) || rgb <= 0.0) ? 0.0 : min(rgb * (rot.z / 80.0), 65504.0);
+    rgb = rgb / (1.0 + rgb);
+    float3 lo = rgb * 12.92;
+    float3 hi = 1.055 * pow(max(rgb, 1e-6), 1.0 / 2.4) - 0.055;
+    rgb = lerp(lo, hi, step(0.0031308, rgb));
+    float a = isnan(c.a) ? 0.0 : saturate(c.a);
+    return float4(saturate(rgb), a);
+}
 )";
 
 bool QuadRenderer::Init(ID3D11Device* device) {
@@ -237,6 +264,7 @@ bool QuadRenderer::Init(ID3D11Device* device) {
         m_vs.Reset();
         m_ps.Reset();
         m_psHdr.Reset();
+        m_psPq.Reset();
         m_cb.Reset();
         m_linear.Reset();
         m_blendAlpha.Reset();
@@ -254,7 +282,8 @@ bool QuadRenderer::Init(ID3D11Device* device) {
     auto vs = CompileShader(kQuadShader, "vs", "vs_5_0");
     auto ps = CompileShader(kQuadShader, "ps", "ps_5_0");
     auto psHdr = CompileShader(kQuadShader, "psHdr", "ps_5_0");
-    if (!vs || !ps || !psHdr) return false;
+    auto psPq = CompileShader(kQuadShader, "psPq", "ps_5_0");
+    if (!vs || !ps || !psHdr || !psPq) return false;
 
     HRESULT hr = device->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &m_vs);
     if (FAILED(hr)) {
@@ -271,6 +300,12 @@ bool QuadRenderer::Init(ID3D11Device* device) {
     hr = device->CreatePixelShader(psHdr->GetBufferPointer(), psHdr->GetBufferSize(), nullptr, &m_psHdr);
     if (FAILED(hr)) {
         RC_LOGE("QuadRenderer CreatePixelShader(psHdr) failed: %s", HResultString(hr).c_str());
+        resetAll();
+        return false;
+    }
+    hr = device->CreatePixelShader(psPq->GetBufferPointer(), psPq->GetBufferSize(), nullptr, &m_psPq);
+    if (FAILED(hr)) {
+        RC_LOGE("QuadRenderer CreatePixelShader(psPq) failed: %s", HResultString(hr).c_str());
         resetAll();
         return false;
     }
@@ -337,7 +372,7 @@ bool QuadRenderer::Init(ID3D11Device* device) {
         return false;
     }
 
-    if (!m_vs || !m_ps || !m_psHdr || !m_cb || !m_linear || !m_blendAlpha || !m_blendInvert || !m_raster) {
+    if (!m_vs || !m_ps || !m_psHdr || !m_psPq || !m_cb || !m_linear || !m_blendAlpha || !m_blendInvert || !m_raster) {
         resetAll();
         return false;
     }
@@ -346,9 +381,10 @@ bool QuadRenderer::Init(ID3D11Device* device) {
 
 void QuadRenderer::Draw(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* srv, ID3D11RenderTargetView* rtv,
                         UINT rtWidth, UINT rtHeight, float dstX, float dstY, float dstW, float dstH, Blend blend,
-                        int uvRotation, float uvX, float uvY, float uvW, float uvH, bool hdrToSdr,
+                        int uvRotation, float uvX, float uvY, float uvW, float uvH, HdrInput hdrInput,
                         float hdrSdrWhiteLevel) {
-    if (!ctx || !srv || !rtv || rtWidth == 0 || rtHeight == 0 || !m_vs || !m_ps || !m_psHdr || !m_cb || !m_linear ||
+    if (!ctx || !srv || !rtv || rtWidth == 0 || rtHeight == 0 || !m_vs || !m_ps || !m_psHdr || !m_psPq || !m_cb ||
+        !m_linear ||
         !m_blendAlpha || !m_blendInvert || !m_raster ||
         !std::isfinite(dstX) || !std::isfinite(dstY) || !std::isfinite(dstW) || !std::isfinite(dstH) ||
         !std::isfinite(uvX) || !std::isfinite(uvY) || !std::isfinite(uvW) || !std::isfinite(uvH)) {
@@ -414,7 +450,10 @@ void QuadRenderer::Draw(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* srv,
     ctx->HSSetShader(nullptr, nullptr, 0);
     ctx->DSSetShader(nullptr, nullptr, 0);
     ctx->VSSetConstantBuffers(0, 1, m_cb.GetAddressOf());
-    ctx->PSSetShader(hdrToSdr ? m_psHdr.Get() : m_ps.Get(), nullptr, 0);
+    ID3D11PixelShader* ps = m_ps.Get();
+    if (hdrInput == HdrInput::ScRgbFp16) ps = m_psHdr.Get();
+    else if (hdrInput == HdrInput::Pq10) ps = m_psPq.Get();
+    ctx->PSSetShader(ps, nullptr, 0);
     ctx->PSSetConstantBuffers(0, 1, m_cb.GetAddressOf());
     ctx->PSSetShaderResources(0, 1, &srv);
     ctx->PSSetSamplers(0, 1, m_linear.GetAddressOf());

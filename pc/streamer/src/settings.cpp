@@ -60,6 +60,9 @@ json Settings::ToJson(bool forUi) const {
         {"streamAudio", streamAudio},
         {"micPassthrough", micPassthrough},
         {"micNoiseSuppression", micNoiseSuppression},
+        {"micNoiseStrength", micNoiseStrength},
+        {"micVolume", micVolume},
+        {"micMonitor", micMonitor},
         {"switchDefaultAudio", switchDefaultAudio},
         {"playOnPcToo", playOnPcToo},
         {"audioDevices", audioDevices},
@@ -103,10 +106,10 @@ uint64_t SyncedSettingsRevisionFromJson(const json& j) {
     if (const auto it = j.find("syncedSettingsRevision"); it != j.end()) {
         if (it->is_number_unsigned()) {
             const auto value = it->get<uint64_t>();
-            if (value < UINT64_MAX) return value;
+            if (value > 0 && value < UINT64_MAX) return value;
         } else if (it->is_number_integer()) {
             const auto value = it->get<int64_t>();
-            if (value >= 0 && uint64_t(value) < UINT64_MAX) return uint64_t(value);
+            if (value > 0 && uint64_t(value) < UINT64_MAX) return uint64_t(value);
         }
     }
     return SyncedSettingsRevisionEpoch();
@@ -126,12 +129,22 @@ bool ValidSyncedSettingValue(const char* key, const json& value) {
         return codec == "auto" || codec == "h264" || codec == "hevc" || codec == "av1";
     }
     if (name == rc::synced::kTenBit || name == rc::synced::kAdaptiveBitrate || name == "gazeFoveation" ||
-        name == "streamAudio" || name == "micPassthrough")
+        name == "streamAudio" || name == "micPassthrough" || name == "micMonitor")
         return value.is_boolean();
     if (name == "micNoiseSuppression") {
         if (!value.is_number_integer()) return false;
         const int64_t v = value.get<int64_t>();
         return v >= 0 && v <= 2;
+    }
+    if (name == "micNoiseStrength") {
+        if (!value.is_number()) return false;
+        const double v = value.get<double>();
+        return std::isfinite(v) && v >= rc::bounds::kMicNoiseStrengthMin && v <= rc::bounds::kMicNoiseStrengthMax;
+    }
+    if (name == "micVolume") {
+        if (!value.is_number()) return false;
+        const double v = value.get<double>();
+        return std::isfinite(v) && v >= rc::bounds::kMicVolumeMin && v <= rc::bounds::kMicVolumeMax;
     }
     if (name == rc::synced::kDesktopFps) {
         if (!value.is_number_integer()) return false;
@@ -147,15 +160,29 @@ bool ValidSyncedSettingValue(const char* key, const json& value) {
 }
 
 json NormalizePcSettingsChanges(const json& changes) {
+    if (!changes.is_object()) return json::object();
     json normalized = changes;
     if (const auto alias = normalized.find("gazeFoveation"); alias != normalized.end()) {
         if (!normalized.contains("foveatedEncoding")) normalized["foveatedEncoding"] = alias.value();
         normalized.erase(alias);
     }
+    const auto strIt = normalized.find("micNoiseStrength");
+    const auto lvlIt = normalized.find("micNoiseSuppression");
+    if (strIt != normalized.end() && strIt->is_number() && lvlIt == normalized.end()) {
+        const float raw = strIt->get<float>();
+        const float s = std::isfinite(raw)
+                            ? std::clamp(raw, rc::bounds::kMicNoiseStrengthMin, rc::bounds::kMicNoiseStrengthMax)
+                            : rc::bounds::kMicNoiseStrengthDefault;
+        normalized["micNoiseSuppression"] = rc::bounds::NoiseStrengthToLegacyLevel(s);
+    } else if (lvlIt != normalized.end() && lvlIt->is_number_integer() && strIt == normalized.end()) {
+        const int lvl = int(std::clamp<int64_t>(lvlIt->get<int64_t>(), 0, 2));
+        normalized["micNoiseStrength"] = rc::bounds::LegacyNoiseLevelToStrength(lvl);
+    }
     return normalized;
 }
 
 uint64_t ApplyPcSettingsEdit(Settings& settings, const json& changes) {
+    if (!changes.is_object()) throw std::invalid_argument("settings changes must be an object");
     if (settings.syncedSettingsRevision >= UINT64_MAX - 1)
         throw std::overflow_error("settings synchronization revision space exhausted");
     for (const char* key : kSessionSyncedKeys) {
@@ -247,7 +274,18 @@ void Settings::FromJson(const json& j) {
     get("desktopFps", desktopFps);
     get("streamAudio", streamAudio);
     get("micPassthrough", micPassthrough);
+    const bool hasStrength = j.contains("micNoiseStrength") && j["micNoiseStrength"].is_number();
+    const bool hasLegacyNs = j.contains("micNoiseSuppression") && j["micNoiseSuppression"].is_number_integer();
     get("micNoiseSuppression", micNoiseSuppression);
+    get("micNoiseStrength", micNoiseStrength);
+    if (hasStrength && !hasLegacyNs && std::isfinite(micNoiseStrength)) {
+        micNoiseSuppression = rc::bounds::NoiseStrengthToLegacyLevel(
+            std::clamp(micNoiseStrength, rc::bounds::kMicNoiseStrengthMin, rc::bounds::kMicNoiseStrengthMax));
+    } else if (hasLegacyNs && !hasStrength) {
+        micNoiseStrength = rc::bounds::LegacyNoiseLevelToStrength(std::clamp(micNoiseSuppression, 0, 2));
+    }
+    get("micVolume", micVolume);
+    get("micMonitor", micMonitor);
     get("switchDefaultAudio", switchDefaultAudio);
     get("playOnPcToo", playOnPcToo);
     get("audioDevices", audioDevices);
@@ -292,7 +330,7 @@ void Settings::FromJson(const json& j) {
             } else {
                 continue;
             }
-            if (value < UINT64_MAX) syncedSettingRevisions[it.key()] = value;
+            if (value > 0 && value < UINT64_MAX) syncedSettingRevisions[it.key()] = value;
         }
     }
     MigrateSyncedSettingOwners(*this);
@@ -353,13 +391,16 @@ void Settings::FromJson(const json& j) {
     if (foveaPeriphery > 1.0f) foveaPeriphery /= 100.0f;
     if (foveaSize > 0.01f)
         foveaSize = std::clamp(foveaSize, rc::bounds::kFoveaSizeMin, rc::bounds::kFoveaSizeMax);
-    else if (foveaSize < 0.0f)
+    else
         foveaSize = 0.0f;
     if (foveaPeriphery > 0.01f)
         foveaPeriphery = std::clamp(foveaPeriphery, rc::bounds::kFoveaPeripheryMin, rc::bounds::kFoveaPeripheryMax);
-    else if (foveaPeriphery < 0.0f)
+    else
         foveaPeriphery = 0.0f;
     micNoiseSuppression = std::clamp(micNoiseSuppression, 0, 2);
+    finiteFloat(micNoiseStrength, rc::bounds::kMicNoiseStrengthMin, rc::bounds::kMicNoiseStrengthMax,
+                rc::bounds::kMicNoiseStrengthDefault);
+    finiteFloat(micVolume, rc::bounds::kMicVolumeMin, rc::bounds::kMicVolumeMax, 1.0f);
     streamProfile = std::clamp(streamProfile, 0, 2);
     // 0 = follow the profile; otherwise clamp to the supported range.
     encodeScalePct = encodeScalePct > 0 ? std::clamp(encodeScalePct, 50, 100) : 0;
@@ -373,14 +414,24 @@ void Settings::FromJson(const json& j) {
         const size_t scheme = url.find("://");
         if (scheme == std::string::npos) return false;
         const size_t hostStart = scheme + 3;
-        const size_t slash = url.find('/', hostStart);
-        std::string host = slash == std::string::npos ? url.substr(hostStart) : url.substr(hostStart, slash - hostStart);
-        if (host.empty()) return false;
+        const size_t delim = url.find_first_of("/?#\\", hostStart);
+        std::string host = delim == std::string::npos ? url.substr(hostStart) : url.substr(hostStart, delim - hostStart);
+        if (host.empty() || host.find('@') != std::string::npos) return false;
         if (host.front() == '[') {
             const size_t rb = host.find(']');
             if (rb == std::string::npos) return false;
+            if (rb + 1 < host.size()) {
+                if (host[rb + 1] != ':' || rb + 2 == host.size()) return false;
+                for (size_t i = rb + 2; i < host.size(); ++i) {
+                    if (host[i] < '0' || host[i] > '9') return false;
+                }
+            }
             host = host.substr(1, rb - 1);
         } else if (const size_t colon = host.rfind(':'); colon != std::string::npos) {
+            if (colon + 1 == host.size()) return false;
+            for (size_t i = colon + 1; i < host.size(); ++i) {
+                if (host[i] < '0' || host[i] > '9') return false;
+            }
             host = host.substr(0, colon);
         }
         for (char& c : host) {
@@ -394,6 +445,7 @@ void Settings::FromJson(const json& j) {
         int parts = 0;
         size_t pos = 0;
         while (parts < 4 && pos < host.size()) {
+            const size_t octetStart = pos;
             int val = 0;
             size_t digits = 0;
             while (pos < host.size() && host[pos] >= '0' && host[pos] <= '9') {
@@ -403,6 +455,7 @@ void Settings::FromJson(const json& j) {
                 ++digits;
             }
             if (digits == 0) break;
+            if (digits > 1 && host[octetStart] == '0') return false;
             octets[parts++] = val;
             if (pos < host.size()) {
                 if (host[pos] != '.' || parts == 4) {
@@ -487,7 +540,8 @@ namespace {
 void LogPcSettingsDiff(const json& before, const json& after) {
     for (const auto& change : SettingChanges(before, after))
         RC_LOGI("PC setting changed: %s = %s -> %s", change["key"].get<std::string>().c_str(),
-                change["old"].dump().c_str(), change["new"].dump().c_str());
+                change["old"].dump(-1, ' ', false, json::error_handler_t::replace).c_str(),
+                change["new"].dump(-1, ' ', false, json::error_handler_t::replace).c_str());
 }
 
 }  // namespace
@@ -496,12 +550,19 @@ void SettingsStore::Load(bool emitLog) {
     std::lock_guard lock(m_mutex);
     std::vector<uint8_t> bytes;
     json persisted = json::object();
-    if (ReadFileBytes(DataDir() / L"settings.json", bytes)) {
+    const auto settingsPath = DataDir() / L"settings.json";
+    bool readFailedExisting = false;
+    if (ReadFileBytes(settingsPath, bytes)) {
         try {
             persisted = json::parse(bytes.begin(), bytes.end());
         } catch (const std::exception& e) {
             RC_LOGW("settings.json is corrupt (%s), using defaults", e.what());
+            readFailedExisting = true;
         }
+    } else {
+        std::error_code ec;
+        readFailedExisting = std::filesystem::exists(settingsPath, ec) || bool(ec);
+        if (readFailedExisting) RC_LOGW("settings.json could not be read; using defaults without overwriting");
     }
     bool ownersIncomplete = false;
     bool revisionsIncomplete = false;
@@ -509,6 +570,7 @@ void SettingsStore::Load(bool emitLog) {
     if (!persisted.is_object()) {
         persisted = json::object();
         globalRevisionIncomplete = true;
+        readFailedExisting = true;
     }
     const json owners = persisted.value("syncedSettingOwners", json::object());
     const json revisions = persisted.value("syncedSettingRevisions", json::object());
@@ -522,7 +584,7 @@ void SettingsStore::Load(bool emitLog) {
         } else {
             return false;
         }
-        return revision < UINT64_MAX;
+        return revision > 0 && revision < UINT64_MAX;
     };
     uint64_t maximumRevision = 0;
     if (revisions.is_object()) {
@@ -549,6 +611,8 @@ void SettingsStore::Load(bool emitLog) {
         m_settings.FromJson(persisted);
     } catch (const std::exception& e) {
         RC_LOGW("settings.json is corrupt (%s), using defaults", e.what());
+        m_settings = Settings{};
+        readFailedExisting = true;
     }
     for (const char* key : kSessionSyncedKeys) {
         const auto owner = owners.find(key);
@@ -581,9 +645,9 @@ void SettingsStore::Load(bool emitLog) {
         m_settings.pcName = ComputerName();
         dirty = true;
     }
-    if (dirty && !SaveLocked())
+    if (dirty && !readFailedExisting && !SaveLocked())
         RC_LOGW("PC settings load-time repairs could not be saved; retrying on the next settings update");
-    if (emitLog) RC_LOGI("PC settings loaded: %s", PcSettingsForLog(m_settings).dump().c_str());
+    if (emitLog) RC_LOGI("PC settings loaded: %s", PcSettingsForLog(m_settings).dump(-1, ' ', false, json::error_handler_t::replace).c_str());
 }
 
 Settings SettingsStore::Snapshot() const {
@@ -594,7 +658,12 @@ Settings SettingsStore::Snapshot() const {
 bool SettingsStore::Update(const std::function<void(Settings&)>& mutate) {
     std::lock_guard lock(m_mutex);
     Settings before = m_settings;
-    mutate(m_settings);
+    try {
+        mutate(m_settings);
+    } catch (...) {
+        m_settings = std::move(before);
+        throw;
+    }
     if (!SaveLocked()) {
         RC_LOGW("Failed to save settings; rolled back in-memory changes");
         m_settings = std::move(before);
@@ -606,7 +675,13 @@ bool SettingsStore::Update(const std::function<void(Settings&)>& mutate) {
 }
 
 bool SettingsStore::SaveLocked() {
-    return WriteFileAtomic(DataDir() / L"settings.json", m_settings.ToJson(false).dump(2));
+    try {
+        return WriteFileAtomic(DataDir() / L"settings.json",
+                               m_settings.ToJson(false).dump(2, ' ', false, json::error_handler_t::replace));
+    } catch (const std::exception& e) {
+        RC_LOGW("Failed to serialize settings (%s)", e.what());
+        return false;
+    }
 }
 
 }  // namespace rcs

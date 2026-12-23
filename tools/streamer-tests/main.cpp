@@ -24,8 +24,13 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <future>
+#include <memory>
+#include <stdexcept>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -40,12 +45,16 @@
 #include "encode/color_convert.h"
 #include "encode/encode_time_budget.h"
 #include "encode/encoder.h"
+#include "audio/level_meter.h"
+#include "input/ime_state.h"
 #include "input/input_injector.h"
+#include "input/queue_freshness.h"
 #include "net/http.h"
 #include "net/port_mapper.h"
 #include "games/game_library.h"
 #include "capture/monitors.h"
 #include "capture/desktop_capture.h"
+#include "capture/pq10_tonemap.h"
 #include "vr/steamvr.h"
 #include "vr/face_share.h"
 #include "vr/osc_eye_receiver.h"
@@ -69,12 +78,15 @@
 #include "stream/stream_config.h"
 #include "stream/video_sender.h"
 #include "stream/vr_diag_math.h"
+#include "stream/vr_device_gate.h"
 #include "util.h"
 #include "vr/vr_bridge_host.h"
 #include "vr_bridge.h"
 #include "layer_reproj.h"
 #include "driver_timing.h"
 #include "pipe_reconnect_policy.h"
+#include "net/teardown_queue.h"
+#include "stream/desktop_stream.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -101,6 +113,25 @@ void InitIsolatedDataDir() {
     const std::filesystem::path resolved = rcs::DataDir();
     CHECK(resolved == isolated);
 }
+
+// Scoped environment override: restores the previous value (or removes the variable when it
+// was unset) on destruction, so pinning a default-on env knob for one test never leaks into
+// the ones after it.
+class ScopedEnv {
+   public:
+    ScopedEnv(const char* name, const char* value) : m_name(name) {
+        const char* prev = std::getenv(name);
+        if (prev) m_previous = prev;
+        _putenv_s(name, value);
+    }
+    ~ScopedEnv() { _putenv_s(m_name.c_str(), m_previous.c_str()); }
+    ScopedEnv(const ScopedEnv&) = delete;
+    ScopedEnv& operator=(const ScopedEnv&) = delete;
+
+   private:
+    std::string m_name;
+    std::string m_previous;
+};
 
 void TestPcSettingsAndPersistence() {
     rcs::SettingsStore& store = rcs::SettingsStore::Get();
@@ -607,7 +638,10 @@ void TestVrBridgeHostHapticsRaceAndBurst() {
         e.sequence = uint32_t(idx + 1);
 
         rcvr::HapticEvent got{};
-        const bool delivered = waitForSeq(uint32_t(idx + 1), 200, got);
+        // 800 ms instead of 200 ms: this ring-poll deadline was historically missed under parallel
+        // gate load (the bridge pump thread just gets descheduled). Timeout widened upward ONLY -
+        // the delivery check itself, its exact sequence/field assertions, stay untouched.
+        const bool delivered = waitForSeq(uint32_t(idx + 1), 800, got);
         CHECK(delivered);
         if (delivered) {
             CHECK(got.sequence == uint32_t(idx + 1));
@@ -734,7 +768,10 @@ void TestVrBridgeHostHapticsRaceAndBurst() {
     });
     client.PushHaptic(0, 0.04f, 150.0f, 0.5f);
     rcvr::HapticEvent restarted{};
-    CHECK(waitForSeq(1u, 200, restarted));
+    // Same widening as step 1: post-restart delivery rides the freshly spawned pump thread, which
+    // is exactly when a loaded box schedules it last. Only the deadline moved; the sequence == 1
+    // assertion is unchanged.
+    CHECK(waitForSeq(1u, 800, restarted));
     CHECK(restarted.sequence == 1u);
 
     client.Close();
@@ -1057,6 +1094,177 @@ void TestRealGpuSharedTypelessVrTexture() {
     if (mutex) CHECK(SUCCEEDED(mutex->ReleaseSync(0)));
 }
 
+void TestAcquireKeyedDeadline() {
+    ComPtr<ID3D11DeviceContext> ctxA, ctxB;
+    auto adapter = rcs::PreferredAdapter();
+    auto devA = adapter ? rcs::CreateDevice(adapter.Get(), &ctxA) : ComPtr<ID3D11Device>{};
+    auto devB = adapter ? rcs::CreateDevice(adapter.Get(), &ctxB) : ComPtr<ID3D11Device>{};
+    CHECK(devA != nullptr && devB != nullptr);
+    if (!devA || !devB) return;
+
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = 64;
+    td.Height = 64;
+    td.MipLevels = td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    td.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
+    ComPtr<ID3D11Texture2D> source;
+    CHECK(SUCCEEDED(devA->CreateTexture2D(&td, nullptr, &source)));
+    if (!source) return;
+
+    ComPtr<IDXGIResource1> resource;
+    CHECK(SUCCEEDED(source.As(&resource)));
+    HANDLE handle = nullptr;
+    CHECK(SUCCEEDED(resource->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE,
+                                                L"Local\\RinCastTestKeyedDeadline", &handle)));
+    ComPtr<ID3D11Device1> device1;
+    ComPtr<ID3D11Texture2D> opened;
+    CHECK(SUCCEEDED(devB.As(&device1)));
+    if (device1 && handle) CHECK(SUCCEEDED(device1->OpenSharedResource1(handle, IID_PPV_ARGS(&opened))));
+    if (handle) CloseHandle(handle);
+    CHECK(opened != nullptr);
+    if (!opened) return;
+
+    ComPtr<IDXGIKeyedMutex> holder, waiter;
+    source.As(&holder);
+    opened.As(&waiter);
+    CHECK(holder && waiter);
+    if (!holder || !waiter) return;
+
+    CHECK(rcvr::AcquireKeyed(waiter.Get(), 100));
+    CHECK(SUCCEEDED(waiter->ReleaseSync(0)));
+
+    CHECK(SUCCEEDED(holder->AcquireSync(0, 1000)));
+    const int64_t t0 = rcvr::QpcNowNs();
+    HRESULT hr = S_OK;
+    const rcvr::KeyedAcquire timed = rcvr::AcquireKeyedResult(waiter.Get(), 100, &hr);
+    const double waitedMs = double(rcvr::QpcNowNs() - t0) / 1e6;
+    CHECK(timed == rcvr::KeyedAcquire::TimedOut);
+    CHECK(static_cast<DWORD>(hr) == WAIT_TIMEOUT);
+    CHECK(waitedMs >= 90.0 && waitedMs < 250.0);
+
+    const int64_t tZero = rcvr::QpcNowNs();
+    CHECK(!rcvr::AcquireKeyed(waiter.Get(), 0));
+    CHECK(double(rcvr::QpcNowNs() - tZero) / 1e6 < 20.0);
+    CHECK(SUCCEEDED(holder->ReleaseSync(0)));
+
+    CHECK(rcvr::AcquireKeyed(waiter.Get(), 100));
+    CHECK(SUCCEEDED(waiter->ReleaseSync(0)));
+    std::printf("AcquireKeyed deadline (100 ms timeout, timeout 0 immediate): ok (held wait %.1f ms)\n", waitedMs);
+}
+
+void TestVrDeviceGateBudget() {
+    std::timed_mutex gate;
+    const int64_t freeStart = rcvr::QpcNowNs();
+    CHECK(rcs::TryLockVrDeviceGate(gate, 100));
+    const double freeLockMs = double(rcvr::QpcNowNs() - freeStart) / 1e6;
+    CHECK(freeLockMs < 5.0);
+    gate.unlock();
+
+    std::atomic<bool> releaseGate{false};
+    std::thread holder([&] {
+        CHECK(gate.try_lock());
+        while (!releaseGate.load(std::memory_order_acquire)) Sleep(1);
+        gate.unlock();
+    });
+    Sleep(20);
+    const int64_t gateWaitStart = rcvr::QpcNowNs();
+    CHECK(!rcs::TryLockVrDeviceGate(gate, 100));
+    const double gateWaitMs = double(rcvr::QpcNowNs() - gateWaitStart) / 1e6;
+    CHECK(gateWaitMs >= 90.0 && gateWaitMs < 250.0);
+    releaseGate.store(true, std::memory_order_release);
+    holder.join();
+    CHECK(rcs::TryLockVrDeviceGate(gate, 100));
+    gate.unlock();
+
+    ComPtr<ID3D11DeviceContext> ctxA, ctxB;
+    auto adapter = rcs::PreferredAdapter();
+    auto devA = adapter ? rcs::CreateDevice(adapter.Get(), &ctxA) : ComPtr<ID3D11Device>{};
+    auto devB = adapter ? rcs::CreateDevice(adapter.Get(), &ctxB) : ComPtr<ID3D11Device>{};
+    CHECK(devA != nullptr && devB != nullptr);
+    if (!devA || !devB) return;
+
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = 64;
+    td.Height = 64;
+    td.MipLevels = td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    td.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
+    ComPtr<ID3D11Texture2D> source;
+    CHECK(SUCCEEDED(devA->CreateTexture2D(&td, nullptr, &source)));
+    if (!source) return;
+
+    ComPtr<IDXGIResource1> resource;
+    CHECK(SUCCEEDED(source.As(&resource)));
+    HANDLE handle = nullptr;
+    CHECK(SUCCEEDED(resource->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE,
+                                                L"Local\\RinCastTestVrDeviceGate", &handle)));
+    ComPtr<ID3D11Device1> device1;
+    ComPtr<ID3D11Texture2D> opened;
+    CHECK(SUCCEEDED(devB.As(&device1)));
+    if (device1 && handle) CHECK(SUCCEEDED(device1->OpenSharedResource1(handle, IID_PPV_ARGS(&opened))));
+    if (handle) CloseHandle(handle);
+    CHECK(opened != nullptr);
+    if (!opened) return;
+
+    ComPtr<IDXGIKeyedMutex> holderMutex, waiter;
+    source.As(&holderMutex);
+    opened.As(&waiter);
+    CHECK(holderMutex && waiter);
+    if (!holderMutex || !waiter) return;
+
+    const int64_t normalStart = rcvr::QpcNowNs();
+    rcs::VrKeyedGateAcquire normal = rcs::AcquireKeyedWithGate(gate, waiter.Get(), 100);
+    const double normalMs = double(rcvr::QpcNowNs() - normalStart) / 1e6;
+    CHECK(normal.gateHeld && normal.acquired);
+    CHECK(normalMs < 20.0);
+    CHECK(SUCCEEDED(waiter->ReleaseSync(0)));
+    gate.unlock();
+
+    CHECK(SUCCEEDED(holderMutex->AcquireSync(0, 1000)));
+    const int64_t heldStart = rcvr::QpcNowNs();
+    rcs::VrKeyedGateAcquire timed = rcs::AcquireKeyedWithGate(gate, waiter.Get(), 100);
+    const double heldMs = double(rcvr::QpcNowNs() - heldStart) / 1e6;
+    CHECK(timed.gateHeld && !timed.acquired);
+    CHECK(heldMs >= 90.0 && heldMs < 250.0);
+    gate.unlock();
+    CHECK(SUCCEEDED(holderMutex->ReleaseSync(0)));
+
+    rcs::VrKeyedGateAcquire recovered = rcs::AcquireKeyedWithGate(gate, waiter.Get(), 100);
+    CHECK(recovered.gateHeld && recovered.acquired);
+    CHECK(SUCCEEDED(waiter->ReleaseSync(0)));
+    gate.unlock();
+
+    std::atomic<bool> releaseHeldGate{false};
+    std::thread gateHolder([&] {
+        CHECK(gate.try_lock());
+        while (!releaseHeldGate.load(std::memory_order_acquire)) Sleep(1);
+        gate.unlock();
+    });
+    Sleep(20);
+    const int64_t blockedStart = rcvr::QpcNowNs();
+    rcs::VrKeyedGateAcquire blocked = rcs::AcquireKeyedWithGate(gate, waiter.Get(), 100);
+    const double blockedMs = double(rcvr::QpcNowNs() - blockedStart) / 1e6;
+    CHECK(!blocked.gateHeld && !blocked.acquired);
+    CHECK(blockedMs >= 90.0 && blockedMs < 250.0);
+    CHECK(rcvr::AcquireKeyed(waiter.Get(), 0));
+    CHECK(SUCCEEDED(waiter->ReleaseSync(0)));
+    releaseHeldGate.store(true, std::memory_order_release);
+    gateHolder.join();
+
+    rcs::VrKeyedGateAcquire afterGate = rcs::AcquireKeyedWithGate(gate, waiter.Get(), 100);
+    CHECK(afterGate.gateHeld && afterGate.acquired);
+    CHECK(SUCCEEDED(waiter->ReleaseSync(0)));
+    gate.unlock();
+
+    std::printf("VR device gate (uncontended %.3f ms, gate timeout %.1f ms, held mutex %.1f ms, recover): ok\n",
+                freeLockMs, gateWaitMs, heldMs);
+}
+
 void TestRealGpuFoveatorHalfTexel() {
     ComPtr<ID3D11DeviceContext> ctx;
     auto dev = CreateHardwareOrWarpDevice(ctx);
@@ -1143,7 +1351,39 @@ void TestVrDiagMath() {
     CHECK(rcs::BoundedConvertedCount(0u, 1u) == 0u);
     CHECK(rcs::BoundedConvertedCount(5u, 5u) == 0u);
     CHECK(rcs::BoundedConvertedCount(10u, 3u) == 7u);
-    std::printf("streamer vr_diag_math (ring wrap, 64-bit ns, bounded count): ok\n");
+
+    rcs::HeadMotionState motion;
+    const float stillPos[3] = {0.f, 1.6f, 0.f};
+    const float stillOri[4] = {0.f, 0.f, 0.f, 1.f};
+    const float zero[3] = {};
+    rcs::HeadMotionSample missing = rcs::SampleHeadMotion(motion, false, stillPos, stillOri, zero, zero, 1'000'000);
+    CHECK(!missing.valid);
+    CHECK(!motion.havePrev);
+
+    rcs::HeadMotionSample first = rcs::SampleHeadMotion(motion, true, stillPos, stillOri, zero, zero, 1'000'000'000);
+    CHECK(first.valid);
+    CHECK(!first.linKnown);
+    CHECK(first.moveCm == 0.f);
+
+    const float stood[3] = {0.f, 1.75f, 0.f};
+    rcs::HeadMotionSample sitStand =
+        rcs::SampleHeadMotion(motion, true, stood, stillOri, zero, zero, 1'100'000'000);
+    CHECK(sitStand.valid && sitStand.linKnown);
+    CHECK(sitStand.moveCm > 14.f && sitStand.moveCm < 16.f);
+    CHECK(sitStand.linCmS > 140.f && sitStand.linCmS < 160.f);
+
+    const float walked[3] = {0.f, 1.75f, -0.20f};
+    rcs::HeadMotionSample forward =
+        rcs::SampleHeadMotion(motion, true, walked, stillOri, zero, zero, 1'200'000'000);
+    CHECK(forward.moveCm > 19.f && forward.moveCm < 21.f);
+    CHECK(forward.linCmS > 190.f && forward.linCmS < 210.f);
+
+    const float reportedLin[3] = {0.f, 0.f, -1.f};
+    rcs::HeadMotionSample reported =
+        rcs::SampleHeadMotion(motion, true, walked, stillOri, reportedLin, zero, 1'210'000'000);
+    CHECK(reported.linKnown);
+    CHECK(reported.linCmS > 99.f && reported.linCmS < 101.f);
+    std::printf("streamer vr_diag_math (ring wrap, 64-bit ns, bounded count, head motion): ok\n");
 }
 
 class MockEncoder final : public rcs::VideoEncoder {
@@ -1284,6 +1524,10 @@ struct SenderLoopbackPair {
 };
 
 void TestVideoSenderLiveAndFeedback() {
+    // The legacy exact-target assertions below were written when the two default-on network
+    // knobs (video_sender.cpp) were opt-in: pin them off for this function only.
+    ScopedEnv fecPin("RINCAST_FEC_JOINT_BUDGET", "0");
+    ScopedEnv pacingPin("RINCAST_QUEUE_PACING", "0");
     const size_t maxHdr = std::max(sizeof(rc::VideoFragmentHeader), sizeof(rc::VideoParityHeader));
     rc::VrFrameMetadata meta{};
 
@@ -1596,11 +1840,12 @@ void TestVideoSenderLiveAndFeedback() {
         adaptSender.StartAt(20'000);
         CHECK(fixedSender.TargetBitrateKbps() == 80'000);
 
+        int64_t fixedNow = rc::NowNs();
         rc::VideoFeedbackPayload calmFb{};
         calmFb.streamId = rc::kVrStreamId;
         calmFb.queueDelayMs = 2.0f;
         calmFb.fragmentsReceived = 100;
-        fixedSender.OnFeedback(calmFb);
+        fixedSender.OnFeedback(calmFb, fixedNow);
         CHECK(fixedSender.TargetBitrateKbps() == 80'000);
 
         fixedSender.SetMaxBitrate(95'000);
@@ -1619,19 +1864,21 @@ void TestVideoSenderLiveAndFeedback() {
         CHECK(adaptSender.TargetBitrateKbps() == 60'000);
 
         // adaptive=false still protects against real congestion via QueueGuard & LossBrake.
+        fixedNow += 100'000'000LL;
         rc::VideoFeedbackPayload congestedFb{};
         congestedFb.streamId = rc::kVrStreamId;
         congestedFb.queueDelayMs = 200.0f;  // EMA 2*0.6 + 200*0.4 = 81.2 ms > dipAt (57 ms) -> 90% dip
         congestedFb.fragmentsReceived = 100;
-        fixedSender.OnFeedback(congestedFb);
+        fixedSender.OnFeedback(congestedFb, fixedNow);
         CHECK(fixedSender.TargetBitrateKbps() == 54'000);  // QueueGuard 90% dip (54,000 of 60,000)
 
+        fixedNow += 100'000'000LL;
         rc::VideoFeedbackPayload heavyLossFb{};
         heavyLossFb.streamId = rc::kVrStreamId;
         heavyLossFb.queueDelayMs = 2.0f;
         heavyLossFb.fragmentsReceived = 50;
         heavyLossFb.fragmentsLost = 50;
-        fixedSender.OnFeedback(heavyLossFb);
+        fixedSender.OnFeedback(heavyLossFb, fixedNow);
         CHECK(fixedSender.TargetBitrateKbps() == 42'000);  // LossBrake heavy cut (70% of 60,000)
         loopC.Stop();
     }
@@ -1677,6 +1924,7 @@ void TestVideoSenderLiveAndFeedback() {
                                     /*fecPercent=*/5, /*adaptive=*/true);
         warmSender.SetPacingMode(1, 0);
 
+        int64_t warmNow = rc::NowNs();
         rc::VideoFeedbackPayload goodFb{};
         goodFb.streamId = rc::kVrStreamId;
         goodFb.queueDelayMs = 4.0f;
@@ -1684,14 +1932,14 @@ void TestVideoSenderLiveAndFeedback() {
         goodFb.networkMs = 1.0f;
         goodFb.totalLatencyMs = 18.0f;
         goodFb.fragmentsReceived = 100;
-        warmSender.OnFeedback(goodFb);
+        warmSender.OnFeedback(goodFb, warmNow);
         CHECK(std::fabs(warmSender.Stats().queueMs - 4.0) < 1e-6);
         CHECK(warmSender.TargetBitrateKbps() == 100'000);
 
         rc::VideoFeedbackPayload infFb = badFb;
         infFb.decodeMs = kInf;
         infFb.totalLatencyMs = kNaN;
-        warmSender.OnFeedback(infFb);
+        warmSender.OnFeedback(infFb, warmNow + 10'000'000LL);
         {
             const auto ws = warmSender.Stats();
             CHECK(std::isfinite(ws.queueMs) && std::fabs(ws.queueMs - 4.0) < 1e-6);
@@ -1703,13 +1951,14 @@ void TestVideoSenderLiveAndFeedback() {
 
         rc::VideoFeedbackPayload nanQueueFb = goodFb;
         nanQueueFb.queueDelayMs = kNaN;
-        warmSender.OnFeedback(nanQueueFb);
+        warmSender.OnFeedback(nanQueueFb, warmNow + 20'000'000LL);
         nanQueueFb.queueDelayMs = -kInf;
-        warmSender.OnFeedback(nanQueueFb);
+        warmSender.OnFeedback(nanQueueFb, warmNow + 30'000'000LL);
         CHECK(std::fabs(warmSender.Stats().queueMs - 4.0) < 1e-6);
         CHECK(warmSender.TargetBitrateKbps() == 100'000);
 
         // Subsequent valid report must advance queueMs EMA normally (4.0 * 0.6 + 2.0 * 0.4 = 3.2) and keep FEC 5%.
+        warmNow += 100'000'000LL;
         rc::VideoFeedbackPayload recoverFb{};
         recoverFb.streamId = rc::kVrStreamId;
         recoverFb.queueDelayMs = 2.0f;
@@ -1717,7 +1966,7 @@ void TestVideoSenderLiveAndFeedback() {
         recoverFb.networkMs = 1.5f;
         recoverFb.totalLatencyMs = 20.0f;
         recoverFb.fragmentsReceived = 100;
-        warmSender.OnFeedback(recoverFb);
+        warmSender.OnFeedback(recoverFb, warmNow);
         {
             const auto ws = warmSender.Stats();
             CHECK(std::isfinite(ws.queueMs) && std::fabs(ws.queueMs - 3.2) < 1e-5);
@@ -1731,6 +1980,406 @@ void TestVideoSenderLiveAndFeedback() {
         warmSender.Send(probeFrame, &meta, sizeof(meta), 0, 0.5, false);
         CHECK((loopD.sendConn->Stats().packetsSent - pktsBeforeProbe) == 21);  // still base 5% FEC, not 12%
         loopD.Stop();
+    }
+
+    // (e) SendFailureKind classification and live VideoSender::Send() failure attribution.
+    {
+        CHECK(rcs::ClassifySendFailure(/*stopping=*/true, 0, 0, 0) == rcs::SendFailureKind::Stopping);
+        CHECK(rcs::ClassifySendFailure(/*stopping=*/true, 0, 0, 3) == rcs::SendFailureKind::Stopping);
+        CHECK(rcs::ClassifySendFailure(/*stopping=*/false, 5, 0, 0) == rcs::SendFailureKind::None);
+        CHECK(rcs::ClassifySendFailure(/*stopping=*/false, 0, 2, 3) == rcs::SendFailureKind::SocketRefused);
+        CHECK(rcs::ClassifySendFailure(/*stopping=*/false, 0, 2, 2) == rcs::SendFailureKind::OversizeOrInvalid);
+
+        // Live loopback: None -> OversizeOrInvalid (arms WantsFrame) -> None -> Stopping.
+        SenderLoopbackPair failLoop;
+        CHECK(failLoop.Open(256));
+        failLoop.Start();
+        const size_t fragPayload = failLoop.sendConn->MaxPayload() - maxHdr;
+        rcs::VideoSender sender(failLoop.sendConn.get(), rc::kVrStreamId, rc::VideoCodec::HEVC, 100'000,
+                                /*fecPercent=*/0, /*adaptive=*/false);
+        sender.SetPacingMode(1, 0);
+        CHECK(sender.LastSendFailure() == rcs::SendFailureKind::None);
+
+        MockEncoder enc;
+        rcs::EncoderConfig ec{};
+        ec.width = 1920;
+        ec.height = 1080;
+        ec.fps = 90.0f;
+        ec.bitrateKbps = 100'000;
+        CHECK(enc.Init(nullptr, ec));
+        CHECK(sender.BeginFrame(enc));  // consume initial keyframe request
+        CHECK(!sender.WantsFrame());
+
+        rcs::EncodedFrame smallFrame{};
+        smallFrame.keyframe = true;
+        smallFrame.timestamp = 1;
+        smallFrame.data.assign(4 * fragPayload, 0x11);
+        CHECK(sender.Send(smallFrame, &meta, sizeof(meta), 0, 1.0, false));
+        CHECK(sender.LastSendFailure() == rcs::SendFailureKind::None);
+
+        const size_t oversizeEncBytes = size_t(rc::kMaxFragmentsPerFrame) * fragPayload + 1 - 2 - sizeof(meta);
+        rcs::EncodedFrame oversizeFrame{};
+        oversizeFrame.keyframe = true;
+        oversizeFrame.timestamp = 2;
+        oversizeFrame.data.assign(oversizeEncBytes, 0x22);
+        CHECK(!sender.Send(oversizeFrame, &meta, sizeof(meta), 0, 1.0, false));
+        CHECK(sender.LastSendFailure() == rcs::SendFailureKind::OversizeOrInvalid);
+        CHECK(sender.WantsFrame());
+        CHECK(sender.BeginFrame(enc));  // consume re-armed keyframe request
+        CHECK(!sender.WantsFrame());
+
+        smallFrame.keyframe = false;
+        smallFrame.timestamp = 3;
+        CHECK(sender.Send(smallFrame, &meta, sizeof(meta), 0, 1.0, false));
+        CHECK(sender.LastSendFailure() == rcs::SendFailureKind::None);
+
+        sender.RequestStop();
+        smallFrame.timestamp = 4;
+        CHECK(!sender.Send(smallFrame, &meta, sizeof(meta), 0, 1.0, false));
+        CHECK(sender.LastSendFailure() == rcs::SendFailureKind::Stopping);
+        failLoop.Stop();
+
+        // Unopened UDP socket deterministically refuses datagrams: SocketRefused must NOT arm WantsFrame().
+        rc::UdpSocket refusedTx;
+        auto cKey = rc::crypto::KeyPair::Generate();
+        auto sKey = rc::crypto::KeyPair::Generate();
+        auto sk = rc::crypto::DeriveSessionKeys(sKey.secretKey, cKey.publicKey, cKey.publicKey,
+                                                sKey.publicKey, "r1-refused");
+        rc::Connection refusedConn(&refusedTx, rc::NetAddress{0x7F000001, 12345}, 78, sk, true,
+                                   rc::kMaxDatagramLan);
+        rcs::VideoSender refusedSender(&refusedConn, rc::kVrStreamId, rc::VideoCodec::HEVC, 100'000,
+                                       /*fecPercent=*/0, /*adaptive=*/false);
+        refusedSender.SetPacingMode(1, 0);
+        CHECK(refusedSender.BeginFrame(enc));  // consume initial keyframe request
+        CHECK(!refusedSender.WantsFrame());
+        rcs::EncodedFrame refusedFrame{};
+        refusedFrame.keyframe = true;
+        refusedFrame.timestamp = 5;
+        refusedFrame.data.assign(256, 0x33);
+        CHECK(!refusedSender.Send(refusedFrame, &meta, sizeof(meta), 0, 1.0, false));
+        CHECK(refusedSender.LastSendFailure() == rcs::SendFailureKind::SocketRefused);
+        CHECK(!refusedSender.WantsFrame());
+    }
+
+    // (f) P3 OnFeedback time-normalization (StepQueueBaselineMs, UpdateQueueEmaMs, UpdateLossAvg)
+    //     and P7 phase-1 VideoSenderStats::StageLatencyMs read-only export.
+    {
+        // StepQueueBaselineMs: 10 x 100 ms == 200 x 5 ms == +0.10 ms (old fixed +0.01/tick hit +2.0 ms).
+        double base100 = 5.0;
+        for (int i = 0; i < 10; ++i) base100 = rcs::StepQueueBaselineMs(base100, 20.0, 0.1);
+        double base5 = 5.0;
+        for (int i = 0; i < 200; ++i) base5 = rcs::StepQueueBaselineMs(base5, 20.0, 0.005);
+        CHECK(std::fabs(base100 - 5.10) < 1e-9);
+        CHECK(std::fabs(base5 - 5.10) < 1e-9);
+        CHECK(std::fabs(base100 - base5) < 1e-9);
+        // Instant downward tracking and initial seed when prev < 0.
+        CHECK(std::fabs(rcs::StepQueueBaselineMs(5.10, 3.25, 0.005) - 3.25) < 1e-9);
+        CHECK(std::fabs(rcs::StepQueueBaselineMs(-1.0, 8.5, 0.005) - 8.5) < 1e-9);
+        CHECK(std::fabs(rcs::StepQueueBaselineMs(5.0, std::numeric_limits<double>::quiet_NaN(), 0.1) - 5.0) < 1e-9);
+        // Reverse/zero dt must not decrement baseline.
+        CHECK(std::fabs(rcs::FeedbackDtSec(0, 1'000'000'000LL) - 0.1) < 1e-9);
+        CHECK(std::fabs(rcs::FeedbackDtSec(2'000'000'000LL, 1'000'000'000LL) - 0.0) < 1e-9);
+        CHECK(std::fabs(rcs::StepQueueBaselineMs(5.0, 20.0, -0.5) - 5.0) < 1e-9);
+        // Upward step must not overshoot queueMs when gap < 0.1 * dt.
+        CHECK(std::fabs(rcs::StepQueueBaselineMs(5.0, 5.004, 0.1) - 5.004) < 1e-9);
+
+        // UpdateQueueEmaMs: 100 ms matches legacy 0.6/0.4; 20 x 5 ms matches 1 x 100 ms.
+        const double q100 = rcs::UpdateQueueEmaMs(10.0, 20.0, 0.1);
+        CHECK(std::fabs(q100 - 14.0) < 1e-12);
+        double q5 = 10.0;
+        for (int i = 0; i < 20; ++i) q5 = rcs::UpdateQueueEmaMs(q5, 20.0, 0.005);
+        CHECK(std::fabs(q5 - q100) < 1e-12);
+
+        // UpdateLossAvg (P3-1): an empty window with dt == 0 freezes lossAvg (short urgent
+        // bursts pass 0); dt > 0 is incremental idle time past the hold and decays slowly.
+        double lossEmpty = 0.08;
+        for (int i = 0; i < 20; ++i) lossEmpty = rcs::UpdateLossAvg(lossEmpty, 0, 0, 0, 0.0);
+        CHECK(std::fabs(lossEmpty - 0.08) < 1e-12);
+        const double lossIdleStep = rcs::UpdateLossAvg(0.08, 0, 0, 0, 0.1);
+        const double expectIdle = 0.08 * (1.0 - (1.0 - std::exp(-0.1 / rcs::kLossIdleTauSec)));
+        CHECK(std::fabs(lossIdleStep - expectIdle) < 1e-12);
+        CHECK(lossIdleStep < 0.08 && lossIdleStep > 0.078);  // slow decay (tau 5 s)
+        double lossIdle5s = 0.08;
+        for (int i = 0; i < 50; ++i) lossIdle5s = rcs::UpdateLossAvg(lossIdle5s, 0, 0, 0, 0.1);
+        CHECK(lossIdle5s > 0.028 && lossIdle5s < 0.031);  // ~0.08 * exp(-5/5) = 0.0294
+
+        // AdvanceLossClock (P3-1): short empty windows return dt 0; idle past the 0.5 s hold
+        // hands over incremental idle time; a non-empty sample resets the idle state.
+        rcs::LossClockState lc{};
+        CHECK(std::fabs(rcs::AdvanceLossClock(lc, true, 1'000'000'000LL) - 0.1) < 1e-12);  // first sample legacy 0.1 s
+        CHECK(std::fabs(rcs::AdvanceLossClock(lc, true, 1'100'000'000LL) - 0.1) < 1e-12);
+        CHECK(rcs::AdvanceLossClock(lc, true, 1'050'000'000LL) == 0.0);  // reverse timestamp never steps back
+        // Empty windows at 5 ms cadence for 100 ms stay frozen (dt 0) ...
+        int64_t clockNs = 1'100'000'000LL;
+        const int64_t firstEmptyNs = clockNs + 5'000'000LL;
+        for (int i = 0; i < 20; ++i) {
+            clockNs += 5'000'000LL;
+            CHECK(rcs::AdvanceLossClock(lc, false, clockNs) == 0.0);
+        }
+        // ... and for the rest of the 0.5 s hold (first empty at 1.105 s).
+        CHECK(rcs::AdvanceLossClock(lc, false, firstEmptyNs + 490'000'000LL) == 0.0);
+        const int64_t holdEndNs = firstEmptyNs + 500'000'000LL;
+        CHECK(rcs::AdvanceLossClock(lc, false, holdEndNs) == 0.0);  // boundary: decay starts after
+        CHECK(std::fabs(rcs::AdvanceLossClock(lc, false, holdEndNs + 100'000'000LL) - 0.1) < 1e-12);
+        CHECK(std::fabs(rcs::AdvanceLossClock(lc, false, holdEndNs + 200'000'000LL) - 0.1) < 1e-12);
+        CHECK(std::fabs(rcs::AdvanceLossClock(lc, false, holdEndNs + 5'200'000'000LL) - 1.0) < 1e-12);  // clamp 1 s
+        CHECK(std::fabs(rcs::AdvanceLossClock(lc, true, 20'000'000'000LL) - 1.0) < 1e-12);  // real sample afterwards
+        CHECK(rcs::AdvanceLossClock(lc, false, 20'050'000'000LL) == 0.0);  // fresh idle episode freezes again
+        // At 100 ms, UpdateLossAvg matches legacy 0.8*prev + 0.2*lossRate within < 1e-12.
+        const double loss100 = rcs::UpdateLossAvg(0.08, 100, 20, 0, 0.1);
+        CHECK(std::fabs(loss100 - (0.08 * 0.8 + 0.20 * 0.2)) < 1e-12);
+        // total==0 with framesLost>0 treats lossRate as 0 without NaN.
+        const double lossZeroFrags = rcs::UpdateLossAvg(0.10, 0, 0, 1, 0.1);
+        CHECK(std::isfinite(lossZeroFrags) && std::fabs(lossZeroFrags - 0.08) < 1e-12);
+
+        // End-to-end VideoSender::OnFeedback playback: 20 x 5 ms empty urgent feedbacks must
+        // not decay lossAvg or inflate queueBaselineMs abnormally.
+        SenderLoopbackPair normLoop;
+        CHECK(normLoop.Open());
+        normLoop.Start();
+        rcs::VideoSender normSender(normLoop.sendConn.get(), rc::kVrStreamId, rc::VideoCodec::HEVC, 100'000,
+                                    /*fecPercent=*/5, /*adaptive=*/true);
+        normSender.SetPacingMode(1, 0);
+        int64_t tNs = 10'000'000'000LL;
+        rc::VideoFeedbackPayload seedFb{};
+        seedFb.streamId = rc::kVrStreamId;
+        seedFb.queueDelayMs = 4.0f;
+        seedFb.fragmentsReceived = 60;
+        seedFb.fragmentsLost = 40;  // lossRate = 0.40 -> lossAvg = 0.08 on first 100 ms step
+        normSender.OnFeedback(seedFb, tNs);
+        const double seededLoss = normSender.Stats().lossAvg;
+        CHECK(std::fabs(seededLoss - 0.08) < 1e-9);
+        // 20 urgent empty feedbacks spaced 5 ms apart (100 ms total) with elevated queueDelayMs.
+        for (int i = 0; i < 20; ++i) {
+            tNs += 5'000'000LL;
+            rc::VideoFeedbackPayload urgentFb{};
+            urgentFb.streamId = rc::kVrStreamId;
+            urgentFb.queueDelayMs = 14.0f;
+            urgentFb.fragmentsReceived = 0;
+            urgentFb.fragmentsLost = 0;
+            urgentFb.framesLost = 0;
+            normSender.OnFeedback(urgentFb, tNs);
+        }
+        const rcs::VideoSenderStats afterUrgent = normSender.Stats();
+        // lossAvg must remain untouched (0.08), not decayed to ~0.0009.
+        CHECK(std::fabs(afterUrgent.lossAvg - seededLoss) < 1e-9);
+        // queueMs after 20 x 5 ms == 100 ms at 14 ms from 4 ms must match 4*0.6 + 14*0.4 = 8.0 ms.
+        CHECK(std::fabs(afterUrgent.queueMs - 8.0) < 1e-6);
+
+        // P3-1: static desktop (empty feedback every 100 ms) must not hold a stale loss
+        // reading, LossBrake cut or heavy-loss state forever: the first 0.5 s freeze, then
+        // lossAvg decays slowly, never causes an extra cut, and the brake releases.
+        {
+            SenderLoopbackPair idleLoop;
+            CHECK(idleLoop.Open());
+            idleLoop.Start();
+            rcs::VideoSender idleSender(idleLoop.sendConn.get(), rc::kVrStreamId, rc::VideoCodec::HEVC, 100'000,
+                                        /*fecPercent=*/5, /*adaptive=*/true);
+            idleSender.SetPacingMode(1, 0);
+            int64_t idleNs = 10'000'000'000LL;
+            rc::VideoFeedbackPayload lossFb{};
+            lossFb.streamId = rc::kVrStreamId;
+            lossFb.queueDelayMs = 4.0f;
+            lossFb.fragmentsReceived = 60;
+            lossFb.fragmentsLost = 40;  // lossAvg = 0.08 -> LossBrake cuts to 70,000
+            idleSender.OnFeedback(lossFb, idleNs);
+            CHECK(std::fabs(idleSender.Stats().lossAvg - 0.08) < 1e-9);
+            CHECK(idleSender.TargetBitrateKbps() == 70'000);
+            uint32_t minTarget = idleSender.TargetBitrateKbps();
+            double lossAt1s = 0.0;
+            bool earlyFrozen = true;
+            for (int i = 1; i <= 900; ++i) {  // 90 s of idle desktop
+                idleNs += 100'000'000LL;
+                rc::VideoFeedbackPayload emptyFb{};
+                emptyFb.streamId = rc::kVrStreamId;
+                emptyFb.queueDelayMs = -1.0f;
+                idleSender.OnFeedback(emptyFb, idleNs);
+                if (i <= 5) earlyFrozen = earlyFrozen && std::fabs(idleSender.Stats().lossAvg - 0.08) < 1e-9;
+                if (i == 10) lossAt1s = idleSender.Stats().lossAvg;
+                minTarget = std::min(minTarget, idleSender.TargetBitrateKbps());
+            }
+            CHECK(earlyFrozen);                            // first 0.5 s of idle: freeze
+            CHECK(lossAt1s > 0.07 && lossAt1s < 0.08);     // 1 s idle: only slightly decayed
+            CHECK(minTarget >= 70'000);                    // idle decay never triggers an extra LossBrake cut
+            CHECK(idleSender.Stats().lossAvg < 0.003);
+            CHECK(idleSender.TargetBitrateKbps() == 100'000);  // brake released after idle decay
+            idleLoop.Stop();
+        }
+
+        // P7 stage latency read-only stats round-trip.
+        rcs::VideoSenderStats::StageLatencyMs st{};
+        st.captureLockMaxMs = 1.2;
+        st.convertMaxMs = 0.8;
+        st.encodeP50 = 3.1;
+        st.encodeP95 = 5.4;
+        st.encodeP99 = 6.9;
+        st.sendWaitP99 = 2.3;
+        st.lastBoundaryDebtMs = 4.5;
+        st.captureLockP99 = 1.1;
+        st.convertP99 = 0.7;
+        st.boundaryDebtP99 = 4.2;
+        normSender.SetStageLatency(st);
+        const rcs::VideoSenderStats stageOut = normSender.Stats();
+        CHECK(std::fabs(stageOut.stageLatency.captureLockMaxMs - 1.2) < 1e-9);
+        CHECK(std::fabs(stageOut.stageLatency.convertMaxMs - 0.8) < 1e-9);
+        CHECK(std::fabs(stageOut.stageLatency.encodeP50 - 3.1) < 1e-9);
+        CHECK(std::fabs(stageOut.stageLatency.encodeP95 - 5.4) < 1e-9);
+        CHECK(std::fabs(stageOut.stageLatency.encodeP99 - 6.9) < 1e-9);
+        CHECK(std::fabs(stageOut.stageLatency.sendWaitP99 - 2.3) < 1e-9);
+        CHECK(std::fabs(stageOut.stageLatency.lastBoundaryDebtMs - 4.5) < 1e-9);
+        CHECK(std::fabs(stageOut.stageLatency.captureLockP99 - 1.1) < 1e-9);
+        CHECK(std::fabs(stageOut.stageLatency.convertP99 - 0.7) < 1e-9);
+        CHECK(std::fabs(stageOut.stageLatency.boundaryDebtP99 - 4.2) < 1e-9);
+        normLoop.Stop();
+    }
+
+    // (g) P5 adaptive ceiling-probe state machine & LossBrake / SetMaxBitrate coupling.
+    {
+        // Pure state-transition truth table: NextAdaptiveCeilingFound & ApplyAdaptiveCeilingRiseConfig.
+        using Act = rc::QueueGuard::Action;
+        rc::QueueGuardConfig probeCfg{};
+        rcs::ApplyAdaptiveCeilingRiseConfig(probeCfg, false);
+        CHECK(probeCfg.ceilingRiseNs == 5'000'000'000LL && probeCfg.ceilingRisePercent == 10);
+        rcs::ApplyAdaptiveCeilingRiseConfig(probeCfg, true);
+        CHECK(probeCfg.ceilingRiseNs == 30'000'000'000LL && probeCfg.ceilingRisePercent == 5);
+
+        CHECK(!rcs::NextAdaptiveCeilingFound(false, Act::None, false, false, false));
+        CHECK(rcs::NextAdaptiveCeilingFound(false, Act::Dip, true, false, false));
+        CHECK(rcs::NextAdaptiveCeilingFound(false, Act::None, false, true, false));    // shallow-queue LossBrake cut
+        CHECK(rcs::NextAdaptiveCeilingFound(true, Act::None, false, true, false));     // stay slow while brake holds
+        CHECK(!rcs::NextAdaptiveCeilingFound(true, Act::None, false, false, true));    // symmetric brake release (guard inactive)
+        CHECK(rcs::NextAdaptiveCeilingFound(true, Act::None, true, false, true));      // guard still capping blocks brake release reset
+        CHECK(rcs::NextAdaptiveCeilingFound(true, Act::Climb, true, false, true));     // guard still climbing blocks brake release reset
+        CHECK(!rcs::NextAdaptiveCeilingFound(true, Act::Released, false, false, false));  // symmetric guard release (brake inactive)
+        CHECK(rcs::NextAdaptiveCeilingFound(true, Act::Released, false, true, false));    // brake still active wins over guard release
+        CHECK(rcs::NextAdaptiveCeilingFound(true, Act::Dip, true, false, true));          // simultaneous dip wins over brake release
+        CHECK(rcs::NextAdaptiveCeilingFound(true, Act::None, true, false, false));        // hold slow while guard still capped
+        CHECK(!rcs::NextAdaptiveCeilingFound(false, Act::Climb, true, false, false));     // keep fast-probe after SetMaxBitrate raise
+
+        // End-to-end VideoSender::OnFeedback + SetMaxBitrate deterministic playback.
+        SenderLoopbackPair p5Loop;
+        CHECK(p5Loop.Open());
+        p5Loop.Start();
+
+        int64_t tNs = rc::NowNs() + 1'000'000'000LL;
+        auto sendClean = [&](rcs::VideoSender& s, int count) {
+            for (int i = 0; i < count; ++i) {
+                tNs += 100'000'000LL;
+                rc::VideoFeedbackPayload fb{};
+                fb.streamId = rc::kVrStreamId;
+                fb.queueDelayMs = 2.0f;
+                fb.fragmentsReceived = 100;
+                s.OnFeedback(fb, tNs);
+            }
+        };
+
+        // g1a: StartAt only seeds QueueGuard ceiling (does not cap TargetBitrateKbps); shallow-queue
+        //      LossBrake cut holds for 15 s at 70%, climbs at +2%/s, and releases back to 100%.
+        rcs::VideoSender brakeSender(p5Loop.sendConn.get(), rc::kVrStreamId, rc::VideoCodec::HEVC, 100'000,
+                                     /*fecPercent=*/5, /*adaptive=*/true);
+        brakeSender.SetPacingMode(1, 0);
+        brakeSender.StartAt(50'000);
+        CHECK(brakeSender.TargetBitrateKbps() == 100'000);
+        {
+            rc::VideoFeedbackPayload lossFb{};
+            lossFb.streamId = rc::kVrStreamId;
+            lossFb.queueDelayMs = 2.0f;
+            lossFb.fragmentsReceived = 50;
+            lossFb.fragmentsLost = 50;  // lossAvg = 0.10 -> LossBrake cuts to 70,000; QueueGuard has m_cap == 0
+            brakeSender.OnFeedback(lossFb, tNs);
+        }
+        CHECK(brakeSender.TargetBitrateKbps() == 70'000);
+        // 6 s clean while inside LossBrake's 15 s hold -> stays at 70,000.
+        sendClean(brakeSender, 60);
+        CHECK(brakeSender.TargetBitrateKbps() == 70'000);
+        // 14 s more (20 s total): past 15 s hold, LossBrake is actively climbing (+2%/s).
+        sendClean(brakeSender, 140);
+        const uint32_t midBrakeClimb = brakeSender.TargetBitrateKbps();
+        CHECK(midBrakeClimb > 70'000 && midBrakeClimb < 100'000);
+        // 12 s more (32 s total): LossBrake finishes climbing and releases back to 100,000.
+        sendClean(brakeSender, 120);
+        CHECK(brakeSender.TargetBitrateKbps() == 100'000);
+
+        // g1b: LossBrake actively capping re-engages slow-probe (30 s / 5%) even without a new
+        //      QueueGuard::Dip, and releasing LossBrake while QueueGuard is still capping must NOT
+        //      prematurely restore fast-probe (5 s / 10%).
+        rcs::VideoSender dualSender(p5Loop.sendConn.get(), rc::kVrStreamId, rc::VideoCodec::HEVC, 100'000,
+                                    /*fecPercent=*/5, /*adaptive=*/true);
+        dualSender.SetPacingMode(1, 0);
+        tNs += 1'000'000'000LL;
+        sendClean(dualSender, 1);
+        {
+            tNs += 100'000'000LL;
+            rc::VideoFeedbackPayload dipFb{};
+            dipFb.streamId = rc::kVrStreamId;
+            dipFb.queueDelayMs = 200.0f;  // triggers QueueGuard::Dip -> 90,000 (m_ceiling = 100,000)
+            dipFb.fragmentsReceived = 100;
+            dualSender.OnFeedback(dipFb, tNs);
+        }
+        CHECK(dualSender.TargetBitrateKbps() == 90'000);
+        // Recover from 90,000 to QueueGuard's held aim (97% of 100,000 = 97,000).
+        sendClean(dualSender, 30);
+        CHECK(dualSender.TargetBitrateKbps() == 97'000);
+        // Raise max bitrate to unlock fast-probe (5 s / 10%), then immediately trigger a light
+        // LossBrake cut (85% of 120,000 = 102,000 > 97,000, 8 s hold): LossBrake must re-engage
+        // slow-probe (30 s / 5%) so QueueGuard does NOT rise after 6 s (> 5 s fast-probe).
+        dualSender.SetMaxBitrate(120'000);
+        {
+            tNs += 100'000'000LL;
+            rc::VideoFeedbackPayload lightLossFb{};
+            lightLossFb.streamId = rc::kVrStreamId;
+            lightLossFb.queueDelayMs = 2.0f;
+            lightLossFb.fragmentsReceived = 90;
+            lightLossFb.fragmentsLost = 10;  // lossAvg = 0.02 -> LossBrake cap 102,000 (8 s hold)
+            dualSender.OnFeedback(lightLossFb, tNs);
+        }
+        CHECK(dualSender.TargetBitrateKbps() == 97'000);
+        sendClean(dualSender, 60);  // t_dip + 9.1 s (> 5 s fast-probe, < 30 s slow-probe)
+        CHECK(dualSender.TargetBitrateKbps() == 97'000);
+        // 16 s more (t_dip + 25.1 s): LossBrake released at t_loss + 16 s (6 s ago), while QueueGuard
+        // is still capping -> slow-probe must remain active until 30 s since dip.
+        sendClean(dualSender, 160);
+        CHECK(dualSender.TargetBitrateKbps() == 97'000);
+        // 7 s more (t_dip + 32.1 s > 30 s): QueueGuard executes one +5% slow ceiling step
+        // (100,000 -> 105,000, AimKbps = 101,850).
+        sendClean(dualSender, 70);
+        CHECK(dualSender.TargetBitrateKbps() == 101'850);
+
+        // g2: Raising SetMaxBitrate (kbps > oldMax) immediately unlocks slow-probe; same/lower keeps it.
+        rcs::VideoSender raiseSender(p5Loop.sendConn.get(), rc::kVrStreamId, rc::VideoCodec::HEVC, 100'000,
+                                     /*fecPercent=*/5, /*adaptive=*/true);
+        raiseSender.SetPacingMode(1, 0);
+        tNs += 1'000'000'000LL;
+        sendClean(raiseSender, 1);
+        {
+            tNs += 100'000'000LL;
+            rc::VideoFeedbackPayload dipFb{};
+            dipFb.streamId = rc::kVrStreamId;
+            dipFb.queueDelayMs = 200.0f;  // triggers QueueGuard::Dip -> 90,000 and slow-probe (30 s / 5%)
+            dipFb.fragmentsReceived = 100;
+            raiseSender.OnFeedback(dipFb, tNs);
+        }
+        const uint32_t dippedCap = raiseSender.TargetBitrateKbps();
+        CHECK(dippedCap == 90'000);
+        // Let QueueGuard finish post-dip recovery up to AimKbps (97% of 100,000 = 97,000).
+        sendClean(raiseSender, 30);
+        const uint32_t heldCap = raiseSender.TargetBitrateKbps();
+        CHECK(heldCap == 97'000);
+        // Same ceiling does not unlock slow-probe: 6 s clean (t_dip + 9 s > 5 s) must stay at heldCap.
+        raiseSender.SetMaxBitrate(100'000);
+        sendClean(raiseSender, 60);
+        CHECK(raiseSender.TargetBitrateKbps() == heldCap);
+        // Lowering max bitrate also keeps slow-probe: 6 s more (t_dip + 15 s < 30 s) still holds at heldCap.
+        raiseSender.SetMaxBitrate(99'000);
+        sendClean(raiseSender, 60);
+        CHECK(raiseSender.TargetBitrateKbps() == heldCap);
+        // Raising max bitrate above oldMax immediately restores fast-probe (5 s / 10%):
+        // within 3 s (t_dip + 18 s, still < 30 s), ceiling rises 100,000 -> 110,000 (AimKbps = 106,700).
+        raiseSender.SetMaxBitrate(120'000);
+        sendClean(raiseSender, 30);
+        CHECK(raiseSender.TargetBitrateKbps() == 106'700);
+
+        p5Loop.Stop();
     }
 
     std::printf("streamer VideoSender (burst WireCeiling, T-58 oversize, FEC ladder, dual-mode, adversarial feedback): ok\n");
@@ -1814,26 +2463,32 @@ void TestLayerReprojection() {
         std::vector<vr::HmdMatrix34_t> layers = {pose0, pose1};
 
         auto res = rcvr::SelectCompositeTargetLayer(layers, history);
-        CHECK(res.targetIdx == 1);
-        CHECK(res.targetTracking.sequence == 12);
-
-        float reproj1[9];
-        bool needReproj1 = rcvr::ComputeLayerReproj(layers[1], res.targetPose, reproj1);
-        CHECK(!needReproj1);
+        CHECK(res.targetIdx == 0);
+        CHECK(res.targetTracking.sequence == 10);
 
         float reproj0[9];
         bool needReproj0 = rcvr::ComputeLayerReproj(layers[0], res.targetPose, reproj0);
-        CHECK(needReproj0);
+        CHECK(!needReproj0);
+
+        float reproj1[9];
+        bool needReproj1 = rcvr::ComputeLayerReproj(layers[1], res.targetPose, reproj1);
+        CHECK(needReproj1);
     }
 
-    // 3. 游戏停帧掉出历史窗口测试：layers[0] 姿态已不在 32 条 history 内（matched == false），
-    //    layers[1] 匹配 seq=50 → 仍稳定选中 targetIdx == 1，不乱跳。
+    // 3. 游戏停帧掉出历史窗口测试（P1-5 新语义）：layers[0] 姿态已不在 32 条 history 内
+    //    （matched == false），基准层仍是"最小可用 originalIndex"的 Layer 0；基准层未匹配时
+    //    targetTracking.sequence 必须是 0（桥协议的"无跟踪帧"哨兵值：TrackingTargetCache::Get
+    //    拒绝 0 → SelectPredictedDisplay 走估计显示时间路径），严禁借用 history.back() 的 seq
+    //    伪造一个跟踪帧。旧断言 == 51 正是被禁止的伪造行为。
     {
         std::deque<rcvr::TrackingSnapshot> history;
         for (uint64_t seq = 20; seq <= 51; seq++) {
             history.push_back(MakeSnapshot(seq, float(seq) * 0.001f, 0.0f, 0.0f, 0.0f, 0.0f));
         }
         CHECK(history.size() == 32);
+        // 手工标注时钟字段，用于验证"未匹配时时间字段仍取最新样本、唯独 sequence 归零"。
+        history.front().headsetTargetNs = 111;
+        history.back().headsetTargetNs = 44445555;
 
         rcvr::TrackingSnapshot sOld = MakeSnapshot(5, 0.5f, 0.0f, 10.0f, 0.0f, 0.0f);
         vr::HmdMatrix34_t pose0 = MakeMatrixFromSnapshot(sOld);
@@ -1841,13 +2496,209 @@ void TestLayerReprojection() {
 
         std::vector<vr::HmdMatrix34_t> layers = {pose0, pose1};
         auto res = rcvr::SelectCompositeTargetLayer(layers, history);
-        CHECK(res.targetIdx == 1);
-        CHECK(res.targetTracking.sequence == 50);
+        CHECK(res.targetIdx == 0);
+        CHECK(res.trackingMatched == false);
+        CHECK(res.targetTracking.sequence == 0);  // 不得为 51（最新历史）也不得为 5（停帧 seq）
+        CHECK(res.targetTracking.headsetTargetNs == 44445555);  // 时钟参考仍取 history.back()
+        CHECK(res.renderPoseValid == true);  // pose0 本身是合法刚阵，只是 *时间* 失去依据
+        // renderPose 必须是游戏实际绘制用的矩阵（pose0）换算出的姿态——与借用哪条历史无关。
+        for (int k = 0; k < 4; k++) {
+            CHECK(std::fabs(res.renderPose.orientation[k] - sOld.hmd.orientation[k]) < 1e-6f);
+        }
+        for (int k = 0; k < 3; k++) {
+            CHECK(std::fabs(res.renderPose.position[k] - sOld.hmd.position[k]) < 1e-6f);
+        }
 
         std::vector<vr::HmdMatrix34_t> layersBothDropped = {pose0, pose0};
         auto resDropped = rcvr::SelectCompositeTargetLayer(layersBothDropped, history);
-        CHECK(resDropped.targetIdx == 1);
-        CHECK(resDropped.targetTracking.sequence == 51);
+        CHECK(resDropped.targetIdx == 0);
+        CHECK(resDropped.trackingMatched == false);
+        CHECK(resDropped.targetTracking.sequence == 0);  // 同样不得伪造跟踪帧
+    }
+
+    // 3b. 同 seq 平局时覆盖层不得抢占基准层：必须选 Layer 0。
+    {
+        rcvr::TrackingSnapshot s20 = MakeSnapshot(20, 0.04f, 0.0f, 0.1f, 0.2f, 0.3f);
+        std::deque<rcvr::TrackingSnapshot> history = {s20};
+        vr::HmdMatrix34_t pose = MakeMatrixFromSnapshot(s20);
+        std::vector<vr::HmdMatrix34_t> layers = {pose, pose};
+        auto res = rcvr::SelectCompositeTargetLayer(layers, history);
+        CHECK(res.targetIdx == 0);
+        CHECK(res.trackingMatched == true);
+        CHECK(res.targetTracking.sequence == 20);
+    }
+
+    // 3c. 属性测试：无论覆盖层姿态更新/更旧/相同，只要 Layer 0 姿态可用，基准始终是 Layer 0，
+    //     且 targetTracking 只能是 Layer 0 自己的匹配样本（sequence == 100+i）——覆盖层的
+    //     seq = 100+i+(i%3)-1 只允许影响历史窗口内容，不允许污染基准层的时序标注。
+    for (int i = 1; i <= 24; i++) {
+        rcvr::TrackingSnapshot base = MakeSnapshot(uint64_t(100 + i), 0.01f * float(i));
+        rcvr::TrackingSnapshot overlay = MakeSnapshot(uint64_t(100 + i + (i % 3) - 1), 0.01f * float(i) + 0.02f);
+        std::deque<rcvr::TrackingSnapshot> history = {base, overlay};
+        std::vector<vr::HmdMatrix34_t> layers = {MakeMatrixFromSnapshot(base),
+                                                 MakeMatrixFromSnapshot(overlay)};
+        auto res = rcvr::SelectCompositeTargetLayer(layers, history);
+        CHECK(res.targetIdx == 0);
+        CHECK(res.trackingMatched == true);
+        CHECK(res.targetTracking.sequence == uint64_t(100 + i));
+        CHECK(res.renderPoseValid == true);
+    }
+    // 3d. Layer 0 姿态非有限（NaN）时不可用，回退到 Layer 1，且不产生 NaN 基准。
+    {
+        rcvr::TrackingSnapshot base = MakeSnapshot(200, 0.03f);
+        std::deque<rcvr::TrackingSnapshot> history = {base};
+        vr::HmdMatrix34_t bad{};
+        bad.m[0][0] = std::numeric_limits<float>::quiet_NaN();
+        std::vector<rcvr::ValidLayerEntry> validLayers = {{0, bad}, {1, MakeMatrixFromSnapshot(base)}};
+        auto res = rcvr::SelectCompositeTargetLayer(validLayers, history);
+        CHECK(res.targetIdx == 1);
+        CHECK(res.trackingMatched == true);
+        CHECK(res.targetTracking.sequence == 200);
+        CHECK(res.renderPoseValid == true);
+    }
+
+    // 3e. 各类"看似正常"的坏 Layer 0 姿态（全零 / NaN / 列长度×2 非正交 / 镜像 det=-1）+ 更高
+    //     索引的可用层 → 基准必须落在 *最小可用 originalIndex*（这里是 4，不是数组首位、更不是
+    //     最后一个可用层 7）。同时直接钉死 IsUsableLayerPose 对四类坏矩阵的拒绝（防止"选层碰巧
+    //     对了"掩盖"坏矩阵其实可用"）。
+    {
+        rcvr::TrackingSnapshot base = MakeSnapshot(200, 0.03f, 0.0f, 0.1f, 0.2f, 0.3f);
+        std::deque<rcvr::TrackingSnapshot> history = {base};
+        vr::HmdMatrix34_t good = MakeMatrixFromSnapshot(base);
+
+        vr::HmdMatrix34_t allZero{};  // 恒零：列范数 0，det = 0 → 不可用
+        vr::HmdMatrix34_t nanPose{};
+        nanPose.m[1][2] = std::numeric_limits<float>::quiet_NaN();  // 非有限 → 不可用
+        vr::HmdMatrix34_t scaled = good;  // 整体 ×2：列范数 4 ≠ 1 → 非正交 → 不可用
+        for (int r = 0; r < 3; r++)
+            for (int c = 0; c < 3; c++) scaled.m[r][c] *= 2.0f;
+        vr::HmdMatrix34_t mirrored = good;  // 第一行取反：仍正交但 det = -1（镜像手性）→ 不可用
+        mirrored.m[0][0] = -mirrored.m[0][0];
+        mirrored.m[0][1] = -mirrored.m[0][1];
+        mirrored.m[0][2] = -mirrored.m[0][2];
+
+        const vr::HmdMatrix34_t bads[4] = {allZero, nanPose, scaled, mirrored};
+        for (const auto& bad : bads) {
+            CHECK(!rcvr::IsUsableLayerPose(bad));
+            std::vector<rcvr::ValidLayerEntry> entries = {{9, bad}, {4, good}, {7, good}};
+            auto res = rcvr::SelectCompositeTargetLayer(entries, history);
+            CHECK(res.targetIdx == 4);
+            CHECK(res.trackingMatched == true);
+            CHECK(res.targetTracking.sequence == 200);
+            CHECK(res.renderPoseValid == true);
+        }
+        CHECK(rcvr::IsUsableLayerPose(good));
+    }
+
+    // 3f. 全部姿态不可用 → 回退到最小 originalIndex（旧语义的"最后一个有效层"已废弃），
+    //     sequence 归 0，且任何输出字段不得为 NaN：renderPoseValid == false 时 renderPose
+    //     回退到 snap.hmd（history 最新样本的姿态，有限值）。
+    {
+        rcvr::TrackingSnapshot s201 = MakeSnapshot(201, 0.06f, 0.0f, 1.0f, 2.0f, 3.0f);
+        std::deque<rcvr::TrackingSnapshot> history = {MakeSnapshot(200, 0.03f), s201};
+        vr::HmdMatrix34_t zeros{};
+        vr::HmdMatrix34_t nanM{};
+        nanM.m[2][3] = std::numeric_limits<float>::quiet_NaN();
+        vr::HmdMatrix34_t mirrorX{};  // diag(-1,1,1)：正交但 det = -1
+        mirrorX.m[0][0] = -1.0f;
+        mirrorX.m[1][1] = 1.0f;
+        mirrorX.m[2][2] = 1.0f;
+        std::vector<rcvr::ValidLayerEntry> entries = {{4, zeros}, {1, nanM}, {8, mirrorX}};
+        auto res = rcvr::SelectCompositeTargetLayer(entries, history);
+        CHECK(res.targetIdx == 1);  // 最小 originalIndex，不是 evaluated.back()（8）
+        CHECK(res.trackingMatched == false);
+        CHECK(res.targetTracking.sequence == 0);
+        CHECK(res.renderPoseValid == false);  // NaN 矩阵换算必须报告失败
+        for (int k = 0; k < 4; k++) {
+            CHECK(std::isfinite(res.renderPose.orientation[k]));
+            CHECK(std::fabs(res.renderPose.orientation[k] - s201.hmd.orientation[k]) < 1e-6f);
+        }
+        for (int k = 0; k < 3; k++) {
+            CHECK(std::isfinite(res.renderPose.position[k]));
+            CHECK(std::fabs(res.renderPose.position[k] - float(k + 1)) < 1e-6f);  // 手写期望 (1,2,3)
+        }
+        // 空 history + 全部不可用：同样不得崩溃/NaN，renderPose 退化为零值哨兵快照的姿态。
+        std::deque<rcvr::TrackingSnapshot> emptyHistory;
+        auto resEmpty = rcvr::SelectCompositeTargetLayer(entries, emptyHistory);
+        CHECK(resEmpty.targetIdx == 1);
+        CHECK(resEmpty.targetTracking.sequence == 0);
+        CHECK(resEmpty.renderPoseValid == false);
+        for (int k = 0; k < 4; k++) CHECK(std::isfinite(resEmpty.renderPose.orientation[k]));
+        for (int k = 0; k < 3; k++) CHECK(std::isfinite(resEmpty.renderPose.position[k]));
+    }
+
+    // 3g. 独立手算基准用例（打破 MakeMatrixFromSnapshot ↔ MatchHistoryPose/MatrixToBridgePose
+    //     的循环验证）。期望值全部来自教科书旋转公式，与本文件 helper 无关：
+    //     绕 +Y 右手 yaw θ=π/2：R_y(θ) = [[cosθ,0,sinθ],[0,1,0],[-sinθ,0,cosθ]]
+    //       → θ=π/2（cos、sin 取精确 0/1）得 [[0,0,1],[0,1,0],[-1,0,0]]，平移列 (0.1,0.2,0.3)。
+    //     对应单位四元数 (x,y,z,w) = (0, sin(θ/2), 0, cos(θ/2)) = (0, 0.70710678, 0, 0.70710678)
+    //       （sin(π/4)=cos(π/4)=√2/2=0.70710678…，手算）。
+    //     代入 MatrixToBridgePose 的 Shepperd 分支独立复算：trace = 0+1+0 = 1 > 0 → w 分支，
+    //       s = 2·√(trace+1) = 2√2 = 2.8284271；w = 0.25s = 0.70710678；
+    //       x = (R[2][1]-R[1][2])/s = (0-0)/s = 0；
+    //       y = (R[0][2]-R[2][0])/s = (1-(-1))/2.8284271 = 0.70710678；
+    //       z = (R[1][0]-R[0][1])/s = (0-0)/s = 0。两条推导链独立得出同一四元数 → 期望成立。
+    {
+        const float kSin45 = 0.70710678f;  // sin(π/4) = cos(π/4)，手算常数
+        rcvr::TrackingSnapshot s77{};
+        s77.sequence = 77;
+        s77.hmd.orientation[0] = 0.0f;
+        s77.hmd.orientation[1] = kSin45;
+        s77.hmd.orientation[2] = 0.0f;
+        s77.hmd.orientation[3] = kSin45;
+        s77.hmd.position[0] = 0.1f;
+        s77.hmd.position[1] = 0.2f;
+        s77.hmd.position[2] = 0.3f;
+        std::deque<rcvr::TrackingSnapshot> history = {s77};
+
+        vr::HmdMatrix34_t m90{};
+        m90.m[0][0] = 0.0f;  m90.m[0][1] = 0.0f; m90.m[0][2] = 1.0f;  m90.m[0][3] = 0.1f;
+        m90.m[1][0] = 0.0f;  m90.m[1][1] = 1.0f; m90.m[1][2] = 0.0f;  m90.m[1][3] = 0.2f;
+        m90.m[2][0] = -1.0f; m90.m[2][1] = 0.0f; m90.m[2][2] = 0.0f;  m90.m[2][3] = 0.3f;
+
+        std::vector<vr::HmdMatrix34_t> layers = {m90};
+        auto res = rcvr::SelectCompositeTargetLayer(layers, history);
+        CHECK(res.targetIdx == 0);
+        CHECK(res.trackingMatched == true);  // 教科书矩阵 vs 教科书四元数：L1 分数远小于 0.01
+        CHECK(res.targetTracking.sequence == 77);
+        CHECK(res.renderPoseValid == true);
+        CHECK(std::fabs(res.renderPose.orientation[0]) < 1e-6f);
+        CHECK(std::fabs(res.renderPose.orientation[1] - kSin45) < 1e-6f);
+        CHECK(std::fabs(res.renderPose.orientation[2]) < 1e-6f);
+        CHECK(std::fabs(res.renderPose.orientation[3] - kSin45) < 1e-6f);
+        CHECK(std::fabs(res.renderPose.position[0] - 0.1f) < 1e-6f);
+        CHECK(std::fabs(res.renderPose.position[1] - 0.2f) < 1e-6f);
+        CHECK(std::fabs(res.renderPose.position[2] - 0.3f) < 1e-6f);
+
+        // 反向半边：单位矩阵（头文件明文"故意不拒绝"）面对只有 yaw-90 样本的 history →
+        // 距离分数 ≈ 4 ≫ 0.01 → 未匹配 → sequence 必须为 0（history 再丰富也不许借 seq），
+        // 而 renderPose 仍是提交的单位阵本身（期望四元数 (0,0,0,1)：trace=3 → w 分支
+        // s=4，w=1，x=y=z=0 —— 亦为手算）。
+        vr::HmdMatrix34_t ident{};
+        ident.m[0][0] = 1.0f;
+        ident.m[1][1] = 1.0f;
+        ident.m[2][2] = 1.0f;
+        CHECK(rcvr::IsUsableLayerPose(ident));  // OpenVR 无姿态早期的真实语义，不得判为不可用
+        std::vector<vr::HmdMatrix34_t> layerIdent = {ident};
+        auto resIdent = rcvr::SelectCompositeTargetLayer(layerIdent, history);
+        CHECK(resIdent.targetIdx == 0);
+        CHECK(resIdent.trackingMatched == false);
+        CHECK(resIdent.targetTracking.sequence == 0);
+        CHECK(resIdent.renderPoseValid == true);
+        CHECK(std::fabs(resIdent.renderPose.orientation[0]) < 1e-6f);
+        CHECK(std::fabs(resIdent.renderPose.orientation[1]) < 1e-6f);
+        CHECK(std::fabs(resIdent.renderPose.orientation[2]) < 1e-6f);
+        CHECK(std::fabs(resIdent.renderPose.orientation[3] - 1.0f) < 1e-6f);
+        CHECK(std::fabs(resIdent.renderPose.position[0]) < 1e-6f);
+
+        // Zero matrix must be rejected by MatrixToBridgePose instead of returning flipped (1,0,0,0).
+        vr::HmdMatrix34_t zeroMat{};
+        rcvr::BridgePose zeroPose{};
+        CHECK(!rcvr::MatrixToBridgePose(zeroMat, zeroPose));
+        std::vector<vr::HmdMatrix34_t> layerZero = {zeroMat};
+        auto resZero = rcvr::SelectCompositeTargetLayer(layerZero, history);
+        CHECK(resZero.targetIdx == 0);
+        CHECK(resZero.renderPoseValid == false);
     }
 
     // 4. 旋转方向符号测试：
@@ -1951,7 +2802,8 @@ void TestLayerReprojection() {
         CHECK(psBlob != nullptr);
     }
 
-    std::printf("layer reprojection (single passthrough, multi latest, drop history, rotation signs, asymmetric fov/gl, D3DCompile): ok\n");
+    std::printf("layer reprojection (single passthrough, base-layer priority, unmatched -> sequence 0, "
+                "unusable pose fallback, drop history, rotation signs, asymmetric fov/gl, D3DCompile): ok\n");
 }
 
 void Test10BitPipelineDitherStereoAndSrgb() {
@@ -2455,6 +3307,67 @@ void TestOscEyeReceiverAndSettings() {
             CHECK(og.gaze[0][0] > 0.05f);  // yaw adjusted to +6.0 deg -> gaze[0][0] > 0
         }
 
+        // 5. OscSubscribeScheduler state machine (fast retry, WSAECONNRESET floor, timeout, idle rebind)
+        {
+            using rcs::OscSubscribeScheduler;
+            constexpr int64_t ms = 1'000'000LL;
+            constexpr int64_t sec = 1'000'000'000LL;
+
+            OscSubscribeScheduler sched;
+            CHECK(sched.ShouldSubscribe(10 * sec));
+            sched.OnSubscribeSent(10 * sec);
+            CHECK(!sched.ShouldSubscribe(10 * sec + 199 * ms));
+            CHECK(sched.ShouldSubscribe(10 * sec + 200 * ms));
+
+            // Immediate WSAECONNRESET after send must respect 200 ms floor (no busy-spin)
+            CHECK(!sched.OnConnReset(10 * sec + 1 * ms));
+            CHECK(!sched.ShouldSubscribe(10 * sec + 50 * ms));
+            CHECK(sched.ShouldSubscribe(10 * sec + 200 * ms));
+
+            // First valid packet activates and stretches renewal to 1 s
+            sched.OnSubscribeSent(10 * sec + 200 * ms);
+            CHECK(sched.OnPacketReceived(10 * sec + 210 * ms));
+            CHECK(!sched.OnPacketReceived(10 * sec + 226 * ms));
+            CHECK(!sched.ShouldSubscribe(10 * sec + 900 * ms));
+            CHECK(sched.ShouldSubscribe(11 * sec + 200 * ms));
+            CHECK(!sched.ShouldRebindSocket(30 * sec));
+
+            // Active -> inactive timeout (> 500 ms) triggers immediate resubscribe
+            CHECK(!sched.OnTimeoutCheck(10 * sec + 726 * ms));
+            CHECK(sched.OnTimeoutCheck(10 * sec + 727 * ms));
+            CHECK(!sched.active);
+            CHECK(sched.ShouldSubscribe(10 * sec + 727 * ms));
+
+            // WSAECONNRESET while active triggers immediate resubscribe when >= 200 ms after last send
+            sched.OnSubscribeSent(20 * sec);
+            CHECK(sched.OnPacketReceived(20 * sec + 10 * ms));
+            CHECK(sched.OnConnReset(20 * sec + 300 * ms));
+            CHECK(!sched.active);
+            CHECK(sched.ShouldSubscribe(20 * sec + 300 * ms));
+
+            // Prolonged idle (>= 15 s) triggers ephemeral port rebind and immediate subscribe
+            OscSubscribeScheduler idle;
+            idle.OnSubscribeSent(100 * sec);
+            CHECK(!idle.ShouldRebindSocket(114 * sec + 999 * ms));
+            CHECK(idle.ShouldRebindSocket(115 * sec));
+            idle.OnSocketRebound(115 * sec);
+            CHECK(idle.ShouldSubscribe(115 * sec));
+            CHECK(!idle.ShouldRebindSocket(115 * sec));
+            CHECK(!idle.ShouldRebindSocket(129 * sec + 999 * ms));
+            CHECK(idle.ShouldRebindSocket(130 * sec));
+
+            // Active renewal uses 1 s interval and does not arm idle rebind; early connreset obeys 200 ms floor
+            OscSubscribeScheduler activeSched;
+            activeSched.OnSubscribeSent(50 * sec);
+            CHECK(activeSched.OnPacketReceived(50 * sec + 10 * ms));
+            activeSched.OnSubscribeSent(51 * sec);
+            CHECK(!activeSched.ShouldSubscribe(51 * sec + 999 * ms));
+            CHECK(activeSched.ShouldSubscribe(52 * sec));
+            CHECK(activeSched.OnConnReset(51 * sec + 50 * ms));
+            CHECK(!activeSched.ShouldSubscribe(51 * sec + 199 * ms));
+            CHECK(activeSched.ShouldSubscribe(51 * sec + 200 * ms));
+        }
+
         // Fused-only fallback when left/right valid bits are 0
         auto pt2 = buildPtV1(2, 0x4u, 500, 0.0f, 0.0f, 0.0f, 0.0f, -25.0f, -15.0f);
         CHECK(rcs::OscEyeReceiver::ParsePacket(pt2.data(), pt2.size(), false, false, state, g, lastAddr, nx, ny, updated));
@@ -2473,6 +3386,14 @@ void TestOscEyeReceiverAndSettings() {
         auto ptAfterBlink = buildPtV1(4, 0x3u, 500, 30.0f, 20.0f, 30.0f, 20.0f, 30.0f, 20.0f);
         CHECK(rcs::OscEyeReceiver::ParsePacket(ptAfterBlink.data(), ptAfterBlink.size(), false, false, state, g, lastAddr, nx, ny, updated));
         CHECK(updated && g.gaze[0][0] > 0.4f && g.gaze[0][1] > 0.25f);
+
+        // Active -> inactive / WSAECONNRESET / port rotation resets the parser state.
+        // A stale blink-hold flag must not freeze a newly connected PaperTracker gaze.
+        CHECK(rcs::OscEyeReceiver::ParsePacket(ptBlinkOn.data(), ptBlinkOn.size(), false, false, state, g, lastAddr, nx, ny, updated));
+        state = {};
+        auto ptReconnect = buildPtV1(5, 0x3u, 500, -30.0f, -20.0f, -30.0f, -20.0f, -30.0f, -20.0f);
+        CHECK(rcs::OscEyeReceiver::ParsePacket(ptReconnect.data(), ptReconnect.size(), false, false, state, g, lastAddr, nx, ny, updated));
+        CHECK(updated && g.gaze[0][0] < -0.3f && g.gaze[0][1] < -0.2f);
 
         rcs::OscEyeParserState zeroSequenceState;
         auto ptZeroFirst = buildPtV1(0, 0x3u, 500, 30.0f, 20.0f, 30.0f, 20.0f, 30.0f, 20.0f);
@@ -2531,6 +3452,7 @@ void TestPresetLatencyBudget() {
     CHECK(rcs::ChooseInitialNvencPreset(true, true, 1, 3840, 2160, 60.0f, true) == 4);
     CHECK(rcs::ChooseInitialNvencPreset(false, false, 1, 2880, 1504, 72.0f, false) == 1);
     CHECK(rcs::ChooseInitialNvencPreset(false, true, 1, 2880, 1504, 72.0f, false) == 3);
+    CHECK(rcs::ChooseInitialNvencPreset(false, true, 1, 2816, 1408, 72.0f, true) == 2);
     CHECK(rcs::ChooseInitialNvencPreset(false, true, 1, 3072, 1536, 72.0f, true) == 2);
     CHECK(rcs::ChooseInitialNvencPreset(false, true, 1, 3648, 1920, 90.0f, true) == 1);
     CHECK(rcs::ChooseInitialNvencPreset(false, true, 1, 5312, 2784, 90.0f, true) == 1);
@@ -2665,6 +3587,83 @@ void TestInputWheelAndFaceShareSanitize() {
     CHECK(out[0] == 0.f && out[1] == 0.f && out[2] == 0.f);
     CHECK(!rcs::SanitizeFaceGaze(nullptr, out));
     std::printf("streamer input wheel & FaceShare sanitize guards: ok\n");
+}
+
+// P1-2: queue freshness for input that waited while the CaptureHost pipe was down.
+// Stale presses/clicks are dropped (releases never expire), stale Ctrl+Alt+Del requests drop.
+void TestInputQueueFreshness() {
+    using namespace rcs::input;
+    auto key = [](WORD vk, bool down) {
+        INPUT in{};
+        in.type = INPUT_KEYBOARD;
+        in.ki.wVk = vk;
+        in.ki.dwFlags = down ? 0 : KEYEVENTF_KEYUP;
+        return in;
+    };
+    auto mouseButton = [](DWORD flags) {
+        INPUT in{};
+        in.type = INPUT_MOUSE;
+        in.mi.dwFlags = flags;
+        return in;
+    };
+
+    // BatchExpired: no release event -> stale after kStaleInputMs (500 fresh, 501 stale);
+    // batches with a release never expire; zero / huge ages and backward clocks are safe.
+    const QueuedInputBatch press{{key('A', true)}, 1000};
+    CHECK(!BatchExpired(press, 1000));
+    CHECK(!BatchExpired(press, 1500));   // age == 500: still fresh
+    CHECK(BatchExpired(press, 1501));    // age == 501: stale
+    CHECK(!BatchExpired(press, 900));    // clock went backwards: not expired
+    const QueuedInputBatch pressAtZero{{mouseButton(MOUSEEVENTF_LEFTDOWN)}, 0};
+    CHECK(!BatchExpired(pressAtZero, 0));
+    CHECK(!BatchExpired(pressAtZero, 500));
+    CHECK(BatchExpired(pressAtZero, 501));
+    CHECK(BatchExpired(pressAtZero, 10'000'000));  // huge age
+    const QueuedInputBatch releaseOnly{{key('A', false)}, 1000};
+    CHECK(!BatchExpired(releaseOnly, 1000 + kStaleInputMs + 1));
+    CHECK(!BatchExpired(releaseOnly, 10'000'000));  // releases never expire
+    const QueuedInputBatch releaseAtZero{{mouseButton(MOUSEEVENTF_LEFTUP)}, 0};
+    CHECK(!BatchExpired(releaseAtZero, 10'000'000));
+
+    // PruneStaleBatch: fresh kept intact; stale batch dropped whole; stale mixed batch keeps
+    // only its release events; stale release-only batch keeps everything.
+    {
+        const PrunedInputBatch fresh = PruneStaleBatch(QueuedInputBatch{{key('A', true), key('B', true)}, 1000}, 1500);
+        CHECK(fresh.inputs.size() == 2 && fresh.dropped == 0 && fresh.oldestDroppedAgeMs == 0);
+        const PrunedInputBatch stale = PruneStaleBatch(QueuedInputBatch{{key('A', true), key('B', true)}, 1000}, 1501);
+        CHECK(stale.inputs.empty() && stale.dropped == 2 && stale.oldestDroppedAgeMs == 501);
+        const PrunedInputBatch mixed = PruneStaleBatch(
+            QueuedInputBatch{{key('A', true), key('A', false), mouseButton(MOUSEEVENTF_MOVE)}, 1000}, 4000);
+        CHECK(mixed.inputs.size() == 1 && mixed.inputs[0].type == INPUT_KEYBOARD &&
+              (mixed.inputs[0].ki.dwFlags & KEYEVENTF_KEYUP) != 0);
+        CHECK(mixed.dropped == 2 && mixed.oldestDroppedAgeMs == 3000);
+        const PrunedInputBatch releases =
+            PruneStaleBatch(QueuedInputBatch{{key('A', false), mouseButton(MOUSEEVENTF_RIGHTUP)}, 1000}, 99'000);
+        CHECK(releases.inputs.size() == 2 && releases.dropped == 0 && releases.oldestDroppedAgeMs == 0);
+    }
+
+    // HasFreshQueuedInput: stale batches alone must not keep the "input refused" card on;
+    // any fresh batch or a batch with a release (never expires) keeps it worth sending.
+    {
+        std::deque<QueuedInputBatch> q;
+        CHECK(!HasFreshQueuedInput(q, 5000));
+        q.push_back(QueuedInputBatch{{key('A', true)}, 1000});
+        CHECK(!HasFreshQueuedInput(q, 5000));  // stale, no release
+        q.push_back(QueuedInputBatch{{key('B', true)}, 4900});
+        CHECK(HasFreshQueuedInput(q, 5000));   // one fresh batch
+        q.pop_back();
+        q.push_back(QueuedInputBatch{{key('A', false)}, 1000});
+        CHECK(HasFreshQueuedInput(q, 5000));   // release event never expires
+    }
+
+    // SasRequestFresh: 0 = no request; age <= 2000 ms fresh, > 2000 ms stale, backward clock safe.
+    CHECK(!SasRequestFresh(0, 5000));
+    CHECK(SasRequestFresh(1000, 1000));
+    CHECK(SasRequestFresh(1000, 3000));   // age == 2000: still fresh
+    CHECK(!SasRequestFresh(1000, 3001));  // age == 2001: dropped
+    CHECK(SasRequestFresh(5000, 4000));   // clock went backwards
+    CHECK(!SasRequestFresh(1000, 10'000'000));
+    std::printf("streamer input queue freshness (P1-2): stale batches, releases, SAS age ok\n");
 }
 
 // Verifies WinHTTP helper guards for method tokens, CRLF header injection, timeout bounds, and body read caps.
@@ -2913,7 +3912,8 @@ void TestSteamVrParsingGuards() {
 }  // namespace
 
 void TestTextBatchingAndProducerLiveness() {
-    // 1. Multi-line text must preserve exact character -> Return -> character order and coalesce CRLF.
+    // 1. Default desktop mode (useVirtualKeys=false): multi-line text uses KEYEVENTF_UNICODE
+    //    (so CJK IMEs never hijack ASCII input) while preserving exact char -> Return -> char order and CRLF.
     {
         const auto batches = rcs::input::BuildTextInputBatches(L"ab\r\ncd", 64);
         CHECK(batches.size() == 1);
@@ -2930,18 +3930,61 @@ void TestTextBatchingAndProducerLiveness() {
             }
         }
     }
-    // 2. Long text (>32 chars = >64 INPUTs) must split into <=64-INPUT batches so CaptureHost never drops it.
-    {
+    // 1b. Secure desktop mode (useVirtualKeys=true): printable ASCII maps to real wVk + hardware wScan
+    //     with atomic Shift/CapsLock inversion (guarded by layout capability so non-US locales pass),
+    //     Tab maps to VK_TAB, and non-ASCII falls back to KEYEVENTF_UNICODE.
+    const HKL layout = GetKeyboardLayout(0);
+    const SHORT scanA = VkKeyScanExW(L'a', layout);
+    const SHORT scanUpperA = VkKeyScanExW(L'A', layout);
+    const SHORT scanUpperX = VkKeyScanExW(L'X', layout);
+    if (scanA != -1 && HIBYTE(scanA) == 0 && scanUpperA != -1 && HIBYTE(scanUpperA) == 1) {
+        const auto vkBatches = rcs::input::BuildTextInputBatches(L"A\t\u4f60", 64, true, layout, false);
+        CHECK(vkBatches.size() == 1);
+        if (vkBatches.size() == 1) {
+            const auto& b = vkBatches[0];
+            // 'A' (Shift+A = 4) + '\t' (2) + U+4F60 (2) = 8 INPUTs
+            CHECK(b.size() == 8);
+            if (b.size() == 8) {
+                CHECK(b[0].ki.wVk == VK_LSHIFT && (b[0].ki.dwFlags & KEYEVENTF_KEYUP) == 0);
+                CHECK((b[1].ki.dwFlags & KEYEVENTF_UNICODE) == 0 && b[1].ki.wVk == LOBYTE(scanUpperA));
+                CHECK((b[2].ki.dwFlags & KEYEVENTF_KEYUP) != 0 && b[2].ki.wVk == LOBYTE(scanUpperA));
+                CHECK(b[3].ki.wVk == VK_LSHIFT && (b[3].ki.dwFlags & KEYEVENTF_KEYUP) != 0);
+                CHECK(b[4].ki.wVk == VK_TAB && (b[4].ki.dwFlags & KEYEVENTF_KEYUP) == 0);
+                CHECK(b[5].ki.wVk == VK_TAB && (b[5].ki.dwFlags & KEYEVENTF_KEYUP) != 0);
+                CHECK((b[6].ki.dwFlags & KEYEVENTF_UNICODE) != 0 && b[6].ki.wScan == L'\u4f60');
+                CHECK((b[7].ki.dwFlags & (KEYEVENTF_UNICODE | KEYEVENTF_KEYUP)) ==
+                      (KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
+            }
+        }
+        // CapsLock ON: 'a' needs Shift, 'A' must NOT send Shift.
+        const auto caps = rcs::input::BuildTextInputBatches(L"aA", 64, true, layout, true);
+        CHECK(caps.size() == 1);
+        if (caps.size() == 1) {
+            const auto& b = caps[0];
+            CHECK(b.size() == 6);  // 'a' (Shift+a = 4) + 'A' (unshifted A = 2)
+            if (b.size() == 6) {
+                CHECK(b[0].ki.wVk == VK_LSHIFT && (b[0].ki.dwFlags & KEYEVENTF_KEYUP) == 0);
+                CHECK(b[1].ki.wVk == LOBYTE(scanA));
+                CHECK(b[3].ki.wVk == VK_LSHIFT && (b[3].ki.dwFlags & KEYEVENTF_KEYUP) != 0);
+                CHECK(b[4].ki.wVk == LOBYTE(scanUpperA) && (b[4].ki.dwFlags & KEYEVENTF_KEYUP) == 0);
+                CHECK(b[5].ki.wVk == LOBYTE(scanUpperA) && (b[5].ki.dwFlags & KEYEVENTF_KEYUP) != 0);
+            }
+        }
+    }
+    // 2. Long text must split cleanly into <=64-INPUT batches without splitting a char's modifier pair.
+    if (scanUpperX != -1 && HIBYTE(scanUpperX) == 1) {
         const std::wstring longText(100, L'X');
-        const auto batches = rcs::input::BuildTextInputBatches(longText, 64);
-        CHECK(batches.size() == 4);
+        const auto batches = rcs::input::BuildTextInputBatches(longText, 64, true, layout, false);
+        CHECK(batches.size() == 7);  // 100 * 4 = 400 INPUTs -> 6*64 + 16
         size_t total = 0;
         for (const auto& b : batches) {
             CHECK(!b.empty() && b.size() <= 64);
-            CHECK((b.size() % 2) == 0);
+            CHECK((b.size() % 4) == 0);  // Never splits Shift-down / X / Shift-up across batches
+            CHECK(b.front().ki.wVk == VK_LSHIFT && (b.front().ki.dwFlags & KEYEVENTF_KEYUP) == 0);
+            CHECK(b.back().ki.wVk == VK_LSHIFT && (b.back().ki.dwFlags & KEYEVENTF_KEYUP) != 0);
             total += b.size();
         }
-        CHECK(total == 200);
+        CHECK(total == 400);
     }
     // 3. Elevated SteamVR/game producer under asInvoker Streamer: ERROR_ACCESS_DENIED means alive (if heartbeat fresh).
     {
@@ -3300,6 +4343,30 @@ void TestVrBridgeConcurrentStressAndRecovery() {
                 static_cast<unsigned long long>(trackingPublished.load()), hapticsReceived.load());
 }
 
+// Byte-mode named pipes may hand ReadFile fewer bytes than requested: a blocking read returns as
+// soon as *any* data arrived. This stress test historically flaked under parallel gate load at the
+// ack CHECK (old main.cpp:3984) where one such short read truncated a handshake/batch record, the
+// loop treated it as a protocol break, and the next CHECK failed although the exchange was fine.
+// The helper only completes the record - every value assertion stays byte-exact (same byte count,
+// same magic/op/payload expectations); a read that needed more than one chunk prints a WARN so
+// load-driven fragmentation stays visible instead of being silently swallowed.
+static bool ReadPipeRecord(HANDLE pipe, void* buf, DWORD len) {
+    BYTE* p = static_cast<BYTE*>(buf);
+    DWORD done = 0;
+    int chunks = 0;
+    while (done < len) {
+        DWORD got = 0;
+        if (!ReadFile(pipe, p + done, len - done, &got, nullptr) || got == 0) return false;
+        done += got;
+        ++chunks;
+    }
+    if (chunks > 1) {
+        std::printf("WARN named-pipe stress: %lu-byte record needed %d partial reads under load\n",
+                    len, chunks);
+    }
+    return true;
+}
+
 void TestNamedPipeRestartRotationStress() {
     // Dynamic real Windows Named Pipe stress: 10 rapid server-restart cycles with
     // FILE_FLAG_FIRST_PIPE_INSTANCE, rotated pipe names + 16-byte nonces, PID check,
@@ -3345,8 +4412,7 @@ void TestNamedPipeRestartRotationStress() {
                 return;
             }
             Hs hs{};
-            DWORD got = 0;
-            if (!ReadFile(serverPipe, &hs, sizeof(hs), &got, nullptr) || got != sizeof(hs) ||
+            if (!ReadPipeRecord(serverPipe, &hs, sizeof(hs)) ||
                 hs.magic != kMagic || hs.op != kOpAuth || std::memcmp(hs.nonce, nonce, 16) != 0) {
                 CloseHandle(serverPipe);
                 return;
@@ -3360,7 +4426,7 @@ void TestNamedPipeRestartRotationStress() {
             // Handle 100 IPC batches, then drop connection cleanly (simulating CaptureHost restart).
             for (int b = 0; b < 100; ++b) {
                 BatchHdr hdr{};
-                if (!ReadFile(serverPipe, &hdr, sizeof(hdr), &got, nullptr) || got != sizeof(hdr) ||
+                if (!ReadPipeRecord(serverPipe, &hdr, sizeof(hdr)) ||
                     hdr.magic != kMagic || hdr.op != kOpBatch) {
                     break;
                 }
@@ -3381,16 +4447,15 @@ void TestNamedPipeRestartRotationStress() {
             CHECK(GetNamedPipeServerProcessId(clientPipe, &serverPid) && serverPid == myPid);
             Hs hs{kMagic, kOpAuth, {}};
             std::memcpy(hs.nonce, nonce, 16);
-            DWORD wr = 0, rd = 0;
+            DWORD wr = 0;
             uint32_t authReply = 0;
             CHECK(WriteFile(clientPipe, &hs, sizeof(hs), &wr, nullptr) && wr == sizeof(hs));
-            CHECK(ReadFile(clientPipe, &authReply, sizeof(authReply), &rd, nullptr) && rd == sizeof(authReply) &&
-                  authReply == 1);
+            CHECK(ReadPipeRecord(clientPipe, &authReply, sizeof(authReply)) && authReply == 1);
             for (int b = 0; b < 100; ++b) {
                 BatchHdr hdr{kMagic, kOpBatch, uint64_t(b + 1), 4};
                 uint32_t ack = 0;
                 CHECK(WriteFile(clientPipe, &hdr, sizeof(hdr), &wr, nullptr) && wr == sizeof(hdr));
-                CHECK(ReadFile(clientPipe, &ack, sizeof(ack), &rd, nullptr) && rd == sizeof(ack) && ack == 4);
+                CHECK(ReadPipeRecord(clientPipe, &ack, sizeof(ack)) && ack == 4);
                 totalBatchesAcked++;
             }
             // Verify reconnect backoff fast-retry triggers immediately (0 ms) on rotated pipe info.
@@ -3653,6 +4718,19 @@ void TestCrossGpuEncoderDisplayCompatibility() {
         CHECK(!rcs::IsPreRotatedDesktopFrame(0, 1920, 1080, 1920, 1080));
         CHECK(!rcs::IsPreRotatedDesktopFrame(180, 1920, 1080, 1920, 1080));
         CHECK(!rcs::IsPreRotatedDesktopFrame(90, 1080, 1080, 1080, 1080));
+
+        // Progressive Desktop Duplication rebuild retry backoff (C1): fast 20 ms for first 3
+        // transient failures, 50 ms for 4..10, 100 ms for sustained failures, always >= timeoutMs.
+        CHECK(rcs::ComputeDuplicationRetryDelayMs(0, 0) == 20u);
+        CHECK(rcs::ComputeDuplicationRetryDelayMs(1, 0) == 20u);
+        CHECK(rcs::ComputeDuplicationRetryDelayMs(3, 16) == 20u);
+        CHECK(rcs::ComputeDuplicationRetryDelayMs(3, 33) == 33u);
+        CHECK(rcs::ComputeDuplicationRetryDelayMs(4, 0) == 50u);
+        CHECK(rcs::ComputeDuplicationRetryDelayMs(10, 33) == 50u);
+        CHECK(rcs::ComputeDuplicationRetryDelayMs(10, 60) == 60u);
+        CHECK(rcs::ComputeDuplicationRetryDelayMs(11, 0) == 100u);
+        CHECK(rcs::ComputeDuplicationRetryDelayMs(100, 33) == 100u);
+        CHECK(rcs::ComputeDuplicationRetryDelayMs(100, 150) == 150u);
     }
 
     // 3. Real D3D11 HDR scRGB float -> SDR tonemap in QuadRenderer & ColorConverter + 1366x768 odd-half-width.
@@ -3710,7 +4788,7 @@ void TestCrossGpuEncoderDisplayCompatibility() {
         CHECK(SUCCEEDED(dev->CreateTexture2D(&od, nullptr, &outTex)) && outTex);
         CHECK(SUCCEEDED(dev->CreateRenderTargetView(outTex.Get(), nullptr, &outRtv)) && outRtv);
         quad.Draw(ctx.Get(), hdrSrv.Get(), outRtv.Get(), 4, 2, 0, 0, 4, 2, rcs::QuadRenderer::Blend::Opaque, 0, 0, 0, 1,
-                  1, true);
+                  1, rcs::QuadRenderer::HdrInput::ScRgbFp16);
 
         D3D11_TEXTURE2D_DESC sd = od;
         sd.Usage = D3D11_USAGE_STAGING;
@@ -3747,7 +4825,364 @@ void TestCrossGpuEncoderDisplayCompatibility() {
         CHECK(cc1366.Init(dev.Get(), 1366, 768, false));
         CHECK(cc1366.Convert(ctx.Get(), tex1366.Get()));
     }
+
+    // 4. Deterministic PQ10 scalar math (always runs, independent of D3D11 availability) +
+    //    real D3D11 R10G10B10A2_UNORM -> QuadRenderer::HdrInput::Pq10 pixel readback.
+    {
+        CHECK(rcs::Pq10NitsToPq(0.0f) == 0.0f);
+        CHECK(rcs::Pq10PqToNits(0.0f) == 0.0f);
+        const auto zeroOut = rcs::Pq10ToSdrSrgb({0.0f, 0.0f, 0.0f}, 1.0f);
+        CHECK(zeroOut.r == 0.0f && zeroOut.g == 0.0f && zeroOut.b == 0.0f);
+
+        // Windows SDR white levels 80 / 200 / 240 nits (1.0 / 2.5 / 3.0x) all map to Reinhard(1.0)=0.5 -> sRGB ~0.7354.
+        const float whiteSrgb = 1.055f * std::pow(0.5f, 1.0f / 2.4f) - 0.055f;
+        struct WhiteCase {
+            float nits;
+            float mult;
+        };
+        const WhiteCase whiteCases[] = {{80.0f, 1.0f}, {200.0f, 2.5f}, {240.0f, 3.0f}};
+        for (const auto& wc : whiteCases) {
+            const float pq = rcs::Pq10NitsToPq(wc.nits);
+            CHECK(std::fabs(rcs::Pq10PqToNits(pq) - wc.nits) < 1e-2f);
+            const auto s = rcs::Pq10ToSdrSrgb({pq, pq, pq}, wc.mult);
+            CHECK(std::fabs(s.r - whiteSrgb) < 1e-4f && std::fabs(s.g - whiteSrgb) < 1e-4f &&
+                  std::fabs(s.b - whiteSrgb) < 1e-4f);
+        }
+
+        // BT.2020 pure red at 240 nits boosts R via 2020->709 matrix and clamps negative G/B to 0.
+        const float pq240 = rcs::Pq10NitsToPq(240.0f);
+        const auto red2020 = rcs::Pq10ToSdrSrgb({pq240, 0.0f, 0.0f}, 3.0f);
+        CHECK(red2020.r > whiteSrgb + 0.05f && red2020.g == 0.0f && red2020.b == 0.0f);
+
+        // 1000 / 4000 / 10000 nits remain strictly monotonic and finite below 1.0.
+        const float pq1k = rcs::Pq10NitsToPq(1000.0f);
+        const float pq4k = rcs::Pq10NitsToPq(4000.0f);
+        const float pq10k = rcs::Pq10NitsToPq(10000.0f);
+        const auto s1k = rcs::Pq10ToSdrSrgb({pq1k, pq1k, pq1k}, 3.0f);
+        const auto s4k = rcs::Pq10ToSdrSrgb({pq4k, pq4k, pq4k}, 3.0f);
+        const auto s10k = rcs::Pq10ToSdrSrgb({pq10k, pq10k, pq10k}, 3.0f);
+        CHECK(std::isfinite(s1k.r) && std::isfinite(s4k.r) && std::isfinite(s10k.r));
+        CHECK(s1k.r > whiteSrgb && s4k.r > s1k.r && s10k.r > s4k.r && s10k.r < 1.0f);
+
+        // Negative / NaN / Inf inputs and non-finite or out-of-range white levels stay finite in [0, 1].
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        const float infv = std::numeric_limits<float>::infinity();
+        const float badWhites[] = {qnan, -infv, -2.0f, 0.0f, 0.5f, 100.0f, infv};
+        for (float wl : badWhites) {
+            const auto bad = rcs::Pq10ToSdrSrgb({-0.5f, qnan, infv}, wl);
+            CHECK(std::isfinite(bad.r) && bad.r == 0.0f);
+            CHECK(std::isfinite(bad.g) && bad.g == 0.0f);
+            CHECK(std::isfinite(bad.b) && bad.b > 0.9f && bad.b <= 1.0f);
+        }
+
+        // Real D3D11 R10G10B10A2_UNORM -> QuadRenderer::HdrInput::Pq10 -> BGRA8 readback vs CPU reference.
+        if (dev && ctx) {
+            auto q10 = [](float v) -> uint32_t {
+                return uint32_t(std::lround(std::clamp(v, 0.0f, 1.0f) * 1023.0f));
+            };
+            auto pack10 = [&](float r, float g, float b, uint32_t a2) -> uint32_t {
+                return q10(r) | (q10(g) << 10) | (q10(b) << 20) | ((a2 & 3u) << 30);
+            };
+            const float pq80 = rcs::Pq10NitsToPq(80.0f);
+            struct PqCol {
+                float r, g, b;
+                uint32_t a2;
+            };
+            const PqCol cols[6] = {
+                {0.0f, 0.0f, 0.0f, 3u},    // 0 nit black
+                {pq80, pq80, pq80, 3u},    // 80 nit neutral
+                {pq240, pq240, pq240, 3u}, // 240 nit SDR white
+                {pq1k, pq1k, pq1k, 3u},    // 1000 nit highlight
+                {pq4k, pq4k, pq4k, 3u},    // 4000 nit highlight
+                {pq240, 0.0f, 0.0f, 2u},   // BT.2020 pure red (boosts R, clamps neg G/B, preserves A=2/3)
+            };
+            uint32_t pqPixels[6 * 2]{};
+            for (int y = 0; y < 2; ++y) {
+                for (int x = 0; x < 6; ++x) {
+                    pqPixels[y * 6 + x] = pack10(cols[x].r, cols[x].g, cols[x].b, cols[x].a2);
+                }
+            }
+            D3D11_TEXTURE2D_DESC pd{};
+            pd.Width = 6;
+            pd.Height = 2;
+            pd.MipLevels = pd.ArraySize = pd.SampleDesc.Count = 1;
+            pd.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
+            pd.Usage = D3D11_USAGE_DEFAULT;
+            pd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            D3D11_SUBRESOURCE_DATA pinit{pqPixels, 6 * 4, 0};
+            ComPtr<ID3D11Texture2D> pqTex;
+            ComPtr<ID3D11ShaderResourceView> pqSrv;
+            CHECK(SUCCEEDED(dev->CreateTexture2D(&pd, &pinit, &pqTex)) && pqTex);
+            CHECK(SUCCEEDED(dev->CreateShaderResourceView(pqTex.Get(), nullptr, &pqSrv)) && pqSrv);
+
+            D3D11_TEXTURE2D_DESC pod = pd;
+            pod.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            pod.BindFlags = D3D11_BIND_RENDER_TARGET;
+            ComPtr<ID3D11Texture2D> pqOut;
+            ComPtr<ID3D11RenderTargetView> pqRtv;
+            CHECK(SUCCEEDED(dev->CreateTexture2D(&pod, nullptr, &pqOut)) && pqOut);
+            CHECK(SUCCEEDED(dev->CreateRenderTargetView(pqOut.Get(), nullptr, &pqRtv)) && pqRtv);
+
+            D3D11_TEXTURE2D_DESC psd = pod;
+            psd.Usage = D3D11_USAGE_STAGING;
+            psd.BindFlags = 0;
+            psd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            ComPtr<ID3D11Texture2D> pqStage;
+            CHECK(SUCCEEDED(dev->CreateTexture2D(&psd, nullptr, &pqStage)) && pqStage);
+
+            rcs::QuadRenderer pqQuad;
+            CHECK(pqQuad.Init(dev.Get()));
+            pqQuad.Draw(ctx.Get(), pqSrv.Get(), pqRtv.Get(), 6, 2, 0, 0, 6, 2, rcs::QuadRenderer::Blend::Opaque, 0, 0,
+                        0, 1, 1, rcs::QuadRenderer::HdrInput::Pq10, 3.0f);
+            ctx->CopyResource(pqStage.Get(), pqOut.Get());
+            D3D11_MAPPED_SUBRESOURCE pmap{};
+            CHECK(SUCCEEDED(ctx->Map(pqStage.Get(), 0, D3D11_MAP_READ, 0, &pmap)) && pmap.pData);
+            if (pmap.pData) {
+                const auto* base = static_cast<const uint8_t*>(pmap.pData);
+                for (int y = 0; y < 2; ++y) {
+                    const uint8_t* row = base + size_t(y) * pmap.RowPitch;
+                    for (int x = 0; x < 6; ++x) {
+                        const rcs::Pq10Rgb qIn{float(q10(cols[x].r)) / 1023.0f, float(q10(cols[x].g)) / 1023.0f,
+                                               float(q10(cols[x].b)) / 1023.0f};
+                        const auto exp = rcs::Pq10ToSdrSrgb(qIn, 3.0f);
+                        const int expB = int(std::lround(exp.b * 255.0f));
+                        const int expG = int(std::lround(exp.g * 255.0f));
+                        const int expR = int(std::lround(exp.r * 255.0f));
+                        const int expA = int(std::lround((float(cols[x].a2) / 3.0f) * 255.0f));
+                        CHECK(std::abs(int(row[x * 4 + 0]) - expB) <= 1);
+                        CHECK(std::abs(int(row[x * 4 + 1]) - expG) <= 1);
+                        CHECK(std::abs(int(row[x * 4 + 2]) - expR) <= 1);
+                        CHECK(std::abs(int(row[x * 4 + 3]) - expA) <= 1);
+                    }
+                    // Monotonicity across 0 < 80 < 240 < 1000 < 4000 nits and BT.2020 red boost over neutral 240 nit.
+                    CHECK(row[0 * 4 + 2] == 0);
+                    CHECK(row[1 * 4 + 2] < row[2 * 4 + 2] && row[2 * 4 + 2] < row[3 * 4 + 2] &&
+                          row[3 * 4 + 2] < row[4 * 4 + 2]);
+                    CHECK(row[5 * 4 + 2] > row[2 * 4 + 2] + 10 && row[5 * 4 + 1] == 0 && row[5 * 4 + 0] == 0);
+                }
+                ctx->Unmap(pqStage.Get(), 0);
+            }
+        }
+    }
     std::printf("streamer cross-GPU/encoder/HDR/display compatibility regressions: ok\n");
+}
+
+void TestNetworkOptDefaults() {
+    // Pure helpers behind the two default-on network knobs (video_sender.h).
+    CHECK(rcs::JointFecEncoderBudgetKbps(0, 12) == 0);
+    CHECK(rcs::JointFecEncoderBudgetKbps(100'000, 0) == 100'000);
+    CHECK(rcs::JointFecEncoderBudgetKbps(100'000, 5) == 95'238);   // group 20 -> /1.05
+    CHECK(rcs::JointFecEncoderBudgetKbps(100'000, 12) == 88'889);  // group 8  -> /1.125
+    CHECK(rcs::JointFecEncoderBudgetKbps(1'000, 12) == 1'000);     // 1 Mbps floor
+    CHECK(rcs::QueuePacingScale(-1.0, 5.0) == 1.0);                // no telemetry
+    CHECK(rcs::QueuePacingScale(std::numeric_limits<double>::quiet_NaN(), 5.0) == 1.0);
+    CHECK(rcs::QueuePacingScale(8.0, 4.0) == 1.0);                 // floor + 4 ms: no trim yet
+    CHECK(std::fabs(rcs::QueuePacingScale(11.5, 4.0) - (1.0 - 0.08 * ((11.5 - 4.0 - 4.0) / 11.0))) < 1e-12);
+    CHECK(std::fabs(rcs::QueuePacingScale(30.0, 4.0) - 0.92) < 1e-12);   // capped at -8%
+    CHECK(std::fabs(rcs::QueuePacingScale(19.0, -1.0) - 0.92) < 1e-12);  // unknown floor -> 0 ms
+
+    // Constructor env plumbing: unset => both knobs on, "0" => off. Every override is scoped
+    // so the result does not depend on the process environment and leaks nothing to neighbors.
+    SenderLoopbackPair loop;
+    CHECK(loop.Open());
+    loop.Start();
+    {
+        ScopedEnv fecUnset("RINCAST_FEC_JOINT_BUDGET", "");
+        ScopedEnv pacingUnset("RINCAST_QUEUE_PACING", "");
+        rcs::VideoSender dflt(loop.sendConn.get(), rc::kVrStreamId, rc::VideoCodec::HEVC, 100'000,
+                              /*fecPercent=*/5, /*adaptive=*/false);
+        CHECK(dflt.CurrentFecPercent() == 5);
+        CHECK(dflt.TargetBitrateKbps() == 95'238);  // 100 Mbps wire budget / 1.05 at 5% FEC
+    }
+    {
+        ScopedEnv fecOff("RINCAST_FEC_JOINT_BUDGET", "0");
+        rcs::VideoSender off(loop.sendConn.get(), rc::kVrStreamId, rc::VideoCodec::HEVC, 100'000,
+                             /*fecPercent=*/5, /*adaptive=*/false);
+        CHECK(off.TargetBitrateKbps() == 100'000);
+    }
+
+    // Closed loop under the unset (= on) environment: Send() must bill the burst token bucket
+    // at the queue-trimmed pacing rate, on top of the joint-FEC-reduced target, and the "0"
+    // opt-out must skip the trim. The bucket publishes the next-frame clock, so the backlog
+    // read right after Send exposes the pacing rate Send() actually handed the packetizer.
+    const size_t maxHdr = std::max(sizeof(rc::VideoFragmentHeader), sizeof(rc::VideoParityHeader));
+    rc::VrFrameMetadata meta{};
+    const size_t fragPayload = loop.sendConn->MaxPayload() - maxHdr;
+    constexpr size_t kProbeFrags = 5;
+    const size_t probeTotal = kProbeFrags * fragPayload;
+    rcs::EncodedFrame probe{};
+    probe.keyframe = true;
+    probe.timestamp = 1;
+    probe.data.assign(probeTotal - 2 - sizeof(meta), 0x5A);
+    const uint32_t probeMaxKbps = 2'000;
+    constexpr int64_t kSimT0Ns = 1'000'000'000LL;
+    constexpr int64_t kSimStepNs = 100'000'000LL;
+
+    // Feedback sequence: a 2 ms floor first, then 25 ms and 40 ms queue samples. The EMA
+    // lands at 22.72 ms against a 2.02 ms floor: 20.7 ms excess stays under Balanced's dip
+    // line (max(45 + 12, floor + 25) = 57 ms) so the guard holds the target, and is past
+    // floor + 15 ms so QueuePacingScale is pinned at its 0.92 cap.
+    auto runProbe = [&](rcs::VideoSender& sender, int64_t& backlogNs, int64_t& elapsedNs) {
+        sender.SetPacingMode(3, 20'000'000LL);
+        rc::VideoFeedbackPayload fb{};
+        fb.streamId = rc::kVrStreamId;
+        fb.fragmentsReceived = 100;
+        fb.queueDelayMs = 2.0f;
+        sender.OnFeedback(fb, kSimT0Ns);
+        fb.queueDelayMs = 25.0f;
+        sender.OnFeedback(fb, kSimT0Ns + kSimStepNs);
+        fb.queueDelayMs = 40.0f;
+        sender.OnFeedback(fb, kSimT0Ns + 2 * kSimStepNs);
+        const int64_t sendStartNs = rc::NowNs();
+        const bool sent = sender.Send(probe, &meta, sizeof(meta), 0, 0.5, false);
+        backlogNs = sender.SendBacklogNs();
+        elapsedNs = rc::NowNs() - sendStartNs;
+        CHECK(sent);
+    };
+    auto expectedDebtNs = [&](uint32_t pacingKbps) {
+        const double nsPerByte = 8e6 / double(pacingKbps);
+        return std::min<int64_t>(int64_t(double(rcs::FrameWireBytes(fragPayload, probeTotal, 5)) * nsPerByte),
+                                 40'000'000LL);
+    };
+
+    // Scheduling preemption between Send() and the backlog read shrinks the published
+    // backlog and grows elapsed by the same amount. The trimmed-vs-untrimmed bill gap is
+    // only ~2 ms, so retry on a fresh sender until a sample lands with a small elapsed
+    // time; with a clean sample the trimmed bill is provably above the untrimmed one.
+    constexpr int64_t kCleanProbeNs = 500'000;
+    constexpr int kMaxProbeAttempts = 8;
+    int64_t backlogOn = 0, elapsedOn = 0;
+    uint32_t trimmedKbps = 0, untrimmedKbps = 0;
+    for (int attempt = 0; attempt < kMaxProbeAttempts; ++attempt) {
+        ScopedEnv fecUnset("RINCAST_FEC_JOINT_BUDGET", "");
+        ScopedEnv pacingUnset("RINCAST_QUEUE_PACING", "");
+        rcs::VideoSender on(loop.sendConn.get(), rc::kVrStreamId, rc::VideoCodec::HEVC, probeMaxKbps,
+                            /*fecPercent=*/5, /*adaptive=*/false);
+        CHECK(on.CurrentFecPercent() == 5);
+        CHECK(on.TargetBitrateKbps() == rcs::JointFecEncoderBudgetKbps(probeMaxKbps, 5));
+        // Snapshot the pre-send pacing inputs: WireCeiling updates m_wireCapKbps from the probe frame.
+        const uint32_t preTargetKbps = on.TargetBitrateKbps();
+        const int preFecPercent = on.CurrentFecPercent();
+        runProbe(on, backlogOn, elapsedOn);
+
+        const double ema1 = rcs::UpdateQueueEmaMs(2.0, 25.0, 0.1);
+        const double ema2 = rcs::UpdateQueueEmaMs(ema1, 40.0, 0.1);
+        const double floor1 = rcs::StepQueueBaselineMs(2.0, ema1, 0.1);
+        const double floor2 = rcs::StepQueueBaselineMs(floor1, ema2, 0.1);
+        const double scale = rcs::QueuePacingScale(ema2, floor2);
+        CHECK(std::fabs(on.Stats().queueMs - ema2) < 1e-9);
+        CHECK(std::fabs(scale - 0.92) < 1e-12);
+        const uint32_t paceBase = rcs::PaceBaseKbps(3, probeMaxKbps, preTargetKbps);
+        // measuredOverhead is still 1.0 here: no frame had been billed by the wire ceiling yet.
+        untrimmedKbps = rcs::PaceWireRateKbps(paceBase, preFecPercent, 1.0);
+        trimmedKbps = std::max<uint32_t>(1000u, uint32_t(double(untrimmedKbps) * scale + 0.5));
+        if (elapsedOn <= kCleanProbeNs) break;
+    }
+    const int64_t trimmedDebtNs = expectedDebtNs(trimmedKbps);
+    const int64_t untrimmedDebtNs = expectedDebtNs(untrimmedKbps);
+    CHECK(trimmedKbps < untrimmedKbps);
+    CHECK(trimmedDebtNs > untrimmedDebtNs + 1'500'000LL);  // fixture: the trim moves the bill by > 1.5 ms
+    CHECK(elapsedOn <= kCleanProbeNs);                          // clean sample: no preemption hid the trim gap
+    CHECK(backlogOn > 0);
+    CHECK(backlogOn > untrimmedDebtNs);                         // trimmed bill, not the untrimmed one
+    CHECK(backlogOn <= trimmedDebtNs);                          // never more than the trimmed bill
+    CHECK(backlogOn + elapsedOn >= trimmedDebtNs - 100'000LL);  // the clock was anchored from that bill
+
+    int64_t backlogOff = 0, elapsedOff = 0;
+    {
+        ScopedEnv fecUnset("RINCAST_FEC_JOINT_BUDGET", "");
+        ScopedEnv pacingOff("RINCAST_QUEUE_PACING", "0");
+        rcs::VideoSender off(loop.sendConn.get(), rc::kVrStreamId, rc::VideoCodec::HEVC, probeMaxKbps,
+                             /*fecPercent=*/5, /*adaptive=*/false);
+        // The FEC knob is still on; only the queue trim is opted out.
+        CHECK(off.TargetBitrateKbps() == rcs::JointFecEncoderBudgetKbps(probeMaxKbps, 5));
+        runProbe(off, backlogOff, elapsedOff);
+    }
+    CHECK(backlogOff > 0);
+    CHECK(backlogOff <= untrimmedDebtNs);
+    CHECK(backlogOff + elapsedOff >= untrimmedDebtNs - 100'000LL);
+    CHECK(backlogOn > backlogOff);
+
+    loop.Stop();
+    std::printf("network opt defaults (joint FEC budget, queue pacing): ok\n");
+}
+
+void TestRecoveryEpisodeDedup() {
+    // P1-1: "requestKeyframe" retries that land after BeginFrame() consumed the first request
+    // and before Send() commits that recovery frame are the SAME episode. The armed timestamp
+    // must keep blocking repeats so one loss cannot arm a second recovery frame or feed the
+    // guard again (which used to produce back-to-back recovery frames).
+    SenderLoopbackPair loop;
+    CHECK(loop.Open());
+    loop.Start();
+
+    MockEncoder enc;
+    rcs::EncoderConfig ec{};
+    ec.bitrateKbps = 100'000;
+    CHECK(enc.Init(nullptr, ec));
+    enc.allowInvalidate = true;
+
+    rcs::VideoSender sender(loop.sendConn.get(), rc::kVrStreamId, rc::VideoCodec::HEVC, 100'000,
+                            /*fecPercent=*/5, /*adaptive=*/false);
+    sender.SetPacingMode(1, 0);
+    rc::VrFrameMetadata meta{};
+
+    auto pushFrame = [&](bool expectKeyframe, bool expectRecovery) {
+        const bool kf = sender.BeginFrame(enc);
+        CHECK(kf == expectKeyframe);
+        rcs::EncodedFrame ef{};
+        CHECK(enc.Encode(nullptr, kf, ef));
+        const bool rec = sender.TakeRecovery();
+        CHECK(rec == expectRecovery);
+        CHECK(sender.Send(ef, &meta, sizeof(meta), 0, 1.0, rec));
+    };
+    pushFrame(true, false);   // frame 1: startup keyframe
+    pushFrame(false, false);  // frame 2: normal
+
+    const int64_t simNow = rc::NowNs();
+    rc::VideoFeedbackPayload lossFb{};
+    lossFb.streamId = rc::kVrStreamId;
+    lossFb.requestKeyframe = 1;
+    lossFb.framesLost = 1;
+    lossFb.fragmentsReceived = 100;
+    lossFb.fragmentsLost = 1;
+    lossFb.lastCompleteFrame = 2;
+    lossFb.lastGoodFrame = 1;
+    lossFb.queueDelayMs = 2.0f;
+
+    sender.OnFeedback(lossFb, simNow);
+    CHECK(sender.WantsFrame() == true);
+    // Frame 3: BeginFrame consumes the pending request and marks the frame as recovery.
+    CHECK(sender.BeginFrame(enc) == false);
+    CHECK(sender.TakeRecovery() == true);
+    // Two retries of the same request arrive while frame 3 is still being encoded.
+    sender.OnFeedback(lossFb, simNow + 5'000'000LL);
+    sender.OnFeedback(lossFb, simNow + 10'000'000LL);
+    rcs::EncodedFrame ef3{};
+    CHECK(enc.Encode(nullptr, false, ef3));
+    CHECK(sender.Send(ef3, &meta, sizeof(meta), 0, 1.0, true));
+
+    // No second episode was armed: the next frame is neither requested nor a recovery frame.
+    CHECK(sender.WantsFrame() == false);
+    CHECK(sender.BeginFrame(enc) == false);
+    CHECK(sender.TakeRecovery() == false);
+    rcs::EncodedFrame ef4{};
+    CHECK(enc.Encode(nullptr, false, ef4));
+    CHECK(sender.Send(ef4, &meta, sizeof(meta), 0, 1.0, false));
+
+    CHECK(enc.invalidatedTimestamps.size() == 1);  // one loss episode, one invalidate
+    CHECK(loop.WaitForAll(loop.sendConn->Stats().packetsSent, 4, 1500));
+    {
+        std::lock_guard lock(loop.mutex);
+        CHECK(loop.frames.size() == 4);
+        if (loop.frames.size() == 4) {
+            CHECK((loop.frames[0].flags & rc::kVideoKeyframe) != 0);
+            CHECK((loop.frames[2].flags & rc::kVideoRecovery) != 0);
+            CHECK((loop.frames[3].flags & rc::kVideoRecovery) == 0);
+        }
+    }
+    loop.Stop();
+    std::printf("recovery episode dedup (armed between BeginFrame and Send): ok\n");
 }
 
 void TestLatencyQualityAuditRegressions() {
@@ -3781,7 +5216,7 @@ void TestLatencyQualityAuditRegressions() {
         CHECK(sender.CurrentFecPercent() == 5);
         // 5 -> 0 is not one step: the 2% rung stays as a cheap guard until the path has proven
         // itself idle (no loss AND no fragment the parity reassembled), so reaching the user's
-        // floor costs one more step interval here than before that rung existed.
+        // floor (basePercent=0 here) costs one more step interval.
         for (int i = 0; i < 60; ++i) sendNoQueueFb(100, 0);
         CHECK(sender.CurrentFecPercent() == 2);
         for (int i = 0; i < 60; ++i) sendNoQueueFb(100, 0);
@@ -3804,7 +5239,7 @@ void TestLatencyQualityAuditRegressions() {
         td.SampleDesc.Count = 1;
         td.Usage = D3D11_USAGE_DEFAULT;
         td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-        // Float16(0.2) = 0x3266 -> Reinhard + sRGB ~= 0.4452 -> BT.709 limited Y ~= 113 (linear would be ~60).
+        // Float16(0.2) = 0x3266 -> SDR-preserving shoulder (0.2 < knee 0.8) + sRGB ~= 0.4845 -> BT.709 limited Y ~= 122 (+dither 121-123; linear would be ~60).
         std::vector<uint16_t> hdrPixels(size_t(td.Width) * td.Height * 4, 0x3266);
         D3D11_SUBRESOURCE_DATA init{hdrPixels.data(), td.Width * 8, 0};
         ComPtr<ID3D11Texture2D> hdrTex;
@@ -3832,11 +5267,452 @@ void TestLatencyQualityAuditRegressions() {
             const uint8_t yLeft = row[kEyeW / 2];
             const uint8_t yRight = row[kEyeW + kEyeW / 2];
             ctx->Unmap(staging.Get(), 0);
-            CHECK(yLeft >= 105 && yLeft <= 122);
-            CHECK(yRight >= 105 && yRight <= 122);
+            CHECK(yLeft >= 115 && yLeft <= 125);
+            CHECK(yRight >= 115 && yRight <= 125);
         }
     }
     std::printf("streamer latency/quality audit regressions (no-queue FEC, HDR foveator): ok\n");
+}
+
+// The Audio page's level meters: a lock-free peak between the audio threads and the reader,
+// and the needle that holds a top for a moment and then falls at a steady pace.
+void TestAudioLevelMeter() {
+    using rcs::audio::MeterNeedle;
+    using rcs::audio::PeakAccumulator;
+
+    // The peak keeps the loudest sample and starts over after a take.
+    PeakAccumulator peak;
+    CHECK(peak.Take() == 0.f);
+    peak.Push(0.25f);
+    peak.Push(0.5f);
+    peak.Push(0.3f);
+    CHECK(std::fabs(peak.Take() - 0.5f) < 1e-6f);
+    CHECK(peak.Take() == 0.f);
+    // Silence, negatives and NaN raise nothing; a reset empties it.
+    peak.Push(0.f);
+    peak.Push(-1.f);
+    peak.Push(std::numeric_limits<float>::quiet_NaN());
+    CHECK(peak.Take() == 0.f);
+    peak.Push(1.f);
+    peak.Reset();
+    CHECK(peak.Take() == 0.f);
+
+    // A reader racing the audio thread always reads a real peak: never negative, never above
+    // full scale, and not always empty while samples are flowing.
+    {
+        PeakAccumulator shared;
+        std::atomic<bool> done{false};
+        std::thread audioThread([&] {
+            for (int i = 1; i <= 200000; ++i) shared.Push(float(i % 1000) / 1000.f);
+            done.store(true, std::memory_order_release);
+        });
+        int raised = 0;
+        bool inRange = true;
+        while (!done.load(std::memory_order_acquire)) {
+            const float taken = shared.Take();
+            inRange = inRange && taken >= 0.f && taken <= 1.f;
+            if (taken > 0.f) ++raised;
+        }
+        audioThread.join();
+        CHECK(inRange);
+        CHECK(raised > 0);
+    }
+
+    // Read-outs arrive 20 times a second.
+    const float kStepNs = 50'000'000.f;
+    // Silence reads empty; a full-scale sample reads full.
+    MeterNeedle needle;
+    CHECK(needle.Step(0.f, kStepNs) == 0.f);
+    CHECK(std::fabs(needle.Step(1.f, kStepNs) - 1.f) < 1e-6f);
+    // Half scale is about -6 dB: nine tenths of a meter that reaches down to -60 dB.
+    MeterNeedle half;
+    const float atHalf = half.Step(0.5f, kStepNs);
+    CHECK(atHalf > 0.89f && atHalf < 0.91f);
+    // A top stays for 100 ms, whatever arrives after it...
+    CHECK(half.Step(0.f, kStepNs) == atHalf);
+    CHECK(half.Step(0.f, kStepNs) == atHalf);
+    // ...then falls 24 dB a second: 1.2 dB a read-out, 2% of the meter. A quieter sample
+    // does not slow that.
+    const float fallen = half.Step(0.f, kStepNs);
+    CHECK(std::fabs((atHalf - fallen) - 0.02f) < 1e-4f);
+    CHECK(std::fabs(half.Step(0.1f, kStepNs) - (fallen - 0.02f)) < 1e-4f);
+    // The same loud sample brings it straight back and starts the hold over.
+    CHECK(half.Step(0.5f, kStepNs) == atHalf);
+    CHECK(half.Step(0.f, kStepNs) == atHalf);
+    // A long gap counts as at most a second, so the needle never jumps down in one step.
+    MeterNeedle gap;
+    CHECK(gap.Step(1.f, kStepNs) == 1.f);
+    CHECK(gap.Step(0.f, 3.6e12f) == 1.f);
+    CHECK(std::fabs(gap.Step(0.f, 3.6e12f) - (1.f - 24.f / 60.f)) < 1e-5f);
+    // Silence brings it to the floor, where it stays; a loud sample lifts it at once.
+    for (int i = 0; i < 200; ++i) needle.Step(0.f, kStepNs);
+    CHECK(needle.Step(0.f, kStepNs) == 0.f);
+    CHECK(needle.Step(1.f, kStepNs) == 1.f);
+    // A NaN peak or a NaN gap never reaches the bar.
+    const float poisoned = needle.Step(std::numeric_limits<float>::quiet_NaN(),
+                                       std::numeric_limits<float>::quiet_NaN());
+    CHECK(std::isfinite(poisoned) && poisoned == 1.f);
+    CHECK(std::isfinite(needle.Step(0.5f, std::numeric_limits<float>::quiet_NaN())));
+
+    // The ten-second line's level: the loudest sample of a block and how many were at full scale.
+    {
+        using rcs::audio::BlockLevel;
+        using rcs::audio::LevelWindow;
+        uint64_t atFullScale = 123;
+        // Silence reads empty, with nothing at full scale...
+        const int16_t silence[4] = {0, 0, 0, 0};
+        CHECK(BlockLevel(silence, 4, atFullScale) == 0.f);
+        CHECK(atFullScale == 0);
+        // ...half scale reads half, which is -6.0 dB; a quieter sample beside it changes nothing.
+        const int16_t halfScale[3] = {16384, -8192, 0};
+        const float half = BlockLevel(halfScale, 3, atFullScale);
+        CHECK(std::fabs(half - 0.5f) < 1e-6f);
+        CHECK(atFullScale == 0);
+        CHECK(rcs::audio::PeakDbText(half) == "-6.0");
+        // The ceiling is 32767 on either side of zero, and -32768 reads as the top.
+        const int16_t loud[4] = {32767, -32768, 5, -32767};
+        CHECK(std::fabs(BlockLevel(loud, 4, atFullScale) - 1.f) < 1e-6f);
+        CHECK(atFullScale == 3);
+        CHECK(rcs::audio::PeakDbText(1.f) == "0.0");
+        CHECK(rcs::audio::PeakDbText(0.9999f) == "0.0");  // a hair below full scale: no "-0.0"
+        CHECK(rcs::audio::PeakDbText(0.f) == "-inf");
+        CHECK(rcs::audio::PeakDbText(std::numeric_limits<float>::quiet_NaN()) == "-inf");
+        // A window keeps its loudest block and adds up the ceiling counts; a NaN block adds its
+        // count and no peak; a reset empties it.
+        LevelWindow window;
+        CHECK(window.PeakDbText() == "-inf" && window.AtCeiling() == 0);
+        window.Add(0.25f, 0);
+        window.Add(0.5f, 2);
+        window.Add(0.3f, 3);
+        window.Add(std::numeric_limits<float>::quiet_NaN(), 1);
+        CHECK(std::fabs(window.Peak() - 0.5f) < 1e-6f);
+        CHECK(window.AtCeiling() == 6);
+        CHECK(window.PeakDbText() == "-6.0");
+        window.Reset();
+        CHECK(window.Peak() == 0.f && window.AtCeiling() == 0 && window.PeakDbText() == "-inf");
+    }
+    std::printf("audio level meter (peak, hold, fall, ten-second level): ok\n");
+}
+
+// The headset's keyboard shows the input method of the window in front: what a layout and its
+// answer mean, which keys switch it over, and what the watcher passes on.
+void TestImeState() {
+    using rcs::input::ClassifyIme;
+    using rcs::input::ImeBlindness;
+    using rcs::input::ImeLabel;
+    using rcs::input::ImeMode;
+    using rcs::input::ImeReading;
+    using rcs::input::ImeState;
+    using rcs::input::ImeToggleKeys;
+    using rcs::input::ImeToggleLabel;
+    using rcs::input::Describe;
+    using rcs::input::kErrorAccessDenied;
+    using rcs::input::kErrorTimeout;
+    using rcs::input::WhyImeUnknown;
+    using Keys = std::vector<uint16_t>;
+
+    // A layout without an input method types letters as pressed, asked or not.
+    const ImeState english = ClassifyIme(0x0409, false, 0);
+    CHECK(english.mode == ImeMode::Alphanumeric && english.lang.empty());
+    CHECK(std::string(english.ModeName()) == "alphanumeric");
+    // Chinese, with the input method writing its own script...
+    const ImeState zh = ClassifyIme(0x0804, true, rcs::input::kImeNativeMode);
+    CHECK(zh.mode == ImeMode::Native && zh.lang == "zh");
+    // ...and switched to letters: the same layout, a different mode.
+    const ImeState zhLetters = ClassifyIme(0x0804, true, 0);
+    CHECK(zhLetters.mode == ImeMode::Alphanumeric && zhLetters.lang == "zh");
+    CHECK(!(zh == zhLetters));
+    // Of an answer only the native flag says "own script"; the rest are shape and punctuation.
+    CHECK(ClassifyIme(0x0804, true, 0x0400).mode == ImeMode::Alphanumeric);
+    CHECK(ClassifyIme(0x0804, true, 0x0409).mode == ImeMode::Native);
+    // A window that may not be asked (it runs as administrator) is unknown, never "letters".
+    const ImeState refused = ClassifyIme(0x0804, false, 0);
+    CHECK(refused.mode == ImeMode::Unknown && refused.lang == "zh");
+    CHECK(std::string(refused.ModeName()) == "unknown");
+    // Every layout of a language, by its language part alone.
+    CHECK(ClassifyIme(0x0C04, true, 1).lang == "zh");
+    CHECK(ClassifyIme(0x1004, true, 1).lang == "zh");
+    CHECK(ClassifyIme(0x0411, true, 1).lang == "ja");
+    CHECK(ClassifyIme(0x0412, true, 1).lang == "ko");
+    CHECK(ClassifyIme(0, true, 1).mode == ImeMode::Alphanumeric);
+
+    // Which keys switch it over: Shift for Chinese, Hangul for Korean, the next input method
+    // for the rest.
+    CHECK(ImeToggleKeys(0x0804) == Keys{0x10});
+    CHECK(ImeToggleKeys(0x0412) == Keys{0x15});
+    CHECK(ImeToggleKeys(0x0411) == Keys({0x5B, 0x20}));
+    CHECK(ImeToggleKeys(0x0409) == Keys({0x5B, 0x20}));
+
+    // The log names those keys, and names a state by its language and mode.
+    CHECK(ImeToggleLabel(0x0804) == "Shift");
+    CHECK(ImeToggleLabel(0x0412) == "Hangul");
+    CHECK(ImeToggleLabel(0x0411) == "Win+Space");
+    CHECK(ImeLabel(zh) == "zh native");
+    CHECK(ImeLabel(zhLetters) == "zh alphanumeric");
+    CHECK(ImeLabel(english) == "alphanumeric");
+    // And it says why a window could not be read: one cause for each way the question fails.
+    ImeReading reading;
+    reading.langId = 0x0804;
+    CHECK(WhyImeUnknown(zh, reading) == ImeBlindness::None);
+    CHECK(WhyImeUnknown(refused, reading) == ImeBlindness::NoInputMethod);
+    reading.hasImeWindow = true;
+    reading.error = kErrorAccessDenied;
+    CHECK(WhyImeUnknown(refused, reading) == ImeBlindness::HigherPrivilege);
+    reading.error = kErrorTimeout;
+    CHECK(WhyImeUnknown(refused, reading) == ImeBlindness::Busy);
+    reading.error = 0;
+    CHECK(WhyImeUnknown(refused, reading) == ImeBlindness::Silent);
+    CHECK(std::string(Describe(ImeBlindness::None)).empty());
+    CHECK(std::string(Describe(ImeBlindness::HigherPrivilege)).find("administrator") != std::string::npos);
+    std::printf("input method state (layout, answer, switch keys, unreadable window): ok\n");
+}
+
+void TestTeardownQueueContracts() {
+    {
+        rcs::TeardownQueue q;
+        int ran = 0;
+        q.Post([&] { ran++; });
+        CHECK(ran == 1);
+        CHECK(!q.Running());
+    }
+    {
+        rcs::TeardownQueue q;
+        q.Start();
+        CHECK(q.Running());
+        std::mutex mu;
+        std::vector<int> order;
+        for (int i = 0; i < 8; i++) {
+            q.Post([&, i] {
+                std::lock_guard lock(mu);
+                order.push_back(i);
+            });
+        }
+        q.Stop();
+        CHECK(!q.Running());
+        CHECK(order.size() == 8);
+        for (int i = 0; i < 8 && i < int(order.size()); i++) CHECK(order[size_t(i)] == i);
+        q.Stop();
+    }
+    {
+        rcs::TeardownQueue q;
+        q.Start();
+        std::atomic<int> ran{0};
+        q.Post([] { throw std::runtime_error("boom"); });
+        q.Post([&] { ran++; });
+        q.Stop();
+        CHECK(ran.load() == 1);
+        CHECK(q.Errors() >= 1);  // the worker survived the throw and counted it (Loop catch(...) path)
+    }
+    {
+        rcs::TeardownQueue q;
+        q.Start();
+        std::promise<void> gate;
+        q.Post([&] { gate.get_future().wait(); });
+        std::atomic<int> after{0};
+        q.Post([&] { after++; });
+        CHECK(after.load() == 0);
+        gate.set_value();
+        q.Stop();
+        CHECK(after.load() == 1);
+    }
+    std::printf("teardown queue (inline, FIFO, drain, exception, async): ok\n");
+}
+
+// Bounded poll: returns true when pred() became true within maxMs (1 ms ticks). Used everywhere a
+// worker thread's asynchronous completion must be observed; a timeout is a CHECK failure, never a
+// hang - the suite must stay runnable under parallel gate load.
+static bool WaitUntilBounded(const std::function<bool()>& pred, int maxMs) {
+    for (int i = 0; i < maxMs; i++) {
+        if (pred()) return true;
+        rc::SleepMs(1);
+    }
+    return pred();
+}
+
+void TestTeardownQueueSelfStopContract() {
+    // R32-G new-semantics regression for teardown_queue.h (zero-coverage area flagged by the D/H
+    // reviews): generation-scoped stop latch, Stop() from inside a task, Start-after-Stop revival,
+    // and the immortal RetirePool contract.
+
+    // (1) A task calls Stop() on its own queue: must not deadlock and must not terminate. Stop on
+    //     the worker thread only latches this generation; the queued remainder of the same
+    //     generation still drains (Stop = "drain then stop", not "abort"), SelfStopped() reports
+    //     the handover, and Post while not running executes inline so nothing is ever lost.
+    {
+        rcs::TeardownQueue q;
+        q.Start();
+        std::atomic<bool> stoppedFromTask{false};
+        std::atomic<int> tail{0};
+        q.Post([&] { q.Stop(); stoppedFromTask = true; });
+        q.Post([&] { tail++; });
+        q.Post([&] { tail++; });
+        CHECK(WaitUntilBounded([&] { return tail.load() == 2; }, 2000));  // drain after self-Stop
+        CHECK(stoppedFromTask.load());
+        CHECK(q.SelfStopped());
+        int inlineRan = 0;
+        q.Post([&] { inlineRan++; });  // queue is stopped again -> inline execution, never dropped
+        CHECK(inlineRan == 1);
+        // An off-thread Stop() afterwards must take over the abandoned handle and return.
+        CHECK(WaitUntilBounded([&] { return !q.Running(); }, 2000));
+        q.Stop();
+        CHECK(!q.Running());
+    }
+
+    // (2) The P1-4 window: an off-thread Stop() is blocked joining a busy worker while Start() and
+    //     new Posts overlap it. Requirement: the old worker still leaves (its generation's latch is
+    //     never undone by the newer Start), the blocked join returns in bounded time, and every
+    //     posted task runs exactly once - the queued tail task is migrated to the new generation,
+    //     not dropped and not double-run.
+    {
+        rcs::TeardownQueue q2;
+        q2.Start();
+        std::atomic<bool> inGate{false};
+        std::promise<void> gate;
+        std::shared_future<void> gateFu(gate.get_future());
+        q2.Post([&] { inGate = true; gateFu.wait(); });
+        CHECK(WaitUntilBounded([&] { return inGate.load(); }, 2000));
+        std::atomic<int> tailQ{0}, newQ{0};
+        std::atomic<bool> stopReturned{false};
+        q2.Post([&] { tailQ++; });  // queued behind the blocked task; unrun at Stop time
+        std::thread stopper([&] { q2.Stop(); stopReturned = true; });
+        CHECK(WaitUntilBounded([&] { return !q2.Running(); }, 2000));  // Stop latched + handed over
+        q2.Start();          // overlaps the in-flight join: old handle already moved out
+        CHECK(q2.Running()); // the new generation must not be fooled by the stale latch
+        q2.Post([&] { newQ++; });
+        gate.set_value();    // the old worker wakes here; it must observe gen1 != m_generation and leave
+        CHECK(WaitUntilBounded([&] { return stopReturned.load(); }, 2000));  // bounded join (P1-4)
+        if (stopReturned.load()) stopper.join();
+        else stopper.detach();  // regression path: a hung join must fail the check, not hang the suite
+        q2.Stop();
+        CHECK(tailQ.load() == 1);  // migrated by the generation bump, ran exactly once
+        CHECK(newQ.load() == 1);
+    }
+
+    // (3) A task on its own worker calls Start() after self-Stop(): must be refused (accepting it
+    //     would overwrite the joinable handle of the running thread = std::terminate), must be
+    //     counted in Errors(), and must leave the queue stopped. A later off-thread Start revives
+    //     it by detaching the leftover handle (the self-stopped loop is already exiting).
+    {
+        rcs::TeardownQueue q3;
+        q3.Start();
+        std::atomic<int> selfTasks{0};
+        q3.Post([&] {
+            q3.Stop();
+            q3.Start();  // this IS the worker thread -> refuse, never terminate
+            selfTasks++;
+        });
+        q3.Post([&] { selfTasks++; });
+        CHECK(WaitUntilBounded([&] { return selfTasks.load() == 2; }, 2000));
+        CHECK(q3.Errors() >= 1);   // the refusal is accounted for, not swallowed
+        CHECK(!q3.Running());      // refused -> queue really stayed stopped (no zombie loop)
+        CHECK(q3.SelfStopped());   // diagnostic bit is sticky: Start never clears it (header contract)
+        q3.Start();                // off-thread now: detach leftover, fresh generation
+        CHECK(q3.Running());
+        std::atomic<int> revived{0};
+        q3.Post([&] { revived++; });
+        q3.Stop();
+        CHECK(revived.load() == 1);  // the revived generation executes its work
+    }
+
+    // (4) RetirePool::Global(): the immortal, unordered pool. Contracts tested: the caller never
+    //     runs the task itself (detached threads), a blocked task cannot stall the next teardown,
+    //     WaitIdle is a bounded convergence point, exceptions are counted without killing the pool,
+    //     and an object whose last reference lives in a task is destroyed by the pool, not lost.
+    {
+        rcs::RetirePool& pool = rcs::RetirePool::Global();
+        WaitUntilBounded([&] { return pool.Live() == 0; }, 2000);  // convergence guard (nobody else uses it here)
+        CHECK(pool.Live() == 0);
+        CHECK(pool.Post(nullptr));  // empty task: "no thread needed" is success, not a drop
+        std::atomic<int> ran{0};
+        std::atomic<bool> offThread{true};
+        std::atomic<bool> secondRan{false};
+        std::promise<void> busy;
+        std::shared_future<void> busyFu(busy.get_future());
+        const std::thread::id mainId = std::this_thread::get_id();
+        CHECK(pool.Post([&] {
+            offThread = (std::this_thread::get_id() != mainId);
+            busyFu.wait();  // simulate a slow destructor join
+            ran++;
+        }));
+        CHECK(pool.Post([&] { secondRan = true; ran++; }));
+        // Requirement: per-task threads, no ordering promise - the second teardown must proceed
+        // while the first is still blocked (a FIFO stall here is what R32 P0-4 fixed).
+        CHECK(WaitUntilBounded([&] { return secondRan.load(); }, 2000));
+        busy.set_value();
+        CHECK(pool.WaitIdle(rcs::kRetireWaitMs));
+        CHECK(ran.load() == 2);
+        CHECK(offThread.load());
+        CHECK(pool.Live() == 0);
+        const unsigned e0 = pool.Errors();
+        CHECK(pool.Post([] { throw std::runtime_error("retire boom"); }));
+        CHECK(pool.WaitIdle(rcs::kRetireWaitMs));
+        CHECK(pool.Errors() == e0 + 1);  // counted...
+        int aliveMark = 0;               // ...and the pool keeps accepting work afterwards
+        CHECK(pool.Post([&] { aliveMark = 1; }));
+        CHECK(pool.WaitIdle(rcs::kRetireWaitMs));
+        CHECK(aliveMark == 1);
+        struct Probe {
+            std::atomic<bool>* gone;
+            ~Probe() { gone->store(true); }
+        };
+        std::atomic<bool> destroyed{false};
+        std::promise<void> hold;
+        std::shared_future<void> holdFu(hold.get_future());
+        {
+            // NOTE: construct in place via new - make_shared<Probe>(Probe{...}) would run a
+            // temporary Probe's destructor and set the flag before the task ever starts.
+            auto sp = std::shared_ptr<Probe>(new Probe{&destroyed});
+            CHECK(sp.use_count() == 1);
+            CHECK(pool.Post([sp, holdFu] { holdFu.wait(); }));  // task holds the last reference
+            sp.reset();
+            CHECK(!destroyed.load());  // object must stay alive while its retainer task runs
+            hold.set_value();
+            CHECK(pool.WaitIdle(rcs::kRetireWaitMs));
+        }
+        CHECK(destroyed.load());  // released on the pool thread by the time WaitIdle returns
+        {
+            // R33: the same promise pinned deterministically. Whether WaitIdle() observed a destructor
+            // that had already run is a scheduling race - a machine can win it forever, which is how
+            // Post() releasing the live count before the thread machinery destroyed the closure survived
+            // this long. The destructor itself does not race: it runs on the pool thread synchronously
+            // after the task body returns, so the count it reads is fixed by construction. Post() must
+            // drop the callable (and everything it captured) before Finish(), so a retired object must
+            // still see itself counted.
+            struct CountedProbe {
+                rcs::RetirePool* pool;
+                std::atomic<size_t>* liveAtDtor;
+                ~CountedProbe() { liveAtDtor->store(pool->Live()); }
+            };
+            std::atomic<size_t> liveAtDtor{0};
+            std::atomic<bool> bodyRan{false};
+            auto sp = std::shared_ptr<CountedProbe>(new CountedProbe{&pool, &liveAtDtor});
+            CHECK(pool.Post([sp, &bodyRan] { bodyRan.store(true); }));
+            sp.reset();
+            CHECK(pool.WaitIdle(rcs::kRetireWaitMs));
+            CHECK(bodyRan.load());
+            CHECK(liveAtDtor.load() >= 1);  // retired while still counted, i.e. strictly before idle
+            CHECK(pool.Live() == 0);
+        }
+    }
+
+    std::printf("teardown queue self-stop + generation + retire pool (no deadlock, bounded join, "
+                "revival, inline post, pool isolation): ok\n");
+}
+
+void TestDesktopRebuildBackoff() {
+    CHECK(rcs::ComputeDesktopInitRetryDelayMs(0) == 200);
+    CHECK(rcs::ComputeDesktopInitRetryDelayMs(1) == 400);
+    CHECK(rcs::ComputeDesktopInitRetryDelayMs(2) == 800);
+    CHECK(rcs::ComputeDesktopInitRetryDelayMs(3) == 1600);
+    CHECK(rcs::ComputeDesktopInitRetryDelayMs(4) == 2000);
+    CHECK(rcs::ComputeDesktopInitRetryDelayMs(100) == 2000);
+    for (uint32_t i = 1; i < 64; i++) {
+        const int64_t a = rcs::ComputeDesktopInitRetryDelayMs(i - 1);
+        const int64_t b = rcs::ComputeDesktopInitRetryDelayMs(i);
+        CHECK(b >= a);
+        CHECK(b <= 2000);
+    }
+    std::printf("desktop rebuild backoff (200..2000 capped, monotonic): ok\n");
 }
 
 int main() {
@@ -3850,9 +5726,13 @@ int main() {
     TestVrBridgeHostHapticsRaceAndBurst();
     TestRealGpuFoveatorAndColorConverter();
     TestRealGpuSharedTypelessVrTexture();
+    TestAcquireKeyedDeadline();
+    TestVrDeviceGateBudget();
     TestRealGpuFoveatorHalfTexel();
     TestVrDiagMath();
     TestVideoSenderLiveAndFeedback();
+    TestNetworkOptDefaults();
+    TestRecoveryEpisodeDedup();
     TestLayerReprojection();
     Test10BitPipelineDitherStereoAndSrgb();
     TestSlicedEncodingConfigAndNvencIdr();
@@ -3860,6 +5740,7 @@ int main() {
     TestOscEyeReceiverAndSettings();
     TestMfEncoderBounds();
     TestInputWheelAndFaceShareSanitize();
+    TestInputQueueFreshness();
     TestHttpValidationGuards();
     TestPortMapperParsingGuards();
     TestGameLibraryAndMonitorGuards();
@@ -3877,6 +5758,11 @@ int main() {
     TestExtremeGpuNvencAndLeakSoak();
     TestCrossGpuEncoderDisplayCompatibility();
     TestLatencyQualityAuditRegressions();
+    TestAudioLevelMeter();
+    TestImeState();
+    TestTeardownQueueContracts();
+    TestTeardownQueueSelfStopContract();
+    TestDesktopRebuildBackoff();
     CHECK(rc::RunAudioAecTests());
     {
         // Multi-monitor negative-coordinate virtual desktop cursor mapping & clamping

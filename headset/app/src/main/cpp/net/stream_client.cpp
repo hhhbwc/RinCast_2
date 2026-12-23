@@ -79,6 +79,16 @@ void LogSessionEnd(bool warning, const char* reason, rc::Connection* connection,
                 static_cast<unsigned long long>(stats.packetsRejected), stats.rttMs, path);
 }
 
+thread_local StreamClient* g_activeClientThread = nullptr;
+
+struct ActiveClientThreadGuard {
+    StreamClient* prev;
+    explicit ActiveClientThreadGuard(StreamClient* self) : prev(g_activeClientThread) {
+        g_activeClientThread = self;
+    }
+    ~ActiveClientThreadGuard() { g_activeClientThread = prev; }
+};
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -258,7 +268,11 @@ void Discovery::Run() {
             sweepAt = sweep.size();
         }
         const int n = m_socket.RecvFrom(buf, sizeof(buf), from, 100);
-        if (n <= 0 || !rc::IsLocalSource(from)) continue;
+        if (n <= 0) {
+            if (n < 0 && m_running) rc::SleepMs(50);
+            continue;
+        }
+        if (!rc::IsLocalSource(from)) continue;
         rc::DiscoveryAnnounce a;
         if (!rc::ParseAnnounce(buf, size_t(n), a)) continue;
         DiscoveredPc pc;
@@ -293,6 +307,12 @@ void Discovery::Run() {
 // ---------------------------------------------------------------------------
 
 void StreamClient::Connect(const ConnectTarget& target, const json& hello) {
+    if (g_activeClientThread == this) {
+        // Joining or overwriting m_thread from inside its own callback would AB-BA deadlock
+        // on m_lifecycleMutex or call std::terminate() on the still-joinable m_thread.
+        RC_LOGW("StreamClient::Connect ignored on active client thread");
+        return;
+    }
     std::lock_guard lifecycle(m_lifecycleMutex);
     DisconnectLocked();
     m_running = true;
@@ -311,6 +331,14 @@ void StreamClient::Connect(const ConnectTarget& target, const json& hello) {
 }
 
 void StreamClient::Disconnect() {
+    if (g_activeClientThread == this) {
+        // Called from a callback on m_thread while another thread may already hold
+        // m_lifecycleMutex waiting in m_thread.join(); acquiring m_lifecycleMutex here
+        // would AB-BA deadlock. Signal m_thread to exit and let the caller finish teardown.
+        m_running.store(false);
+        m_state = State::Failed;
+        return;
+    }
     std::lock_guard lifecycle(m_lifecycleMutex);
     DisconnectLocked();
 }
@@ -400,8 +428,14 @@ std::string StreamClient::ServerName() {
 }
 
 void StreamClient::SendControl(const json& message) {
+    std::string payload;
+    try {
+        payload = message.dump(-1, ' ', false, json::error_handler_t::replace);
+    } catch (...) {
+        return;
+    }
     std::lock_guard lock(m_mutex);
-    if (m_connection) m_connection->SendControl(message.dump());
+    if (m_connection) m_connection->SendControl(payload);
 }
 
 void StreamClient::SendBody(const rc::BodyTrackingPayload& b) {
@@ -530,8 +564,9 @@ std::pair<double, double> StreamClient::TakeDecodeQuantiles() {
         if (!m_decodeQuantilesOn.load(std::memory_order_relaxed) || m_decodeCount == 0) return {-1.0, -1.0};
         const uint32_t count = std::min<uint32_t>(m_decodeCount, uint32_t(kDecodeRing));
         samples.reserve(count);
-        for (uint32_t i = m_decodeIdx - count; i < m_decodeIdx; i++) {
-            samples.push_back(double(m_decodeRing[i % kDecodeRing]) / 1000.0);
+        const uint32_t start = m_decodeIdx - count;
+        for (uint32_t k = 0; k < count; ++k) {
+            samples.push_back(double(m_decodeRing[(start + k) % kDecodeRing]) / 1000.0);
         }
         m_decodeCount = 0;
     }
@@ -542,14 +577,38 @@ std::pair<double, double> StreamClient::TakeDecodeQuantiles() {
     return {p50, p95};
 }
 
+StreamClient::DecodeQuantiles StreamClient::PeekDecodeQuantiles() {
+    std::vector<double> samples;
+    {
+        std::lock_guard lock(m_decodeMutex);
+        if (!m_decodeQuantilesOn.load(std::memory_order_relaxed) || m_decodeCount == 0) return {};
+        const uint32_t count = std::min<uint32_t>(m_decodeCount, uint32_t(kDecodeRing));
+        samples.reserve(count);
+        const uint32_t start = m_decodeIdx - count;
+        for (uint32_t k = 0; k < count; ++k) {
+            samples.push_back(double(m_decodeRing[(start + k) % kDecodeRing]) / 1000.0);
+        }
+    }
+    if (samples.empty()) return {};
+    std::sort(samples.begin(), samples.end());
+    DecodeQuantiles q{};
+    q.p50 = samples[size_t((samples.size() - 1) * 50 / 100)];
+    q.p95 = samples[size_t((samples.size() - 1) * 95 / 100)];
+    q.p99 = samples[size_t((samples.size() - 1) * 99 / 100)];
+    return q;
+}
+
 
 void StreamClient::OnPacket(rc::PacketType type, const uint8_t* payload, size_t size) {
     if (!payload) return;
     switch (type) {
         case rc::PacketType::Video:
         case rc::PacketType::VideoParity: {
-            if (size < 1) return;
+            const size_t minSize =
+                type == rc::PacketType::Video ? sizeof(rc::VideoFragmentHeader) : sizeof(rc::VideoParityHeader);
+            if (size < minSize) return;
             const uint8_t streamId = payload[0];
+            if (streamId >= rc::kMaxStreams) return;
             std::shared_ptr<rc::VideoReassembler> r;
             {
                 std::lock_guard lock(m_streamsMutex);
@@ -588,6 +647,9 @@ void StreamClient::OnPacket(rc::PacketType type, const uint8_t* payload, size_t 
                 r->HandleFragment(payload, size);
             else
                 r->HandleParity(payload, size);
+            if (r->HasPendingLoss()) {
+                m_feedbackNow.store(true, std::memory_order_relaxed);
+            }
             break;
         }
         case rc::PacketType::Audio:
@@ -605,22 +667,48 @@ void StreamClient::OnPacket(rc::PacketType type, const uint8_t* payload, size_t 
     }
 }
 
+bool StreamClient::PollReassemblyTimeouts(int64_t nowNs) {
+    bool anyLost = false;
+    {
+        std::lock_guard lock(m_streamsMutex);
+        for (auto& [id, s] : m_streams) {
+            if (!s.reassembler) continue;
+            const int64_t expireNs = StreamReassemblyExpireNs(id, m_remote, m_vpn);
+            if (s.reassembler->Expire(nowNs, expireNs)) {
+                m_pendingKeyframe[id] = true;
+                anyLost = true;
+            }
+        }
+    }
+    if (anyLost) {
+        m_feedbackNow.store(true, std::memory_order_relaxed);
+    }
+    return anyLost;
+}
+
 void StreamClient::SendFeedback() {
     const int64_t now = rc::NowNs();  // shared by the feedback window and the 1 s diagnostic log
     std::vector<rc::VideoFeedbackPayload> feedback;
+    bool emitRxDiag = false;
+    double rxDiagSecs = 0.0;
+    uint64_t rxDiagBytes = 0;
+    uint32_t rxDiagFragRecv = 0, rxDiagFragRecovered = 0, rxDiagFragLost = 0, rxDiagFramesLost = 0;
+    uint32_t rxDiagQueueSamples = 0, rxDiagDecodeSamples = 0, rxDiagNetworkSamples = 0, rxDiagLatencySamples = 0;
+    double rxDiagQueueMs = 0.0, rxDiagDecodeMs = 0.0, rxDiagNetworkMs = 0.0, rxDiagLatencyMs = 0.0;
+    double rxDiagBaseMs = 0.0;
+    bool rxDiagBaseSeen = false;
     {
         std::lock_guard lock(m_streamsMutex);
         const int64_t windowNs = std::max<int64_t>(now - m_lastFeedbackNs, 1'000'000);
         m_lastFeedbackNs = now;
         for (auto& [id, s] : m_streams) {
             if (!s.reassembler) continue;
-            const int64_t expireNs =
-                (id == rc::kVrStreamId && !m_remote && !m_vpn) ? 80'000'000LL : 250'000'000LL;
+            const int64_t expireNs = StreamReassemblyExpireNs(id, m_remote, m_vpn);
             const bool lost = s.reassembler->Expire(now, expireNs);
             const auto st = s.reassembler->TakeStats();
             rc::VideoFeedbackPayload fb{};
             fb.streamId = id;
-            fb.requestKeyframe = (lost || m_pendingKeyframe[id]) ? 1 : 0;
+            fb.requestKeyframe = (lost || st.framesLost > 0 || m_pendingKeyframe[id]) ? 1 : 0;
             m_pendingKeyframe[id] = false;
             fb.lastCompleteFrame = s.reassembler->LastCompleteFrame();
             fb.lastGoodFrame = s.lastGoodFrame;
@@ -644,16 +732,18 @@ void StreamClient::SendFeedback() {
                 m_rxDiagFragLost += st.fragmentsLost;
                 m_rxDiagFramesLost += st.framesLost;
                 if (fb.queueDelayMs >= 0.f) {
-                    m_rxDiagQueueMs += fb.queueDelayMs;
-                    ++m_rxDiagQueueSamples;
+                    const uint32_t queueWeight = st.framesComplete > 0 ? st.framesComplete : 1u;
+                    AccumulateWeightedDiagSample(m_rxDiagQueueMs, m_rxDiagQueueSamples,
+                                                 double(fb.queueDelayMs), queueWeight);
                     m_rxDiagBaseMs = double(s.delay.lastBaseNs) / 1e6;
                     m_rxDiagBaseSeen = true;
                 }
                 if (st.framesComplete > 0) {
-                    m_rxDiagDecodeMs += fb.decodeMs;
-                    m_rxDiagNetworkMs += fb.networkMs;
-                    m_rxDiagLatencyMs += fb.totalLatencyMs;
-                    ++m_rxDiagSamples;
+                    const uint32_t frameWeight = st.framesComplete;
+                    AccumulateWeightedDiagSample(m_rxDiagDecodeMs, m_rxDiagDecodeSamples, fb.decodeMs, frameWeight);
+                    AccumulateWeightedDiagSample(m_rxDiagNetworkMs, m_rxDiagNetworkSamples, fb.networkMs, frameWeight);
+                    AccumulateWeightedDiagSample(m_rxDiagLatencyMs, m_rxDiagLatencySamples, fb.totalLatencyMs, frameWeight);
+                    m_rxDiagSamples += frameWeight;
                 }
             }
             feedback.push_back(fb);
@@ -669,44 +759,63 @@ void StreamClient::SendFeedback() {
                 pending = false;
             }
         }
+        const bool rxDiagActive =
+            m_rxDiagSamples || m_rxDiagBytes || m_rxDiagFragRecv || m_rxDiagFragRecovered || m_rxDiagFragLost ||
+            m_rxDiagFramesLost || m_rxDiagQueueSamples;
+        if (!rxDiagActive) {
+            m_rxDiagStartNs = now;
+        } else if (now - m_rxDiagStartNs >= 1'000'000'000LL) {
+            emitRxDiag = true;
+            rxDiagSecs = double(now - m_rxDiagStartNs) / 1e9;
+            rxDiagBytes = m_rxDiagBytes;
+            rxDiagFragRecv = m_rxDiagFragRecv;
+            rxDiagFragRecovered = m_rxDiagFragRecovered;
+            rxDiagFragLost = m_rxDiagFragLost;
+            rxDiagFramesLost = m_rxDiagFramesLost;
+            rxDiagQueueSamples = m_rxDiagQueueSamples;
+            rxDiagDecodeSamples = m_rxDiagDecodeSamples;
+            rxDiagNetworkSamples = m_rxDiagNetworkSamples;
+            rxDiagLatencySamples = m_rxDiagLatencySamples;
+            rxDiagQueueMs = m_rxDiagQueueMs;
+            rxDiagDecodeMs = m_rxDiagDecodeMs;
+            rxDiagNetworkMs = m_rxDiagNetworkMs;
+            rxDiagLatencyMs = m_rxDiagLatencyMs;
+            rxDiagBaseMs = m_rxDiagBaseMs;
+            rxDiagBaseSeen = m_rxDiagBaseSeen;
+            m_rxDiagStartNs = now;
+            m_rxDiagBytes = m_rxDiagFragRecv = m_rxDiagFragRecovered = m_rxDiagFragLost = 0;
+            m_rxDiagFramesLost = m_rxDiagSamples = m_rxDiagQueueSamples = 0;
+            m_rxDiagDecodeSamples = m_rxDiagNetworkSamples = m_rxDiagLatencySamples = 0;
+            m_rxDiagQueueMs = m_rxDiagDecodeMs = m_rxDiagNetworkMs = m_rxDiagLatencyMs = 0;
+            m_rxDiagBaseMs = 0;
+            m_rxDiagBaseSeen = false;
+        }
     }
 
     // Once per second: log the VR receive side locally, so logcat alone is a complete chain.
-    const bool rxDiagActive =
-        m_rxDiagSamples || m_rxDiagBytes || m_rxDiagFragRecv || m_rxDiagFragRecovered || m_rxDiagFragLost ||
-        m_rxDiagFramesLost || m_rxDiagQueueSamples;
-    if (!rxDiagActive) {
-        m_rxDiagStartNs = now;
-    } else if (now - m_rxDiagStartNs >= 1'000'000'000LL) {
-        const double secs = double(now - m_rxDiagStartNs) / 1e9;
-        const uint32_t fragTotal = m_rxDiagFragRecv + m_rxDiagFragRecovered + m_rxDiagFragLost;
-        const double lossPct = fragTotal ? double(m_rxDiagFragLost) * 100.0 / fragTotal : 0.0;
+    if (emitRxDiag) {
+        const uint32_t fragTotal = rxDiagFragRecv + rxDiagFragRecovered + rxDiagFragLost;
+        const double lossPct = fragTotal ? double(rxDiagFragLost) * 100.0 / fragTotal : 0.0;
         // A81 M3: trailing field = what the relative queue is measured against (raw
         // cross-clock base; a large negative is the clock offset, not a bug). Appended
         // last so the leading fields stay byte-for-byte for "rc vr rx 1s" greps.
         char baseBuf[24];
-        if (m_rxDiagBaseSeen) snprintf(baseBuf, sizeof(baseBuf), "%.1f", m_rxDiagBaseMs);
+        if (rxDiagBaseSeen) snprintf(baseBuf, sizeof(baseBuf), "%.1f", rxDiagBaseMs);
         else snprintf(baseBuf, sizeof(baseBuf), "n/a");
         const uint32_t framesLostRate =
-            m_rxDiagFramesLost ? std::max<uint32_t>(1u, uint32_t(double(m_rxDiagFramesLost) / secs + 0.5)) : 0u;
-        const double queueAvgMs = m_rxDiagQueueSamples ? (m_rxDiagQueueMs / m_rxDiagQueueSamples) : 0.0;
-        const double decodeAvgMs = m_rxDiagSamples ? (m_rxDiagDecodeMs / m_rxDiagSamples) : 0.0;
-        const double networkAvgMs = m_rxDiagSamples ? (m_rxDiagNetworkMs / m_rxDiagSamples) : 0.0;
-        const double latencyAvgMs = m_rxDiagSamples ? (m_rxDiagLatencyMs / m_rxDiagSamples) : 0.0;
+            rxDiagFramesLost ? std::max<uint32_t>(1u, uint32_t(double(rxDiagFramesLost) / rxDiagSecs + 0.5)) : 0u;
+        const double queueAvgMs = rxDiagQueueSamples ? (rxDiagQueueMs / rxDiagQueueSamples) : 0.0;
+        const double decodeAvgMs = rxDiagDecodeSamples ? (rxDiagDecodeMs / rxDiagDecodeSamples) : 0.0;
+        const double networkAvgMs = rxDiagNetworkSamples ? (rxDiagNetworkMs / rxDiagNetworkSamples) : 0.0;
+        const double latencyAvgMs = rxDiagLatencySamples ? (rxDiagLatencyMs / rxDiagLatencySamples) : 0.0;
         RC_LOGI("rc vr rx 1s: %.1f Mbps in, loss %.1f%% (%u frags lost of %u, FEC recovered %u), "
                 "%u frames lost/s, queue %.1f ms, decode %.1f ms, net spread %.1f ms, total latency %.1f ms, "
                 "delayBase %s ms",
-                double(m_rxDiagBytes) * 8.0 / secs / 1e6, lossPct,
-                m_rxDiagFragLost, fragTotal, m_rxDiagFragRecovered,
+                double(rxDiagBytes) * 8.0 / rxDiagSecs / 1e6, lossPct,
+                rxDiagFragLost, fragTotal, rxDiagFragRecovered,
                 framesLostRate,
                 queueAvgMs, decodeAvgMs, networkAvgMs, latencyAvgMs,
                 baseBuf);
-        m_rxDiagStartNs = now;
-        m_rxDiagBytes = m_rxDiagFragRecv = m_rxDiagFragRecovered = m_rxDiagFragLost = 0;
-        m_rxDiagFramesLost = m_rxDiagSamples = m_rxDiagQueueSamples = 0;
-        m_rxDiagQueueMs = m_rxDiagDecodeMs = m_rxDiagNetworkMs = m_rxDiagLatencyMs = 0;
-        m_rxDiagBaseMs = 0;
-        m_rxDiagBaseSeen = false;
         // R3: the quantiles window is defined by TakeDecodeQuantiles' exchange alone; a second
         // 1 Hz reset here would beat against it and drop samples.
     }
@@ -781,6 +890,7 @@ void SendWithPortGuesses(rc::UdpSocket& s, const rc::NetAddress& a, const std::v
 }  // namespace
 
 void StreamClient::Run(ConnectTarget target, json hello) {
+    ActiveClientThreadGuard threadGuard(this);
 #ifdef __ANDROID__
     setpriority(PRIO_PROCESS, gettid(), -10);  // best effort
 #endif
@@ -821,7 +931,7 @@ void StreamClient::Run(ConnectTarget target, json hello) {
     rc::HandshakePacket hp;
     hp.type = rc::PacketType::Hello;
     hp.publicKey = keys.publicKey;
-    hp.json = hello.dump();
+    hp.json = hello.dump(-1, ' ', false, json::error_handler_t::replace);
     const auto helloBytes = rc::BuildHandshake(hp);
     // Remote sessions: tell the rendezvous where we can be reached; it passes that to the
     // PC (which punches toward us) and gives us the PC's addresses. Nothing is relayed.
@@ -834,14 +944,15 @@ void StreamClient::Run(ConnectTarget target, json hello) {
                                     {"role", 1},
                                     {"token", target.sessionToken},
                                     {"candidates", ownCandidates}}
-                                   .dump();
+                                   .dump(-1, ' ', false, json::error_handler_t::replace);
     }
     const char* pathLabel = HandshakePathLabel(m_usb, m_vpn, m_remote);
     RC_LOGI("Handshake start: path=%s target='%s' direct=%s rendezvous=%zu localPort=%u dualStack=%d", pathLabel,
             target.name.c_str(), target.direct.valid() ? target.direct.ToString().c_str() : "none",
             target.rendezvous.size(), unsigned(m_socket.LocalPort()), int(m_socket.DualStack()));
     if (m_remote) {
-        RC_LOGI("Remote connect: own addresses %s", ownCandidates.dump().c_str());
+        RC_LOGI("Remote connect: own addresses %s",
+                ownCandidates.dump(-1, ' ', false, json::error_handler_t::replace).c_str());
         for (const auto& rv : target.rendezvous) RC_LOGI("Remote connect: rendezvous %s", rv.ToString().c_str());
         for (const auto& a : target.pcLocalAddrs) RC_LOGI("Remote connect: PC address from the server %s", a.ToString().c_str());
     }
@@ -895,7 +1006,10 @@ void StreamClient::Run(ConnectTarget target, json hello) {
             for (const auto& a : peers) SendWithPortGuesses(m_socket, a, helloBytes, early);
         }
         const int n = m_socket.RecvFrom(buf, sizeof(buf), from, 20);
-        if (n <= 0) continue;
+        if (n <= 0) {
+            if (n < 0 && m_running) rc::SleepMs(5);
+            continue;
+        }
         if (n >= 4 && std::memcmp(buf, "RCRV", 4) == 0) {
             size_t prevPeers = 0;
             {
@@ -929,23 +1043,30 @@ void StreamClient::Run(ConnectTarget target, json hello) {
             } catch (...) {
             }
             const std::string reason = JsonStrField(r, "reason");
+            const std::string rejectMessage = JsonStrField(r, "message", "The PC refused the connection.");
+            // Remote rendezvous puts the target PC's LAN IPv4 into m_peers alongside its public
+            // candidates, so a same-subnet IP collision cannot be trusted even after rendezvous.
+            const bool trustedRemotePeer = (from.v6 || !rc::IsPrivateLan(from.ip)) &&
+                                           IsKnownCandidateEndpoint(from, {}, {}, peersSnapshot);
             std::lock_guard lock(m_mutex);
-            m_status = JsonStrField(r, "message", "The PC refused the connection.");
             // "approval_conflict": another identity is asking under this headset's name, so the PC
             // keeps its approval bound to that one. Wait exactly like a pending approval instead of
             // giving up - once the user settles it on the PC, the retry connects on its own.
-            if (reason == "pending_approval" || reason == "approval_conflict") {
+            if ((reason == "pending_approval" || reason == "approval_conflict") &&
+                (!m_remote || (target.direct.valid() && from == target.direct) || trustedRemotePeer)) {
                 if (!loggedPendingApproval) {
                     loggedPendingApproval = true;
                     RC_LOGI("Handshake waiting for PC approval from %s (path=%s, reason=%s)",
                             from.ToString().c_str(), pathLabel, reason.c_str());
                 }
+                m_status = rejectMessage;
                 m_state = State::WaitingApproval;
                 deadline = std::max<int64_t>(deadline, ExtendConnectDeadlineNs(start, now, 120'000'000'000LL));
             } else if (!m_remote || (target.direct.valid() && from == target.direct) ||
-                       !peersSnapshot.empty()) {
+                       trustedRemotePeer) {
                 RC_LOGW("Handshake rejected by %s (path=%s, reason=%s)", from.ToString().c_str(), pathLabel,
                         reason.empty() ? "unspecified" : reason.c_str());
+                m_status = rejectMessage;
                 m_state = State::Failed;
                 return;
             } else {
@@ -955,6 +1076,10 @@ void StreamClient::Run(ConnectTarget target, json hello) {
             continue;
         }
         if (reply.type != rc::PacketType::Welcome) continue;
+        if (!m_remote && !IsKnownCandidateEndpoint(from, target.direct, target.pcLocalAddrs, {})) {
+            RC_LOGW("Ignoring Welcome from unknown source %s", from.ToString().c_str());
+            continue;
+        }
         json w;
         try {
             w = json::parse(reply.json);
@@ -1013,12 +1138,14 @@ void StreamClient::Run(ConnectTarget target, json hello) {
         m_rxDiagStartNs = sessionStart;
         m_rxDiagBytes = m_rxDiagFragRecv = m_rxDiagFragRecovered = m_rxDiagFragLost = 0;
         m_rxDiagFramesLost = m_rxDiagSamples = m_rxDiagQueueSamples = 0;
+        m_rxDiagDecodeSamples = m_rxDiagNetworkSamples = m_rxDiagLatencySamples = 0;
         m_rxDiagQueueMs = m_rxDiagDecodeMs = m_rxDiagNetworkMs = m_rxDiagLatencyMs = 0;
         m_rxDiagBaseMs = 0;
         m_rxDiagBaseSeen = false;
     }
     int64_t lastProbe = 0;
     int64_t lastFeedback = sessionStart;
+    int64_t nextExpirePollNs = sessionStart + kReassemblyExpirePollIntervalNs;
     bool feedbackReady = true;
     rc::Connection* c = nullptr;
     {
@@ -1031,7 +1158,10 @@ void StreamClient::Run(ConnectTarget target, json hello) {
         for (int burst = 0; burst < kMaxBurst && m_running; ++burst) {
             const int n = m_socket.RecvFrom(buf, sizeof(buf), from, burst == 0 ? 2 : 0);
             if (n <= 0) {
-                if (n < 0 && !m_running) stopped = true;
+                if (n < 0) {
+                    if (!m_running) stopped = true;
+                    else rc::SleepMs(1);
+                }
                 break;
             }
             if (n >= 4 && std::memcmp(buf, "RCRV", 4) == 0) {
@@ -1067,9 +1197,12 @@ void StreamClient::Run(ConnectTarget target, json hello) {
             c->HandleDatagram(buf, size_t(n), from);
             if (feedbackReady && m_feedbackNow.load(std::memory_order_relaxed)) break;
         }
-        if (stopped) break;
+        if (stopped || !m_running) break;
         const int64_t now = rc::NowNs();
         c->Tick(now);
+        if (ShouldPollReassemblyExpire(now, nextExpirePollNs)) {
+            PollReassemblyTimeouts(now);
+        }
         // Every 100 ms, and right away when a frame went missing: every millisecond until
         // the PC hears about it is a millisecond of frozen picture. (The PC ignores
         // repeats while its answer is on the way.)
@@ -1078,6 +1211,7 @@ void StreamClient::Run(ConnectTarget target, json hello) {
         if (urgent || now - lastFeedback > 100'000'000LL) {
             m_feedbackNow.store(false, std::memory_order_relaxed);
             lastFeedback = now;
+            nextExpirePollNs = now + kReassemblyExpirePollIntervalNs;
             feedbackReady = false;
             SendFeedback();
         } else {

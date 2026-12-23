@@ -7,6 +7,7 @@
 #include "../platform/assets.h"
 #include "nlohmann/json.hpp"
 #include "rc/platform.h"
+#include "text_wrap_logic.h"
 
 namespace rv {
 
@@ -78,12 +79,16 @@ bool Font::Load(Assets& assets) {
             m_ascent[f] = face.value("ascent", m_size * 0.8f);
             m_descent[f] = face.value("descent", -m_size * 0.2f);
             if (face.contains("kerning") && face["kerning"].is_object()) {
+                m_kerning[f].reserve(face["kerning"].size());
                 for (auto& [k, v] : face["kerning"].items()) {
                     if (v.is_number()) m_kerning[f][uint32_t(std::stoul(k))] = v.get<float>();
                 }
             }
         }
         if (text.contains("glyphs") && text["glyphs"].is_object()) {
+            const size_t half = text["glyphs"].size() / 2;
+            m_glyphs[0].reserve(half);
+            m_glyphs[1].reserve(half);
             for (auto& [k, v] : text["glyphs"].items()) {
                 if (!v.is_array() || v.size() < 7) continue;
                 const uint32_t key = uint32_t(std::stoul(k));
@@ -100,6 +105,7 @@ bool Font::Load(Assets& assets) {
                 m_ascent[2] = keys.value("ascent", m_keysSize);
                 m_descent[2] = keys.value("descent", -m_keysSize * 0.3f);
                 if (keys.contains("glyphs") && keys["glyphs"].is_object()) {
+                    m_glyphs[2].reserve(keys["glyphs"].size());
                     for (auto& [k, v] : keys["glyphs"].items()) {
                         if (!v.is_array() || v.size() < 7) continue;
                         m_glyphs[2][uint32_t(std::stoul(k))] = {v[0], v[1], v[2], v[3], v[4], v[5], v[6]};
@@ -120,6 +126,7 @@ bool Font::Load(Assets& assets) {
         m_iconSize = icons.value("size", 64.f);
         if (!std::isfinite(m_iconSize) || m_iconSize <= 0.f) m_iconSize = 64.f;
         if (icons.contains("icons") && icons["icons"].is_object()) {
+            m_iconMap.reserve(icons["icons"].size());
             for (auto& [k, v] : icons["icons"].items()) {
                 if (!v.is_array() || v.size() < 7) continue;
                 m_iconMap[k] = {v[0], v[1], v[2], v[3], v[4], v[5], v[6]};
@@ -217,6 +224,7 @@ void main() {
 
 static const char* kFs = R"(
 uniform sampler2D uTex;
+uniform sampler2D uIconTex;
 in vec2 vUv; in vec2 vLocal; flat in vec2 vSize; flat in vec4 vParams; in vec4 vC0; in vec4 vC1; flat in vec2 vArc;
 out vec4 oColor;
 float sdRoundBox(vec2 p, vec2 b, float r) {
@@ -239,8 +247,8 @@ void main() {
             col = fill;
         }
         col.a *= a;
-    } else if (kind < 2.5) {             // text / icon (SDF)
-        float s = texture(uTex, vUv).r;
+    } else if (kind < 2.5) {             // text (1) / icon (2) (SDF)
+        float s = kind < 1.5 ? texture(uTex, vUv).r : texture(uIconTex, vUv).r;
         float w = max(fwidth(s), 0.0001) * 0.75;
         float a = smoothstep(0.5 - w, 0.5 + w, s);
         col = vec4(vC0.rgb, vC0.a * a);
@@ -310,7 +318,7 @@ void UiRenderer::Begin(int width, int height, float scale) {
     m_width = std::max(0, width);
     m_height = std::max(0, height);
     m_vertices.clear();
-    m_texture = 0;
+    m_texture = m_font.TextAtlas().id;
     m_clips.clear();
     glViewport(0, 0, m_width, m_height);
     glDisable(GL_DEPTH_TEST);
@@ -343,6 +351,10 @@ void UiRenderer::Flush() {
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, m_texture ? m_texture : m_font.TextAtlas().id);
     glUniform1i(m_program.Uniform("uTex"), 0);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, m_font.IconAtlas().id);
+    glUniform1i(m_program.Uniform("uIconTex"), 1);
+    glActiveTexture(GL_TEXTURE0);
     glBindVertexArray(m_vao);
     glBindBuffer(GL_ARRAY_BUFFER, m_vbo);
     glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(m_vertices.size() * sizeof(Vertex)), m_vertices.data(), GL_STREAM_DRAW);
@@ -363,9 +375,9 @@ static void ToLinear(const Color& c, float out[4]) {
     out[3] = std::clamp(std::isfinite(c.a) ? c.a : 0.f, 0.f, 1.f);
 }
 
-void UiRenderer::Quad(const Rect& lr, float u0, float v0, float u1, float v1, float kind, const Color& c0,
-                      const Color& c1, float radius, float border, float extra, float arcStart, float arcSweep) {
-    if (lr.w <= 0 || lr.h <= 0 || (c0.a <= 0.001f && c1.a <= 0.001f)) return;
+void UiRenderer::QuadLinear(const Rect& lr, float u0, float v0, float u1, float v1, float kind, const float lc0[4],
+                            const float lc1[4], float radius, float border, float extra, float arcStart, float arcSweep) {
+    if (lr.w <= 0 || lr.h <= 0) return;
     // Logical px -> target px.
     const float s = m_scale;
     const Rect r{lr.x * s, lr.y * s, lr.w * s, lr.h * s};
@@ -379,8 +391,10 @@ void UiRenderer::Quad(const Rect& lr, float u0, float v0, float u1, float v1, fl
     base.border = border;
     base.kind = kind;
     base.extra = extra;
-    ToLinear(c0, base.c0);
-    ToLinear(c1, base.c1);
+    for (int i = 0; i < 4; i++) {
+        base.c0[i] = lc0[i];
+        base.c1[i] = lc1[i];
+    }
     base.arc[0] = arcStart;
     base.arc[1] = arcSweep;
     auto vtx = [&](float fx, float fy) {
@@ -395,6 +409,19 @@ void UiRenderer::Quad(const Rect& lr, float u0, float v0, float u1, float v1, fl
     };
     const Vertex a = vtx(0, 0), b = vtx(1, 0), c = vtx(0, 1), d = vtx(1, 1);
     m_vertices.insert(m_vertices.end(), {a, b, c, b, d, c});
+}
+
+void UiRenderer::Quad(const Rect& lr, float u0, float v0, float u1, float v1, float kind, const Color& c0,
+                      const Color& c1, float radius, float border, float extra, float arcStart, float arcSweep) {
+    if (lr.w <= 0 || lr.h <= 0 || (c0.a <= 0.001f && c1.a <= 0.001f)) return;
+    float lc0[4], lc1[4];
+    ToLinear(c0, lc0);
+    if (c0.r == c1.r && c0.g == c1.g && c0.b == c1.b && c0.a == c1.a) {
+        QuadLinear(lr, u0, v0, u1, v1, kind, lc0, lc0, radius, border, extra, arcStart, arcSweep);
+        return;
+    }
+    ToLinear(c1, lc1);
+    QuadLinear(lr, u0, v0, u1, v1, kind, lc0, lc1, radius, border, extra, arcStart, arcSweep);
 }
 
 void UiRenderer::RectFill(const Rect& r, const Color& c, float radius) {
@@ -431,6 +458,8 @@ void UiRenderer::Text(const std::string& text, float x, float y, float size, con
     }
     const float baseline = y + m_font.Ascent(size, face);
     const float aw = float(atlas.width), ah = float(atlas.height);
+    float lc[4];
+    ToLinear(c, lc);
     float pen = x;
     uint32_t prev = 0;
     for (size_t i = 0; i < text.size();) {
@@ -444,7 +473,7 @@ void UiRenderer::Text(const std::string& text, float x, float y, float size, con
             const float v0 = std::clamp(g->y / ah, 0.f, 1.f);
             const float u1 = std::clamp((g->x + g->w) / aw, 0.f, 1.f);
             const float v1 = std::clamp((g->y + g->h) / ah, 0.f, 1.f);
-            Quad(gr, u0, v0, u1, v1, 1, c, c, 0, 0, 0);
+            QuadLinear(gr, u0, v0, u1, v1, 1, lc, lc, 0, 0, 0);
         }
         pen += g->advance * scale;
         prev = cp;
@@ -474,65 +503,55 @@ std::string UiRenderer::Ellipsize(const std::string& text, float maxWidth, float
         if (withEllipsis > maxWidth) break;
         bestCut = i;
     }
+    while (bestCut > 0 && text[bestCut - 1] == ' ') --bestCut;
     return text.substr(0, bestCut) + "…";
 }
 
 void UiRenderer::TextIn(const std::string& text, const Rect& r, float size, const Color& c, Face face, Align align) {
-    const std::string s = Ellipsize(text, r.w, size, face);
-    const float x = align == Align::Left ? r.x : align == Align::Center ? r.x + r.w / 2 : r.Right();
+    if (text.empty() || size <= 0.f || c.a <= 0.001f || r.w <= 0.f) return;
+    float x = align == Align::Left ? r.x : align == Align::Center ? r.x + r.w / 2 : r.Right();
     const float y = r.y + r.h / 2 - m_font.Ascent(size, face) + size * 0.36f;
+    const float fullW = m_font.Measure(text, size, face);
+    if (fullW <= r.w) {
+        if (align != Align::Left) x -= align == Align::Center ? fullW / 2 : fullW;
+        Text(text, x, y, size, c, face, Align::Left);
+        return;
+    }
+    const std::string s = Ellipsize(text, r.w, size, face);
     Text(s, x, y, size, c, face, align);
+}
+
+std::vector<std::string> UiRenderer::WrapLines(const std::string& text, float maxWidth, float size, Face face,
+                                               float lineHeight, float maxHeight) const {
+    return WrapTextLines(
+        text, maxWidth, lineHeight, maxHeight,
+        [&](const std::string& s) { return m_font.Measure(s, size, face); },
+        [&](const std::string& s, float w) { return Ellipsize(s, w, size, face); });
+}
+
+float UiRenderer::DrawWrappedLines(const std::vector<std::string>& lines, const Rect& r, float size, const Color& c,
+                                   Face face, float lineHeight, Align align) {
+    const float x = align == Align::Left ? r.x : align == Align::Center ? r.x + r.w / 2 : r.Right();
+    float y = r.y;
+    for (const std::string& line : lines) {
+        if (!line.empty()) Text(line, x, y, size, c, face, align);
+        y += lineHeight;
+    }
+    return y - r.y;
 }
 
 float UiRenderer::WrapText(const std::string& text, const Rect& r, float size, const Color& c, Face face,
                            float lineHeight, Align align) {
+    const std::vector<std::string> lines = WrapTextLines(
+        text, r.w, lineHeight, r.h,
+        [&](const std::string& s) { return m_font.Measure(s, size, face); },
+        [&](const std::string& s, float maxWidth) { return Ellipsize(s, maxWidth, size, face); });
+    const float x = align == Align::Left ? r.x : align == Align::Center ? r.x + r.w / 2 : r.Right();
     float y = r.y;
-    std::string line;
-    size_t i = 0;
-    auto flush = [&] {
-        const float x = align == Align::Left ? r.x : align == Align::Center ? r.x + r.w / 2 : r.Right();
-        Text(line, x, y, size, c, face, align);
+    for (const std::string& line : lines) {
+        if (!line.empty()) Text(line, x, y, size, c, face, align);
         y += lineHeight;
-        line.clear();
-    };
-    // Chinese and Japanese have no spaces: any CJK character may end a line. One such
-    // character counts as a word of its own, joined without a space. A Latin word that
-    // directly follows CJK still gets its natural space, which reads right in both.
-    auto isCjk = [](uint32_t cp) {
-        return (cp >= 0x2E80 && cp <= 0x9FFF) || (cp >= 0xF900 && cp <= 0xFAFF) ||
-               (cp >= 0xFF00 && cp <= 0xFFEF) || (cp >= 0x20000 && cp <= 0x3FFFD);
-    };
-    while (i < text.size()) {
-        if (text[i] == '\n') {
-            flush();
-            i++;
-            continue;
-        }
-        // One word: up to the next space, newline, or CJK character, or a single CJK character.
-        const size_t start = i;
-        const uint32_t cp = NextCodepoint(text, i);
-        const bool cjk = isCjk(cp);
-        size_t end = i;
-        if (!cjk) {
-            while (end < text.size()) {
-                if (text[end] == ' ' || text[end] == '\n') break;
-                size_t probe = end;
-                if (isCjk(NextCodepoint(text, probe))) break;
-                end = probe;
-            }
-            i = end;
-        }
-        const std::string word = text.substr(start, end - start);
-        const std::string candidate = (cjk || line.empty()) ? line + word : line + " " + word;
-        if (!line.empty() && m_font.Measure(candidate, size, face) > r.w) {
-            flush();
-            line = word;
-        } else {
-            line = candidate;
-        }
-        if (i < text.size() && text[i] == ' ') i++;
     }
-    if (!line.empty()) flush();
     return y - r.y;
 }
 
@@ -543,7 +562,6 @@ void UiRenderer::Icon(const std::string& name, float cx, float cy, float size, c
     const Texture& atlas = m_font.IconAtlas();
     const float bakeSize = m_font.IconBakeSize();
     if (atlas.id == 0 || atlas.width <= 0 || atlas.height <= 0 || bakeSize <= 0.f) return;
-    SetTexture(atlas.id);
     const float scale = size / bakeSize;
     const float aw = float(atlas.width), ah = float(atlas.height);
     // Icons are square glyphs; centre the SDF bitmap (which includes padding).

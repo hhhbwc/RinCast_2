@@ -35,7 +35,10 @@ class VrBridgeHost {
 
     // Applies a headset display configuration. Recreates textures when the
     // resolution or pixel format changes. Returns true if SteamVR needs a restart to apply.
+    // The three-argument form returns false only when the shared config or textures
+    // could not be applied; needsRestart is then meaningful only on success.
     bool Configure(const rcvr::DisplayConfig& config, bool tenBit = false);
+    bool Configure(const rcvr::DisplayConfig& config, bool tenBit, bool& needsRestart);
     void SetHeadsetConnected(bool connected);
     void PublishTracking(const rcvr::TrackingSnapshot& snapshot, bool clockValid);
     bool LookupTracking(uint64_t sequence, int64_t& targetDisplayPcNs, bool& clockValid) const;

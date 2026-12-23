@@ -1,6 +1,7 @@
 #include "audio.h"
 
 #include "rc/audio_resampler.h"
+#include "rc/mic_denoise.h"
 
 #include <audioclient.h>
 #include <avrt.h>
@@ -453,10 +454,15 @@ struct FormatReader {
     }
 };
 
-inline int16_t ToS16(float v) {
+inline int16_t FloatToS16Clamped(float v) {
     if (!std::isfinite(v)) return 0;
-    v = std::clamp(v, -1.f, 1.f);
-    return int16_t(std::lround(v * 32767.f));
+    return int16_t(std::clamp(int(std::lrintf(v * 32767.f)), -32768, 32767));
+}
+
+inline int16_t ToS16(float v) {
+    // Smooth C1 soft-limiter above -0.9 dBFS protects 5.1/7.1 downmixes and hot WASAPI float
+    // mixer peaks from harsh digital clipping while remaining bit-exact linear below 0.90.
+    return FloatToS16Clamped(rc::SoftLimitSample(v, 0.90f));
 }
 
 // Virtual microphones loop their render side into their capture side as raw bytes,
@@ -513,6 +519,13 @@ void MatchMicFormats(const std::wstring& feedName, const std::wstring& micName) 
                 micName.c_str(), fr, fc, mr, mc, unsigned long(a), unsigned long(b));
 }
 
+// The UI's level meters (level_meter.h): switched off, and so not one instruction of work in
+// the audio threads, until the Audio page asks. Kept always is only the ten-second log's level
+// (audio::LevelWindow), which is a comparison a sample.
+std::atomic<bool> g_levelMetersEnabled{false};
+audio::PeakAccumulator g_speakerPeak;
+audio::PeakAccumulator g_micPeak;
+
 }  // namespace
 
 namespace audio {
@@ -558,9 +571,13 @@ Route ResolveRoute(const std::string& preference) {
     return r;
 }
 
-void SwitchDefaults(const Route& route, bool speaker, bool microphone) {
+void SwitchDefaults(const Route& route, bool speaker, bool microphone,
+                    const std::atomic<bool>* abortFlag) {
     ScopedCoInit com;
     std::lock_guard lock(g_defaultsMutex);
+    // Re-check under g_defaultsMutex so a late worker linearized after RestoreDefaults() cannot
+    // switch the user's default endpoints back to virtual devices for a closed session.
+    if (abortFlag && abortFlag->load(std::memory_order_acquire)) return;
     LoadReplaced();
     auto e = Enumerator();
     auto policy = PolicyConfig();
@@ -592,6 +609,10 @@ void RestoreDefaults() {
     LoadReplaced();
     auto e = Enumerator();
     auto policy = PolicyConfig();
+    if (!e || !policy) {
+        RC_LOGW("Audio: couldn't acquire audio policy interface; keeping saved defaults for later restore");
+        return;
+    }
     auto restoreSet = [&](Replaced (&set)[2]) -> bool {
         if (set[0].ours.empty() && set[1].ours.empty()) return false;
         for (int flow = 0; flow < 2 && e && policy; flow++) {
@@ -625,6 +646,19 @@ void RestoreDefaults() {
     }
     if (restoredAny) RC_LOGI("Audio: restored the Windows default devices");
 }
+
+void SetLevelMetersEnabled(bool enabled) {
+    g_levelMetersEnabled.store(enabled, std::memory_order_relaxed);
+}
+
+void ResetLevelMeters() {
+    g_speakerPeak.Reset();
+    g_micPeak.Reset();
+}
+
+float TakeSpeakerPeak() { return g_speakerPeak.Take(); }
+
+float TakeMicPeak() { return g_micPeak.Take(); }
 
 }  // namespace audio
 
@@ -772,6 +806,7 @@ void AudioStreamer::Run() {
         uint64_t diagSilentReads = 0;
         uint64_t diagBacklogDrops = 0;
         uint64_t diagDroppedMs = 0;
+        audio::LevelWindow levelWindow;  // for the ten-second line: how loud, how much at full scale
         std::wstring ignoredMicFeedDefaultId;
         constexpr DWORD kEventWaitMs = 100;
 
@@ -921,6 +956,7 @@ void AudioStreamer::Run() {
             const size_t readyFrames = pcm.size() / kFrameSamples;
             const int64_t burstNowNs = readyFrames ? rc::NowNs() : 0;
             size_t pcmOff = 0;
+            const bool metersOn = g_levelMetersEnabled.load(std::memory_order_relaxed);
             for (size_t fi = 0; fi < readyFrames; ++fi) {
                 rc::AudioPacketHeader h{};
                 h.stream = uint8_t(rc::AudioStream::PcToHeadset);
@@ -929,6 +965,10 @@ void AudioStreamer::Run() {
                 h.sequence = ++seq;
                 const int64_t frameTs = burstNowNs - int64_t(readyFrames - 1 - fi) * kFrameDurationNs;
                 h.timestampNs = uint64_t(std::max<int64_t>(0, frameTs));
+                uint64_t frameAtFullScale = 0;
+                const float framePeak = audio::BlockLevel(pcm.data() + pcmOff, kFrameSamples, frameAtFullScale);
+                if (metersOn) g_speakerPeak.Push(framePeak);
+                levelWindow.Add(framePeak, frameAtFullScale);
                 const int n = encoder.Encode(pcm.data() + pcmOff, kFrame, packet, sizeof(packet) - 64);
                 if (n > 0 && m_connection) {
                     m_connection->Send2(rc::PacketType::Audio, &h, sizeof(h), packet, size_t(n));
@@ -946,13 +986,15 @@ void AudioStreamer::Run() {
                     diagIntervalCount > 0 ? double(diagIntervalSumNs) / double(diagIntervalCount) / 1e6 : 0.0;
                 const double maxIntMs = double(diagIntervalMaxNs) / 1e6;
                 RC_LOGI("AudioStreamer 10s: mode=%s tx=%llu pkts (%.1f kbps) silent=%llu/%llu backlogDrops=%llu (%llu ms) "
-                        "capInt=%.2f/%.2fms timeouts=%llu",
+                        "capInt=%.2f/%.2fms timeouts=%llu level=%s dBFS clip=%llu",
                         useEventDriven ? "event" : "poll", static_cast<unsigned long long>(diagTxPkts), kbps,
                         static_cast<unsigned long long>(diagSilentReads),
                         static_cast<unsigned long long>(diagTotalReads),
                         static_cast<unsigned long long>(diagBacklogDrops),
                         static_cast<unsigned long long>(diagDroppedMs), avgIntMs, maxIntMs,
-                        static_cast<unsigned long long>(diagTimeouts));
+                        static_cast<unsigned long long>(diagTimeouts), levelWindow.PeakDbText().c_str(),
+                        static_cast<unsigned long long>(levelWindow.AtCeiling()));
+                levelWindow.Reset();
                 diagTxPkts = diagTxBytes = diagTotalReads = diagSilentReads = diagBacklogDrops = diagDroppedMs = 0;
                 diagIntervalSumNs = diagIntervalMaxNs = 0;
                 diagIntervalCount = diagTimeouts = 0;
@@ -976,26 +1018,43 @@ bool MicPlayer::Start(const wchar_t* feedName, const wchar_t* micName) {
     if (!feedName) return false;
     m_feedName = feedName;
     m_micName = micName ? micName : L"";
-    if (!m_decoder.Init(rc::kAudioSampleRate, 1)) return false;
-    m_jitter.Configure(1, rc::kAudioSampleRate, 40, 200);  // target grows up to 100 ms; cap stale backlog at 200 ms
-    m_driftSmoothEnabled = IsAudioDriftSmoothEnabled();
-    m_jitter.SetDriftSmooth(m_driftSmoothEnabled);
-    m_jitter.SetUnderrunFade(IsAudioUnderrunFadeEnabled());
-    m_redundancyEnabled = IsMicRedundancyEnabled();
-    m_redundancy.Clear();
-    m_lastSeq = 0;
-    m_running = true;
-    m_thread = std::thread([this] { Run(); });
+    {
+        std::lock_guard lock(m_pushMutex);
+        if (!m_decoder.Init(rc::kAudioSampleRate, 1)) return false;
+        m_jitter.Configure(1, rc::kAudioSampleRate, 40, 200);  // target grows up to 100 ms; cap stale backlog at 200 ms
+        m_driftSmoothEnabled = IsAudioDriftSmoothEnabled();
+        m_jitter.SetDriftSmooth(m_driftSmoothEnabled);
+        m_jitter.SetUnderrunFade(IsAudioUnderrunFadeEnabled());
+        m_redundancyEnabled = IsMicRedundancyEnabled();
+        m_redundancy.Clear();
+        m_lastSeq = 0;
+        m_lastUnderrunPrint = 0;
+        m_redundancyRecovered.store(0, std::memory_order_relaxed);
+        m_redundancyPkts.store(0, std::memory_order_relaxed);
+        m_running = true;
+    }
+    try {
+        m_thread = std::thread([this] { Run(); });
+    } catch (...) {
+        std::lock_guard lock(m_pushMutex);
+        m_running = false;
+        return false;
+    }
     return true;
 }
 
 void MicPlayer::Stop() {
-    m_running = false;
+    {
+        std::lock_guard lock(m_pushMutex);
+        m_running = false;
+    }
     if (m_thread.joinable()) m_thread.join();
 }
 
 void MicPlayer::PushPacket(const uint8_t* payload, size_t size) {
-    if (size < sizeof(rc::AudioPacketHeader) || !m_running) return;
+    if (!payload || size <= sizeof(rc::AudioPacketHeader)) return;
+    std::lock_guard lock(m_pushMutex);
+    if (!m_running) return;
     rc::AudioPacketHeader h;
     std::memcpy(&h, payload, sizeof(h));
     // A packet that arrives after a newer one is too late: its slot was already
@@ -1003,7 +1062,11 @@ void MicPlayer::PushPacket(const uint8_t* payload, size_t size) {
     // (A big jump back means the headset restarted its microphone: start over.)
     const int32_t ahead = int32_t(h.sequence - m_lastSeq);
     if (m_lastSeq && ahead <= 0 && ahead > -50) return;
-    if (ahead <= 0) m_lastSeq = 0;
+    if (m_lastSeq && ahead <= 0) {
+        m_lastSeq = 0;
+        m_redundancy.Clear();
+        m_jitter.Clear();
+    }
     int16_t pcm[5760];
     // Conceal up to 5 lost packets (50 ms) with Opus PLC; after longer gaps just carry on.
     const uint32_t missing = (m_lastSeq && ahead > 1) ? uint32_t(ahead - 1) : 0;
@@ -1034,7 +1097,9 @@ void MicPlayer::PushPacket(const uint8_t* payload, size_t size) {
 }
 
 void MicPlayer::PushRedundancy(const uint8_t* payload, size_t size) {
-    if (size < sizeof(rc::AudioPacketHeader) || !m_running || !m_redundancyEnabled) return;
+    if (!payload || size <= sizeof(rc::AudioPacketHeader)) return;
+    std::lock_guard lock(m_pushMutex);
+    if (!m_running || !m_redundancyEnabled) return;
     rc::AudioPacketHeader h;
     std::memcpy(&h, payload, sizeof(h));
     if (m_redundancy.Store(h, payload + sizeof(h), size - sizeof(h)))
@@ -1094,7 +1159,9 @@ void MicPlayer::Run() {
             SleepInterruptible(m_running, 1000);
             continue;
         }
+        m_jitter.Clear();
         if (FAILED(client->Start())) {
+            m_available = false;
             render.Reset();
             client.Reset();
             CloseHandle(event);
@@ -1129,6 +1196,9 @@ void MicPlayer::Run() {
             hqResampler.Configure(rc::kAudioSampleRate, rate, 1);
         }
         int64_t lastMicDiagNs = rc::NowNs();
+        // For the ten-second line: how loud the microphone feed was, and how much of it the soft
+        // limiter below had to squeeze (its knee, 0.90, is the ceiling counted here).
+        audio::LevelWindow levelWindow;
         while (m_running) {
             const DWORD waitRes = WaitForSingleObject(event, 200);
             if (waitRes == WAIT_FAILED) break;
@@ -1144,6 +1214,10 @@ void MicPlayer::Run() {
                 continue;
             }
             level.Update();
+            const bool metersOn = g_levelMetersEnabled.load(std::memory_order_relaxed);
+            float meterPeak = 0.f;
+            float windowPeak = 0.f;
+            uint64_t windowLimited = 0;
             for (UINT32 i = 0; i < frames; i++) {
                 float rawV = 0.f;
                 if (useHqResample) {
@@ -1168,21 +1242,31 @@ void MicPlayer::Run() {
                     rawV = (prev + (cur - prev) * float(pos)) / 32768.f * level.Next();
                     pos += step;
                 }
-                const float v = std::isfinite(rawV) ? std::clamp(rawV, -1.f, 1.f) : 0.f;
+                const float v = rc::SoftLimitSample(rawV, 0.90f);
+                if (metersOn) meterPeak = std::max(meterPeak, std::fabs(v));
+                windowPeak = std::max(windowPeak, std::fabs(v));
+                windowLimited += uint64_t(std::fabs(rawV) > 0.90f);
                 uint8_t* frame = out + size_t(i) * blockAlign;
-                // GetBuffer hands back uninitialized memory: formats we don't convert (24-bit)
-                // play silence instead of whatever was in the render buffer.
+                // GetBuffer hands back uninitialized memory: zero-fill any unsupported bit depth.
                 std::memset(frame, 0, blockAlign);
                 for (UINT c = 0; c < channels; c++) {
                     if (fmt.isFloat && fmt.bits == 32)
                         reinterpret_cast<float*>(frame)[c] = v;
                     else if (fmt.bits == 16)
-                        reinterpret_cast<int16_t*>(frame)[c] = ToS16(v);
-                    else if (fmt.bits == 32)
+                        reinterpret_cast<int16_t*>(frame)[c] = FloatToS16Clamped(v);
+                    else if (fmt.bits == 24) {
+                        const int32_t s24 = std::clamp(int32_t(std::lrint(double(v) * 8388607.0)), -8388608, 8388607);
+                        uint8_t* p = frame + size_t(c) * 3;
+                        p[0] = uint8_t(s24 & 0xFF);
+                        p[1] = uint8_t((s24 >> 8) & 0xFF);
+                        p[2] = uint8_t((s24 >> 16) & 0xFF);
+                    } else if (fmt.bits == 32)
                         reinterpret_cast<int32_t*>(frame)[c] = int32_t(v * 2147483647.0);
                 }
             }
             render->ReleaseBuffer(frames, 0);
+            if (metersOn) g_micPeak.Push(meterPeak);
+            levelWindow.Add(windowPeak, windowLimited);
             const int64_t micDiagNow = rc::NowNs();
             if (micDiagNow - lastMicDiagNs >= 10'000'000'000LL) {
                 const int micBufMs = m_jitter.BufferedFrames() * 1000 / int(rc::kAudioSampleRate);
@@ -1192,13 +1276,17 @@ void MicPlayer::Run() {
                 const uint64_t underruns =
                     underrunsNow >= m_lastUnderrunPrint ? underrunsNow - m_lastUnderrunPrint : 0;
                 m_lastUnderrunPrint = underrunsNow;
-                RC_LOGI("MicPlayer 10s: bufMs=%d targetMs=%d driftSmooth=%d red=%llu/%llu urun=%llu", micBufMs,
-                        m_jitter.TargetMs(), int(m_driftSmoothEnabled),
+                RC_LOGI("MicPlayer 10s: bufMs=%d targetMs=%d driftSmooth=%d red=%llu/%llu urun=%llu level=%s dBFS "
+                        "limited=%llu",
+                        micBufMs, m_jitter.TargetMs(), int(m_driftSmoothEnabled),
                         static_cast<unsigned long long>(redRec), static_cast<unsigned long long>(redPkts),
-                        static_cast<unsigned long long>(underruns));
+                        static_cast<unsigned long long>(underruns), levelWindow.PeakDbText().c_str(),
+                        static_cast<unsigned long long>(levelWindow.AtCeiling()));
+                levelWindow.Reset();
                 lastMicDiagNs = micDiagNow;
             }
         }
+        m_available = false;
         if (m_running) {
             RC_LOGW("Microphone endpoint invalidated/lost ('%s'); recovering", feedFriendly.c_str());
         }

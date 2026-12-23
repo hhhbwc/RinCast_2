@@ -8,6 +8,12 @@
 #include <limits>
 #include <sstream>
 #include <system_error>
+#include <type_traits>
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 #include "rc/platform.h"
 #include "rc/settings_bounds.h"
@@ -57,8 +63,10 @@ json HeadsetSettings::ToJson() const {
             {"streamAudio", streamAudio},
             {"micPassthrough", micPassthrough},
             {"micNoiseSuppression", micNoiseSuppression},
+            {"micNoiseStrength", micNoiseStrength},
             {"volume", volume},
             {"micVolume", micVolume},
+            {"micMonitor", micMonitor},
             {"haptics", haptics},
             {"scrollSpeed", scrollSpeed},
             {"leftStickDeadzone", leftStickDeadzone},
@@ -89,25 +97,29 @@ void HeadsetSettings::FromJson(const json& j) {
     auto get = [&](const char* k, auto& field) {
         if (j.contains(k)) {
             try {
-                field = j[k].get<std::decay_t<decltype(field)>>();
+                using T = std::decay_t<decltype(field)>;
+                T value = j[k].get<T>();
+                if constexpr (std::is_floating_point_v<T>) {
+                    if (!std::isfinite(value)) return;
+                }
+                field = std::move(value);
             } catch (...) {
             }
         }
     };
     get("environment", environment);
     get("skyBrightness", skyBrightness);
+    skyBrightness = std::clamp(skyBrightness, 0.3f, 1.6f);
     get("language", language);
     get("vrQuality", vrQuality);
     // Settings from before the resolution slider: the preset's scale.
-    if (!j.contains("vrScale")) {
+    if (j.contains("vrQuality") && !j.contains("vrScale")) {
         static const char* presets[] = {"low", "medium", "high", "ultra", "godlike"};
         static const float scales[] = {0.6f, 0.75f, 0.9f, 1.f, 1.2f};
         for (int i = 0; i < 5; i++)
             if (vrQuality == presets[i]) vrScale = scales[i];
     }
     get("vrScale", vrScale);
-    // Saved before 1.2.0: of the runtime's recommended size; App::Init converts it.
-    vrScaleOfPanel = false;
     get("vrScaleOfPanel", vrScaleOfPanel);
     SetVrScale(vrScale);
     get("matchSteamVr", matchSteamVr);
@@ -126,12 +138,17 @@ void HeadsetSettings::FromJson(const json& j) {
     get("usbCable", usbCable);
     get("compatPlainOpenXr", compatPlainOpenXr);
     get("refreshRate", refreshRate);
+    if (refreshRate < 0.f) refreshRate = 0.f;
     get("codec", codec);
     get("tenBit", tenBit);
     get("vrBitrateMbps", vrBitrateMbps);
+    if (vrBitrateMbps != 0)
+        vrBitrateMbps = std::clamp(vrBitrateMbps, rc::bounds::kVrBitrateMin, rc::bounds::kVrBitrateMax);
     get("adaptiveBitrate", adaptiveBitrate);
     get("desktopFps", desktopFps);
+    if (desktopFps < 0) desktopFps = 0;
     get("curvature", curvature);
+    curvature = std::clamp(curvature, 0.f, 1.f);
     get("sharpLayers", sharpLayers);
     get("desktopInput", desktopInput);
     get("usePcKeyboard", usePcKeyboard);
@@ -150,15 +167,33 @@ void HeadsetSettings::FromJson(const json& j) {
     get("handsInGames", handsInGames);
     get("fingersWithControllers", fingersWithControllers);
     get("screenDistance", screenDistance);
+    screenDistance = std::clamp(screenDistance, 0.8f, 3.f);
     get("streamAudio", streamAudio);
     get("micPassthrough", micPassthrough);
+    const bool hasStrength = j.contains("micNoiseStrength") && j["micNoiseStrength"].is_number();
+    const bool hasLegacyNs = j.contains("micNoiseSuppression") && j["micNoiseSuppression"].is_number_integer();
     get("micNoiseSuppression", micNoiseSuppression);
     micNoiseSuppression = std::clamp(micNoiseSuppression, 0, 2);
+    get("micNoiseStrength", micNoiseStrength);
+    if (!std::isfinite(micNoiseStrength)) micNoiseStrength = rc::bounds::kMicNoiseStrengthDefault;
+    if (hasStrength) {
+        micNoiseStrength = std::clamp(micNoiseStrength, rc::bounds::kMicNoiseStrengthMin, rc::bounds::kMicNoiseStrengthMax);
+        if (!hasLegacyNs) micNoiseSuppression = rc::bounds::NoiseStrengthToLegacyLevel(micNoiseStrength);
+    } else if (hasLegacyNs) {
+        micNoiseStrength = rc::bounds::LegacyNoiseLevelToStrength(micNoiseSuppression);
+    } else {
+        micNoiseStrength = std::clamp(micNoiseStrength, rc::bounds::kMicNoiseStrengthMin, rc::bounds::kMicNoiseStrengthMax);
+    }
     get("volume", volume);
+    if (!std::isfinite(volume)) volume = 1.0f;
+    volume = std::clamp(volume, rc::bounds::kSpeakerVolumeMin, rc::bounds::kSpeakerVolumeMax);
     get("micVolume", micVolume);
-    micVolume = std::clamp(micVolume, 0.f, 2.f);
+    if (!std::isfinite(micVolume)) micVolume = 1.0f;
+    micVolume = std::clamp(micVolume, rc::bounds::kMicVolumeMin, rc::bounds::kMicVolumeMax);
+    get("micMonitor", micMonitor);
     get("haptics", haptics);
     get("scrollSpeed", scrollSpeed);
+    scrollSpeed = std::clamp(scrollSpeed, 0.3f, 3.f);
     get("leftStickDeadzone", leftStickDeadzone);
     get("rightStickDeadzone", rightStickDeadzone);
     get("linkStickDeadzone", linkStickDeadzone);
@@ -179,9 +214,9 @@ void HeadsetSettings::FromJson(const json& j) {
     get("deviceSecret", deviceSecret);
     get("settingsSyncPcId", settingsSyncPcId);
     const auto readRevisions = [&](const char* key, std::map<std::string, uint64_t>& out) {
-        out.clear();
         const auto field = j.find(key);
         if (field == j.end() || !field->is_object()) return;
+        out.clear();
         for (auto it = field->begin(); it != field->end(); ++it) {
             if (!it.value().is_number_unsigned()) continue;
             const uint64_t revision = it.value().get<uint64_t>();
@@ -214,7 +249,11 @@ json HeadsetSettings::StreamSettingsJson() const {
             {"adaptiveBitrate", adaptiveBitrate},
             {"desktopFps", desktopFps},
             {"streamAudio", streamAudio},
-            {"micPassthrough", micPassthrough}};
+            {"micPassthrough", micPassthrough},
+            {"micNoiseSuppression", micNoiseSuppression},
+            {"micNoiseStrength", micNoiseStrength},
+            {"micVolume", micVolume},
+            {"micMonitor", micMonitor}};
 }
 
 HeadsetSettings HeadsetSettings::Load(const std::string& path) {
@@ -235,6 +274,8 @@ HeadsetSettings HeadsetSettings::Load(const std::string& path) {
                               raw["usePcKeyboardV22Migrated"].get<bool>();
         const bool needsMigrate = raw.is_object() && !migrated;
         HeadsetSettings parsed;
+        // Saved before 1.2.0: of the runtime's recommended size; App::Init converts it.
+        if (raw.is_object() && !raw.contains("vrScaleOfPanel")) parsed.vrScaleOfPanel = false;
         parsed.FromJson(raw);
         if (needsMigrate) {
             // V2.2: BetterFrame 3D keyboard is the new default. Migrate legacy settings.json
@@ -252,23 +293,50 @@ HeadsetSettings HeadsetSettings::Load(const std::string& path) {
 }
 
 bool HeadsetSettings::Save(const std::string& path) const {
+    if (path.empty()) return false;
     const auto toPath = [](const std::string& p) {
         const auto* u8 = reinterpret_cast<const char8_t*>(p.data());
         return std::filesystem::path(u8, u8 + p.size());
     };
-    const std::string tmp = path + ".tmp";
-    {
-        std::ofstream f(toPath(tmp), std::ios::trunc);
-        f << ToJson().dump(2);
-        f.flush();
-        if (!f) {
-            RC_LOGW("settings.json write failed, keeping existing");
-            return false;
-        }
+    std::string payload;
+    try {
+        payload = ToJson().dump(2, ' ', false, json::error_handler_t::replace);
+    } catch (...) {
+        RC_LOGW("settings.json serialize failed, keeping existing");
+        return false;
+    }
+    const std::filesystem::path tmpPath = toPath(path + ".tmp");
+    const std::filesystem::path dstPath = toPath(path);
+    std::FILE* fp =
+#ifdef _WIN32
+        _wfopen(tmpPath.c_str(), L"wb");
+#else
+        std::fopen(tmpPath.c_str(), "wb");
+#endif
+    if (!fp) {
+        RC_LOGW("settings.json write failed, keeping existing");
+        return false;
+    }
+    const bool wrote = payload.empty() || std::fwrite(payload.data(), 1, payload.size(), fp) == payload.size();
+    const bool flushed = wrote && std::fflush(fp) == 0;
+    const bool synced = flushed &&
+#ifdef _WIN32
+        _commit(_fileno(fp)) == 0;
+#else
+        ::fsync(fileno(fp)) == 0;
+#endif
+    const bool closed = std::fclose(fp) == 0;
+    if (!synced || !closed) {
+        std::error_code rmEc;
+        std::filesystem::remove(tmpPath, rmEc);
+        RC_LOGW("settings.json write failed, keeping existing");
+        return false;
     }
     std::error_code ec;
-    std::filesystem::rename(toPath(tmp), toPath(path), ec);
+    std::filesystem::rename(tmpPath, dstPath, ec);
     if (ec) {
+        std::error_code rmEc;
+        std::filesystem::remove(tmpPath, rmEc);
         RC_LOGW("settings.json rename failed: %s", ec.message().c_str());
         return false;
     }

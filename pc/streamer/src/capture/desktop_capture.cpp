@@ -8,6 +8,68 @@
 
 namespace rcs {
 
+namespace {
+
+bool IsThreadOnInputDesktop() {
+    HDESK inputDesk = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+    if (!inputDesk) inputDesk = OpenInputDesktop(0, FALSE, MAXIMUM_ALLOWED);
+    if (!inputDesk) return true;  // Medium-IL cannot open Winlogon; let DXGI report ACCESS_LOST.
+    wchar_t inName[256]{};
+    wchar_t curName[256]{};
+    DWORD n1 = 0, n2 = 0;
+    const bool ok1 = GetUserObjectInformationW(inputDesk, UOI_NAME, inName, sizeof(inName), &n1) != FALSE;
+    const bool ok2 =
+        GetUserObjectInformationW(GetThreadDesktop(GetCurrentThreadId()), UOI_NAME, curName, sizeof(curName), &n2) !=
+        FALSE;
+    CloseDesktop(inputDesk);
+    if (!ok1 || !ok2) return true;
+    return _wcsicmp(inName, curName) == 0;
+}
+
+bool QueryMonitorSdrWhiteLevel(const std::string& monitorId, float& outWhiteLevel) {
+    if (monitorId.empty()) return false;
+    UINT32 pathCount = 0;
+    UINT32 modeCount = 0;
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths;
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes;
+    LONG rc = ERROR_SUCCESS;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        rc = GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount);
+        if (rc != ERROR_SUCCESS || pathCount == 0) return false;
+        paths.resize(pathCount);
+        modes.resize(modeCount);
+        rc = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pathCount, paths.data(), &modeCount, modes.data(), nullptr);
+        if (rc == ERROR_SUCCESS) break;
+        if (rc != ERROR_INSUFFICIENT_BUFFER) return false;
+    }
+    if (rc != ERROR_SUCCESS) return false;
+    paths.resize(pathCount);
+    for (const auto& path : paths) {
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME srcName{};
+        srcName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        srcName.header.size = sizeof(srcName);
+        srcName.header.adapterId = path.sourceInfo.adapterId;
+        srcName.header.id = path.sourceInfo.id;
+        if (DisplayConfigGetDeviceInfo(&srcName.header) != ERROR_SUCCESS) continue;
+        if (Narrow(srcName.viewGdiDeviceName) != monitorId) continue;
+        DISPLAYCONFIG_SDR_WHITE_LEVEL wl{};
+        wl.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
+        wl.header.size = sizeof(wl);
+        wl.header.adapterId = path.targetInfo.adapterId;
+        wl.header.id = path.targetInfo.id;
+        if (DisplayConfigGetDeviceInfo(&wl.header) == ERROR_SUCCESS && wl.SDRWhiteLevel >= 1000) {
+            outWhiteLevel = std::clamp(float(wl.SDRWhiteLevel) / 1000.0f, 1.0f, 12.5f);
+            return true;
+        }
+        // A matched path (e.g. the primary target of a mirrored/cloned display) may expose no
+        // usable SDR white level; try the remaining paths instead of rejecting the monitor.
+        continue;
+    }
+    return false;
+}
+
+}  // namespace
+
 bool DesktopCapture::Init(ID3D11Device* device, const MonitorInfo& monitor, UINT outWidth, UINT outHeight) {
     Shutdown();
     const UINT evenW = outWidth & ~1u;
@@ -46,7 +108,14 @@ bool DesktopCapture::Init(ID3D11Device* device, const MonitorInfo& monitor, UINT
     }
     const float black[4] = {0, 0, 0, 1};
     m_ctx->ClearRenderTargetView(m_outputRtv.Get(), black);
-    return CreateDuplication();
+    if (CreateDuplication()) return true;
+    // Allow Init() to succeed on transient secure-desktop / display-sleep E_ACCESSDENIED so
+    // CaptureHost keeps the video pipe open and DesktopStream can wake displays and retry cleanly.
+    if (m_monitorNotFound || FAILED(m_device->GetDeviceRemovedReason())) {
+        Shutdown();
+        return false;
+    }
+    return true;
 }
 
 void DesktopCapture::Shutdown() {
@@ -72,6 +141,9 @@ void DesktopCapture::Shutdown() {
     m_framePreRotated = false;
     m_desktopFormat = DXGI_FORMAT_UNKNOWN;
     m_dupFailures = 0;
+    m_monitorNotFound = false;
+    m_preferHdrFallback = false;
+    m_lastDesktopCheckMs = 0;
     if (m_ctx) m_ctx->Flush();
     m_ctx.Reset();
     m_device.Reset();
@@ -114,22 +186,34 @@ bool DesktopCapture::CreateDuplication() {
         }
     }
     if (!output) {
+        m_monitorNotFound = true;
         RC_LOGE("Monitor %s not found on capture adapter", m_monitor.id.c_str());
         return false;
     }
+    m_monitorNotFound = false;
     ComPtr<IDXGIOutput5> output5;
     HRESULT hr = E_FAIL;
     const char* dupMode = "DuplicateOutput";
     if (SUCCEEDED(output.As(&output5))) {
         const DXGI_FORMAT sdrOnly[] = {DXGI_FORMAT_B8G8R8A8_UNORM};
-        hr = output5->DuplicateOutput1(m_device.Get(), 0, 1, sdrOnly, &m_dup);
-        if (SUCCEEDED(hr)) {
-            dupMode = "DuplicateOutput1(SDR)";
-        } else {
-            const DXGI_FORMAT hdrFallback[] = {DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
-                                               DXGI_FORMAT_R10G10B10A2_UNORM};
+        const DXGI_FORMAT hdrFallback[] = {DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+                                           DXGI_FORMAT_R10G10B10A2_UNORM};
+        if (m_preferHdrFallback) {
+            // Remembered HDR-capable output: skip the guaranteed-to-fail SDR-only probe on rebuilds.
+            // hdrFallback includes B8G8R8A8_UNORM first, so it still works seamlessly if HDR is later disabled.
             hr = output5->DuplicateOutput1(m_device.Get(), 0, 3, hdrFallback, &m_dup);
             if (SUCCEEDED(hr)) dupMode = "DuplicateOutput1(HDR-fallback)";
+        } else {
+            hr = output5->DuplicateOutput1(m_device.Get(), 0, 1, sdrOnly, &m_dup);
+            if (SUCCEEDED(hr)) {
+                dupMode = "DuplicateOutput1(SDR)";
+            } else {
+                hr = output5->DuplicateOutput1(m_device.Get(), 0, 3, hdrFallback, &m_dup);
+                if (SUCCEEDED(hr)) {
+                    dupMode = "DuplicateOutput1(HDR-fallback)";
+                    m_preferHdrFallback = true;
+                }
+            }
         }
     }
     if (FAILED(hr)) {
@@ -153,6 +237,10 @@ bool DesktopCapture::CreateDuplication() {
     m_dupFailures = 0;
     rc_ipc::SyncMonitorFromDuplicationDesc(m_monitor.width, m_monitor.height, m_monitor.rotation,
                                            m_dupDesc.ModeDesc.Width, m_dupDesc.ModeDesc.Height, int(m_dupDesc.Rotation));
+    float sdrWhite = 0.0f;
+    if (QueryMonitorSdrWhiteLevel(m_monitor.id, sdrWhite)) {
+        m_monitor.sdrWhiteLevel = sdrWhite;
+    }
     // ModeDesc is the desktop's size as it appears, rotated, but the frames come unrotated: a
     // portrait monitor (rotated 90 or 270) sends them landscape. Comparing against ModeDesc
     // turned every frame of one away, and the monitor never showed.
@@ -205,14 +293,29 @@ DesktopCapture::Result DesktopCapture::Capture(UINT timeoutMs) {
     if (!m_dup) {
         if (!CreateDuplication()) {
             if (FAILED(m_device->GetDeviceRemovedReason())) return Result::Error;
-            Sleep(std::max<UINT>(timeoutMs, 100));
+            Sleep(m_monitorNotFound ? std::max<UINT>(timeoutMs, 100u)
+                                    : ComputeDuplicationRetryDelayMs(m_dupFailures, timeoutMs));
             return Result::Lost;
         }
     }
     DXGI_OUTDUPL_FRAME_INFO info{};
     ComPtr<IDXGIResource> resource;
     HRESULT hr = m_dup->AcquireNextFrame(timeoutMs, &info, &resource);
-    if (hr == DXGI_ERROR_WAIT_TIMEOUT) return Result::NoChange;
+    if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
+        const ULONGLONG nowMs = GetTickCount64();
+        if (nowMs - m_lastDesktopCheckMs >= 250) {
+            m_lastDesktopCheckMs = nowMs;
+            if (!IsThreadOnInputDesktop()) {
+                m_haveDesktop = false;
+                m_dup.Reset();
+                m_desktopSrv.Reset();
+                m_desktop.Reset();
+                m_cursorVisible = false;
+                return Result::Lost;
+            }
+        }
+        return Result::NoChange;
+    }
     if (hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_INVALID_CALL) {
         const HRESULT remHr = m_device->GetDeviceRemovedReason();
         if (FAILED(remHr)) {
@@ -283,8 +386,8 @@ DesktopCapture::Result DesktopCapture::Capture(UINT timeoutMs) {
                     if (fd.Format == DXGI_FORMAT_R10G10B10A2_UNORM &&
                         (m_dupDesc.ModeDesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT ||
                          m_dupDesc.ModeDesc.Format == DXGI_FORMAT_R10G10B10A2_UNORM)) {
-                        RC_LOGW("DesktopCapture %s: HDR desktop delivered R10G10B10A2_UNORM (PQ10); SDR tonemapper "
-                                "expects scRGB FP16",
+                        RC_LOGI("DesktopCapture %s: HDR desktop delivered R10G10B10A2_UNORM (PQ10); PQ10->SDR "
+                                "tonemapper enabled",
                                 m_monitor.id.c_str());
                     }
                 } else if (!m_haveDesktop) {
@@ -456,9 +559,15 @@ void DesktopCapture::Compose() {
     // Turning the frame back: a monitor rotated 90 degrees has its top-left in the frame's
     // bottom-left corner, which the quad's UVs reach turned the other way (270), and so on.
     const int uvRot = m_framePreRotated ? 0 : (360 - m_monitor.rotation) % 360;
-    const bool hdrToSdr = (m_desktopFormat == DXGI_FORMAT_R16G16B16A16_FLOAT);
+    const bool hdrMode = (m_dupDesc.ModeDesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT ||
+                          m_dupDesc.ModeDesc.Format == DXGI_FORMAT_R10G10B10A2_UNORM);
+    const QuadRenderer::HdrInput hdrInput =
+        m_desktopFormat == DXGI_FORMAT_R16G16B16A16_FLOAT
+            ? QuadRenderer::HdrInput::ScRgbFp16
+            : (m_desktopFormat == DXGI_FORMAT_R10G10B10A2_UNORM && hdrMode ? QuadRenderer::HdrInput::Pq10
+                                                                           : QuadRenderer::HdrInput::None);
     m_quad.Draw(m_ctx.Get(), m_desktopSrv.Get(), m_outputRtv.Get(), m_outWidth, m_outHeight, 0, 0, float(m_outWidth),
-                float(m_outHeight), QuadRenderer::Blend::Opaque, uvRot, 0, 0, 1, 1, hdrToSdr, m_monitor.sdrWhiteLevel);
+                float(m_outHeight), QuadRenderer::Blend::Opaque, uvRot, 0, 0, 1, 1, hdrInput, m_monitor.sdrWhiteLevel);
     if (m_cursorVisible && m_cursorColor && m_monitor.width > 0 && m_monitor.height > 0) {
         // Cursor coordinates are in logical (rotated) monitor space.
         const float sx = float(m_outWidth) / float(m_monitor.width);

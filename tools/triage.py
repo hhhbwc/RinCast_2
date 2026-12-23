@@ -22,6 +22,27 @@ LEVELS = {"D": "DEBUG", "I": "INFO", "W": "WARN", "E": "ERROR"}
 CHANGE_RE = re.compile(r"^(?:PC|Headset) setting changed: (\S+) = (.*?) -> (.*)$")
 LOADED_RE = re.compile(r"^(?:PC|Headset) settings loaded: (\{.*\})$")
 INITIAL_RE = re.compile(r"^Headset initial settings: (.*)$")
+SOUND_SETTINGS_RE = re.compile(r"^Headset sound settings: (.*)$")
+# "CaptureHost pipe is back after N failed connection attempts" contains "failed" but is a
+# recovery line; it must not be classified as a severe fault.
+RECOVERY_RE = re.compile(r"CaptureHost pipe is back after \d+ failed connection attempts", re.I)
+
+TRIAGE_EVENTS = [
+    ("input_refused", re.compile(r"InputInjector: input refused", re.I)),
+    ("input_works_again", re.compile(r"InputInjector: input works again", re.I)),
+    ("pipe_closed", re.compile(r"CaptureHost pipe closed", re.I)),
+    ("ctrl_alt_del", re.compile(r"Ctrl\+Alt\+Del", re.I)),
+    ("ime_cannot_read", re.compile(r"Input method: cannot read", re.I)),
+    ("hand_flap", re.compile(r"\(a flap\)", re.I)),
+]
+TEN_SEC_RE = re.compile(r"^(AudioStreamer|MicPlayer|AudioPlayer|MicCapture) 10s:")
+LEVEL_NEG_INF_RE = re.compile(r"(?:^|\s)level=-inf(?:\s|$)")
+SILENT_LABELS = {
+    "AudioStreamer": "PC 声音",
+    "MicPlayer": "PC 麦克风",
+    "AudioPlayer": "头显扬声器",
+    "MicCapture": "头显麦克风",
+}
 
 SUBSYSTEMS = [
     ("handshake/auth", r"handshake|token|auth|identity|session key|KDF|approval"),
@@ -87,11 +108,68 @@ def subsystem_of(msg):
     return "other"
 
 
+def collect_triage_events(entries):
+    """Extract input/IME/hand-switch events from fourth-round diagnostic log lines."""
+    events = []
+    for e in entries:
+        for kind, rx in TRIAGE_EVENTS:
+            if rx.search(e["msg"]):
+                events.append({"kind": kind, "ts_raw": e["ts_raw"], "source": e["source"],
+                               "level": e["level"], "msg": e["msg"]})
+                break
+    return events
+
+
+def find_silent_runs(entries):
+    """Consecutive 10 s audio lines with level=-inf per source/kind (at least 2 lines)."""
+    active = {}
+    runs = []
+
+    def flush(key):
+        cur = active.pop(key, None)
+        if cur and cur["lines"] >= 2:
+            cur["seconds"] = cur["lines"] * 10
+            cur["message"] = f"{cur['label']}连续 {cur['seconds']} 秒无声"
+            runs.append(cur)
+
+    for e in entries:
+        m = TEN_SEC_RE.match(e["msg"])
+        if not m:
+            continue
+        kind = m.group(1)
+        key = (e["source"], kind)
+        cur = active.get(key)
+        if not LEVEL_NEG_INF_RE.search(e["msg"]):
+            if cur:
+                flush(key)
+            continue
+        ts = e["ts"]
+        if cur and (ts - cur["last_ts"]).total_seconds() <= 25.0:
+            cur["last_ts"] = ts
+            cur["end"] = e["ts_raw"]
+            cur["lines"] += 1
+        else:
+            if cur:
+                flush(key)
+            active[key] = {"source": e["source"], "kind": kind, "label": SILENT_LABELS.get(kind, kind),
+                           "start": e["ts_raw"], "end": e["ts_raw"], "last_ts": ts, "lines": 1}
+    for key in list(active):
+        flush(key)
+    runs.sort(key=lambda r: r["start"])
+    return runs
+
+
 def analyze(entries):
     toggles = [{"ts": e["ts"], "ts_raw": e["ts_raw"], "source": e["source"], "text": e["msg"]}
-               for e in entries if CHANGE_RE.match(e["msg"]) or LOADED_RE.match(e["msg"]) or INITIAL_RE.match(e["msg"])]
+               for e in entries if CHANGE_RE.match(e["msg"]) or LOADED_RE.match(e["msg"])
+               or INITIAL_RE.match(e["msg"]) or SOUND_SETTINGS_RE.match(e["msg"])]
     warnings = [e for e in entries if e["level"] in ("WARN", "ERROR")]
-    severe = [e for e in warnings if SEVERE_RE.search(e["msg"])]
+    severe = [e for e in warnings if SEVERE_RE.search(e["msg"]) and not RECOVERY_RE.search(e["msg"])]
+    events = collect_triage_events(entries)
+    silent_runs = find_silent_runs(entries)
+    event_counts = {}
+    for ev in events:
+        event_counts[ev["kind"]] = event_counts.get(ev["kind"], 0) + 1
 
     by_subsystem = {}
     for e in warnings:
@@ -121,10 +199,14 @@ def analyze(entries):
         "severe": len(severe),
         "rebuilds": len(rebuilds),
         "toggles": len([t for t in toggles if CHANGE_RE.match(t["text"])]),
+        "events": len(events),
+        "event_counts": event_counts,
+        "silent_runs": len(silent_runs),
         "top_subsystems": sorted(((k, len(v)) for k, v in by_subsystem.items()),
                                  key=lambda kv: -kv[1]),
     }
     return {"health": health, "toggles": toggles, "warnings": warnings, "severe": severe,
+            "events": events, "event_counts": event_counts, "silent_runs": silent_runs,
             "first_failure": first, "first_context": first_context,
             "correlations": correlations[:20]}
 
@@ -137,6 +219,19 @@ def render(report):
                  f"{h['toggles']} setting change(s)")
     if h["top_subsystems"]:
         lines.append("subsystems: " + ", ".join(f"{k}={v}" for k, v in h["top_subsystems"][:5]))
+    if report.get("event_counts"):
+        parts = [f"{k}={v}" for k, v in report["event_counts"].items() if v]
+        if parts:
+            lines.append("events: " + ", ".join(parts))
+    for ev in report.get("events", [])[:50]:
+        lines.append(f"  {ev['ts_raw']} {ev['level']} {ev['source']}: {ev['msg'][:160]}")
+    if len(report.get("events", [])) > 50:
+        lines.append(f"  ... {len(report['events']) - 50} more event line(s)")
+    if report.get("silent_runs"):
+        lines.append("hints:")
+        for r in report["silent_runs"]:
+            lines.append(f"  - [{r['source']}] {r['message']} ({r['start']} .. {r['end']}, "
+                         f"{r['lines']} x 10s level=-inf)")
     f = report["first_failure"]
     if f:
         lines += ["", f"FIRST FAILURE [{f['ts_raw']}] {f['level']} {f['source']} ({Path(f['file']).name}:{f['line']})",
@@ -197,7 +292,43 @@ def selftest():
     assert subsystem_of("NVENC reconfigure failed") == "encoder"
     assert subsystem_of("OpenXR session lost") == "openxr/render"
     assert subsystem_of("FEC recovered losses") == "network/FEC/queue"
-    print("triage selftest PASS: timeline merge, first-failure, toggle correlation, CJK, subsystems")
+
+    # Fourth-round diagnostics: input refusal/recovery, pipe close/recovery, Ctrl+Alt+Del,
+    # IME unreadable, hand flap, headset sound-settings snapshot, consecutive silent 10 s lines.
+    pc4 = """2026-12-19 01:00:00 INFO  RinCast Streamer 2.2.0 starting
+2026-12-19 01:00:01 INFO  Headset sound settings: PC sound to the headset=1, headset microphone to this PC=1
+2026-12-19 01:00:02 WARN  InputInjector: input refused (the window in front runs as administrator and does not answer)
+2026-12-19 01:00:03 INFO  InputInjector: input works again (a normal window is in front)
+2026-12-19 01:00:04 WARN  InputInjector: CaptureHost pipe closed (sending input failed with err=109); held keys and buttons are released
+2026-12-19 01:00:05 INFO  InputInjector: CaptureHost pipe is back after 3 failed connection attempts
+2026-12-19 01:00:06 WARN  Input method: cannot read the window in front (layout 0804, it is too busy to answer); the headset keeps showing zh native
+2026-12-19 01:00:07 INFO  InputInjector: Ctrl+Alt+Del requested; sending it through CaptureHost
+2026-12-19 01:00:08 INFO  InputInjector: Ctrl+Alt+Del sent through CaptureHost (reply=0)
+2026-12-19 01:00:10 INFO  AudioStreamer 10s: mode=event tx=1000 pkts (192.8 kbps) silent=0/1000 level=-inf clip=0
+2026-12-19 01:00:20 INFO  AudioStreamer 10s: mode=event tx=1000 pkts (192.8 kbps) silent=0/1000 level=-inf clip=0
+2026-12-19 01:00:30 INFO  AudioStreamer 10s: mode=event tx=1000 pkts (192.8 kbps) silent=0/1000 level=-6.0 dBFS clip=0
+"""
+    hmd4 = """[2026-12-19 01:00:11.000] [W] OpenXR left hand: its controller came back within 5.0 s of the hand taking over (a flap); from now on the hand must stay tracked 3.0 s
+[2026-12-19 01:00:12.000] [I] Keyboard: shortcut win-v sent to the PC (2 keys)
+"""
+    with tempfile.TemporaryDirectory() as td:
+        d = Path(td)
+        (d / "streamer.log").write_text(pc4, encoding="utf-8")
+        (d / "hmd-round4.log").write_text(hmd4, encoding="utf-8")
+        entries4 = collect_entries([d])
+        report4 = analyze(entries4)
+        rendered4 = render(report4)
+    counts4 = report4["event_counts"]
+    assert counts4 == {"input_refused": 1, "input_works_again": 1, "pipe_closed": 1,
+                       "ctrl_alt_del": 2, "ime_cannot_read": 1, "hand_flap": 1}, counts4
+    assert any(t["text"].startswith("Headset sound settings:") for t in report4["toggles"]), report4["toggles"]
+    assert not any("pipe is back" in s["msg"] for s in report4["severe"]), "recovery line counted as severe"
+    assert report4["silent_runs"] and report4["silent_runs"][0]["seconds"] == 20, report4["silent_runs"]
+    for needle in ("PC 声音连续 20 秒无声", "InputInjector: input refused", "Ctrl+Alt+Del sent",
+                   "Input method: cannot read", "(a flap)", "events:"):
+        assert needle in rendered4, f"render missing {needle!r}:\n{rendered4}"
+    print("triage selftest PASS: timeline merge, first-failure, toggle correlation, CJK, subsystems, "
+          "input/IME/flap events, pipe recovery whitelist, silent-run hints")
     return 0
 
 

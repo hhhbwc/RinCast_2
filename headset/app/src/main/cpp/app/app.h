@@ -260,6 +260,9 @@ class App {
     MicCapture m_mic;
     bool m_micReleased = false;  // stopped in the background; taken again in front
     void ReleaseMicInBackground();
+    void UpdateBackgroundSleep();
+    int64_t m_bgSinceNs = 0;
+    bool m_bgVrPaused = false;
 
     bool m_initialized = false;
     bool m_exit = false;
@@ -355,9 +358,16 @@ class App {
     // the runtime's swapchain width limit (e.g. >4096 on mobile OpenXR compositors).
     XrSwapchainGl m_vrEyeSwapchains[2];
     bool m_vrSplitEyes = false;
+    // ROUND32 H2: a swapchain whose image wait gave up is not "ready" either - the frame loop already
+    // drops frames for it (AcquireImage returns 0), and calling this false is what routes it through
+    // CreateVrSwapchain(), which destroys and rebuilds it. That is the whole recovery for a
+    // compositor that stopped signalling the fence: dropped frames for a frame or two, not a freeze.
     bool VrSwapchainReady() const {
-        return m_vrSplitEyes ? (m_vrEyeSwapchains[0].handle != XR_NULL_HANDLE && m_vrEyeSwapchains[1].handle != XR_NULL_HANDLE)
-                             : (m_vrSwapchain.handle != XR_NULL_HANDLE);
+        if (m_vrSplitEyes) {
+            return m_vrEyeSwapchains[0].handle != XR_NULL_HANDLE && m_vrEyeSwapchains[1].handle != XR_NULL_HANDLE &&
+                   !m_vrEyeSwapchains[0].needsRecreate && !m_vrEyeSwapchains[1].needsRecreate;
+        }
+        return m_vrSwapchain.handle != XR_NULL_HANDLE && !m_vrSwapchain.needsRecreate;
     }
     bool VrSwapchainAcquired() const {
         return m_vrSplitEyes ? (m_vrEyeSwapchains[0].imageAcquired || m_vrEyeSwapchains[1].imageAcquired)
@@ -371,6 +381,7 @@ class App {
     // images they went through two resamplings and looked blurry next to them.
     void UpdateUiLayers();
     std::map<std::string, XrSwapchainGl> m_uiLayers;
+    std::vector<Window*> m_orderedUiWindows;
     int64_t m_statsDrawnNs = 0;
     bool m_vrUpscaleSetting = false;  // the setting m_vrSwapchain was made for
     bool m_vrUpscaled = false;        // m_vrSwapchain is sized for the upscaler
@@ -407,10 +418,12 @@ class App {
     struct GenerationDiagnostics {
         uint32_t calls = 0, attempts = 0, quotaBlocked = 0, generated = 0;
         uint32_t acquireFailed = 0, drawFailed = 0, releaseFailed = 0;
+        uint32_t noMotionMissingPacket = 0, noMotionStillField = 0, forcedGenerated = 0;
         rc::GenerationDecision last{};
         void ResetWindow() {
             calls = attempts = quotaBlocked = generated = 0;
             acquireFailed = drawFailed = releaseFailed = 0;
+            noMotionMissingPacket = noMotionStillField = forcedGenerated = 0;
         }
     } m_generationDiag;
     struct LatchDiagnostics {

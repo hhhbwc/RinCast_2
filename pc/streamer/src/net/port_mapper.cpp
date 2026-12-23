@@ -195,7 +195,11 @@ void PortMapper::Start(uint16_t internalPort) {
     m_cancelIo = false;
     m_internalPort = internalPort;
     rc::RandomBytes(m_pcpNonce, sizeof(m_pcpNonce));
-    m_thread = std::thread([this] { Run(); });
+    try {
+        m_thread = std::thread([this] { Run(); });
+    } catch (...) {
+        m_running = false;
+    }
 }
 
 void PortMapper::Stop() {
@@ -347,6 +351,8 @@ bool PortMapper::MapUpnp(uint32_t lifetime) {
             // SSDP search on the LAN interface.
             ScopedSocket sock(socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP));
             if (sock.s == INVALID_SOCKET) return false;
+            u_long nonBlocking = 1;
+            if (ioctlsocket(sock.s, FIONBIO, &nonBlocking) != 0) return false;
             sockaddr_in local{};
             local.sin_family = AF_INET;
             local.sin_addr.s_addr = htonl(m_localIp);
@@ -453,7 +459,7 @@ bool PortMapper::MapUpnp(uint32_t lifetime) {
     rc::NetAddress ext;
     const std::string extIpStr = ip.body.size() <= kMaxUpnpSoapBytes ? XmlElementText(ip.body, "NewExternalIPAddress")
                                                                      : std::string{};
-    if (ip.status != 200 || !rc::NetAddress::ParseLiteral(extIpStr, m_internalPort, ext) || ext.v6) {
+    if (ip.status != 200 || !rc::NetAddress::ParseLiteral(extIpStr, m_internalPort, ext) || ext.v6 || ext.ip == 0) {
         if (ip.status == 0) {
             // The router (or the network) stopped answering: the cached control URL is
             // worthless now. A DS-Lite diagnosis here would send the user to the wrong
@@ -468,7 +474,7 @@ bool PortMapper::MapUpnp(uint32_t lifetime) {
     }
     if (m_cancelIo) return false;
     HttpResponse r = add(m_upnpPermanent ? 0 : lifetime);
-    if (r.status != 200 && r.body.size() <= kMaxUpnpSoapBytes && XmlElementText(r.body, "errorCode") == "725") {
+    if (!m_cancelIo && r.status != 200 && r.body.size() <= kMaxUpnpSoapBytes && XmlElementText(r.body, "errorCode") == "725") {
         // only permanent leases
         m_upnpPermanent = true;
         r = add(0);
@@ -503,7 +509,10 @@ void PortMapper::Unmap() {
         method = m_method;
         m_method.clear();
         m_external = {};
+        m_status.clear();
+        m_grantedLifetime = 0;
     }
+    m_lastLogged.clear();
     if (method == "PCP") MapPcp(0);
     else if (method == "NAT-PMP") MapNatPmp(0);
     else if (method == "UPnP") MapUpnp(0);

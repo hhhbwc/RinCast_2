@@ -20,6 +20,7 @@ APP = resolve_repo_file("pc/streamer/src/app.cpp")
 STREAM_SERVER = resolve_repo_file("pc/streamer/src/net/stream_server.cpp")
 CLIENT_SESSION = resolve_repo_file("pc/streamer/src/session/client_session.cpp")
 VIDEO_SENDER = resolve_repo_file("pc/streamer/src/stream/video_sender.cpp", "pc/streamer/src/net/video_sender.cpp")
+STREAM_CONFIG = resolve_repo_file("pc/streamer/src/stream/stream_config.h")
 VR_STREAM = resolve_repo_file("pc/streamer/src/stream/vr_stream.cpp")
 DESKTOP_STREAM = resolve_repo_file("pc/streamer/src/stream/desktop_stream.cpp")
 NVENC = resolve_repo_file("pc/streamer/src/encode/nvenc_encoder.cpp")
@@ -33,9 +34,19 @@ DESKTOP_CAPTURE = resolve_repo_file(
 )
 REMOTE_DESKTOP_CAPTURE = resolve_repo_file("pc/streamer/src/capture/remote_desktop_capture.cpp")
 AUDIO = resolve_repo_file("pc/streamer/src/audio/audio.cpp")
+IME_STATE = resolve_repo_file("pc/streamer/src/input/ime_state.cpp")
 DRIVER = resolve_repo_file("pc/driver-openvr/src/driver.cpp")
 VIDEO_TRANSPORT = resolve_repo_file("shared/src/video_transport.cpp")
 SETUP = resolve_repo_file("pc/installer/setup/setup.cpp")
+HTTP = resolve_repo_file("pc/streamer/src/net/http.cpp")
+FIREWALL = resolve_repo_file("pc/streamer/src/net/firewall.cpp")
+CLOUD_CLIENT = resolve_repo_file("pc/streamer/src/cloud/cloud_client.cpp")
+PORT_MAPPER = resolve_repo_file("pc/streamer/src/net/port_mapper.cpp")
+BRIDGE_HOST = resolve_repo_file("pc/streamer/src/vr/vr_bridge_host.cpp")
+AUDIO_H = resolve_repo_file("pc/streamer/src/audio/audio.h")
+SERVICE_MAIN = resolve_repo_file("pc/service/main.cpp")
+CAPTURE_HOST_MAIN = resolve_repo_file("pc/capture-host/main.cpp")
+INPUT_PIPE_SERVER = resolve_repo_file("pc/capture-host/input_pipe_server.cpp")
 
 
 def compact(source: str) -> str:
@@ -70,18 +81,36 @@ def check_app_shutdown_order(app_src: str) -> bool:
 
 
 def check_stream_server_handle_hello(server_src: str) -> bool:
+    # R32 P1-6 (FIX_R32_TS_THREADS_20261222): the old shape queued two tasks (close the previous
+    # session, then report the end) and published m_session after posting. The merged handover task
+    # inverts that, and the contract follows the new invariant:
+    #   1. m_session is published BEFORE the handover is posted, so the queued task can tell a
+    #      completed handover (live) from a superseded one;
+    #   2. the !m_running early exit is queued on its own (a real disconnect, reported), still off
+    #      the receive thread;
+    #   3. inside the handover task: MarkReplaced precedes Close("replaced"), and OnSessionEnded for
+    #      the previous session fires ONLY when the handover did not take effect (!live).
+    # Anchors use member names (m_session/m_running), method names and the protocol reason strings,
+    # which are stable across local-variable renames; a raw local name (previous/session) is never
+    # a needle. Order-only regressions (publish after Post, report before mark) are what catches.
     fn = compact(extract_function(server_src, "void StreamServer::HandleHello("))
-    prev_move = fn.find("autoprevious=std::move(m_session);")
-    prev_close = fn.find('previous->Close("replaced");')
-    prev_ended = fn.find('App::Get().OnSessionEnded(previous.get(),"replaced");')
-    running_guard = fn.find("if(!m_running){lock.unlock();return;}")
+    prev_move = fn.find("std::move(m_session);")
+    guard = fn.find("if(!m_running){")
+    shutdown = fn.find('Close("server_shutdown");')
     publish = fn.find("m_session=session;")
+    handover = fn.find("ScheduleTeardown(", publish)
+    mark = fn.find("MarkReplaced();", handover)
+    prev_close = fn.find('Close("replaced");', mark)
+    prev_ended = fn.find('&&!live)App::Get().OnSessionEnded(', prev_close)
     return (
         prev_move >= 0
-        and prev_close > prev_move
+        and guard > prev_move
+        and shutdown > guard
+        and publish > guard
+        and handover > publish
+        and mark > handover
+        and prev_close > mark
         and prev_ended > prev_close
-        and running_guard > prev_ended
-        and publish > running_guard
     )
 
 
@@ -110,23 +139,55 @@ def check_client_session_vr_decode_hold_reset(session_src: str) -> bool:
 def check_video_sender_guards(sender_src: str) -> bool:
     set_profile = compact(extract_function(sender_src, "void VideoSender::SetProfile("))
     start_at = compact(extract_function(sender_src, "void VideoSender::StartAt("))
+    set_max = compact(extract_function(sender_src, "void VideoSender::SetMaxBitrate("))
     send_fn = compact(extract_function(sender_src, "bool VideoSender::Send("))
     on_fb = compact(extract_function(sender_src, "void VideoSender::OnFeedback("))
     send_call_pos = send_fn.find("constsize_tsent=m_packetizer.SendFrame(")
     drop_guard_pos = send_fn.find("if(sent==0){")
     commit_pos = send_fn.find("m_frameIndex=nextIndex;")
+    drop_block = send_fn[drop_guard_pos:commit_pos] if drop_guard_pos >= 0 and commit_pos > drop_guard_pos else ""
+    setmax_lock_pos = set_max.find("std::lock_guardlock(m_guardMutex);")
+    setmax_exchange_pos = set_max.find("m_maxKbps.exchange(kbps,std::memory_order_relaxed);")
+    fb_lock_pos = on_fb.find("std::lock_guardguardLock(m_guardMutex);")
+    fb_aim_pos = on_fb.find("aim=m_adaptive?m_maxKbps.load(std::memory_order_relaxed):m_targetKbps.load(std::memory_order_relaxed);")
+    fb_brake_pos = on_fb.find("brake=rc::LossBrakeStep(m_brake,lossAvg,aim,now);")
+    fb_update_pos = on_fb.find("res=m_guard.Update(aim,q,queueFloor,keyframeEpisode,now);")
     return (
         "std::lock_guardlock(m_guardMutex);" in set_profile
         and "std::lock_guardlock(m_guardMutex);" in start_at
+        and "std::lock_guardlock(m_guardMutex);" in set_max
+        and setmax_lock_pos >= 0
+        and setmax_exchange_pos > setmax_lock_pos
+        and "if(m_adaptive&&kbps>oldMax){" in set_max
+        and "m_adaptiveCeilingFound=false;" in set_max
+        and "ApplyAdaptiveCeilingRiseConfig(cfg,false);" in set_max
         and "std::lock_guardguardLock(m_guardMutex);" in send_fn
         and "std::lock_guardguardLock(m_guardMutex);" in on_fb
+        and fb_lock_pos >= 0
+        and fb_aim_pos > fb_lock_pos
+        and fb_brake_pos > fb_aim_pos
+        and fb_update_pos > fb_brake_pos
+        and "constboolguardActive=res.capKbps>0;" in on_fb
+        and "constboolbrakeActive=!brake.released&&brake.capKbps>0;" in on_fb
+        and "NextAdaptiveCeilingFound(m_adaptiveCeilingFound,res.action,guardActive,brakeActive,brake.released)" in on_fb
+        and "ApplyAdaptiveCeilingRiseConfig(cfg,m_adaptiveCeilingFound);" in on_fb
         and "PaceWireRateKbps(paceBase,CurrentFecPercent(),measuredOverhead)" in send_fn
         and "if(m_baseFecPercent>=0&&(measured||total>0||fb.framesLost>0))" in on_fb
+        and "FeedbackDtSec(m_lastQueueStepNs,now)" in on_fb
+        and "UpdateQueueEmaMs(prev,double(fb.queueDelayMs),queueDtSec)" in on_fb
+        and "StepQueueBaselineMs(m_queueBaselineMs,q,baselineDtSec)" in on_fb
+        and "UpdateLossAvg(prevLoss,total,fb.fragmentsLost,fb.framesLost,lossDtSec)" in on_fb
+        and "AdvanceLossClock(m_lossClock,total>0||fb.framesLost>0,now)" in on_fb
         and send_call_pos >= 0
         and drop_guard_pos > send_call_pos
         and commit_pos > drop_guard_pos
-        and "m_keyframeRequested=true;" in send_fn[drop_guard_pos:commit_pos]
-        and "returnfalse;" in send_fn[drop_guard_pos:commit_pos]
+        and "m_keyframeRequested=true;" in drop_block
+        and "m_lastSendFailure.store(SendFailureKind::Stopping,std::memory_order_relaxed);" in send_fn[:send_call_pos]
+        and "socketRefused?SendFailureKind::SocketRefused:SendFailureKind::OversizeOrInvalid" in drop_block
+        and "m_lastSendFailure.store(SendFailureKind::Stopping,std::memory_order_relaxed);" in drop_block
+        and "m_lastSendFailure.store(SendFailureKind::None,std::memory_order_relaxed);" in send_fn[commit_pos:]
+        and "returnfalse;" in drop_block
+        and "if(m_packetizer.LastSendWasPartial())++m_frameIndex;" in drop_block
     )
 
 
@@ -166,7 +227,17 @@ def check_vr_stream_run_guards(vr_src: str) -> bool:
     )
     sender_drop_ok = (
         "if(!m_sender.Send(send.frame,send.meta.data(),uint16_t(send.meta.size()),send.flags,send.encodeMs,send.recovery)){"
-        "m_staleFlush.chainBroken=true;m_sender.RequestKeyframe();if(send.frame.keyframe)m_sender.NotifyOversizeKeyframe();continue;}"
+        "constSendFailureKindfail=m_sender.LastSendFailure();"
+        "if(fail==SendFailureKind::Stopping)break;"
+        "m_staleFlush.chainBroken=true;"
+        "if(fail==SendFailureKind::SocketRefused){"
+        "constint64_tfailNow=rc::NowNs();"
+        "if(rc::ShouldProbeSocketRefusedKeyframe(send.frame.keyframe||send.recovery,failNow,socketRefusedProbeUntilNs)){"
+        "m_sender.RequestKeyframe();}"
+        "m_staleFlush.keyframeSuppressUntilNs=failNow+rc::kSocketRefusedBackoffNs;"
+        "}elseif(fail==SendFailureKind::OversizeOrInvalid){"
+        "m_sender.RequestKeyframe();if(send.frame.keyframe)m_sender.NotifyOversizeKeyframe();}"
+        "continue;}"
         in sender_fn
     )
     return (
@@ -203,7 +274,11 @@ def check_vr_stream_boundary_debt_and_flush_order(vr_src: str) -> bool:
         and wipe_pos > capture_pos
         and log_pos > wipe_pos
         and "constdoubleboundaryDebtMs=double(m_sender.BoundaryDebtNs())/1e6;" in flow
-        and "motionPending%u,boundaryDebt%.1fms" in flow
+        and "motionPending%u,boundaryDebt%.1fms,encP99%.1fms,sendWaitP99%.1fms,lockP99=%.1fms,convP99=%.1fms,debtP99=%.1fms" in flow
+        and "stageLatency.captureLockP99=lockP99;" in flow
+        and "stageLatency.convertP99=convertP99;" in flow
+        and "stageLatency.boundaryDebtP99=debtP99;" in flow
+        and "m_sender.SetStageLatency(stageLatency);" in flow
     )
 
 
@@ -230,19 +305,41 @@ def check_vr_stream_live_fps_1s(vr_src: str) -> bool:
 def check_desktop_stream_guards(desktop_src: str) -> bool:
     ctor = compact(extract_function(desktop_src, "DesktopStream::DesktopStream("))
     run_fn = compact(extract_function(desktop_src, "void DesktopStream::Run()"))
-    wants_pos = run_fn.find("constboolwanted=m_sender.WantsFrame();")
+    wants_pos = run_fn.find("boolwanted=m_sender.WantsFrame();")
     pace_pos = run_fn.find("if(!wanted&&t-lastSent<interval)continue;")
     err_branch = compact(extract_function(
         extract_function(desktop_src, "void DesktopStream::Run()"),
         "if (result == DesktopCapture::Result::Lost || result == DesktopCapture::Result::Error)",
     ))
+    send_fail_ok = (
+        "if(!m_sender.Send(out,&meta,sizeof(meta),0,rc::NsToMs(encEnd-encStart),recovery)){"
+        "constSendFailureKindfail=m_sender.LastSendFailure();"
+        "if(fail==SendFailureKind::Stopping)break;"
+        "chainBroken=true;"
+        "if(fail==SendFailureKind::SocketRefused){"
+        "constint64_tfailNow=rc::NowNs();"
+        "if(rc::ShouldProbeSocketRefusedKeyframe(out.keyframe||recovery,failNow,socketRefusedProbeUntilNs)){"
+        "m_sender.RequestKeyframe();}"
+        "keyframeSuppressUntilNs=failNow+rc::kSocketRefusedBackoffNs;"
+        "}elseif(fail==SendFailureKind::OversizeOrInvalid&&out.keyframe){"
+        "encoder->OnOversizeKeyframe();}"
+        "lastSent=t;rc::SleepMs(10);}"
+        in run_fn
+    )
+    chain_gate_ok = (
+        "if(chainBroken&&!wanted){"
+        "if(keyframeSuppressUntilNs>0&&t<keyframeSuppressUntilNs)continue;"
+        "m_sender.RequestKeyframe();wanted=true;}"
+        in run_fn
+    )
     return (
         "m_config.width=AlignEvenDimension(m_config.width);" in ctor
         and "m_config.height=AlignEvenDimension(m_config.height);" in ctor
         and wants_pos >= 0
         and pace_pos > wants_pos
         and "if(!device||FAILED(device->GetDeviceRemovedReason()))" in err_branch
-        and "if(!m_sender.Send(out,&meta,sizeof(meta),0,rc::NsToMs(encEnd-encStart),recovery)){if(out.keyframe)encoder->OnOversizeKeyframe();}" in run_fn
+        and chain_gate_ok
+        and send_fail_ok
     )
 
 
@@ -282,8 +379,139 @@ def check_nvenc_guards(nvenc_src: str) -> bool:
 
 
 def check_driver_flush_order(driver_src: str) -> bool:
+    # R32 gate hardening (D-track FrameLockGuard refactor): Present used to release both keyed
+    # mutexes inline right after Flush() via hand-written dstMutex/syncMutex locals; those
+    # locals are gone and the old needle died with them (REVIEW P1-3 shape). Same-strength
+    # structural anchors, immune to the guard local's name:
+    #   (a) m_ctx->Flush() is *immediately* followed by an explicit <guard>.ReleaseLocks();
+    #       call — adjacency is the contract (textures handed back before the shared-memory
+    #       frame-metadata writes), not mere ordering;
+    #   (b) FrameLockGuard::ReleaseLocks still releases the dst mutex before the sync mutex
+    #       (strict reverse of the sync->dst acquisition order).
     code = compact(driver_src)
-    return "m_ctx->Flush();if(dstMutex)dstMutex->ReleaseSync(0);if(syncMutex)syncMutex->ReleaseSync(0);" in code
+    flush = code.find("m_ctx->Flush();")
+    if flush < 0:
+        return False
+    tail = code[flush + len("m_ctx->Flush();"):]
+    if not re.match(r"[A-Za-z_]\w*\.ReleaseLocks\(\);", tail):
+        return False
+    body = compact(extract_function(driver_src, "void ReleaseLocks()"))
+    dst_rel = body.find("m_dst->ReleaseSync(0);")
+    sync_rel = body.find("m_sync->ReleaseSync(0);")
+    return dst_rel >= 0 and sync_rel > dst_rel
+
+
+def check_driver_steamvr_blackscreen_guards(driver_src: str) -> bool:
+    hmd_idx = driver_src.find("class Hmd ")
+    prov_idx = driver_src.find("class Provider ")
+    if hmd_idx < 0 or prov_idx < 0:
+        return False
+    hmd_src = driver_src[hmd_idx:prov_idx]
+    prov_src = driver_src[prov_idx:]
+
+    activate = compact(extract_function(hmd_src, "vr::EVRInitError Activate("))
+    init_gfx = compact(extract_function(hmd_src, "bool InitGraphics()"))
+    hmd_standby = compact(extract_function(hmd_src, "void EnterStandby() override"))
+    frame_timing = compact(extract_function(hmd_src, "void GetFrameTiming("))
+    should_block = compact(extract_function(prov_src, "bool ShouldBlockStandbyMode() override"))
+    prov_enter = compact(extract_function(prov_src, "void EnterStandby() override"))
+    prov_leave = compact(extract_function(prov_src, "void LeaveStandby() override"))
+
+    init_pos = activate.find("InitGraphics();")
+    luid_prop_pos = activate.find("Prop_GraphicsAdapterLuid_Uint64")
+    return (
+        "returnfalse;" not in should_block
+        and "headsetConnected" in should_block
+        and "StreamerAlive()" in should_block
+        and "Log(" in hmd_standby
+        and "Log(" in prov_enter
+        and "Log(" in prov_leave
+        and init_pos >= 0
+        and luid_prop_pos > init_pos
+        and "m_actualLuid" in activate[init_pos:luid_prop_pos]
+        and "dxgi->GetAdapter(" in init_gfx
+        and "m_actualLuid=" in init_gfx
+        and "if(!timing)return;" in frame_timing
+        and "timing->m_nNumFramePresents=1;" in frame_timing
+        and "timing->m_nNumMisPresented=0;" in frame_timing
+        and "timing->m_nNumDroppedFrames=0;" in frame_timing
+        and "timing->m_nReprojectionFlags=0;" in frame_timing
+        and "td.SampleDesc.Count=1;" in compact(extract_function(hmd_src, "void CreateSwapTextureSet("))
+        and "Prop_GraphicsAdapterLuid_Uint64" in compact(extract_function(hmd_src, "bool RecoverGraphics()"))
+        and "if(!GraphicsHealthy()){std::lock_guardlock(m_layerMutex);m_layers.clear();return;}"
+        in compact(extract_function(hmd_src, "void Present("))
+    )
+
+
+def check_client_session_vr_state_resync(session_src: str) -> bool:
+    start_vr = compact(extract_function(session_src, "void ClientSession::StartVr()"))
+    launch_vr = compact(extract_function(session_src, "void ClientSession::LaunchSteamVr()"))
+    handle_msg = compact(extract_function(session_src, "void ClientSession::HandleMessage(const json& m)"))
+    notify_vr = compact(extract_function(session_src, "void ClientSession::NotifyVrState("))
+    close_fn = compact(extract_function(session_src, "void ClientSession::Close(const std::string& reason)"))
+    unpause_pos = start_vr.find("vr->SetPaused(false);")
+    unpause_ret = start_vr.find("return;", unpause_pos) if unpause_pos >= 0 else -1
+    unpause_branch = start_vr[unpause_pos:unpause_ret] if unpause_pos >= 0 and unpause_ret > unpause_pos else ""
+    running_pos = launch_vr.find("if(stream->Running()){")
+    running_ret = launch_vr.find("return;", running_pos) if running_pos >= 0 else -1
+    running_branch = launch_vr[running_pos:running_ret] if running_pos >= 0 and running_ret > running_pos else ""
+    cfg_pos = start_vr.find("bridge.Configure(")
+    conn_pos = start_vr.find("bridge.SetHeadsetConnected(true);", cfg_pos if cfg_pos >= 0 else 0)
+    post_close = "if(m_closed.load(std::memory_order_acquire)){if(!m_replaced.load(std::memory_order_relaxed))bridge.SetHeadsetConnected(false);return;}"
+    post_close_pos = start_vr.find(post_close, conn_pos if conn_pos >= 0 else 0)
+    tick_pos = handle_msg.find('if(type=="_tick"){')
+    tick_end = handle_msg.find('if(type==', tick_pos + 1) if tick_pos >= 0 else -1
+    tick_branch = handle_msg[tick_pos:tick_end] if tick_pos >= 0 and tick_end > tick_pos else ""
+    tick_running_pos = tick_branch.find("if(m_vr&&m_vr->Running()){")
+    tick_timeout_pos = tick_branch.find("90'000'000'000LL")
+    restart_pos = handle_msg.find('if(type=="vr.restartSteamVR"){')
+    restart_end = handle_msg.find('if(type==', restart_pos + 1) if restart_pos >= 0 else -1
+    restart_branch = handle_msg[restart_pos:restart_end] if restart_pos >= 0 and restart_end > restart_pos else ""
+    notify_call = 'App::Get().OnVrStateChanged("running",curProducer,curApp);'
+    return (
+        "vr->RequestKeyframe();" in unpause_branch
+        and "if(vr->Running()){" in unpause_branch
+        and 'm_vrState="running";' in unpause_branch
+        and "m_steamVrLaunchNs=0;" in unpause_branch
+        and 'SendControl({{"type",rc::msg::kVrState},{"state","running"}' in unpause_branch
+        and notify_call in unpause_branch
+        and cfg_pos >= 0
+        and "if(!bridge.Configure(dc,cfg.tenBit,needsRestart)){" in start_vr
+        and 'NotifyVrState("error","steamvr","","SteamVRdisplaysetupfailed.","notice.vrError");' in start_vr
+        and conn_pos > cfg_pos
+        and post_close_pos > conn_pos
+        and "stream->RequestKeyframe();" in running_branch
+        and 'm_vrState="running";' in running_branch
+        and "m_steamVrLaunchNs=0;" in running_branch
+        and 'SendControl({{"type",rc::msg::kVrState},{"state","running"}' in running_branch
+        and notify_call in running_branch
+        and "if(m_vr&&m_vr->Running())arm=false;" in launch_vr
+        and "if(m_vr&&m_vr->Running())arm=false;" in handle_msg
+        and tick_pos >= 0
+        and tick_running_pos >= 0
+        and tick_timeout_pos > tick_running_pos
+        and "m_steamVrLaunchNs=0;" in tick_branch
+        and 'm_vrState="running";' in tick_branch
+        and 'SendControl({{"type",rc::msg::kVrState},{"state","running"}' in tick_branch
+        and notify_call in tick_branch
+        and "StopVr();steamvr::Restart();StartVr();" in restart_branch
+        and "if(m_closed.load(std::memory_order_acquire))return;" in restart_branch
+        and "if(!VrOf())return;" in restart_branch
+        and 'NotifyVrState("launching","steamvr","");' in restart_branch
+        and "StartVr();" in launch_vr
+        and "if(m_closed.load(std::memory_order_acquire)||!VrOf())return;" in launch_vr
+        and 'if(state=="launching"&&(m_steamVrLaunchNs==0||(m_vr&&m_vr->Running()))){' in notify_vr
+        and "if(!m_replaced.load(std::memory_order_relaxed)){App::Get().Bridge().SetHeadsetConnected(false);" in close_fn
+    )
+
+
+def check_bridge_liveness_writers(bridge_host_src: str) -> bool:
+    start_fn = compact(extract_function(bridge_host_src, "bool VrBridgeHost::Start("))
+    heartbeat_fn = compact(extract_function(bridge_host_src, "void VrBridgeHost::HeartbeatLoop("))
+    return (
+        "InterlockedExchange64(&m_shared->streamerHeartbeatNs,now);" in heartbeat_fn
+        and "InterlockedExchange64(&shared->streamerHeartbeatNs,rcvr::QpcNowNs());" in start_fn
+    )
 
 
 def check_driver_hand_render_model(driver_src: str) -> bool:
@@ -310,7 +538,10 @@ def check_video_transport_burst_spread(transport_src: str) -> bool:
         "4'500'000LL" in send_fn
         and parity_group_pos >= 0
         and parity_pos > parity_group_pos
-        and "burstSpreadNs>0&&sent>0&&(sent%24)==0" in send_fn[parity_group_pos:parity_pos]
+        and         "burstSpreadNs>0&&sent>0&&(sent%24)==0" in send_fn[parity_group_pos:parity_pos]
+        and send_fn.count("return0;") >= 4
+        and "if(!send(PacketType::Video,&h,sizeof(h),m_frame.data()+offset,len)){" in send_fn
+        and "m_lastPartialSend=sent>0;" in send_fn
     )
 
 
@@ -424,6 +655,138 @@ def check_pc_audio_guards(audio_src: str) -> bool:
     )
 
 
+def check_pc_audio_level_meters(audio_src: str) -> bool:
+    # The Audio page's meters cost nothing while that page is shut: both audio threads gate
+    # their pushing on the one switch, and measure what is actually sent - the loopback
+    # after its gain, the microphone after its soft limiter. The loopback's one scan of a
+    # frame also feeds the ten-second line, so the meter never scans twice.
+    code = compact(audio_src)
+    switch = "constboolmetersOn=g_levelMetersEnabled.load(std::memory_order_relaxed);"
+    loopback = compact(extract_function(audio_src, "void AudioStreamer::Run()"))
+    mic = compact(extract_function(audio_src, "void MicPlayer::Run()"))
+    return (
+        "if(metersOn)g_speakerPeak.Push(framePeak);" in loopback
+        and 0 <= loopback.find("constfloatframePeak=audio::BlockLevel(")
+        < loopback.find("if(metersOn)g_speakerPeak.Push(framePeak);")
+        and loopback.count(switch) == 1
+        and "if(metersOn)meterPeak=std::max(meterPeak,std::fabs(v));" in mic
+        and "if(metersOn)g_micPeak.Push(meterPeak);" in mic
+        and mic.count(switch) == 1
+        and 0 <= mic.find("constfloatv=rc::SoftLimitSample(rawV,0.90f);") < mic.find("if(metersOn)meterPeak=")
+        and 0 <= mic.find("render->ReleaseBuffer(frames,0);") < mic.find("if(metersOn)g_micPeak.Push(meterPeak);")
+        and "voidSetLevelMetersEnabled(boolenabled){g_levelMetersEnabled.store(enabled,std::memory_order_relaxed);}"
+        in code
+    )
+
+
+def check_app_audio_meter(app_src: str) -> bool:
+    # The meter's read-out runs only while the Audio page is open during a stream, switches
+    # the measuring on and off around itself, and is joined before the UI it pushes to goes.
+    wanted = compact(extract_function(app_src, "void App::SetAudioMeterWanted(bool wanted)"))
+    update = compact(extract_function(app_src, "void App::UpdateAudioMeter()"))
+    loop = compact(extract_function(app_src, "void App::AudioMeterLoop()"))
+    shutdown = compact(extract_function(app_src, "void App::Shutdown()"))
+    started = compact(extract_function(app_src, "void App::OnSessionStarted("))
+    ended = compact(extract_function(app_src, "void App::OnSessionEnded("))
+    spinning = loop.find("while(!m_audioMeterStop.load(std::memory_order_relaxed)){")
+    pushed = loop.find('PushUi({{"type","audioLevel"},')
+    return (
+        "m_audioMeterWanted=wanted;" in wanted
+        and wanted.endswith("UpdateAudioMeter();}")
+        and "constboolrun=m_audioMeterWanted&&m_streaming.load(std::memory_order_relaxed)&&!ShuttingDown();" in update
+        # Stopping only signals: a session ending must not wait on the read-out.
+        and "if(!run){m_audioMeterStop.store(true,std::memory_order_relaxed);return;}" in update
+        and "if(m_audioMeterThread.joinable())m_audioMeterThread.join();" in update
+        and "m_audioMeterThread=std::thread([this]{AudioMeterLoop();});" in update
+        and 0 <= loop.find("audio::SetLevelMetersEnabled(true);") < spinning < pushed
+        and pushed < loop.find("audio::SetLevelMetersEnabled(false);")
+        and "speaker.Step(audio::TakeSpeakerPeak(),dtNs)" in loop
+        and "mic.Step(audio::TakeMicPeak(),dtNs)" in loop
+        and "m_streaming=true;UpdateAudioMeter();" in started
+        and "m_streaming=false;UpdateAudioMeter();" in ended
+        and '}elseif(type=="setAudioMeter"){SetAudioMeterWanted(' in compact(app_src)
+        and 0
+        <= shutdown.find("if(m_audioMeterThread.joinable())m_audioMeterThread.join();")
+        < shutdown.find("m_uiSink=nullptr;")
+        < shutdown.find("m_server.Stop();")
+    )
+
+
+def check_pc_ime_state(ime_src: str) -> bool:
+    # The input method of the window in front, as asked on the watcher's thread: a window that
+    # may not be asked reads as unknown (never as "letters"), the question never waits long,
+    # and the switch keys go out through the ordinary injection, released in reverse.
+    code = compact(ime_src)
+    query = compact(extract_function(ime_src, "ImeState QueryForegroundIme(ImeReading* reading)"))
+    toggle = compact(extract_function(ime_src, "void ToggleForegroundIme()"))
+    run = compact(extract_function(ime_src, "void ImeWatcher::Run("))
+    stop = compact(extract_function(ime_src, "void ImeWatcher::Stop()"))
+    return (
+        "if(ImeLangOf(langId).empty())returnfinish(ClassifyIme(langId,false,0));" in query
+        and "constHWNDimeWnd=ImmGetDefaultIMEWnd(front);" in query
+        and "SendMessageTimeout(imeWnd,WM_IME_CONTROL,kImcGetConversionMode,0,kAskFlags,kAskTimeoutMs,&answer)" in query
+        and "constexprWPARAMkImcGetConversionMode=0x0001;" in code
+        and "returnfinish(ClassifyIme(langId,asked!=0,int(answer)));" in query
+        and "constexprUINTkAskFlags=SMTO_ABORTIFHUNG|SMTO_ERRORONEXIT;" in code
+        and 0
+        <= toggle.find("conststd::vector<uint16_t>keys=ImeToggleKeys(KeyboardLangIdOf(front));")
+        < toggle.find("for(uint16_tvk:keys)Key(vk,true);")
+        < toggle.find("for(autoit=keys.rbegin();it!=keys.rend();++it)Key(*it,false);")
+        # Only a state the PC could actually read reaches the headset, and only when it is new.
+        and "constboolnews=state.mode!=ImeMode::Unknown&&(!heard||!(state==last));"
+        "if(news){heard=true;last=state;if(sink)sink(state);}" in run
+        and "if(m_thread.joinable()&&m_thread.get_id()!=std::this_thread::get_id())m_thread.join();" in stop
+    )
+
+
+def check_session_ime_watch(session_src: str) -> bool:
+    # The headset hears about the input method only while it may type: the watcher starts with
+    # a session that allows input and when input is allowed later, stops when input is
+    # withdrawn and before anything else comes down at close, and the headset's request to
+    # switch is refused like any other input while input is not allowed.
+    start = compact(extract_function(session_src, "void ClientSession::Start()"))
+    watch = compact(extract_function(session_src, "void ClientSession::StartImeWatch()"))
+    setting = compact(extract_function(session_src, "void ClientSession::ApplyInputSetting("))
+    close = compact(extract_function(session_src, "void ClientSession::Close("))
+    on_control = compact(extract_function(session_src, "void ClientSession::OnControl("))
+    # R32 P1-7/P1-9 reshaped Close: the closed-latch, the worker handover and the watcher stop now
+    # share m_lifecycleMutex, so StopImeWatch is deliberately NOT the first statement - it runs
+    # right after that block, which is what makes it race-proof against a concurrent
+    # ApplyInputSetting(true) restarting the watcher. The invariant the contract guards is the
+    # ORDER: latched closed -> StopImeWatch -> the first thing that touches the peer or the streams.
+    # (R32 TS-threads report, Close rewrite; a startswith anchor would only pin the old spelling.)
+    closed_latch = close.find("firstClose=!m_closed.exchange(true);")
+    stop_watch = close.find("StopImeWatch();")
+    disconnect = close.find("m_connection->SendDisconnect();")
+    quiet_vr = close.find("vr->Quiet();")
+    retire_desktop = close.find("RetireDesktopStreams(")
+    release_input = close.find("input::ReleaseAll();")
+    return (
+        "if(m_inputAllowed.load())StartImeWatch();" in start
+        # memory_order is spelled out on the closed check now; both forms guard the same race.
+        and re.search(r"if\(m_closed\.load\(std::memory_order_\w+\)\|\|m_imeWatcher\.Running\(\)\)return;", watch)
+        and 'SendControl({{"type",rc::msg::kImeState},{"mode",state.ModeName()},{"lang",state.lang}});' in watch
+        and "if(allowed)StartImeWatch();elseStopImeWatch();" in setting
+        and closed_latch >= 0 and stop_watch > closed_latch
+        and disconnect >= 0 and stop_watch < disconnect
+        and quiet_vr >= 0 and stop_watch < quiet_vr
+        and retire_desktop >= 0 and stop_watch < retire_desktop
+        and release_input >= 0 and stop_watch < release_input
+        # ...and while input is not allowed such a request is dropped with a (throttled) log line.
+        # R32 P0-2 reshaped both guards: the refusal condition moved into a named `injects` set and
+        # a closed-session drop was added ahead of it. Anchor on the guards themselves (the refusal
+        # still consumes kImeToggle through the shared `injects` set, which contains exactly the
+        # direct-injection types incl. kPcKeyboard/kImeToggle), not on the old spelling.
+        and "constboolinjects=type==rc::msg::kMouseButton||type==rc::msg::kMouseWheel||type==rc::msg::kKey||type==rc::msg::kText||type==rc::msg::kPcKeyboard||type==rc::msg::kImeToggle;" in on_control
+        and "injects&&m_closed.load(std::memory_order_relaxed))return;" in on_control
+        and "!m_inputAllowed&&injects){NoteInputRefused(type);return;" in on_control
+        # The closed-session drop must precede the permission note (a closed session says nothing).
+        and on_control.find("injects&&m_closed.load(std::memory_order_relaxed))return;")
+            < on_control.find("!m_inputAllowed&&injects){NoteInputRefused(type);return;")
+        and "type==rc::msg::kImeToggle){input::ToggleForegroundIme();return;}" in on_control
+    )
+
+
 def check_setup_message_loop(setup_src: str) -> bool:
     run_fn = compact(extract_function(setup_src, "int RunWindow(HINSTANCE inst)"))
     main_fn = compact(extract_function(setup_src, "int WINAPI wWinMain("))
@@ -465,9 +828,22 @@ def check_setup_button_and_close_paths(setup_src: str) -> bool:
     custom_ui_ok = (
         close_ok
         and "elseif(it.run)it.run();" in activate_fn
-        and paint_fn.count('AddButton(L"Cancel",0,left,Close);') >= 2
-        and 'AddButton(g.updating?L"Update":L"Install",1,right,StartWork);' in paint_fn
-        and 'AddButton(L"Remove",2,right,StartWork);' in paint_fn
+        # R33: the installer moved to localized strings (UiStrings) and addBottomPair/addBottomSingle
+        # helpers, so no L"Cancel" literal reaches Paint() any more. What must stay pinned is the
+        # WIRING - a secondary button whose action is Close on every page that has one, and the two
+        # primary actions routed to StartWork - not one button-label spelling. Both layouts are
+        # accepted; the paired mutations below are what stop these alternatives from drifting into
+        # no-ops.
+        and sum(paint_fn.count(token) for token in (
+            'AddButton(L"Cancel",0,left,Close);',       # pre-R33 literal-label layout
+            "addBottomPair(ui.btnCancel,Close,",        # R33 Cancel on the Choose/Remove pages
+            "addBottomPair(ui.btnClose,Close,",         # R33 Close on the Done page
+            "addBottomSingle(ui.btnClose,1,Close);",    # R33 single Close on Failed/Working pages
+        )) >= 2
+        and ('AddButton(g.updating?L"Update":L"Install",1,right,StartWork);' in paint_fn
+             or "addBottomPair(ui.btnCancel,Close,g.updating?ui.btnUpdate:ui.btnInstall,1,StartWork);" in paint_fn)
+        and ('AddButton(L"Remove",2,right,StartWork);' in paint_fn
+             or "addBottomPair(ui.btnCancel,Close,ui.btnRemove,2,StartWork);" in paint_fn)
         and "caseWM_LBUTTONDOWN:g.pressed=HitTest(" in wndproc_fn
         and "caseWM_LBUTTONUP:" in wndproc_fn
         and "if(at>=0&&at==was)Activate(at);" in wndproc_fn
@@ -506,6 +882,589 @@ def check_setup_cli_pack_extract(setup_src: str) -> bool:
     )
 
 
+def check_stream_server_round10(server_src: str) -> bool:
+    tos_fn = compact(extract_function(server_src, "int StreamDscpTos()"))
+    start_fn = compact(extract_function(server_src, "bool StreamServer::Start()"))
+    hello_fn = compact(extract_function(server_src, "void StreamServer::HandleHello("))
+    prune_fn = compact(extract_function(server_src, "void StreamServer::PruneDeviceState("))
+    prune_pos = hello_fn.find(
+        "if(m_askedAt.size()>=kMaxDevices&&m_askedAt.find(info.deviceId)==m_askedAt.end())PruneDeviceState(now);")
+    insert_pos = hello_fn.find("m_approvalKey[info.deviceId]=NextApprovalKey(bound,info.deviceKey);")
+    return (
+        "constexprintkDefaultTos=0x88;" in tos_fn
+        and "if(a==std::string::npos)returnkDefaultTos;" in tos_fn
+        and "if(!end||*end!='\\0'||val>0xFFul)returnkDefaultTos;" in tos_fn
+        and "constintdscpTos=StreamDscpTos();" in start_fn
+        and "m_socket.SetTos(dscpTos);" in start_fn
+        and 'if(dscpTos!=0x88)RC_LOGI("Streamserver:experimentalDSCP/TOSoverride=0x%02X",dscpTos);' in start_fn
+        and compact(server_src).count("constexprsize_tkMaxDevices=64;") == 1
+        and prune_pos >= 0
+        and insert_pos > prune_pos
+        and "if(m_approved.find(it->first)==m_approved.end())m_approvalKey.erase(it->first);" in prune_fn
+        and "it=(m_askedAt.count(it->first)||m_approved.count(it->first))?std::next(it):m_approvalKey.erase(it);" in prune_fn
+        and "if(m_approved.count(it->first))continue;" in prune_fn
+        and "if(oldest==m_askedAt.end())break;" in prune_fn
+    )
+
+
+def check_video_sender_round10(sender_src: str) -> bool:
+    flag_fn = compact(extract_function(sender_src, "bool ReadEnvFlagDefaultOn(const char* name)"))
+    ctor_fn = compact(extract_function(sender_src, "VideoSender::VideoSender("))
+    send_fn = compact(extract_function(sender_src, "bool VideoSender::Send("))
+    on_fb = compact(extract_function(sender_src, "void VideoSender::OnFeedback("))
+    stats_fn = compact(extract_function(sender_src, "VideoSenderStats VideoSender::Stats()"))
+    drop_guard_pos = send_fn.find("if(sent==0){")
+    commit_pos = send_fn.find("m_frameIndex=nextIndex;")
+    drop_block = send_fn[drop_guard_pos:commit_pos] if drop_guard_pos >= 0 and commit_pos > drop_guard_pos else ""
+    commit_block = send_fn[commit_pos:] if commit_pos >= 0 else ""
+    pace_pos = send_fn.find("if(m_queuePacing){")
+    pace_set_pos = send_fn.find("m_packetizer.SetPacingKbps(paceWireKbps);")
+    return (
+        "constchar*val=std::getenv(name);" in flag_fn
+        and "return!(val&&val[0]=='0'&&val[1]=='\\0');" in flag_fn
+        and 'm_jointFecBudget=ReadEnvFlagDefaultOn("RINCAST_FEC_JOINT_BUDGET");' in ctor_fn
+        and 'm_queuePacing=ReadEnvFlagDefaultOn("RINCAST_QUEUE_PACING");' in ctor_fn
+        and "PaceWireRateKbps(paceBase,CurrentFecPercent(),measuredOverhead)" in send_fn
+        and "if(m_queuePacing){constdoublescale=QueuePacingScale(m_queueMs.load(std::memory_order_relaxed),m_queueFloorMs.load(std::memory_order_relaxed));paceWireKbps=std::max<uint32_t>(1000u,uint32_t(double(paceWireKbps)*scale+0.5));}" in send_fn
+        and pace_pos >= 0
+        and pace_set_pos > pace_pos
+        and "if(frame.keyframe||lossAnswer){std::lock_guardlossLock(m_lossMutex);m_recoveryArmedNs=0;}" in drop_block
+        and "m_lastRecovery=nextIndex;m_lastRecoveryNs=rc::NowNs();m_recoveryArmedNs=0;" in commit_block
+        and "constboolpendingOrEncoding=m_lossPending||(m_recoveryArmedNs!=0&&now-m_recoveryArmedNs<inFlightWindowNs);" in on_fb
+        and "constboolinFlight=pendingOrEncoding||(m_lastRecovery!=0&&int32_t(fb.lastCompleteFrame-m_lastRecovery)<0&&now-m_lastRecoveryNs<inFlightWindowNs);" in on_fb
+        and "if(!inFlight){m_lossPending=true;m_lossGoodFrame=fb.lastGoodFrame;m_recoveryArmedNs=now;keyframeEpisode=true;}" in on_fb
+        and "VideoSenderStatss=m_stats;" in stats_fn
+        and "framesLost=0" not in stats_fn
+    )
+
+
+def check_client_session_round10(session_src: str) -> bool:
+    msg_fn = compact(extract_function(session_src, "void ClientSession::HandleMessage(const json& m)"))
+    stop_vr = compact(extract_function(session_src, "void ClientSession::StopVr()"))
+    status_fn = compact(extract_function(session_src, "json ClientSession::StatusJson()"))
+    profile_pos = msg_fn.find('if(type=="_profile")returnScheduleVideoRestart(true,true);')
+    rebuild_pos = msg_fn.find('if(type=="_vrRebuild")returnScheduleVideoRestart(true,false);')
+    delta_pos = msg_fn.find("constuint32_tframesLostDelta=")
+    stat_pos = msg_fn.find('stats["vr"]={')
+    status_snap_pos = status_fn.find("constSettingspcStatus=SettingsStore::Get().Snapshot();")
+    status_lock_pos = status_fn.find("std::lock_guardlock(m_mutex);")
+    autoscale_pos = status_fn.find(
+        'j["vr"]["autoscaleLevel"]=(pcStatus.l7Autoscale&&!j["headsetFoveaEffective"].get<bool>())?json(m_autoscale.Pct()):json(nullptr);')
+    return (
+        profile_pos >= 0
+        and rebuild_pos > profile_pos
+        and "constboolvrFoveated=m_vr&&m_vr->Config().foveatedEyeWidth>0&&m_vr->Config().foveatedEyeHeight>0;" in msg_fn
+        and "if(vrLive&&!vrFoveated&&(pcAuto.l7Autoscale||pcAuto.encodeScalePct==0))" in msg_fn
+        and 'if(r.changed){m_autoTune.NoteLadderStep(rc::NowNs());EnqueueLocked(json{{"type","_vrRebuild"}});}' in msg_fn
+        and "constuint32_tframesLostDelta=s.framesLost>=m_lastFramesLostSent?s.framesLost-m_lastFramesLostSent:s.framesLost;" in msg_fn
+        and "m_lastFramesLostSent=s.framesLost;" in msg_fn
+        and delta_pos >= 0
+        and stat_pos > delta_pos
+        and '"framesLost",framesLostDelta' in msg_fn
+        and "m_lastFramesLostSent=0;" in stop_vr
+        and status_snap_pos >= 0
+        and status_lock_pos > status_snap_pos
+        and autoscale_pos > status_lock_pos
+        and "SettingsStore::Get().Snapshot()" not in status_fn[status_lock_pos:]
+    )
+
+
+def check_nvenc_round10(nvenc_src: str) -> bool:
+    init_fn = compact(extract_function(nvenc_src, "bool Init(ID3D11Device* device, const EncoderConfig& config)"))
+    encode_fn = compact(extract_function(nvenc_src, "bool Encode(ID3D11Texture2D* input, bool forceKeyframe, EncodedFrame& out)"))
+    lower_fn = compact(extract_function(nvenc_src, "bool LowerPreset() override"))
+    destroy_fn = compact(extract_function(nvenc_src, "void DestroyLocked()"))
+    has_frame_pos = encode_fn.find("m_hasEncodedFrame=true;")
+    clear_pos = encode_fn.find("m_forceNextIdr=false;", has_frame_pos if has_frame_pos >= 0 else 0)
+    return (
+        "rc.multiPass=m_config.twoPass?NV_ENC_TWO_PASS_QUARTER_RESOLUTION:NV_ENC_MULTI_PASS_DISABLED;" in init_fn
+        and "autoTwoPass" not in init_fn
+        and init_fn.count("rc.multiPass=") == 1
+        and "rc.aqStrength=m_config.foveated?6u:8u;" in init_fn
+        and "constboolcanTemporalAq=m_config.desktop&&GetCap(m_encoder,codec,NV_ENC_CAPS_SUPPORT_TEMPORAL_AQ)!=0;" in init_fn
+        and "rc.enableTemporalAQ=canTemporalAq?1:0;" in init_fn
+        and "constboolidr=forceKeyframe||m_forceNextIdr||!m_hasEncodedFrame;" in encode_fn
+        and "if(idr)pic.encodePicFlags=NV_ENC_PIC_FLAG_FORCEIDR|NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;" in encode_fn
+        and encode_fn.count("m_forceNextIdr=true;") == 5
+        and encode_fn.count("if(forceKeyframe)m_forceNextIdr=true;") == 2
+        and has_frame_pos >= 0
+        and clear_pos > has_frame_pos
+        and "m_hasEncodedFrame=false;" in destroy_fn
+        and "m_forceNextIdr=false;" in destroy_fn
+        and "constintnext=NextLowerPreset(previous);" in lower_fn
+        and "nvEncReconfigureEncoder" not in lower_fn
+        and "refusingin-placereconfigure" in lower_fn
+    )
+
+
+def check_mf_round10(mf_src: str) -> bool:
+    encode_fn = compact(extract_function(mf_src, "bool Encode(ID3D11Texture2D* input, bool forceKeyframe, EncodedFrame& out)"))
+    recover_fn = compact(extract_function(mf_src, "void RecoverAfterStall()"))
+    shutdown_fn = compact(extract_function(mf_src, "void ShutdownLocked()"))
+    drain_fn = compact(extract_function(mf_src, "bool DrainOutput()"))
+    code = compact(mf_src)
+    process_input_pos = encode_fn.find("if(FAILED(m_transform->ProcessInput(0,sample.Get(),0))){")
+    first_clear_pos = encode_fn.find("m_forceNextKeyframe=false;")
+    return (
+        "constboolwantKeyframe=m_frameCount==0||m_forceNextKeyframe;" in encode_fn
+        and "constint64_tinputDeadlineNs=rc::NowNs()+kInputDeadlineNs;" in encode_fn
+        and "constint64_toutputDeadlineNs=rc::NowNs()+kOutputDeadlineNs;" in encode_fn
+        and encode_fn.count("RecoverAfterStall();") >= 4
+        and "if(FAILED(m_transform->ProcessInput(0,sample.Get(),0))){RecoverAfterStall();returnfalse;}m_forceNextKeyframe=false;m_frameCount++;" in encode_fn
+        and process_input_pos >= 0
+        and first_clear_pos > process_input_pos
+        and "staticconstexprint64_tkInputDeadlineNs=200'000'000LL;" in code
+        and "staticconstexprint64_tkOutputDeadlineNs=200'000'000LL;" in code
+        and "constboolcanPrime=(!m_hasEmittedOutput&&m_needInput>0&&m_primingSubmitted<2);" in encode_fn
+        and "m_pendingInputs.push_back({primeTime,ts==0?~uint64_t(0):ts,true,false});" in encode_fn
+        and "m_primingSubmitted++;" in encode_fn
+        and "if(!frame.data.empty()){frame.timestamp=matched?meta.frameTs:(m_frameCount>0?m_frameCount-1:0);" in drain_fn
+        and "m_readyOutputs.push_back(std::move(frame));m_hasEmittedOutput=true;" in drain_fn
+        and "m_transform->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH,0);m_transform->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM,0);m_pendingInputs.clear();m_readyOutputs.clear();m_needInput=0;m_hasEmittedOutput=false;m_primingSubmitted=0;m_forceNextKeyframe=true;" in recover_fn
+        and "m_frameCount=0;" in shutdown_fn
+        and "m_forceNextKeyframe=false;" in shutdown_fn
+        and "m_pendingInputs.clear();" in shutdown_fn
+    )
+
+
+def check_amf_round10(amf_src: str) -> bool:
+    encode_fn = compact(extract_function(amf_src, "bool Encode(ID3D11Texture2D* input, bool forceKeyframe, EncodedFrame& out)"))
+    drain_fn = compact(extract_function(amf_src, "void DrainPendingOutputs()"))
+    qtimeout_fn = compact(extract_function(amf_src, "const wchar_t* QueryTimeoutProperty() const"))
+    code = compact(amf_src)
+    drain_loop = "for(inti=0;i<8;i++){amf::AMFDataPtrpending;if(m_encoder->QueryOutput(&pending)!=AMF_OK||!pending)break;}"
+    zero_pos = drain_fn.find("SetProperty(timeoutProp,int64_t(0));")
+    loop_pos = drain_fn.find(drain_loop)
+    restore_pos = drain_fn.find("SetProperty(timeoutProp,int64_t(kQueryTimeoutMs));")
+    return (
+        "#include <thread>" not in amf_src
+        and "if(attachedRoi&&res!=AMF_OK&&res!=AMF_NEED_MORE_INPUT&&res!=AMF_INPUT_FULL){" in encode_fn
+        and 'if(res==AMF_INPUT_FULL){RC_LOGW("AMF:SubmitInputinputqueuefull;drainingpendingoutputandretryingasIDR");DrainPendingOutputs();if(!requestedKeyframe){requestedKeyframe=true;ApplyKeyframeProperties(surface);}res=m_encoder->SubmitInput(surface);}' in encode_fn
+        and 'if(res!=AMF_OK&&res!=AMF_NEED_MORE_INPUT){RC_LOGW("AMF:SubmitInputfailed(%d)",int(res));m_encoder->Flush();DrainAfterFlush();m_forceNextKeyframe=true;returnfalse;}' in encode_fn
+        and "constint64_tstartNs=rc::NowNs();constint64_tdeadline=startNs+int64_t(kQueryTimeoutMs)*1'000'000;while(rc::NowNs()<deadline){" in encode_fn
+        and "if(rc::NowNs()-startNs<kFastYieldNs)SwitchToThread();elserc::SleepMs(1);" in encode_fn
+        and drain_loop in drain_fn
+        and "constwchar_t*timeoutProp=QueryTimeoutProperty();" in drain_fn
+        and "if(timeoutProp)m_encoder->SetProperty(timeoutProp,int64_t(0));" in drain_fn
+        and "if(timeoutProp)m_encoder->SetProperty(timeoutProp,int64_t(kQueryTimeoutMs));" in drain_fn
+        and zero_pos >= 0
+        and loop_pos > zero_pos
+        and restore_pos > loop_pos
+        and "caserc::VideoCodec::H264:returnAMF_VIDEO_ENCODER_QUERY_TIMEOUT;" in qtimeout_fn
+        and "caserc::VideoCodec::HEVC:returnAMF_VIDEO_ENCODER_HEVC_QUERY_TIMEOUT;" in qtimeout_fn
+        and "caserc::VideoCodec::AV1:returnAMF_VIDEO_ENCODER_AV1_QUERY_TIMEOUT;" in qtimeout_fn
+        and "returnnullptr;" in qtimeout_fn
+        and "staticconstexprintkQueryTimeoutMs=100;" in code
+        and "staticconstexprint64_tkFlushDrainTimeoutNs=200'000'000LL;" in code
+        and "staticconstexprint64_tkFastYieldNs=1'500'000LL;" in code
+        and "staticconstexprsize_tkRoiPoolSize=3;" in code
+    )
+
+
+def check_stream_config_round10(config_src: str) -> bool:
+    build_fn = compact(extract_function(config_src, "inline VrStreamBuild BuildVrStreamConfig("))
+    req_pos = build_fn.find("cfg.foveaPeripheryRequested=std::isfinite(chosenPeriphery)?chosenPeriphery:autoPeriphery;")
+    clamp_pos = build_fn.find(
+        "constfloatperiphery=std::isfinite(chosenPeriphery)?std::clamp(chosenPeriphery,rc::bounds::kFoveaPeripheryMin,rc::bounds::kFoveaPeripheryMax):rc::bounds::kFoveaPeripheryMin;")
+    assign_pos = build_fn.find("cfg.foveaPeriphery=periphery;")
+    return req_pos >= 0 and clamp_pos > req_pos and assign_pos > clamp_pos
+
+
+def check_vr_stream_meta_fifo(vr_src: str) -> bool:
+    fn = compact(extract_function(vr_src, "void VrStream::RunEncoder()"))
+    branch = compact(
+        "if (primingOutput && firstJobMeta) {\n"
+        "            matched = *firstJobMeta;\n"
+        "            matched.motionQueued = false;  // already consumed on the first output; don't wait twice\n"
+        "        } else if (!pendingMeta.empty()) {\n"
+        "            while (pendingMeta.size() > 1 && pendingMeta.front().encodeSeq < out.timestamp)\n"
+        "                pendingMeta.pop_front();\n"
+        "            matched = std::move(pendingMeta.front());\n"
+        "            pendingMeta.pop_front();\n"
+        "        } else if (firstJobMeta) {\n"
+        "            matched = *firstJobMeta;\n"
+        "        }")
+    push_pos = fn.find("pendingMeta.push_back(std::move(encoded));")
+    first_pos = fn.find("if(!firstJobMeta)firstJobMeta=pendingMeta.back();")
+    branch_pos = fn.find(branch)
+    attach_pos = fn.find(compact(
+        "rc::AttachMotionField(m_config.motionField, m_motionResults, matched.frameIndex, matched.headsetTargetNs,"))
+    send_pos = fn.find("send.frameIndex=static_cast<uint32_t>(matched.frameIndex);")
+    return (
+        bool(fn)
+        and "structPendingEncoded{" in fn
+        and "uint64_tencodeSeq=0;" in fn
+        and "std::deque<PendingEncoded>pendingMeta;" in fn
+        and "std::optional<PendingEncoded>firstJobMeta;" in fn
+        and "uint64_tnextEncodeSeq=0;" in fn
+        and push_pos >= 0
+        and "encoded.encodeSeq=nextEncodeSeq++;" in fn
+        and first_pos > push_pos
+        and branch_pos > first_pos
+        and fn.count("pendingMeta.clear();firstJobMeta.reset();") >= 3
+        and "nextEncodeSeq=0;pendingMeta.clear();firstJobMeta.reset();encoder.reset();encoder=CreateEncoder(device," in fn
+        and "restartingtheencoder\");nextEncodeSeq=0;pendingMeta.clear();firstJobMeta.reset();encoder.reset();continue;" in fn
+        and "appliedPreset=next;nextEncodeSeq=0;pendingMeta.clear();firstJobMeta.reset();encoder.reset();presetEncodeMs.clear();" in fn
+        and attach_pos > branch_pos
+        and send_pos > branch_pos
+        and "frameMeta=std::move(matched.meta);" in fn
+        and "WaitForMotionField(matched.frameIndex,matched.headsetTargetNs);" in fn
+        and "send.predictedDisplayPcNs=matched.predictedDisplayPcNs;" in fn
+        and "send.submitToJobNs=matched.submitToJobNs;" in fn
+        and "send.frameIndex=static_cast<uint32_t>(job.frameIndex)" not in fn
+    )
+
+
+def check_client_session_round101(session_src: str) -> bool:
+    sync_s = "std::lock_guardsyncLock(m_syncMutex);"
+    mutex_s = "std::lock_guardlock(m_mutex);"
+    unlock_s = "lock.unlock();"
+    relock_s = "lock.lock();"
+    msg_fn = compact(extract_function(session_src, "void ClientSession::HandleMessage(const json& m)"))
+    k = msg_fn.find("if(type==rc::msg::kStats){")
+    snap_pos = msg_fn.find("constSettingspcAuto=SettingsStore::Get().Snapshot();", k) if k >= 0 else -1
+    lock_pos = msg_fn.find("std::unique_locklock(m_mutex);", k) if k >= 0 else -1
+    call_pos = msg_fn.find("RunAutoTune(lock,pcAuto);", k) if k >= 0 else -1
+    kstats_ok = (
+        k >= 0
+        and snap_pos > k
+        and lock_pos > snap_pos
+        and call_pos > lock_pos
+        and "SettingsStore::Get()" not in msg_fn[lock_pos:]
+    )
+    auto_fn = compact(extract_function(session_src, "void ClientSession::RunAutoTune("))
+    cbr_start = auto_fn.find("caserc::AutoAction::CbrOff:")
+    fovea_start = auto_fn.find("caserc::AutoAction::FoveaOn:")
+    profile_start = auto_fn.find("caserc::AutoAction::ProfileDown:")
+    cbr_case = auto_fn[cbr_start:fovea_start] if 0 <= cbr_start < fovea_start else ""
+    fovea_case = auto_fn[fovea_start:profile_start] if 0 <= fovea_start < profile_start else ""
+    cbr_update = compact("saved = SettingsStore::Get().Update([](Settings& s) { s.qualityProfileCbr = false; });")
+    saved_guard = compact("if (!saved) return;")
+    push_ui = compact('EnqueueLocked(json{{"type", "_pushUi"}});')
+    cbr_ok = (
+        unlock_s in cbr_case
+        and sync_s in cbr_case
+        and cbr_update in cbr_case
+        and cbr_case.index(unlock_s) < cbr_case.index(sync_s) < cbr_case.index(cbr_update)
+        and relock_s in cbr_case[cbr_case.index(cbr_update):]
+        and cbr_case.index(cbr_update) < cbr_case.index(relock_s)
+        and saved_guard in cbr_case[cbr_case.index(relock_s):]
+        and push_ui in cbr_case[cbr_case.index(relock_s):]
+        and cbr_case.index(relock_s) < cbr_case.index(push_ui)
+    )
+    enable_call = compact("EnableAutoFoveationLocked();")
+    server_info = compact('EnqueueLocked(json{{"type", "_serverInfo"}});')
+    fovea_ok = (
+        unlock_s in fovea_case
+        and sync_s in fovea_case
+        and enable_call in fovea_case
+        and fovea_case.index(unlock_s) < fovea_case.index(sync_s) < fovea_case.index(enable_call)
+        and relock_s in fovea_case[fovea_case.index(enable_call):]
+        and fovea_case.index(enable_call) < fovea_case.index(relock_s)
+        and server_info in fovea_case[fovea_case.index(relock_s):]
+        and saved_guard in fovea_case[fovea_case.index(relock_s):]
+        and push_ui in fovea_case[fovea_case.index(relock_s):]
+        and fovea_case.index(relock_s)
+        < fovea_case.index(saved_guard)
+        < fovea_case.index(server_info)
+        < fovea_case.index(push_ui)
+    )
+    auto_tune_ok = "SettingsStore::Get().Snapshot()" not in auto_fn and cbr_ok and fovea_ok
+    enable_fn = compact(extract_function(session_src, "bool ClientSession::EnableAutoFoveationLocked()"))
+    enable_ok = (
+        mutex_s in enable_fn
+        and "SettingsStore::Get().Update(" in enable_fn
+        and "returnfalse;" in enable_fn
+        and "throw" not in enable_fn
+        and enable_fn.index("SettingsStore::Get().Update(") < enable_fn.index("returnfalse;") < enable_fn.index(mutex_s)
+    )
+    adopt_fn = compact(extract_function(session_src, "bool ClientSession::AdoptHeadsetOwnedSettings()"))
+    adopt_ok = (
+        sync_s in adopt_fn
+        and mutex_s in adopt_fn
+        and "SettingsStore::Get()" not in adopt_fn
+        and adopt_fn.index(sync_s) < adopt_fn.index("returnAdoptHeadsetOwnedSettingsLocked(settings,owned);")
+        and adopt_fn.index(sync_s) < adopt_fn.index(mutex_s)
+    )
+    own_fn = compact(extract_function(session_src, "void ClientSession::OwnSyncedSettings(const json& changed)"))
+    own_ok = (
+        sync_s in own_fn
+        and mutex_s in own_fn
+        and "SettingsStore::Get().Update(" in own_fn
+        and "SettingsStore::Get().Snapshot()" in own_fn
+        and own_fn.index(sync_s) < own_fn.index("SettingsStore::Get().Update(") < own_fn.index(mutex_s)
+        and own_fn.index("SettingsStore::Get().Snapshot()") < own_fn.index(mutex_s)
+    )
+    apply_fn = compact(extract_function(session_src, "bool ClientSession::ApplyClientInfo(const json& m)"))
+    apply_lock = apply_fn.find(mutex_s)
+    apply_adopt = apply_fn.find("if(!AdoptHeadsetOwnedSettingsLocked(settings,owned))returnfalse;")
+    apply_ok = (
+        sync_s in apply_fn
+        and "if(!ValidSettingsUpdateEnvelope(m,m_pcKeyRevisions))returnfalse;" in apply_fn
+        and apply_fn.index(sync_s) < apply_fn.index("if(!ValidSettingsUpdateEnvelope(m,m_pcKeyRevisions))returnfalse;")
+        and "SettingsStore::Get()" not in apply_fn
+        and apply_lock >= 0
+        and apply_adopt >= 0
+        and apply_lock > apply_adopt
+        and "m_settings=std::move(settings);" in apply_fn
+        and "m_pcKeyRevisions[" not in apply_fn
+        and "m_pcKeyRevisions.find(key)" in apply_fn
+    )
+    owned_json_fn = compact(extract_function(session_src, "json ClientSession::OwnedSettingsJson(json* revisions)"))
+    owned_json_ok = (
+        "m_pcKeyRevisions[" not in owned_json_fn
+        and "m_pcKeyRevisions.find(k)" in owned_json_fn
+    )
+    ui_fn = compact(extract_function(session_src, "json ClientSession::SyncedSettingsForUi()"))
+    ui_ok = (
+        sync_s in ui_fn
+        and mutex_s in ui_fn
+        and "SettingsStore::Get().Snapshot();" in ui_fn
+        and ui_fn.index(sync_s) < ui_fn.index("SettingsStore::Get().Snapshot();") < ui_fn.index(mutex_s)
+    )
+    choose_fn = compact(extract_function(session_src, "rc::VideoCodec ClientSession::ChooseCodec(bool forVr, const Settings& pc) const"))
+    desktop_fn = compact(extract_function(session_src, "void ClientSession::StartDesktop("))
+    vr_fn = compact(extract_function(session_src, "void ClientSession::StartVr()"))
+    choose_ok = (
+        "SettingsStore::Get()" not in choose_fn
+        and 'if(pref=="auto")pref=pc.codec;' in choose_fn
+        and "defaultCodec=ChooseCodec(false,pc);" in desktop_fn
+        and "codec=ChooseCodec(true,pc);" in vr_fn
+    )
+    status_fn = compact(extract_function(session_src, "json ClientSession::StatusJson()"))
+    gate = compact('j["vr"]["autoscaleLevel"] = (pcStatus.l7Autoscale && !j["headsetFoveaEffective"].get<bool>()) ? json(m_autoscale.Pct()) : json(nullptr);')
+    status_ok = gate in status_fn
+    return (
+        kstats_ok
+        and auto_tune_ok
+        and enable_ok
+        and adopt_ok
+        and own_ok
+        and apply_ok
+        and owned_json_ok
+        and ui_ok
+        and choose_ok
+        and status_ok
+    )
+
+
+
+def check_http_guards(http_src: str) -> bool:
+    # R33: WinHttpSetOption(WINHTTP_OPTION_DISABLE_FEATURE) must gate sending, and mid-body
+    # WinHTTP read errors must reset status to 0 and clear the truncated body rather than
+    # returning HTTP 200 with partial JSON/XML. Rename-safe (no local var names bound).
+    fn = compact(extract_function(http_src, "HttpResponse HttpRequest("))
+    opt_gated = bool(re.search(
+        r"BOOL[A-Za-z_]\w*=WinHttpSetOption\([^;]*WINHTTP_OPTION_DISABLE_FEATURE,[^;]*\);[\s\S]*?if\([A-Za-z_]\w*\)[A-Za-z_]\w*=WinHttpSendRequest\(",
+        fn,
+    ))
+    avail_split = (
+        bool(re.search(r"if\(!WinHttpQueryDataAvailable\([^;]*\)\)\{", fn))
+        and "||avail==0)break;" not in fn
+    )
+    read_split = (
+        bool(re.search(r"if\(!WinHttpReadData\([^;]*\)\)\{", fn))
+        and "||read==0)break;" not in fn
+    )
+    reset_on_err = (
+        bool(re.search(r"[A-Za-z_]\w*\.status=0;", fn))
+        and bool(re.search(r"[A-Za-z_]\w*\.body\.clear\(\);", fn))
+    )
+    return bool(fn) and opt_gated and avail_split and read_split and reset_on_err
+
+
+def check_firewall_guards(fw_src: str) -> bool:
+    # R33: (a) RuleInterfaces must check VT_TYPEMASK / VT_VARIANT before casting SAFEARRAY
+    # elements to VARIANT*; (b) Query must track USB adapter rules by profile bitmask and
+    # apply both all-interface and adapter-scoped block rules (never short-circuiting usbOpen
+    # on an unmasked boolean). Rename-safe.
+    rif = compact(extract_function(fw_src, "std::vector<std::string> RuleInterfaces("))
+    query = compact(extract_function(fw_src, "Status Query("))
+    rif_ok = (
+        bool(rif)
+        and "VT_TYPEMASK" in rif
+        and "VT_VARIANT" in rif
+        and rif.find("VT_VARIANT") < rif.find("VARIANT*")
+    )
+    usb_pos = query.find("status.usbOpen=")
+    usb_tail = query[usb_pos:] if usb_pos >= 0 else ""
+    query_ok = (
+        bool(query)
+        and bool(re.search(r"\([A-Za-z_]\w*\|[A-Za-z_]\w*\)&~\([A-Za-z_]\w*\|[A-Za-z_]\w*\)", query))
+        and "usbRule||" not in usb_tail
+        and bool(re.search(r"status\.usbOpen=\([A-Za-z_]\w*&[A-Za-z_]\w*\)==0\|\|\([A-Za-z_]\w*&[A-Za-z_]\w*\)!=0;", usb_tail))
+    )
+    return rif_ok and query_ok
+
+
+def check_cloud_client_guards(cloud_src: str) -> bool:
+    # R33: (a) Start rejects double-start while m_thread is joinable; (b) Stop unregisters
+    # the StreamServer rendezvous handler before joining m_thread; (c) SignIn/Register validate
+    # non-empty accessToken+refreshToken and serialize StoreTokens under m_refreshMutex;
+    # (d) RefreshTokens validates non-empty accessToken before StoreTokens; (e) SignOut clears
+    # m_accessExpiresNs, m_lastError, m_registeredName and notifies m_cv; (f) every m_cv.wait_for
+    # in Run() is stop-responsive (predicate or a preceding in-scope !m_running break). Rename-safe.
+    start_fn = compact(extract_function(cloud_src, "bool CloudClient::Start("))
+    stop_fn = compact(extract_function(cloud_src, "void CloudClient::Stop("))
+    signin_fn = compact(extract_function(cloud_src, "std::string CloudClient::SignIn("))
+    reg_fn = compact(extract_function(cloud_src, "std::string CloudClient::Register("))
+    signout_fn = compact(extract_function(cloud_src, "void CloudClient::SignOut("))
+    refresh_fn = compact(extract_function(cloud_src, "bool CloudClient::RefreshTokens("))
+    run_fn = compact(extract_function(cloud_src, "void CloudClient::Run("))
+
+    start_ok = bool(start_fn) and "m_thread.joinable()" in start_fn
+    rv_clear = stop_fn.find("m_server->SetRendezvousHandler({});")
+    join_pos = stop_fn.find("m_thread.join();")
+    stop_ok = rv_clear >= 0 and join_pos > rv_clear
+
+    def auth_write_ok(fn: str) -> bool:
+        acc = re.search(r'StrField\([A-Za-z_]\w*,"accessToken"\)\.empty\(\)', fn)
+        ref = re.search(r'StrField\([A-Za-z_]\w*,"refreshToken"\)\.empty\(\)', fn)
+        lock = fn.find("(m_refreshMutex);")
+        store = fn.find("StoreTokens(")
+        return bool(acc and ref) and lock >= 0 and store > lock and acc.start() < store and ref.start() < store
+
+    refresh_acc = re.search(r'StrField\([A-Za-z_]\w*,"accessToken"\)\.empty\(\)', refresh_fn)
+    refresh_store = refresh_fn.find("StoreTokens(")
+    refresh_ok = bool(refresh_acc) and refresh_store > refresh_acc.start()
+
+    signout_ok = (
+        "m_accessToken.clear();" in signout_fn
+        and "m_accessExpiresNs=0;" in signout_fn
+        and "m_lastError.clear();" in signout_fn
+        and "m_registered=false;" in signout_fn
+        and "m_registeredName.clear();" in signout_fn
+        and "m_cv.notify_all();" in signout_fn
+    )
+
+    wait_calls = list(re.finditer(r"m_cv\.wait_for\(", run_fn))
+    # A wait must be stop-responsive one of two equivalent ways: an explicit !m_running predicate,
+    # or the loop's `if (!m_running) break;` inside the same lock scope ahead of it (Stop() flips
+    # m_running under m_mutex and notifies, so that break - latched while the lock is held - cannot
+    # be skipped past, and a wait entered afterwards wakes on that notify_all). R33 rewrote Run() to
+    # the second shape; the contract follows the invariant, not the spelling. What stays forbidden is
+    # a wait with neither, which makes Stop() sit out the full timeout.
+    scope_starts = [s.start() for s in re.finditer(r"unique_locklock\(m_mutex\);", run_fn)]
+    responsive = 0
+    for w in wait_calls:
+        end = run_fn.find(";", w.start())
+        call = run_fn[w.start():end + 1] if end >= 0 else run_fn[w.start():]
+        prior = [s for s in scope_starts if s < w.start()]
+        scope = run_fn[prior[-1]:w.start()] if prior else ""
+        if "!m_running" in call or "if(!m_running)break;" in scope:
+            responsive += 1
+    run_ok = len(wait_calls) >= 4 and responsive == len(wait_calls)
+
+    return start_ok and stop_ok and auth_write_ok(signin_fn) and auth_write_ok(reg_fn) and refresh_ok and signout_ok and run_ok
+
+
+def check_port_mapper_guards(pm_src: str) -> bool:
+    # R33: (a) Start catches std::thread failure and resets m_running; (b) MapUpnp rejects
+    # 0.0.0.0 (ext.ip == 0) before AddPortMapping; (c) Unmap clears m_status, m_grantedLifetime,
+    # and m_lastLogged so Stop() never leaves stale mapping status. Rename-safe.
+    start_fn = compact(extract_function(pm_src, "void PortMapper::Start("))
+    upnp_fn = compact(extract_function(pm_src, "bool PortMapper::MapUpnp("))
+    unmap_fn = compact(extract_function(pm_src, "void PortMapper::Unmap("))
+    start_ok = (
+        "try{m_thread=std::thread(" in start_fn
+        and "catch(...){m_running=false;}" in start_fn
+    )
+    upnp_ok = (
+        "NetAddress::ParseLiteral(" in upnp_fn
+        and bool(re.search(r"[A-Za-z_]\w*\.ip==0", upnp_fn))
+    )
+    unmap_ok = (
+        "m_status.clear();" in unmap_fn
+        and "m_grantedLifetime=0;" in unmap_fn
+        and "m_lastLogged.clear();" in unmap_fn
+    )
+    return start_ok and upnp_ok and unmap_ok
+
+
+def check_desktop_stream_round12(desktop_src: str) -> bool:
+    run_raw = extract_function(desktop_src, "void DesktopStream::Run()")
+    run_fn = compact(run_raw)
+    dev_lost_branch = compact(extract_function(run_raw, "if (!device || FAILED(device->GetDeviceRemovedReason())) {"))
+    shutdown = dev_lost_branch.find("capture.Shutdown();")
+    conv_rst = dev_lost_branch.find("converter=ColorConverter{};", shutdown if shutdown >= 0 else 0)
+    ctx_rst = dev_lost_branch.find("ctx.Reset();")
+    dev_rst = dev_lost_branch.find("device.Reset();")
+    idle = run_fn.find("lastSent+idleInterval-now));")
+    cap = run_fn.find("waitNs=std::min<int64_t>(waitNs,33'000'000);", idle if idle >= 0 else 0)
+    timeout = run_fn.find("constUINTcaptureTimeoutMs=waitNs>0?UINT((waitNs+999'999)/1'000'000):0u;", cap if cap >= 0 else 0)
+    capture = run_fn.find("capture.Capture(captureTimeoutMs);", timeout if timeout >= 0 else 0)
+    return (
+        bool(dev_lost_branch)
+        and 0 <= shutdown < conv_rst < ctx_rst < dev_rst
+        and "ec.twoPass=!m_config.cheapEncode;" in run_fn
+        and 0 <= idle < cap < timeout < capture
+    )
+
+
+def check_mic_player_header_round12(audio_h_src: str) -> bool:
+    cls = compact(extract_function(audio_h_src, "class MicPlayer"))
+    return "#include<mutex>" in compact(audio_h_src) and "std::mutexm_pushMutex;" in cls
+
+
+def check_mic_player_round12(audio_src: str) -> bool:
+    start_fn = compact(extract_function(audio_src, "bool MicPlayer::Start("))
+    stop_fn = compact(extract_function(audio_src, "void MicPlayer::Stop()"))
+    push_fn = compact(extract_function(audio_src, "void MicPlayer::PushPacket("))
+    red_fn = compact(extract_function(audio_src, "void MicPlayer::PushRedundancy("))
+    s_lock = start_fn.find("std::lock_guardlock(m_pushMutex);")
+    s_init = start_fn.find("m_decoder.Init(", s_lock if s_lock >= 0 else 0)
+    s_run = start_fn.find("m_running=true;}", s_init if s_init >= 0 else 0)
+    s_thr = start_fn.find(
+        "try{m_thread=std::thread([this]{Run();});}catch(...){std::lock_guardlock(m_pushMutex);m_running=false;returnfalse;}",
+        s_run if s_run >= 0 else 0,
+    )
+    stop_blk = stop_fn.find("{std::lock_guardlock(m_pushMutex);m_running=false;}")
+    stop_join = stop_fn.find("if(m_thread.joinable())m_thread.join();", stop_blk if stop_blk >= 0 else 0)
+    return (
+        0 <= s_lock < s_init < s_run < s_thr
+        and 0 <= stop_blk < stop_join
+        and "if(!payload||size<=sizeof(rc::AudioPacketHeader))return;std::lock_guardlock(m_pushMutex);if(!m_running)return;" in push_fn
+        and "if(!payload||size<=sizeof(rc::AudioPacketHeader))return;std::lock_guardlock(m_pushMutex);if(!m_running||!m_redundancyEnabled)return;" in red_fn
+    )
+
+
+def check_stream_server_round12(server_src: str) -> bool:
+    fn = compact(extract_function(server_src, "void StreamServer::HandleHello("))
+    pub = fn.find("m_session=session;")
+    post = fn.find("ScheduleTeardown(", pub if pub >= 0 else 0)
+    unlock = fn.find("lock.unlock();", pub if pub >= 0 else 0)
+    send = fn.find("m_socket.SendTo(from,welcomeBytes.data(),welcomeBytes.size());", pub if pub >= 0 else 0)
+    return 0 <= pub < post < unlock < send
+
+
+def check_service_stop_event_round12(service_src: str) -> bool:
+    fn = compact(extract_function(service_src, "HANDLE CreateUserStreamerStopEvent("))
+    create = fn.find("HANDLEev=CreateEventW(&sa,TRUE,FALSE,kStreamerStopEventName);")
+    reset = fn.find("if(ev)ResetEvent(ev);", create if create >= 0 else 0)
+    ret = fn.find("returnev;", reset if reset >= 0 else 0)
+    return 0 <= create < reset < ret
+
+
+def check_input_pipe_server_round12(input_pipe_src: str) -> bool:
+    fn = compact(extract_function(input_pipe_src, "void RunInputPipeServer("))
+    verify = fn.find("if(hooks.verifyPeer(pipe,expectedStreamer,requireSignature,nullptr)&&!stop.load(std::memory_order_acquire)){")
+    hs = fn.find("IpcHandshakehs{};", verify if verify >= 0 else 0)
+    flush = fn.find("if(!stop.load(std::memory_order_acquire))FlushFileBuffers(pipe);", hs if hs >= 0 else 0)
+    return 0 <= verify < hs < flush
+
+
+def check_capture_host_main_round12(capture_main_src: str) -> bool:
+    vid = compact(extract_function(capture_main_src, "void HandleVideoClient("))
+    main_fn = compact(extract_function(capture_main_src, "int wmain("))
+    cap = vid.find("capture.Capture(waitMs);")
+    vstop = vid.find("if(g_stop.load(std::memory_order_acquire))break;", cap if cap >= 0 else 0)
+    vwrite = vid.find("if(!WriteExact(pipe,&reply,sizeof(reply)))break;", vstop if vstop >= 0 else 0)
+    verify = main_fn.find("if(!VerifyPeerProcess(vpipe,expectedStreamer,requireSignature,&clientPid)){")
+    astop = main_fn.find("if(g_stop.load(std::memory_order_acquire)){DisconnectNamedPipe(vpipe);CloseHandle(vpipe);break;}", verify if verify >= 0 else 0)
+    auth = main_fn.find("rcs::ipc::VideoAuthReqauthReq{};", astop if astop >= 0 else 0)
+    return 0 <= cap < vstop < vwrite and 0 <= verify < astop < auth
+
+
 def main() -> int:
     app_src = APP.read_text(encoding="utf-8")
     server_src = STREAM_SERVER.read_text(encoding="utf-8")
@@ -520,9 +1479,20 @@ def main() -> int:
     capture_src = DESKTOP_CAPTURE.read_text(encoding="utf-8")
     remote_capture_src = REMOTE_DESKTOP_CAPTURE.read_text(encoding="utf-8")
     audio_src = AUDIO.read_text(encoding="utf-8")
+    ime_src = IME_STATE.read_text(encoding="utf-8")
     driver_src = DRIVER.read_text(encoding="utf-8")
+    bridge_host_src = BRIDGE_HOST.read_text(encoding="utf-8")
     transport_src = VIDEO_TRANSPORT.read_text(encoding="utf-8")
     setup_src = SETUP.read_text(encoding="utf-8")
+    config_src = STREAM_CONFIG.read_text(encoding="utf-8")
+    http_src = HTTP.read_text(encoding="utf-8")
+    fw_src = FIREWALL.read_text(encoding="utf-8")
+    cloud_src = CLOUD_CLIENT.read_text(encoding="utf-8")
+    pm_src = PORT_MAPPER.read_text(encoding="utf-8")
+    audio_h_src = AUDIO_H.read_text(encoding="utf-8")
+    service_src = SERVICE_MAIN.read_text(encoding="utf-8")
+    capture_main_src = CAPTURE_HOST_MAIN.read_text(encoding="utf-8")
+    input_pipe_src = INPUT_PIPE_SERVER.read_text(encoding="utf-8")
 
     checks = [
         ("app_shutdown_order", check_app_shutdown_order(app_src)),
@@ -544,13 +1514,40 @@ def main() -> int:
         ("desktop_capture_shutdown", check_desktop_capture_shutdown(capture_src)),
         ("remote_desktop_capture_cancel_guard", check_remote_desktop_capture_cancel_guard(remote_capture_src)),
         ("pc_audio_guards", check_pc_audio_guards(audio_src)),
+        ("pc_audio_level_meters", check_pc_audio_level_meters(audio_src)),
+        ("app_audio_meter", check_app_audio_meter(app_src)),
+        ("pc_ime_state", check_pc_ime_state(ime_src)),
+        ("session_ime_watch", check_session_ime_watch(session_src)),
         ("driver_flush_order", check_driver_flush_order(driver_src)),
         ("driver_hand_render_model", check_driver_hand_render_model(driver_src)),
+        ("driver_steamvr_blackscreen_guards", check_driver_steamvr_blackscreen_guards(driver_src)),
+        ("client_session_vr_state_resync", check_client_session_vr_state_resync(session_src)),
+        ("bridge_liveness_writers", check_bridge_liveness_writers(bridge_host_src)),
         ("video_transport_burst_spread", check_video_transport_burst_spread(transport_src)),
         ("video_transport_boundary_debt", check_video_transport_boundary_debt(transport_src)),
         ("setup_message_loop", check_setup_message_loop(setup_src)),
         ("setup_button_and_close_paths", check_setup_button_and_close_paths(setup_src)),
         ("setup_cli_pack_extract", check_setup_cli_pack_extract(setup_src)),
+        ("stream_server_round10", check_stream_server_round10(server_src)),
+        ("video_sender_round10", check_video_sender_round10(sender_src)),
+        ("client_session_round10", check_client_session_round10(session_src)),
+        ("nvenc_round10", check_nvenc_round10(nvenc_src)),
+        ("mf_encoder_round10", check_mf_round10(mf_src)),
+        ("amf_encoder_round10", check_amf_round10(amf_src)),
+        ("stream_config_round10", check_stream_config_round10(config_src)),
+        ("vr_stream_meta_fifo", check_vr_stream_meta_fifo(vr_src)),
+        ("client_session_round101", check_client_session_round101(session_src)),
+        ("http_guards", check_http_guards(http_src)),
+        ("firewall_guards", check_firewall_guards(fw_src)),
+        ("cloud_client_guards", check_cloud_client_guards(cloud_src)),
+        ("port_mapper_guards", check_port_mapper_guards(pm_src)),
+        ("desktop_stream_round12", check_desktop_stream_round12(desktop_src)),
+        ("mic_player_header_round12", check_mic_player_header_round12(audio_h_src)),
+        ("mic_player_round12", check_mic_player_round12(audio_src)),
+        ("stream_server_round12", check_stream_server_round12(server_src)),
+        ("service_stop_event_round12", check_service_stop_event_round12(service_src)),
+        ("input_pipe_server_round12", check_input_pipe_server_round12(input_pipe_src)),
+        ("capture_host_main_round12", check_capture_host_main_round12(capture_main_src)),
     ]
     for name, ok in checks:
         if not ok:
@@ -562,11 +1559,98 @@ def main() -> int:
         ("app_shutdown:swap_order",
          app_src.replace("m_server.Stop();\n    m_bridge.Stop();", "m_bridge.Stop();\n    m_server.Stop();", 1),
          app_src, check_app_shutdown_order),
+        ("app_audio_meter:run_without_stream",
+         app_src.replace("m_audioMeterWanted && m_streaming.load(std::memory_order_relaxed) && !ShuttingDown()",
+                         "m_audioMeterWanted && !ShuttingDown()", 1),
+         app_src, check_app_audio_meter),
+        ("app_audio_meter:stop_waits_on_thread",
+         app_src.replace("    if (!run) {\n        m_audioMeterStop.store(true, std::memory_order_relaxed);\n        return;\n    }",
+                         "    if (!run) {\n        m_audioMeterStop.store(true, std::memory_order_relaxed);\n        if (m_audioMeterThread.joinable()) m_audioMeterThread.join();\n        return;\n    }", 1),
+         app_src, check_app_audio_meter),
+        ("app_audio_meter:measuring_stays_on",
+         app_src.replace("    audio::SetLevelMetersEnabled(false);\n    audio::ResetLevelMeters();\n", "", 1),
+         app_src, check_app_audio_meter),
+        ("app_audio_meter:session_start_skips_meter",
+         app_src.replace("void App::OnSessionStarted(ClientSession* session) {\n    m_streaming = true;\n    UpdateAudioMeter();",
+                         "void App::OnSessionStarted(ClientSession* session) {\n    m_streaming = true;", 1),
+         app_src, check_app_audio_meter),
+        ("app_audio_meter:session_end_skips_meter",
+         app_src.replace("void App::OnSessionEnded(ClientSession* session, const std::string& reason) {\n    m_streaming = false;\n    UpdateAudioMeter();",
+                         "void App::OnSessionEnded(ClientSession* session, const std::string& reason) {\n    m_streaming = false;", 1),
+         app_src, check_app_audio_meter),
+        ("app_audio_meter:shutdown_leaks_thread",
+         app_src.replace("m_audioMeterStop.store(true, std::memory_order_relaxed);\n        if (m_audioMeterThread.joinable()) m_audioMeterThread.join();\n    }\n    {\n        std::lock_guard lock(m_uiMutex);",
+                         "m_audioMeterStop.store(true, std::memory_order_relaxed);\n    }\n    {\n        std::lock_guard lock(m_uiMutex);", 1),
+         app_src, check_app_audio_meter),
+        ("app_audio_meter:ui_message_ignored",
+         app_src.replace('} else if (type == "setAudioMeter") {', '} else if (type == "setAudioMeterX") {', 1),
+         app_src, check_app_audio_meter),
+        ("pc_audio_level_meters:loopback_measures_when_off",
+         audio_src.replace("if (metersOn) g_speakerPeak.Push(framePeak);", "g_speakerPeak.Push(framePeak);", 1),
+         audio_src, check_pc_audio_level_meters),
+        ("pc_audio_level_meters:mic_measures_when_off",
+         audio_src.replace("if (metersOn) meterPeak = std::max(meterPeak, std::fabs(v));",
+                           "meterPeak = std::max(meterPeak, std::fabs(v));", 1),
+         audio_src, check_pc_audio_level_meters),
+        ("pc_audio_level_meters:mic_ignores_switch",
+         audio_src.replace("level.Update();\n            const bool metersOn = g_levelMetersEnabled.load(std::memory_order_relaxed);",
+                           "level.Update();\n            const bool metersOn = true;", 1),
+         audio_src, check_pc_audio_level_meters),
+        ("pc_audio_level_meters:mic_measured_before_limiter",
+         audio_src.replace("const float v = rc::SoftLimitSample(rawV, 0.90f);\n                if (metersOn) meterPeak = std::max(meterPeak, std::fabs(v));",
+                           "if (metersOn) meterPeak = std::max(meterPeak, std::fabs(rawV));\n                const float v = rc::SoftLimitSample(rawV, 0.90f);", 1),
+         audio_src, check_pc_audio_level_meters),
+        ("pc_ime_state:refused_window_reads_as_letters",
+         ime_src.replace("return finish(ClassifyIme(langId, asked != 0, int(answer)));",
+                         "return finish(ClassifyIme(langId, true, int(answer)));", 1),
+         ime_src, check_pc_ime_state),
+        ("pc_ime_state:report_every_reading",
+         ime_src.replace("if (news) {", "if (true) {", 1),
+         ime_src, check_pc_ime_state),
+        ("pc_ime_state:refused_reading_is_news",
+         ime_src.replace("const bool news = state.mode != ImeMode::Unknown && (!heard || !(state == last));",
+                         "const bool news = !heard || !(state == last);", 1),
+         ime_src, check_pc_ime_state),
+        ("pc_ime_state:stop_leaves_thread",
+         ime_src.replace("    if (m_thread.joinable() && m_thread.get_id() != std::this_thread::get_id()) m_thread.join();\n    if (wasRunning)",
+                         "    if (wasRunning)", 1),
+         ime_src, check_pc_ime_state),
+        ("session_ime_watch:watch_without_input_permission",
+         session_src.replace("if (m_inputAllowed.load()) StartImeWatch();", "StartImeWatch();", 1),
+         session_src, check_session_ime_watch),
+        ("session_ime_watch:switch_allowed_without_input_permission",
+         session_src.replace("type == rc::msg::kKey || type == rc::msg::kText || type == rc::msg::kPcKeyboard ||\n                         type == rc::msg::kImeToggle;",
+                             "type == rc::msg::kKey || type == rc::msg::kText;", 1),
+         session_src, check_session_ime_watch),
+        ("session_ime_watch:closed_session_injects",
+         session_src.replace("if (injects && m_closed.load(std::memory_order_relaxed)) return;\n", "", 1),
+         session_src, check_session_ime_watch),
+        ("session_ime_watch:close_keeps_watcher",
+         session_src.replace("    StopImeWatch();\n    if (!firstClose) {", "    if (!firstClose) {", 1),
+         session_src, check_session_ime_watch),
+        ("session_ime_watch:close_stops_after_teardown",
+         session_src.replace("    StopImeWatch();\n    if (!firstClose) {", "    if (!firstClose) {", 1)
+         .replace("m_connection->SendDisconnect();",
+                  "m_connection->SendDisconnect();\n        StopImeWatch();", 1),
+         session_src, check_session_ime_watch),
+        ("session_ime_watch:switch_request_dropped",
+         session_src.replace("if (type == rc::msg::kImeToggle) {\n        input::ToggleForegroundIme();\n        return;\n    }\n", "", 1),
+         session_src, check_session_ime_watch),
         ("stream_server:publish_before_teardown",
          server_src.replace('previous->Close("replaced");', "", 1),
          server_src, check_stream_server_handle_hello),
         ("stream_server:drop_running_guard",
-         server_src.replace("if (!m_running) {\n        lock.unlock();\n        return;\n    }", "", 1),
+         server_src.replace("if (!m_running) {", "if (m_running) {", 1),
+         server_src, check_stream_server_handle_hello),
+        ("stream_server:publish_after_post",
+         server_src.replace("    m_session = session;\n", "", 1),
+         server_src, check_stream_server_handle_hello),
+        ("stream_server:unconditional_end_report",
+         server_src.replace('if (previous && !live) App::Get().OnSessionEnded(previous.get(), "replaced");',
+                            'if (previous) App::Get().OnSessionEnded(previous.get(), "replaced");', 1),
+         server_src, check_stream_server_handle_hello),
+        ("stream_server:close_without_mark_replaced",
+         server_src.replace("previous->MarkReplaced();", "", 1),
          server_src, check_stream_server_handle_hello),
         ("client_session:drop_release_all",
          session_src.replace("RC_LOGI(\"Desktop: stopped %zu monitor stream(s)\", old.size());\n        input::ReleaseAll();",
@@ -599,8 +1683,12 @@ def main() -> int:
                             "cfg = m_guard.Config();", 1),
          sender_src, check_video_sender_guards),
         ("video_sender:drop_guard_mutex_onfeedback",
-         sender_src.replace("std::lock_guard guardLock(m_guardMutex);\n        res = m_guard.Update(",
-                            "res = m_guard.Update(", 1),
+         sender_src.replace("std::lock_guard guardLock(m_guardMutex);\n        // Read the ceiling under the same lock SetMaxBitrate writes it with, then step the\n        // brake and guard from that snapshot: a concurrent SetMaxBitrate reset can no longer\n        // be overwritten by a tick computed from the previous ceiling.\n        aim = m_adaptive ? m_maxKbps.load(std::memory_order_relaxed) : m_targetKbps.load(std::memory_order_relaxed);",
+                            "// Read the ceiling under the same lock SetMaxBitrate writes it with, then step the\n        // brake and guard from that snapshot: a concurrent SetMaxBitrate reset can no longer\n        // be overwritten by a tick computed from the previous ceiling.\n        aim = m_adaptive ? m_maxKbps.load(std::memory_order_relaxed) : m_targetKbps.load(std::memory_order_relaxed);", 1),
+         sender_src, check_video_sender_guards),
+        ("video_sender:aim_loaded_outside_guard_lock",
+         sender_src.replace("std::lock_guard guardLock(m_guardMutex);\n        // Read the ceiling under the same lock SetMaxBitrate writes it with, then step the\n        // brake and guard from that snapshot: a concurrent SetMaxBitrate reset can no longer\n        // be overwritten by a tick computed from the previous ceiling.\n        aim = m_adaptive ? m_maxKbps.load(std::memory_order_relaxed) : m_targetKbps.load(std::memory_order_relaxed);",
+                            "aim = m_adaptive ? m_maxKbps.load(std::memory_order_relaxed) : m_targetKbps.load(std::memory_order_relaxed);\n        std::lock_guard guardLock(m_guardMutex);", 1),
          sender_src, check_video_sender_guards),
         ("video_sender:drop_pace_wire_rate",
          sender_src.replace("PaceWireRateKbps(paceBase, CurrentFecPercent(), measuredOverhead)", "paceBase", 1),
@@ -677,8 +1765,44 @@ def main() -> int:
          audio_src.replace("const ERole roles[] = {eConsole, eMultimedia};", "const ERole roles[] = {};", 1),
          audio_src, check_pc_audio_guards),
         ("video_sender:drop_unsent_rearm",
-         sender_src.replace("if (sent == 0) {\n        if (!m_stopping.load(std::memory_order_relaxed)) {\n            const bool socketRefused = m_packetizer.SendFailures() != refusedBefore;\n            if (!socketRefused) m_keyframeRequested = true;",
+         sender_src.replace("if (sent == 0) {\n        if (!m_stopping.load(std::memory_order_acquire)) {\n            const bool socketRefused = m_packetizer.SendFailures() != refusedBefore;\n            if (!socketRefused) m_keyframeRequested = true;",
                             "if (sent == 0) {\n        if (false) {\n            const bool socketRefused = true;\n            if (!socketRefused) m_keyframeRequested = false;", 1),
+         sender_src, check_video_sender_guards),
+        ("video_sender:drop_send_failure_kind",
+         sender_src.replace("socketRefused ? SendFailureKind::SocketRefused : SendFailureKind::OversizeOrInvalid",
+                            "SendFailureKind::OversizeOrInvalid", 1),
+         sender_src, check_video_sender_guards),
+        ("video_sender:revert_baseline_dt_norm",
+         sender_src.replace("StepQueueBaselineMs(m_queueBaselineMs, q, baselineDtSec)",
+                            "(q < m_queueBaselineMs || m_queueBaselineMs < 0) ? q : m_queueBaselineMs + 0.01", 1),
+         sender_src, check_video_sender_guards),
+        ("video_sender:revert_loss_dt_norm",
+         sender_src.replace("UpdateLossAvg(prevLoss, total, fb.fragmentsLost, fb.framesLost, lossDtSec)",
+                            "prevLoss * 0.8 + lossRate * 0.2", 1),
+         sender_src, check_video_sender_guards),
+        ("video_sender:drop_loss_idle_clock",
+         sender_src.replace("AdvanceLossClock(m_lossClock, total > 0 || fb.framesLost > 0, now)",
+                            "FeedbackDtSec(0, now)", 1),
+         sender_src, check_video_sender_guards),
+        ("video_sender:drop_guard_mutex_setmaxbitrate",
+         sender_src.replace("std::lock_guard lock(m_guardMutex);\n    const uint32_t oldMax = m_maxKbps.exchange(kbps, std::memory_order_relaxed);",
+                            "const uint32_t oldMax = m_maxKbps.exchange(kbps, std::memory_order_relaxed);", 1),
+         sender_src, check_video_sender_guards),
+        ("video_sender:drop_setmaxbitrate_ceiling_reset",
+         sender_src.replace("if (m_adaptive && kbps > oldMax) {\n        m_adaptiveCeilingFound = false;\n        rc::QueueGuardConfig cfg = m_guard.Config();\n        ApplyAdaptiveCeilingRiseConfig(cfg, false);\n        m_guard.Configure(cfg);\n    }",
+                            "", 1),
+         sender_src, check_video_sender_guards),
+        ("video_sender:drop_loss_brake_ceiling_coupling",
+         sender_src.replace("const bool brakeActive = !brake.released && brake.capKbps > 0;",
+                            "const bool brakeActive = false;", 1),
+         sender_src, check_video_sender_guards),
+        ("video_sender:drop_guard_active_release_gate",
+         sender_src.replace("const bool guardActive = res.capKbps > 0;",
+                            "const bool guardActive = false;", 1),
+         sender_src, check_video_sender_guards),
+        ("video_sender:drop_brake_release_ceiling_reset",
+         sender_src.replace("NextAdaptiveCeilingFound(m_adaptiveCeilingFound, res.action, guardActive, brakeActive, brake.released)",
+                            "NextAdaptiveCeilingFound(m_adaptiveCeilingFound, res.action, guardActive, brakeActive, false)", 1),
          sender_src, check_video_sender_guards),
         ("vr_stream:flush_after_release_sync",
          vr_src.replace("ctx->Flush();\n        if (mutex) mutex->ReleaseSync(0);",
@@ -690,6 +1814,28 @@ def main() -> int:
         ("vr_stream:drop_sender_fail_chain_broken",
          vr_src.replace("m_staleFlush.chainBroken = true;", ""),
          vr_src, check_vr_stream_run_guards),
+        ("vr_stream:drop_socket_refused_keyframe_backoff",
+         vr_src.replace("m_staleFlush.keyframeSuppressUntilNs = failNow + rc::kSocketRefusedBackoffNs;", "", 1),
+         vr_src, check_vr_stream_run_guards),
+        ("vr_stream:unthrottled_probe_on_socket_refused",
+         vr_src.replace("rc::ShouldProbeSocketRefusedKeyframe(send.frame.keyframe || send.recovery, failNow,\n"
+                        "                                                         socketRefusedProbeUntilNs)",
+                        "true", 1),
+         vr_src, check_vr_stream_run_guards),
+        ("vr_stream:drop_socket_refused_immediate_probe",
+         vr_src.replace("if (rc::ShouldProbeSocketRefusedKeyframe(send.frame.keyframe || send.recovery, failNow,\n"
+                        "                                                         socketRefusedProbeUntilNs)) {\n"
+                        "                    m_sender.RequestKeyframe();\n"
+                        "                }", "", 1),
+         vr_src, check_vr_stream_run_guards),
+        ("vr_stream:unconditional_keyframe_on_socket_refused",
+         vr_src.replace("} else if (fail == SendFailureKind::OversizeOrInvalid) {",
+                        "} if (true) {", 1),
+         vr_src, check_vr_stream_run_guards),
+        ("vr_stream:drop_stopping_send_break",
+         vr_src.replace("if (fail == SendFailureKind::Stopping) break;",
+                        "if (false) break;", 1),
+         vr_src, check_vr_stream_run_guards),
         ("vr_stream:drop_motion_pressure_gate",
          vr_src.replace("if (converted && motionReady && !skipMotionForPressure && !skipMotionForIdle && !skipMotionForStride) {",
                         "if (converted && motionReady) {", 1),
@@ -698,7 +1844,23 @@ def main() -> int:
          vr_src.replace("ShouldSkipMotionForGpuPressure(", "SkipDisabled(", 1),
          vr_src, check_vr_stream_run_guards),
         ("desktop_stream:drop_oversize_keyframe_notify",
-         desktop_src.replace("if (out.keyframe) encoder->OnOversizeKeyframe();", "", 1),
+         desktop_src.replace("} else if (fail == SendFailureKind::OversizeOrInvalid && out.keyframe) {\n                encoder->OnOversizeKeyframe();\n            }", "}", 1),
+         desktop_src, check_desktop_stream_guards),
+        ("desktop_stream:unconditional_oversize_keyframe_notify",
+         desktop_src.replace("} else if (fail == SendFailureKind::OversizeOrInvalid && out.keyframe) {",
+                             "} if (out.keyframe) {", 1),
+         desktop_src, check_desktop_stream_guards),
+        ("desktop_stream:drop_socket_refused_chain_broken",
+         desktop_src.replace("chainBroken = true;", "", 1),
+         desktop_src, check_desktop_stream_guards),
+        ("desktop_stream:drop_socket_refused_probe",
+         desktop_src.replace("if (rc::ShouldProbeSocketRefusedKeyframe(out.keyframe || recovery, failNow,\n"
+                             "                                                         socketRefusedProbeUntilNs)) {\n"
+                             "                    m_sender.RequestKeyframe();\n"
+                             "                }", "", 1),
+         desktop_src, check_desktop_stream_guards),
+        ("desktop_stream:drop_socket_refused_backoff",
+         desktop_src.replace("keyframeSuppressUntilNs = failNow + rc::kSocketRefusedBackoffNs;", "", 1),
          desktop_src, check_desktop_stream_guards),
         ("nvenc:treat_non_idr_i_as_keyframe",
          nvenc_src.replace("(m_config.codec == rc::VideoCodec::AV1)\n                                           ? isIntra\n                                           : (lock.pictureType == NV_ENC_PIC_TYPE_IDR);",
@@ -707,13 +1869,156 @@ def main() -> int:
         ("nvenc:drop_idr_qp_boost",
          nvenc_src.replace("if (out.data.size() > 2'600'000u)", "if (false)", 1),
          nvenc_src, check_nvenc_guards),
-        ("driver:flush_after_dst_release_sync",
-         driver_src.replace("m_ctx->Flush();\n        if (dstMutex) dstMutex->ReleaseSync(0);",
-                            "if (dstMutex) dstMutex->ReleaseSync(0);\n        m_ctx->Flush();", 1),
+        # R32 FrameLockGuard shape: the old dstMutex/syncMutex locals are gone, so the old
+        # needle would be a stale no-op. Three mutations pin the new structural anchors:
+        # release before flush, release detached from flush (metadata writes stretch between),
+        # and wrong (sync-first) release order inside the guard.
+        ("driver:release_locks_before_flush",
+         driver_src.replace("m_ctx->Flush();", "__FLUSH__", 1)
+                   .replace("locks.ReleaseLocks();", "m_ctx->Flush();", 1)
+                   .replace("__FLUSH__", "locks.ReleaseLocks();", 1),
+         driver_src, check_driver_flush_order),
+        ("driver:release_locks_after_metadata",
+         driver_src.replace("locks.ReleaseLocks();", "MemoryBarrier();\n        locks.ReleaseLocks();", 1),
+         driver_src, check_driver_flush_order),
+        ("driver:release_sync_before_dst",
+         driver_src.replace("void ReleaseLocks() {",
+                            "void ReleaseLocks() {\n        if (m_sync) { m_sync->ReleaseSync(0); m_sync.Reset(); return; }",
+                            1),
          driver_src, check_driver_flush_order),
         ("driver:hand_render_model_mismatch",
          driver_src.replace('"{rincast}rincast_hand"', '"{rincast}missing_hand_model"', 1),
          driver_src, check_driver_hand_render_model),
+        ("driver:standby_always_false",
+         driver_src.replace(
+             "    bool ShouldBlockStandbyMode() override {\n"
+             "        const rcvr::Shared* s = g_shared ? g_shared->bridge.shared() : nullptr;\n"
+             "        return s && s->headsetConnected != 0 && g_shared->bridge.StreamerAlive();\n"
+             "    }",
+             "    bool ShouldBlockStandbyMode() override { return false; }", 1),
+         driver_src, check_driver_steamvr_blackscreen_guards),
+        ("driver:hmd_enter_standby_empty",
+         driver_src.replace('    void EnterStandby() override { Log("HMD entered SteamVR standby"); }',
+                            "    void EnterStandby() override {}", 1),
+         driver_src, check_driver_steamvr_blackscreen_guards),
+        ("driver:provider_standby_empty",
+         driver_src.replace(
+             '    void EnterStandby() override {\n'
+             '        const rcvr::Shared* s = g_shared ? g_shared->bridge.shared() : nullptr;\n'
+             '        Log("Provider entered SteamVR standby (headsetConnected=%d, streamerAlive=%d)",\n'
+             '            (s && s->headsetConnected != 0) ? 1 : 0, (g_shared && g_shared->bridge.StreamerAlive()) ? 1 : 0);\n'
+             '    }',
+             "    void EnterStandby() override {}", 1),
+         driver_src, check_driver_steamvr_blackscreen_guards),
+        ("driver:luid_before_init_graphics",
+         driver_src.replace(
+             "        InitGraphics();\n"
+             "        const LUID activeLuid = (m_actualLuid.LowPart || m_actualLuid.HighPart) ? m_actualLuid : m_cfg.adapterLuid;\n"
+             "        const uint64_t luid = (uint64_t(uint32_t(activeLuid.HighPart)) << 32) | activeLuid.LowPart;\n"
+             "        if (luid) props->SetUint64Property(c, vr::Prop_GraphicsAdapterLuid_Uint64, luid);",
+             "        const uint64_t luid = (uint64_t(uint32_t(m_cfg.adapterLuid.HighPart)) << 32) | m_cfg.adapterLuid.LowPart;\n"
+             "        props->SetUint64Property(c, vr::Prop_GraphicsAdapterLuid_Uint64, luid);\n"
+             "        InitGraphics();", 1),
+         driver_src, check_driver_steamvr_blackscreen_guards),
+        ("driver:present_keeps_layers_when_unhealthy",
+         driver_src.replace(
+             "        if (!GraphicsHealthy()) {\n"
+             "            std::lock_guard lock(m_layerMutex);\n"
+             "            m_layers.clear();\n"
+             "            return;\n"
+             "        }",
+             "        if (!GraphicsHealthy()) return;", 1),
+         driver_src, check_driver_steamvr_blackscreen_guards),
+        ("driver:frame_timing_uninitialized",
+         driver_src.replace(
+             "    void GetFrameTiming(vr::DriverDirectMode_FrameTiming* timing) override {\n"
+             "        if (!timing) return;\n"
+             "        timing->m_nNumFramePresents = 1;\n"
+             "        timing->m_nNumMisPresented = 0;\n"
+             "        timing->m_nNumDroppedFrames = 0;\n"
+             "        timing->m_nReprojectionFlags = 0;\n"
+             "    }",
+             "    void GetFrameTiming(vr::DriverDirectMode_FrameTiming* timing) override { timing->m_nReprojectionFlags = 0; }", 1),
+         driver_src, check_driver_steamvr_blackscreen_guards),
+        ("client_session:start_vr_unpause_drops_keyframe",
+         session_src.replace("        vr->SetPaused(false);\n        vr->RequestKeyframe();",
+                             "        vr->SetPaused(false);", 1),
+         session_src, check_client_session_vr_state_resync),
+        ("client_session:start_vr_unpause_drops_running_resync",
+         session_src.replace(
+             '            SendControl({{"type", rc::msg::kVrState}, {"state", "running"}, {"producer", curProducer}, {"app", curApp}});\n            App::Get().OnVrStateChanged("running", curProducer, curApp);\n        }\n        return;',
+             '        }\n        return;', 1),
+         session_src, check_client_session_vr_state_resync),
+        ("client_session:launch_steamvr_running_drops_resync",
+         session_src.replace(
+             '            stream->RequestKeyframe();\n            SendControl({{"type", rc::msg::kVrState}, {"state", "running"}, {"producer", curProducer}, {"app", curApp}});\n            App::Get().OnVrStateChanged("running", curProducer, curApp);\n            return;',
+             '            stream->RequestKeyframe();\n            return;', 1),
+         session_src, check_client_session_vr_state_resync),
+        ("client_session:launch_steamvr_arm_uses_stale_state",
+         session_src.replace(
+             "        if (m_vr && m_vr->Running()) arm = false;",
+             '        if (m_vrState == "running") arm = false;', 1),
+         session_src, check_client_session_vr_state_resync),
+        ("client_session:start_vr_drops_headset_connected",
+         session_src.replace("    bridge.SetHeadsetConnected(true);\n", "", 1),
+         session_src, check_client_session_vr_state_resync),
+        ("client_session:close_drops_headset_connected",
+         session_src.replace("        App::Get().Bridge().SetHeadsetConnected(false);\n", "", 1),
+         session_src, check_client_session_vr_state_resync),
+        ("client_session:start_vr_post_close_keeps_headset_bit",
+         session_src.replace(
+             "    if (m_closed.load(std::memory_order_acquire)) {\n"
+             "        // Close() latched while this worker was inside Configure (wedged worker retired past\n"
+             "        // Close's wait): a real disconnect has taken the bridge down, and a closed session must\n"
+             "        // not keep building or leave headsetConnected stuck at 1.\n"
+             "        if (!m_replaced.load(std::memory_order_relaxed)) bridge.SetHeadsetConnected(false);\n"
+             "        return;\n"
+             "    }\n", "", 1),
+         session_src, check_client_session_vr_state_resync),
+        ("client_session:tick_resync_drops_app_ui_notify",
+         session_src.replace(
+             '            SendControl({{"type", rc::msg::kVrState}, {"state", "running"}, {"producer", curProducer}, {"app", curApp}});\n'
+             '            App::Get().OnVrStateChanged("running", curProducer, curApp);\n'
+             '        }\n', 
+             '            SendControl({{"type", rc::msg::kVrState}, {"state", "running"}, {"producer", curProducer}, {"app", curApp}});\n'
+             '        }\n', 1),
+         session_src, check_client_session_vr_state_resync),
+        ("bridge_liveness:heartbeat_stops_refreshing",
+         bridge_host_src.replace(
+             "            InterlockedExchange64(&m_shared->streamerHeartbeatNs, now);\n", "", 1),
+         bridge_host_src, check_bridge_liveness_writers),
+        ("client_session:tick_timeout_ignores_running",
+         session_src.replace("                if (m_vr && m_vr->Running()) {", "                if (false) {", 1),
+         session_src, check_client_session_vr_state_resync),
+        ("client_session:launch_steamvr_hides_start_failure",
+         session_src.replace(
+             "    if (m_closed.load(std::memory_order_acquire) || !VrOf()) return;\n"
+             "    // Already streaming, for example when coming back from the desktop: the stream reports\n",
+             "    // Already streaming, for example when coming back from the desktop: the stream reports\n", 1),
+         session_src, check_client_session_vr_state_resync),
+        ("client_session:restart_hides_start_failure",
+         session_src.replace(
+             "        if (!VrOf()) return;\n"
+             "        {\n"
+             "            std::lock_guard lock(m_mutex);\n"
+             "            m_steamVrLaunchNs = rc::NowNs();\n"
+             "        }\n"
+             "        NotifyVrState(\"launching\", \"steamvr\", \"\");\n",
+             "        {\n"
+             "            std::lock_guard lock(m_mutex);\n"
+             "            m_steamVrLaunchNs = rc::NowNs();\n"
+             "        }\n"
+             "        NotifyVrState(\"launching\", \"steamvr\", \"\");\n", 1),
+         session_src, check_client_session_vr_state_resync),
+        ("client_session:notify_launching_downgrades_running",
+         session_src.replace(
+             '        if (state == "launching" && (m_steamVrLaunchNs == 0 || (m_vr && m_vr->Running()))) {\n'
+             '            // A "launching" that lands after the launch already resolved (stream running, or the\n'
+             '            // "running" callback cleared the launch marker meanwhile) must not walk the state back.\n'
+             '            m_steamVrLaunchNs = 0;\n'
+             '            return;\n'
+             '        }\n', "", 1),
+         session_src, check_client_session_vr_state_resync),
         ("video_transport:drop_parity_burst_spread",
          transport_src.replace("} else if (burstSpreadNs > 0 && sent > 0 && (sent % 24) == 0 && totalDatagrams > 0) {\n                        const int64_t batchDueNs =",
                                "} else if (false) {\n                        const int64_t batchDueNs =", 1),
@@ -729,6 +2034,15 @@ def main() -> int:
          vr_src, check_vr_stream_boundary_debt_and_flush_order),
         ("vr_stream:drop_diag_boundary_debt",
          vr_src.replace("motionPending %u, boundaryDebt %.1f ms", "motionPending %u", 1),
+         vr_src, check_vr_stream_boundary_debt_and_flush_order),
+        ("vr_stream:drop_diag_p99_tail",
+         vr_src.replace(", encP99 %.1f ms, sendWaitP99 %.1f ms", "", 1),
+         vr_src, check_vr_stream_boundary_debt_and_flush_order),
+        ("vr_stream:drop_true_p99_tail",
+         vr_src.replace(", lockP99=%.1f ms, convP99=%.1f ms, debtP99=%.1f ms", "", 1),
+         vr_src, check_vr_stream_boundary_debt_and_flush_order),
+        ("vr_stream:drop_stage_latency_publish",
+         vr_src.replace("m_sender.SetStageLatency(stageLatency);", "", 1),
          vr_src, check_vr_stream_boundary_debt_and_flush_order),
         ("video_transport:drop_boundary_debt_measure",
          transport_src.replace(
@@ -776,10 +2090,18 @@ def main() -> int:
          setup_src.replace("if (at >= 0 && at == was) Activate(at);", "", 1),
          setup_src, check_setup_button_and_close_paths),
         ("setup:drop_cancel_button",
-         setup_src.replace('AddButton(L"Cancel", 0, left, Close);', "", 1),
+         setup_src.replace('AddButton(L"Cancel", 0, left, Close);', "", 1)
+                  .replace("addBottomPair(ui.btnCancel, Close,", "addBottomPair(ui.btnCancel, [] {},", 1),
          setup_src, check_setup_button_and_close_paths),
         ("setup:drop_primary_update_button",
-         setup_src.replace('AddButton(g.updating ? L"Update" : L"Install", 1, right, StartWork);', "", 1),
+         setup_src.replace('AddButton(g.updating ? L"Update" : L"Install", 1, right, StartWork);', "", 1)
+                  .replace("g.updating ? ui.btnUpdate : ui.btnInstall, 1, StartWork);",
+                           "g.updating ? ui.btnUpdate : ui.btnInstall, 1, [] {});", 1),
+         setup_src, check_setup_button_and_close_paths),
+        ("setup:drop_remove_button",
+         setup_src.replace('AddButton(L"Remove", 2, right, StartWork);', "", 1)
+                  .replace("addBottomPair(ui.btnCancel, Close, ui.btnRemove, 2, StartWork);",
+                           "addBottomPair(ui.btnCancel, Close, ui.btnRemove, 2, [] {});", 1),
          setup_src, check_setup_button_and_close_paths),
         ("setup:drop_close_destroy_window",
          setup_src.replace("void Close() { DestroyWindow(g.hwnd); }", "void Close() {}", 1),
@@ -793,6 +2115,432 @@ def main() -> int:
         ("setup:drop_cli_extract",
          setup_src.replace('if (args.size() == 2 && args[0] == L"--extract") return HasPayload() && Extract(args[1]) ? 0 : 1;', "", 1),
          setup_src, check_setup_cli_pack_extract),
+        ("stream_server:dscp_default_ef",
+         server_src.replace("constexpr int kDefaultTos = 0x88;", "constexpr int kDefaultTos = 0xB8;", 1),
+         server_src, check_stream_server_round10),
+        ("stream_server:dscp_ignore_override",
+         server_src.replace("const int dscpTos = StreamDscpTos();", "const int dscpTos = 0xB8;", 1),
+         server_src, check_stream_server_round10),
+        ("stream_server:drop_prune_before_pending_insert",
+         server_src.replace("            if (m_askedAt.size() >= kMaxDevices && m_askedAt.find(info.deviceId) == m_askedAt.end())\n                PruneDeviceState(now);\n", "", 1),
+         server_src, check_stream_server_round10),
+        ("video_sender:default_on_flag_opt_in",
+         sender_src.replace("return !(val && val[0] == '0' && val[1] == '\\0');", "return val && val[0] == '1';", 1),
+         sender_src, check_video_sender_round10),
+        ("video_sender:joint_fec_default_off",
+         sender_src.replace('m_jointFecBudget = ReadEnvFlagDefaultOn("RINCAST_FEC_JOINT_BUDGET");',
+                            "m_jointFecBudget = false;", 1),
+         sender_src, check_video_sender_round10),
+        ("video_sender:queue_pacing_default_off",
+         sender_src.replace('m_queuePacing = ReadEnvFlagDefaultOn("RINCAST_QUEUE_PACING");',
+                            "m_queuePacing = false;", 1),
+         sender_src, check_video_sender_round10),
+        ("video_sender:drop_queue_pacing_scale",
+         sender_src.replace("const double scale = QueuePacingScale(",
+                            "const double scale = 1.0; const double ignoredScale = QueuePacingScale(", 1),
+         sender_src, check_video_sender_round10),
+        ("video_sender:recovery_dedup_ignores_armed_window",
+         sender_src.replace("(m_recoveryArmedNs != 0 && now - m_recoveryArmedNs < inFlightWindowNs);", "false;", 1),
+         sender_src, check_video_sender_round10),
+        ("video_sender:recovery_arm_not_timestamped",
+         sender_src.replace("            m_lossGoodFrame = fb.lastGoodFrame;\n            m_recoveryArmedNs = now;\n",
+                            "            m_lossGoodFrame = fb.lastGoodFrame;\n", 1),
+         sender_src, check_video_sender_round10),
+        ("video_sender:drop_unsent_recovery_disarm",
+         sender_src.replace("            if (frame.keyframe || lossAnswer) {\n                // The recovery frame left the pipeline without being committed: let the\n                // next feedback arm a fresh episode instead of waiting out the window.\n                std::lock_guard lossLock(m_lossMutex);\n                m_recoveryArmedNs = 0;\n            }\n",
+                            "", 1),
+         sender_src, check_video_sender_round10),
+        ("video_sender:drop_commit_recovery_disarm",
+         sender_src.replace("            m_lastRecoveryNs = rc::NowNs();\n            m_recoveryArmedNs = 0;\n",
+                            "            m_lastRecoveryNs = rc::NowNs();\n", 1),
+         sender_src, check_video_sender_round10),
+        ("video_sender:stats_steals_frames_lost",
+         sender_src.replace("    s.lossAvg = m_lossAvg.load(std::memory_order_relaxed);  // PLAN-AUTO-TUNE",
+                            "    m_stats.framesLost = 0;\n    s.lossAvg = m_lossAvg.load(std::memory_order_relaxed);  // PLAN-AUTO-TUNE", 1),
+         sender_src, check_video_sender_round10),
+        ("client_session:vr_rebuild_restarts_desktop_too",
+         session_src.replace('if (type == "_vrRebuild") return ScheduleVideoRestart(true, false);',
+                             'if (type == "_vrRebuild") return ScheduleVideoRestart(true, true);', 1),
+         session_src, check_client_session_round10),
+        ("client_session:ladder_rebuild_broadcast",
+         session_src.replace('EnqueueLocked(json{{"type", "_vrRebuild"}});',
+                             'EnqueueLocked(json{{"type", "_rebuild"}});', 1),
+         session_src, check_client_session_round10),
+        ("client_session:ladder_ignores_foveated_gate",
+         session_src.replace("if (vrLive && !vrFoveated && (pcAuto.l7Autoscale || pcAuto.encodeScalePct == 0)) {",
+                             "if (vrLive && (pcAuto.l7Autoscale || pcAuto.encodeScalePct == 0)) {", 1),
+         session_src, check_client_session_round10),
+        ("client_session:frames_lost_cumulative_report",
+         session_src.replace('{"framesLost", framesLostDelta}', '{"framesLost", s.framesLost}', 1),
+         session_src, check_client_session_round10),
+        ("client_session:stop_vr_keeps_frames_lost_baseline",
+         session_src.replace("        m_decodeProfileHoldUntilNs = 0;\n        m_lastFramesLostSent = 0;\n",
+                             "        m_decodeProfileHoldUntilNs = 0;\n", 1),
+         session_src, check_client_session_round10),
+        ("client_session:status_snapshot_after_mutex",
+         session_src.replace("    // Before taking m_mutex: the store mutex is held across a settings file write by any\n    // concurrent Update(), and m_mutex must never wait behind that disk I/O.\n    const Settings pcStatus = SettingsStore::Get().Snapshot();\n", "", 1)
+                   .replace('        j["vr"]["autoscaleLevel"] = (pcStatus.l7Autoscale && !j["headsetFoveaEffective"].get<bool>())',
+                            '        const Settings pcStatus = SettingsStore::Get().Snapshot();\n        j["vr"]["autoscaleLevel"] = (pcStatus.l7Autoscale && !j["headsetFoveaEffective"].get<bool>())', 1),
+         session_src, check_client_session_round10),
+        ("client_session:status_autoscale_ignores_fovea",
+         session_src.replace('j["vr"]["autoscaleLevel"] = (pcStatus.l7Autoscale && !j["headsetFoveaEffective"].get<bool>())',
+                             'j["vr"]["autoscaleLevel"] = pcStatus.l7Autoscale', 1),
+         session_src, check_client_session_round10),
+        ("nvenc:auto_two_pass_override_restored",
+         nvenc_src.replace(
+             "rc.multiPass = m_config.twoPass ? NV_ENC_TWO_PASS_QUARTER_RESOLUTION : NV_ENC_MULTI_PASS_DISABLED;",
+             "const bool autoTwoPass = m_config.desktop && isModernRtx;\n"
+             "        rc.multiPass = (m_config.twoPass || autoTwoPass) ? NV_ENC_TWO_PASS_QUARTER_RESOLUTION : NV_ENC_MULTI_PASS_DISABLED;",
+             1),
+         nvenc_src, check_nvenc_round10),
+        ("nvenc:force_two_pass_always",
+         nvenc_src.replace(
+             "rc.multiPass = m_config.twoPass ? NV_ENC_TWO_PASS_QUARTER_RESOLUTION : NV_ENC_MULTI_PASS_DISABLED;",
+             "rc.multiPass = NV_ENC_TWO_PASS_QUARTER_RESOLUTION;", 1),
+         nvenc_src, check_nvenc_round10),
+        ("nvenc:temporal_aq_in_vr",
+         nvenc_src.replace("const bool canTemporalAq = m_config.desktop && GetCap(m_encoder, codec, NV_ENC_CAPS_SUPPORT_TEMPORAL_AQ) != 0;",
+                           "const bool canTemporalAq = GetCap(m_encoder, codec, NV_ENC_CAPS_SUPPORT_TEMPORAL_AQ) != 0;", 1),
+         nvenc_src, check_nvenc_round10),
+        ("nvenc:drop_force_next_idr_after_empty_bitstream",
+         nvenc_src.replace("                        m_forceNextIdr = true;\n                        ok = false;",
+                           "                        ok = false;", 1),
+         nvenc_src, check_nvenc_round10),
+        ("nvenc:register_failure_forgets_forced_keyframe",
+         nvenc_src.replace("        if (!reg) {\n            if (forceKeyframe) m_forceNextIdr = true;\n            return false;\n        }",
+                           "        if (!reg) return false;", 1),
+         nvenc_src, check_nvenc_round10),
+        ("nvenc:lower_preset_reconfigures_in_place",
+         nvenc_src.replace('        RC_LOGW("NVENC: preset P%d -> P%d needs a fresh encoder session; refusing in-place reconfigure",\n                previous, next);\n        return false;',
+                           "        return true;", 1),
+         nvenc_src, check_nvenc_round10),
+        ("mf_encoder:drop_force_next_keyframe",
+         mf_src.replace("const bool wantKeyframe = m_frameCount == 0 || m_forceNextKeyframe;",
+                        "const bool wantKeyframe = m_frameCount == 0;", 1),
+         mf_src, check_mf_round10),
+        ("mf_encoder:recover_skips_flush",
+         mf_src.replace("        m_transform->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);\n        m_transform->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);\n        m_pendingInputs.clear();",
+                        "        m_transform->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);\n        m_pendingInputs.clear();", 1),
+         mf_src, check_mf_round10),
+        ("mf_encoder:recover_forgets_idr",
+         mf_src.replace("        m_primingSubmitted = 0;\n        m_forceNextKeyframe = true;\n    }",
+                        "        m_primingSubmitted = 0;\n    }", 1),
+         mf_src, check_mf_round10),
+        ("mf_encoder:shutdown_keeps_force_keyframe",
+         mf_src.replace("        m_timestamp = 0;\n        m_frameCount = 0;\n        m_forceNextKeyframe = false;\n",
+                        "        m_timestamp = 0;\n        m_frameCount = 0;\n", 1),
+         mf_src, check_mf_round10),
+        ("mf_encoder:drop_priming_retry",
+         mf_src.replace("            const bool canPrime = (!m_hasEmittedOutput && m_needInput > 0 && m_primingSubmitted < 2);",
+                        "            const bool canPrime = false;", 1),
+         mf_src, check_mf_round10),
+        ("mf_encoder:drop_priming_outputs",
+         mf_src.replace("                    if (!frame.data.empty()) {\n                        frame.timestamp = matched ? meta.frameTs : (m_frameCount > 0 ? m_frameCount - 1 : 0);",
+                        "                    if (!frame.data.empty() && !(matched && meta.isPriming)) {\n                        frame.timestamp = matched ? meta.frameTs : (m_frameCount > 0 ? m_frameCount - 1 : 0);", 1),
+         mf_src, check_mf_round10),
+        ("amf:reintroduce_std_thread",
+         amf_src.replace("#include <atomic>", "#include <atomic>\n#include <thread>", 1),
+         amf_src, check_amf_round10),
+        ("amf:roi_fallback_swallows_input_full",
+         amf_src.replace("if (attachedRoi && res != AMF_OK && res != AMF_NEED_MORE_INPUT && res != AMF_INPUT_FULL) {",
+                         "if (attachedRoi && res != AMF_OK) {", 1),
+         amf_src, check_amf_round10),
+        ("amf:input_full_no_drain",
+         amf_src.replace("            DrainPendingOutputs();\n", "", 1),
+         amf_src, check_amf_round10),
+        ("amf:input_full_not_idr",
+         amf_src.replace("            if (!requestedKeyframe) {\n                requestedKeyframe = true;\n                ApplyKeyframeProperties(surface);\n            }\n", "", 1),
+         amf_src, check_amf_round10),
+        ("amf:fast_yield_removed",
+         amf_src.replace("            if (rc::NowNs() - startNs < kFastYieldNs)\n                SwitchToThread();\n            else\n                rc::SleepMs(1);",
+                         "            rc::SleepMs(1);", 1),
+         amf_src, check_amf_round10),
+        ("amf:submit_fail_no_flush",
+         amf_src.replace("            m_encoder->Flush();\n            DrainAfterFlush();\n            m_forceNextKeyframe = true;\n            return false;\n        }\n        m_frames++;",
+                         "            m_forceNextKeyframe = true;\n            return false;\n        }\n        m_frames++;", 1),
+         amf_src, check_amf_round10),
+        ("stream_config:drop_periphery_requested",
+         config_src.replace("        cfg.foveaPeripheryRequested = std::isfinite(chosenPeriphery) ? chosenPeriphery : autoPeriphery;\n", "", 1),
+         config_src, check_stream_config_round10),
+        ("stream_config:periphery_requested_after_clamp",
+         config_src.replace("        cfg.foveaPeripheryRequested = std::isfinite(chosenPeriphery) ? chosenPeriphery : autoPeriphery;\n", "", 1)
+                   .replace("        cfg.foveaPeriphery = periphery;\n",
+                            "        cfg.foveaPeriphery = periphery;\n        cfg.foveaPeripheryRequested = std::isfinite(chosenPeriphery) ? chosenPeriphery : autoPeriphery;\n", 1),
+         config_src, check_stream_config_round10),
+        ("stream_server:prune_drops_approved_key",
+         server_src.replace("            if (m_approved.find(it->first) == m_approved.end()) m_approvalKey.erase(it->first);\n",
+                            "            m_approvalKey.erase(it->first);\n", 1),
+         server_src, check_stream_server_round10),
+        ("stream_server:backstop_drops_approved_key",
+         server_src.replace("            if (m_approved.count(it->first)) continue;  // never drop an approved device's binding\n", "", 1),
+         server_src, check_stream_server_round10),
+        ("mf_encoder:clears_force_keyframe_before_submit",
+         mf_src.replace("        if (wantKeyframe && m_codecApi) SetCodecValue(CODECAPI_AVEncVideoForceKeyFrame, 1, VT_UI4);\n",
+                        "        if (wantKeyframe && m_codecApi) SetCodecValue(CODECAPI_AVEncVideoForceKeyFrame, 1, VT_UI4);\n        m_forceNextKeyframe = false;\n", 1),
+         mf_src, check_mf_round10),
+        ("mf_encoder:process_input_fail_skips_recover",
+         mf_src.replace("        if (FAILED(m_transform->ProcessInput(0, sample.Get(), 0))) {\n            RecoverAfterStall();\n            return false;\n        }",
+                        "        if (FAILED(m_transform->ProcessInput(0, sample.Get(), 0))) {\n            return false;\n        }", 1),
+         mf_src, check_mf_round10),
+        ("amf:drain_zero_timeout_removed",
+         amf_src.replace("        if (timeoutProp) m_encoder->SetProperty(timeoutProp, int64_t(0));\n", "", 1),
+         amf_src, check_amf_round10),
+        ("amf:drain_timeout_not_restored",
+         amf_src.replace("        if (timeoutProp) m_encoder->SetProperty(timeoutProp, int64_t(kQueryTimeoutMs));\n", "", 1),
+         amf_src, check_amf_round10),
+        ("amf:query_timeout_av1_missing",
+         amf_src.replace("            case rc::VideoCodec::AV1: return AMF_VIDEO_ENCODER_AV1_QUERY_TIMEOUT;\n", "", 1),
+         amf_src, check_amf_round10),
+        ("vr_stream:meta_fifo_uses_current_job_frame_index",
+         vr_src.replace("        send.frameIndex = static_cast<uint32_t>(matched.frameIndex);  // ROUND19 T1: pass the existing counter through",
+                        "        send.frameIndex = static_cast<uint32_t>(job.frameIndex);", 1),
+         vr_src, check_vr_stream_meta_fifo),
+        ("vr_stream:priming_output_pops_fifo",
+         vr_src.replace("        if (primingOutput && firstJobMeta) {", "        if (false && primingOutput && firstJobMeta) {", 1),
+         vr_src, check_vr_stream_meta_fifo),
+        ("vr_stream:meta_fifo_not_cleared_on_rebuild",
+         vr_src.replace("            nextEncodeSeq = 0;\n            pendingMeta.clear();\n            firstJobMeta.reset();\n            encoder.reset();\n            encoder = CreateEncoder(device,",
+                        "            nextEncodeSeq = 0;\n            encoder.reset();\n            encoder = CreateEncoder(device,", 1),
+         vr_src, check_vr_stream_meta_fifo),
+        ("vr_stream:priming_reuses_consumed_motion",
+         vr_src.replace("        if (primingOutput && firstJobMeta) {\n"
+                        "            matched = *firstJobMeta;\n"
+                        "            matched.motionQueued = false;  // already consumed on the first output; don't wait twice\n"
+                        "        } else if (!pendingMeta.empty()) {\n",
+                        "        if (primingOutput && firstJobMeta) {\n"
+                        "            matched = *firstJobMeta;\n"
+                        "        } else if (!pendingMeta.empty()) {\n", 1),
+         vr_src, check_vr_stream_meta_fifo),
+        ("vr_stream:meta_fifo_blind_front_pop",
+         vr_src.replace("            while (pendingMeta.size() > 1 && pendingMeta.front().encodeSeq < out.timestamp)\n"
+                        "                pendingMeta.pop_front();\n", "", 1),
+         vr_src, check_vr_stream_meta_fifo),
+        ("vr_stream:meta_fifo_seq_not_assigned",
+         vr_src.replace("        encoded.encodeSeq = nextEncodeSeq++;\n", "", 1),
+         vr_src, check_vr_stream_meta_fifo),
+        ("vr_stream:meta_fifo_seq_not_reset_on_failure",
+         vr_src.replace("            WarnEvery5s(\"VR frame dropped: encoding failed; restarting the encoder\");\n"
+                        "            nextEncodeSeq = 0;\n",
+                        "            WarnEvery5s(\"VR frame dropped: encoding failed; restarting the encoder\");\n", 1),
+         vr_src, check_vr_stream_meta_fifo),
+        ("client_session:kstats_snapshot_under_mutex",
+         session_src.replace("        const Settings pcAuto = SettingsStore::Get().Snapshot();\n        std::unique_lock lock(m_mutex);\n",
+                             "        std::unique_lock lock(m_mutex);\n        const Settings pcAuto = SettingsStore::Get().Snapshot();\n", 1),
+         session_src, check_client_session_round101),
+        ("client_session:runautotune_cbr_update_under_mutex",
+         session_src.replace("            // Settings write does disk I/O: release m_mutex, serialize on m_syncMutex.\n"
+                             "            lock.unlock();\n"
+                             "            bool saved = false;\n"
+                             "            {\n"
+                             "                std::lock_guard syncLock(m_syncMutex);\n"
+                             "                saved = SettingsStore::Get().Update([](Settings& s) { s.qualityProfileCbr = false; });\n"
+                             "            }\n"
+                             "            lock.lock();\n",
+                             "            bool saved = SettingsStore::Get().Update([](Settings& s) { s.qualityProfileCbr = false; });\n", 1),
+         session_src, check_client_session_round101),
+        ("client_session:runautotune_fovea_update_under_mutex",
+         session_src.replace("            lock.unlock();\n"
+                             "            bool saved = false;\n"
+                             "            {\n"
+                             "                std::lock_guard syncLock(m_syncMutex);\n"
+                             "                saved = EnableAutoFoveationLocked();\n"
+                             "            }\n"
+                             "            lock.lock();\n"
+                             "            if (!saved) return;\n",
+                             "            EnableAutoFoveationLocked();\n", 1),
+         session_src, check_client_session_round101),
+        ("client_session:fovea_failure_still_pushes",
+         session_src.replace("            lock.lock();\n"
+                             "            if (!saved) return;\n"
+                             "            EnqueueLocked(json{{\"type\", \"_serverInfo\"}});\n",
+                             "            lock.lock();\n"
+                             "            EnqueueLocked(json{{\"type\", \"_serverInfo\"}});\n", 1),
+         session_src, check_client_session_round101),
+        ("client_session:enable_fovea_holds_mutex_around_update",
+         session_src.replace("    uint64_t revision = 0;\n"
+                             "    if (!SettingsStore::Get().Update([&](Settings& s) {\n"
+                             "            revision = ApplyPcSettingsEdit(s, json{{\"foveatedEncoding\", true}});\n"
+                             "        }))\n"
+                             "        return false;\n"
+                             "    std::lock_guard lock(m_mutex);\n",
+                             "    uint64_t revision = 0;\n"
+                             "    std::lock_guard lock(m_mutex);\n"
+                             "    if (!SettingsStore::Get().Update([&](Settings& s) {\n"
+                             "            revision = ApplyPcSettingsEdit(s, json{{\"foveatedEncoding\", true}});\n"
+                             "        }))\n"
+                             "        return false;\n", 1),
+         session_src, check_client_session_round101),
+        ("client_session:enable_fovea_throws_on_save_failure",
+         session_src.replace("        return false;\n    std::lock_guard lock(m_mutex);\n    m_pcRevision = revision;\n",
+                             "        throw std::runtime_error(\"Failed to save settings\");\n    std::lock_guard lock(m_mutex);\n    m_pcRevision = revision;\n", 1),
+         session_src, check_client_session_round101),
+        ("client_session:own_settings_update_under_mutex",
+         session_src.replace("    std::lock_guard syncLock(m_syncMutex);\n"
+                             "    uint64_t revision = 0;\n"
+                             "    if (!SettingsStore::Get().Update([&](Settings& s) { revision = ApplyPcSettingsEdit(s, normalized); }))\n"
+                             "        throw std::runtime_error(\"Failed to save settings\");\n"
+                             "    const Settings s = SettingsStore::Get().Snapshot();\n"
+                             "    const json values = s.ToJson(true);\n"
+                             "    std::lock_guard lock(m_mutex);\n",
+                             "    std::lock_guard lock(m_mutex);\n"
+                             "    uint64_t revision = 0;\n"
+                             "    if (!SettingsStore::Get().Update([&](Settings& s) { revision = ApplyPcSettingsEdit(s, normalized); }))\n"
+                             "        throw std::runtime_error(\"Failed to save settings\");\n"
+                             "    const Settings s = SettingsStore::Get().Snapshot();\n"
+                             "    const json values = s.ToJson(true);\n", 1),
+         session_src, check_client_session_round101),
+        ("client_session:apply_info_locks_mutex_across_store",
+         session_src.replace("    std::lock_guard syncLock(m_syncMutex);\n    if (!ValidSettingsUpdateEnvelope(m, m_pcKeyRevisions)) return false;\n",
+                             "    std::lock_guard lock(m_mutex);\n    if (!ValidSettingsUpdateEnvelope(m, m_pcKeyRevisions)) return false;\n", 1),
+         session_src, check_client_session_round101),
+        ("client_session:apply_info_mutates_revisions",
+         session_src.replace("            const auto issuedIt = m_pcKeyRevisions.find(key);\n"
+                             "            const uint64_t pcIssued = issuedIt == m_pcKeyRevisions.end() ? 0 : issuedIt->second;\n"
+                             "            if (!valid || theirs > pcIssued || (m_ownedSettings.count(key) > 0 && theirs < pcIssued))\n",
+                             "            if (!valid || theirs > m_pcKeyRevisions[key] ||\n"
+                             "                (m_ownedSettings.count(key) > 0 && theirs < m_pcKeyRevisions[key]))\n", 1),
+         session_src, check_client_session_round101),
+        ("client_session:owned_settings_mutates_revisions",
+         session_src.replace("        if (revisions) {\n"
+                             "            const auto it = m_pcKeyRevisions.find(k);\n"
+                             "            (*revisions)[k] = it == m_pcKeyRevisions.end() ? 0 : it->second;\n"
+                             "        }\n",
+                             "        if (revisions) (*revisions)[k] = m_pcKeyRevisions[k];\n", 1),
+         session_src, check_client_session_round101),
+        ("client_session:ui_snapshot_under_mutex",
+         session_src.replace("    std::lock_guard syncLock(m_syncMutex);\n    const Settings s = SettingsStore::Get().Snapshot();\n    std::lock_guard lock(m_mutex);\n",
+                             "    std::lock_guard lock(m_mutex);\n    const Settings s = SettingsStore::Get().Snapshot();\n", 1),
+         session_src, check_client_session_round101),
+        ("client_session:choosecodec_snapshots_under_lock",
+         session_src.replace("    if (pref == \"auto\") pref = pc.codec;",
+                             "    if (pref == \"auto\") pref = SettingsStore::Get().Snapshot().codec;", 1),
+         session_src, check_client_session_round101),
+        ("client_session:adopt_takes_mutex_across_store",
+         session_src.replace("    std::lock_guard syncLock(m_syncMutex);\n"
+                             "    ClientStreamSettings settings;\n"
+                             "    std::map<std::string, json> owned;\n"
+                             "    {\n"
+                             "        std::lock_guard lock(m_mutex);\n"
+                             "        settings = m_settings;\n"
+                             "        owned = m_ownedSettings;\n"
+                             "    }\n"
+                             "    return AdoptHeadsetOwnedSettingsLocked(settings, owned);\n",
+                             "    std::lock_guard lock(m_mutex);\n"
+                             "    return AdoptHeadsetOwnedSettingsLocked(m_settings, m_ownedSettings);\n", 1),
+         session_src, check_client_session_round101),
+        ("http:drop_redirect_option_gate",
+         http_src.replace(
+             "BOOL ok = WinHttpSetOption(request, WINHTTP_OPTION_DISABLE_FEATURE, &disableRedirects, sizeof(disableRedirects));",
+             "WinHttpSetOption(request, WINHTTP_OPTION_DISABLE_FEATURE, &disableRedirects, sizeof(disableRedirects));\n        BOOL ok = TRUE;", 1),
+         http_src, check_http_guards),
+        ("http:mid_body_read_error_returns_200",
+         http_src.replace("            if (readError) {\n                res.status = 0;\n                res.body.clear();\n            }\n", "", 1),
+         http_src, check_http_guards),
+        ("firewall:safearray_unchecked_elem_type",
+         fw_src.replace("        const VARTYPE elemType = v.vt & VT_TYPEMASK;\n        if (elemType == VT_VARIANT) {", "        if (true) {", 1),
+         fw_src, check_firewall_guards),
+        ("firewall:usb_open_ignores_block_rules",
+         fw_src.replace("const long usbReachable = (allowed | usbAllowed) & ~(blocked | usbBlocked);",
+                        "const long usbReachable = (allowed | usbAllowed);", 1),
+         fw_src, check_firewall_guards),
+        ("cloud_client:stop_leaks_rendezvous_handler",
+         cloud_src.replace("    if (m_server) m_server->SetRendezvousHandler({});\n", "", 1),
+         cloud_src, check_cloud_client_guards),
+        ("cloud_client:run_wait_for_without_predicate",
+         cloud_src.replace("            if (!m_running) break;\n            m_cv.wait_for(lock, std::chrono::seconds(5));",
+                           "            m_cv.wait_for(lock, std::chrono::seconds(5));", 1),
+         cloud_src, check_cloud_client_guards),
+        ("cloud_client:run_wait_drops_later_break",
+         cloud_src.replace("            if (!m_running) break;\n            if (m_accessToken.empty()) continue;\n",
+                           "            if (m_accessToken.empty()) continue;\n", 1),
+         cloud_src, check_cloud_client_guards),
+        ("cloud_client:signin_store_tokens_without_refresh_mutex",
+         cloud_src.replace("    {\n        std::lock_guard refreshLock(m_refreshMutex);\n        StoreTokens(tokens);\n    }\n    Wake();",
+                           "    StoreTokens(tokens);\n    Wake();", 1),
+         cloud_src, check_cloud_client_guards),
+        ("cloud_client:signout_keeps_stale_error_and_expiry",
+         cloud_src.replace("        m_accessExpiresNs = 0;\n", "", 1),
+         cloud_src, check_cloud_client_guards),
+        ("port_mapper:unmap_keeps_stale_status",
+         pm_src.replace("        m_status.clear();\n", "", 1),
+         pm_src, check_port_mapper_guards),
+        ("port_mapper:upnp_allows_zero_external_ip",
+         pm_src.replace("|| ext.v6 || ext.ip == 0)", "|| ext.v6)", 1),
+         pm_src, check_port_mapper_guards),
+        ("port_mapper:start_thread_uncaught",
+         pm_src.replace("    try {\n        m_thread = std::thread([this] { Run(); });\n    } catch (...) {\n        m_running = false;\n    }",
+                        "    m_thread = std::thread([this] { Run(); });", 1),
+         pm_src, check_port_mapper_guards),
+        ("desktop_r12:drop_converter_reset",
+         desktop_src.replace("            converter = ColorConverter{};\n", "", 1),
+         desktop_src, check_desktop_stream_round12),
+        ("desktop_r12:drop_waitns_cap",
+         desktop_src.replace("        waitNs = std::min<int64_t>(waitNs, 33'000'000);\n", "", 1),
+         desktop_src, check_desktop_stream_round12),
+        ("desktop_r12:force_two_pass",
+         desktop_src.replace("ec.twoPass = !m_config.cheapEncode;", "ec.twoPass = true;", 1),
+         desktop_src, check_desktop_stream_round12),
+        ("mic_r12:header_drops_mutex",
+         audio_h_src.replace("    std::mutex m_pushMutex;  // serializes PushPacket/PushRedundancy against Start/Stop\n", "", 1),
+         audio_h_src, check_mic_player_header_round12),
+        ("mic_r12:start_unlocked",
+         audio_src.replace(
+             extract_function(audio_src, "bool MicPlayer::Start("),
+             extract_function(audio_src, "bool MicPlayer::Start(").replace("std::lock_guard lock(m_pushMutex);", "", 1),
+             1,
+         ),
+         audio_src, check_mic_player_round12),
+        ("mic_r12:stop_joins_under_mutex",
+         audio_src.replace(
+             "    {\n        std::lock_guard lock(m_pushMutex);\n        m_running = false;\n    }\n    if (m_thread.joinable()) m_thread.join();",
+             "    std::lock_guard lock(m_pushMutex);\n    m_running = false;\n    if (m_thread.joinable()) m_thread.join();", 1),
+         audio_src, check_mic_player_round12),
+        ("mic_r12:push_packet_unlocked",
+         audio_src.replace(
+             "    if (!payload || size <= sizeof(rc::AudioPacketHeader)) return;\n    std::lock_guard lock(m_pushMutex);\n    if (!m_running) return;",
+             "    if (!payload || size <= sizeof(rc::AudioPacketHeader) || !m_running) return;", 1),
+         audio_src, check_mic_player_round12),
+        ("mic_r12:push_redundancy_unlocked",
+         audio_src.replace(
+             "    if (!payload || size <= sizeof(rc::AudioPacketHeader)) return;\n    std::lock_guard lock(m_pushMutex);\n    if (!m_running || !m_redundancyEnabled) return;",
+             "    if (!payload || size <= sizeof(rc::AudioPacketHeader) || !m_running || !m_redundancyEnabled) return;", 1),
+         audio_src, check_mic_player_round12),
+        ("server_r12:unlock_before_handover",
+         server_src.replace("    m_session = session;\n", "    m_session = session;\n    lock.unlock();\n", 1)
+                   .replace("    });\n    lock.unlock();\n", "    });\n", 1),
+         server_src, check_stream_server_round12),
+        ("server_r12:send_welcome_under_mutex",
+         server_src.replace("    lock.unlock();\n\n    m_socket.SendTo(from, welcomeBytes.data(), welcomeBytes.size());",
+                            "    m_socket.SendTo(from, welcomeBytes.data(), welcomeBytes.size());\n    lock.unlock();", 1),
+         server_src, check_stream_server_round12),
+        ("service_r12:drop_stop_event_reset",
+         service_src.replace("    if (ev) ResetEvent(ev);\n", "", 1),
+         service_src, check_service_stop_event_round12),
+        ("capture_host_r12:input_pipe_no_stop_check",
+         input_pipe_src.replace(
+             "        if (hooks.verifyPeer(pipe, expectedStreamer, requireSignature, nullptr) &&\n"
+             "            !stop.load(std::memory_order_acquire)) {",
+             "        if (hooks.verifyPeer(pipe, expectedStreamer, requireSignature, nullptr)) {", 1),
+         input_pipe_src, check_input_pipe_server_round12),
+        ("capture_host_r12:input_pipe_flush_no_stop_check",
+         re.sub(
+             r"if\s*\(\s*!stop\.load\(std::memory_order_acquire\)\s*\)\s*FlushFileBuffers\(pipe\);",
+             "FlushFileBuffers(pipe);",
+             input_pipe_src,
+             count=1,
+         ),
+         input_pipe_src, check_input_pipe_server_round12),
+        ("capture_host_r12:video_reply_no_stop_check",
+         capture_main_src.replace("        if (g_stop.load(std::memory_order_acquire)) break;\n", "", 1),
+         capture_main_src, check_capture_host_main_round12),
+        ("capture_host_r12:video_accept_no_stop_check",
+         capture_main_src.replace(
+             "            if (g_stop.load(std::memory_order_acquire)) {\n"
+             "                DisconnectNamedPipe(vpipe);\n"
+             "                CloseHandle(vpipe);\n"
+             "                break;\n"
+             "            }\n", "", 1),
+         capture_main_src, check_capture_host_main_round12),
     ]
 
     for label, mutated, original, fn in mutations:

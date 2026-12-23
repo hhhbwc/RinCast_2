@@ -70,7 +70,10 @@ class PcVideoSettingsGate(unittest.TestCase):
         # desktopInput 只控制提示和输入权限，不属于视频配置。
         self.assertEqual(reads - trigger_keys(), {"desktopInput"})
         codec = body(SESSION, "rc::VideoCodec ClientSession::ChooseCodec(")
-        self.assertIn("SettingsStore::Get().Snapshot().codec", codec)
+        self.assertIn('if (pref == "auto") pref = pc.codec;', codec)
+        self.assertNotIn("SettingsStore::Get()", codec)
+        self.assertIn("codec = ChooseCodec(true, pc);", vr)
+        self.assertIn("defaultCodec = ChooseCodec(false, pc);", desktop)
         self.assertIn("codec", trigger_keys())
         # PC tenBit 当前未被建流消费；保留此边界，避免把触发修复当成消费修复。
         self.assertNotIn("pc.tenBit", desktop + vr + build_vr + build_desktop)

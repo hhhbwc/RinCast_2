@@ -81,21 +81,36 @@ bool StartsWith(const std::string& s, const char* p) { return s.rfind(p, 0) == 0
 
 Color Rgb(const Data::Rgba& c, float a = -1) { return {c[0] / 255.f, c[1] / 255.f, c[2] / 255.f, a >= 0 ? a : c[3] / 255.f}; }
 
+float Luminance(const Color& c) { return c.r * 0.2126f + c.g * 0.7152f + c.b * 0.0722f; }
+
+Color ContrastText(const Color& bg, const Color& preferred) {
+    if (std::fabs(Luminance(bg) - Luminance(preferred)) >= 0.32f) return preferred;
+    return Luminance(bg) < 0.45f ? Color(1, 1, 1, 1) : Color(18 / 255.f, 22 / 255.f, 30 / 255.f, 1);
+}
+
 struct LayoutSig {
-    std::string layout, page, lang, fmt, bar, bottom, theme, lgroup;
-    bool words = false, directVk = false, swipe = false, curved = false, panel = false;
+    // What decides where the keys are and how many there are: a change drops every held key
+    // and starts the layout fresh.
+    std::string layout, page, lang, fmt, bar, bottom, lgroup;
+    bool hasImeBadge = false;  // the PC's input method has a badge on the bar (the bar makes room for it)
+    bool words = false, directVk = false;
     int lpage = 0, ecat = 0, epage = 0, etone = 0;
     size_t efavSize = 0, erecentSize = 0;
     uint64_t emojiListVersion = 0;
+    // What only changes how it looks: nothing held or in progress is dropped for these.
+    std::string theme, ime;  // ime: the badge the PC's input method shows on the bar, "" for none
+    bool swipe = false, curved = false, panel = false;
 
-    bool operator==(const LayoutSig& o) const {
-        return words == o.words && directVk == o.directVk && swipe == o.swipe && curved == o.curved &&
-               panel == o.panel && lpage == o.lpage && ecat == o.ecat && epage == o.epage && etone == o.etone &&
-               efavSize == o.efavSize && erecentSize == o.erecentSize && emojiListVersion == o.emojiListVersion &&
-               layout == o.layout && page == o.page && lang == o.lang && fmt == o.fmt && bar == o.bar &&
-               bottom == o.bottom && theme == o.theme && lgroup == o.lgroup;
+    bool sameGeometry(const LayoutSig& o) const {
+        return hasImeBadge == o.hasImeBadge && words == o.words && directVk == o.directVk && lpage == o.lpage &&
+               ecat == o.ecat && epage == o.epage && etone == o.etone && efavSize == o.efavSize &&
+               erecentSize == o.erecentSize && emojiListVersion == o.emojiListVersion && layout == o.layout &&
+               page == o.page && lang == o.lang && fmt == o.fmt && bar == o.bar && bottom == o.bottom &&
+               lgroup == o.lgroup;
     }
-    bool operator!=(const LayoutSig& o) const { return !(*this == o); }
+    bool sameStyle(const LayoutSig& o) const {
+        return swipe == o.swipe && curved == o.curved && panel == o.panel && theme == o.theme && ime == o.ime;
+    }
 };
 
 struct KbRuntimeCache {
@@ -103,6 +118,7 @@ struct KbRuntimeCache {
     bool hasCapsKey = false;
     bool palReady = false;
     bool hasOutline = false;
+    bool lightTheme = false;
     Color colKey, colMod, colBar, colOn, colGo, colRec, colAccent, colText, colSub, colOutline;
     LayoutSig sig;
     bool sigValid = false;
@@ -114,6 +130,16 @@ KbRuntimeCache g_kbCache;
 }  // namespace
 
 const std::vector<std::string>& Keyboard::ThemeNames() { return Data::Get().ThemeOrder(); }
+
+Keyboard::~Keyboard() {
+    {
+        std::lock_guard<std::mutex> l(m_warmLock);
+        m_warmStop = true;
+    }
+    m_warmCv.notify_one();
+    if (m_warmThread.joinable()) m_warmThread.join();
+    if (g_kbCache.owner == this) g_kbCache = {};
+}
 
 bool Keyboard::Init(const Assets& assets, Output out) {
     m_assets = &assets;
@@ -132,6 +158,7 @@ void Keyboard::ConfChanged() {
     Data& d = Data::Get();
     if (!d.HasLang(m_conf.lang)) m_conf.lang = "en-US";
     m_conf.scale = std::clamp(std::isfinite(m_conf.scale) ? m_conf.scale : d.scale, 0.25f, 2.0f);
+    const bool langChanged = m_st.lang != m_conf.lang;
     m_st.layout = m_conf.layout;
     m_st.lang = m_conf.lang;
     m_st.fmt = m_conf.fmt;
@@ -142,8 +169,17 @@ void Keyboard::ConfChanged() {
     m_st.curved = m_conf.curved;
     m_st.panel = m_conf.panel;
     m_st.etone = m_conf.tone;
+    m_st.erecent = m_conf.recent;
+    m_st.efav = m_conf.fav;
+    if (langChanged) {  // a new language: the accent layer and the word being composed are of the old one
+        m_st.alt = -1;
+        m_swipeProbe = false;  // so is a swipe-availability probe that has not answered yet
+        ClearComposition();
+    }
+    m_clicks.SetOpen(m_visible && m_conf.sound != "off");
     ++m_emojiListVersion;
     m_layoutKey.clear();
+    m_visualDirty = true;
 }
 
 void Keyboard::Save() {
@@ -187,11 +223,13 @@ void Keyboard::SetVisible(bool visible) {
     if (visible == m_visible) return;
     m_visible = visible;
     m_clicks.SetOpen(visible && m_conf.sound != "off");
+    if (visible) m_visualDirty = true;
     if (!visible) {
         for (int s = 0; s < 2; s++) CancelSlot(s);
         kb::ResetTransientMods(m_st.caps, m_st.locks, m_st.shift, m_st.ctrl, m_st.altm, m_st.meta, m_st.fn, m_shiftTyped);
         m_repeat.reset();
         m_shiftLock.reset();
+        m_st.alt = -1;
         ClearComposition();
     }
 }
@@ -200,6 +238,7 @@ void Keyboard::SetDirectVk(bool on) {
     if (m_directVk == on) return;
     m_directVk = on;
     m_layoutKey.clear();
+    m_visualDirty = true;
     for (int s = 0; s < 2; s++) CancelSlot(s);
     kb::ResetTransientMods(m_st.caps, m_st.locks, m_st.shift, m_st.ctrl, m_st.altm, m_st.meta, m_st.fn, m_shiftTyped);
     m_repeat.reset();
@@ -354,6 +393,8 @@ void Keyboard::Layout() {
         g_kbCache.colSub = Pal("sub");
         g_kbCache.hasOutline = m_pal.count("outline") != 0;
         g_kbCache.colOutline = g_kbCache.hasOutline ? Pal("outline") : Color{0, 0, 0, 0};
+        const Color colPanel = m_pal.count("panel") ? Pal("panel") : g_kbCache.colKey;
+        g_kbCache.lightTheme = Luminance(colPanel) > 0.5f;
         g_kbCache.palReady = true;
     }
     m_st.barpos = m_conf.bar;
@@ -377,6 +418,10 @@ void Keyboard::Layout() {
                 break;
             }
     const std::vector<Row> rows = m_st.page == "abc" ? abc : d.RowsFor(m_st.layout, m_st.page, m_st.lang, m_st.fmt, m_st);
+    // a page with more rows than the letters (Flick's digits, half-height and emoji pages with
+    // its bottom row) makes room for all of them: the bar above and the handles below sit
+    // clear of the page actually shown, whatever the layout's letter pages look like
+    const int layoutRows = std::max(refRows, int(rows.size()));
     const float barH = m_uph * 0.6f;
     const bool showWords = m_st.words && !DirectVkActive();
     const float stripH = showWords ? m_uph * 0.62f : 0;
@@ -397,13 +442,16 @@ void Keyboard::Layout() {
     const Row bar = m_st.barpos == "off" ? Row{} : d.BarItems(m_st);
     // every button as wide as it needs, the whole bar shrinking together if it's tight
     std::vector<float> need;
-    for (const Key& k : bar) need.push_back(k.spacer ? barH * 0.35f : barH * (k.wide ? 1.9f : 1.12f) + m_gap);
+    for (const Key& k : bar) {
+        const float factor = k.act == "ctrl-alt-del" ? 2.4f : (k.wide ? 1.9f : 1.12f);
+        need.push_back(k.spacer ? barH * 0.7f * k.w : barH * factor + m_gap);
+    }
     float total = 0;
     for (float n : need) total += n;
     const float sf = (m_gx1 - m_gx0 + m_gap) / std::max(1.f, total);
     m_barPx = barH * 0.4f * std::min(1.0f, sf);
     const bool below = m_st.barpos == "bottom";
-    const float by = below ? top + refRows * m_uph + m_gap * 0.6f : top;
+    const float by = below ? top + layoutRows * m_uph + m_gap * 0.6f : top;
     float x = m_gx0;
     for (size_t i = 0; i < bar.size(); i++) {
         const float w = need[i] * sf;
@@ -423,8 +471,8 @@ void Keyboard::Layout() {
         }
     }
     const float y0 = below || bar.empty() ? top : top + barH + m_gap * 1.6f;
-    const float offset = m_st.page == "lang" || m_st.page == "fmt" ? (refRows - int(rows.size())) / 2.f
-                                                                   : float(refRows - int(rows.size()));
+    const float offset = m_st.page == "lang" || m_st.page == "fmt" ? (layoutRows - int(rows.size())) / 2.f
+                                                                    : float(layoutRows - int(rows.size()));
     for (size_t i = 0; i < rows.size(); i++) {
         const float y = y0 + (float(i) + offset) * m_uph;
         float rw = 0;
@@ -439,7 +487,7 @@ void Keyboard::Layout() {
             kx += w;
         }
     }
-    const float gy = below && !bar.empty() ? by + barH + m_gap * 2.0f : y0 + refRows * m_uph + m_gap * 0.6f;
+    const float gy = below && !bar.empty() ? by + barH + m_gap * 2.0f : y0 + layoutRows * m_uph + m_gap * 0.6f;
     // the bar you hold to move it: in the middle, under the keys; the corners resize and tilt it
     const float gcx = m_W / 2, rs = m_upx * 0.42f, gh = std::max(8.f, m_uph * 0.1f);
     const float gyc = gy - m_gap * 0.2f + (rs - gh) / 2;
@@ -469,6 +517,7 @@ void Keyboard::Layout() {
     } else {
         m_panel = {};
     }
+    m_pickCapDirty = true;
 }
 
 void Keyboard::SizeWindow(Window& w) {
@@ -563,6 +612,7 @@ void Keyboard::DrawEmoji(UiRenderer& R, const std::string& e, float cx, float cy
 void Keyboard::OpenPicker(const std::string& page) {
     const Data& d = Data::Get();
     m_st.alt = -1;
+    m_visualDirty = true;
     if (page == "fmt") {
         if (d.CanReformat(m_st.lang)) m_st.page = "fmt";
         else Flash(d.Language(m_st.lang).name + " keeps its own layout");
@@ -588,20 +638,29 @@ void Keyboard::Draw(UiRenderer& R, float now) {
         const float pad = m_items.empty() ? 10 : std::max(10.f, m_items[0].H() * 0.28f);
         const float a = std::clamp(m_conf.backdrop / 100.f, 0.f, 1.f);
         const Rect r{m_panel.x0, m_panel.y0, m_panel.x1 - m_panel.x0, m_panel.y1 - m_panel.y0};
-        R.RectBorder(r, Pal("panel", a), pad * 1.6f, Color(1, 1, 1, 30 / 255.f), 2);
+        const bool lightTheme = g_kbCache.owner == this && g_kbCache.palReady
+                                    ? g_kbCache.lightTheme
+                                    : Luminance(m_pal.count("panel") ? Pal("panel") : Pal("key")) > 0.5f;
+        const Color panelRim = lightTheme ? Color(15 / 255.f, 23 / 255.f, 42 / 255.f, 36 / 255.f)
+                                          : Color(1, 1, 1, 30 / 255.f);
+        R.RectBorder(r, Pal("panel", a), pad * 1.6f, panelRim, 2);
     }
     // the language picker: one text size for every name, so the grid looks even
-    std::vector<float> sizes;
-    float hh = 1e9f, ww = 1e9f;
-    for (const Item& it : m_items)
-        if (it.k.pick) {
-            hh = std::min(hh, it.H());
-            ww = std::min(ww, it.W());
-        }
-    for (const Item& it : m_items)
-        if (it.k.pick) sizes.push_back(FitFont(R, it.k.label, hh * 0.4f, ww - hh * 0.4f));
-    std::sort(sizes.begin(), sizes.end());
-    if (!sizes.empty()) m_pickCap = sizes[sizes.size() / 4];  // what nearly every name fits at
+    // (worked out once per layout, not on every frame)
+    if (m_pickCapDirty) {
+        std::vector<float> sizes;
+        float hh = 1e9f, ww = 1e9f;
+        for (const Item& it : m_items)
+            if (it.k.pick) {
+                hh = std::min(hh, it.H());
+                ww = std::min(ww, it.W());
+            }
+        for (const Item& it : m_items)
+            if (it.k.pick) sizes.push_back(FitFont(R, it.k.label, hh * 0.4f, ww - hh * 0.4f));
+        std::sort(sizes.begin(), sizes.end());
+        if (!sizes.empty()) m_pickCap = sizes[sizes.size() / 4];  // what nearly every name fits at
+        m_pickCapDirty = false;
+    }
     DrawKeys(R);
     const Item& g = m_grab;
     R.RectFill({g.x0, g.y0, g.W(), g.H()}, Pal("grab"), g.H() / 2);
@@ -641,32 +700,60 @@ void Keyboard::DrawKeys(UiRenderer& R) {
     const Color colSub = cacheOk ? g_kbCache.colSub : Pal("sub");
     const bool hasOutline = cacheOk ? g_kbCache.hasOutline : (m_pal.count("outline") != 0);
     const Color colOutline = cacheOk ? g_kbCache.colOutline : (hasOutline ? Pal("outline") : Color{0, 0, 0, 0});
+    const bool lightTheme = cacheOk ? g_kbCache.lightTheme : (Luminance(m_pal.count("panel") ? Pal("panel") : colKey) > 0.5f);
+    const Color lightHairline(15 / 255.f, 23 / 255.f, 42 / 255.f, 28 / 255.f);
     for (const Item& it : m_items) {
         const Key& k = it.k;
         if (k.ghost) continue;
         const float x0 = it.x0, y0 = it.y0, x1 = it.x1, y1 = it.y1;
         float h = std::min(y1 - y0, (x1 - x0) * 1.25f);
         if (k.tall) h = std::min(h, m_uph - m_gap);  // tall keys keep normal-size text
-        const bool lit = (k.act == "shift" && (m_st.shift || capsOnShift)) || (k.act == "caps" && m_st.caps) ||
-                         (k.act == "ctrl" && m_st.ctrl) || (k.act == "alt-mod" && m_st.altm) || (k.act == "fn" && m_st.fn) ||
-                         (k.act == "super" && m_st.meta) || (k.act == "numlock" && m_st.numlock) || (k.altkey && alt >= 0);
-        const bool fnOn = m_st.fn && d.HasFn(k.act);
+        // Shift on for the next key (one tap, or held) reads differently from a locked Caps Lock:
+        // lighter fill with an accent rim, against the full lit colour and the wide lock bar.
+        const bool shiftArmed = k.act == "shift" && m_st.shift && !capsOnShift;
+        const bool lockedOn = (k.act == "caps" && m_st.caps) || (k.act == "shift" && capsOnShift);
+        const bool lit = lockedOn || (k.act == "shift" && m_st.shift) || (k.act == "ctrl" && m_st.ctrl) ||
+                         (k.act == "alt-mod" && m_st.altm) || (k.act == "fn" && m_st.fn) || (k.act == "super" && m_st.meta) ||
+                         (k.act == "numlock" && m_st.numlock) || (k.altkey && alt >= 0);
+        // Fn on Minimal: the digits on the letters' keys do what F1–F12 do (Press maps them the same way)
+        const bool fnKnown = m_st.fn && d.HasFn(k.act);
+        uint16_t minimalFnVk = 0;
+        if (!fnKnown && m_st.fn && m_st.layout == "minimal") {
+            const std::string* digitKey = k.ch ? &*k.ch : k.ins ? &*k.ins : k.sym ? &(*k.sym)[0] : nullptr;
+            if (digitKey && digitKey->size() == 1) {
+                const char digit = (*digitKey)[0];
+                minimalFnVk = ResolveMinimalFnKey(digit);
+            }
+        }
+        const bool fnOn = fnKnown || minimalFnVk != 0;
         const bool accented = (k.ch && layer.count(*k.ch)) || fnOn;
         const Color fc = k.rec ? colRec
                          : (k.bar && k.on) ? colOn
                          : k.bar ? colBar
                          : k.go ? colGo
+                         : shiftArmed ? (k.mod ? colMod : colKey)
                          : lit ? colOn
                          : accented ? colAccent
                          : k.mod ? colMod
                                  : colKey;
+        const Color text = ContrastText(fc, colText);
         const Rect box{x0, y0, x1 - x0, y1 - y0};
         if (hasOutline) R.RectBorder(box, fc, h * 0.2f, colOutline, std::max(1.f, std::floor(h * 0.04f)));
+        else if (lightTheme) R.RectBorder(box, fc, h * 0.2f, lightHairline, 1.f);
         else R.RectFill(box, fc, h * 0.2f);
+        if (shiftArmed)
+            R.RectBorder(box, Color{0, 0, 0, 0}, h * 0.2f, colAccent, std::max(2.f, std::floor(h * 0.07f)));
+        else if ((lit && (k.act == "ctrl" || k.act == "alt-mod" || k.act == "super" || k.act == "fn" ||
+                          k.act == "caps" || k.act == "shift")) ||
+                 (k.act == "ime" && k.on))
+            R.RectBorder(box, Color{0, 0, 0, 0}, h * 0.2f, colAccent, std::max(1.5f, std::floor(h * 0.05f)));
         if (m_st.locks.count(k.act) || (k.act == "caps" && m_st.caps) || (k.act == "shift" && capsOnShift)) {
-            // locked on (a double tap): a short bar along the bottom, like a laptop's Caps Lock light
-            const float pad = h * 0.22f, by = y1 - h * 0.13f;
-            R.RectFill({x0 + pad, by - h * 0.03f, x1 - x0 - 2 * pad, h * 0.06f}, colText, h * 0.03f);
+            // locked on (a double tap): a short bar along the bottom, like a laptop's Caps Lock light;
+            // Caps Lock's is the wider, brighter one
+            const bool isCapsLock = (k.act == "caps" && m_st.caps) || (k.act == "shift" && capsOnShift);
+            const float pad = h * (isCapsLock ? 0.17f : 0.22f), bh = h * (isCapsLock ? 0.1f : 0.06f);
+            const float by = y1 - h * 0.14f - bh * 0.5f;
+            R.RectFill({x0 + pad, by, x1 - x0 - 2 * pad, bh}, text, bh * 0.5f);
         }
         std::string label = k.label, sub;
         if (k.ch) {
@@ -688,9 +775,8 @@ void Keyboard::DrawKeys(UiRenderer& R) {
         if (!k.np.empty() && !m_st.numlock) label = k.nplabel.empty() ? k.label : k.nplabel;
         if (k.act == "shift" && capsOnShift && !lang.kana) label = "Caps";
         const float cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
-        const Color& text = colText;
         if (fnOn) {  // Fn is on: what this key does now
-            const std::string name = d.FnName(k.act);
+            const std::string name = fnKnown ? d.FnName(k.act) : "F" + std::to_string(minimalFnVk - kVkF1 + 1);
             DrawText(R, name, cx, cy, FitFont(R, name, h * 0.3f, (x1 - x0) * 0.86f), text);
         } else if (k.emoji) {
             DrawEmoji(R, k.label, cx, cy, h * (k.bar ? 0.7f : 0.74f));
@@ -712,12 +798,14 @@ void Keyboard::DrawKeys(UiRenderer& R) {
         } else if (k.bar && !k.sample.empty()) {  // the layout picker: its name, and its first letters underneath
             DrawText(R, label, cx, cy - h * 0.14f, FitFont(R, label, h * 0.34f, (x1 - x0) - h * 0.35f), text);
             DrawText(R, k.sample, cx, cy + h * 0.24f, FitFont(R, k.sample, h * 0.2f, (x1 - x0) * 0.8f),
-                     k.on ? Color(205 / 255.f, 222 / 255.f, 240 / 255.f, 1) : colSub);
+                     k.on ? ContrastText(fc, Color(205 / 255.f, 222 / 255.f, 240 / 255.f, 1)) : colSub);
         } else if (k.bar) {
             const float px = k.fitlabel ? FitFont(R, label, h * 0.4f, (x1 - x0) - h * 0.35f) : m_barPx;
             DrawText(R, label, cx, cy, px, text);
         } else if ((k.mod || k.go) && !k.center) {
-            DrawText(R, label, x0 + h * 0.24f, cy, h * 0.26f, text, true);
+            // the left-aligned label of Shift / Ctrl / Tab / Enter: long names shrink to fit
+            const float padL = h * 0.24f, maxW = std::max(10.f, (x1 - x0) - padL * 1.6f);
+            DrawText(R, label, x0 + padL, cy, FitFont(R, label, h * 0.26f, maxW), text, true);
         } else if (k.center) {
             DrawText(R, label, cx, cy, FitFont(R, label, h * 0.32f, (x1 - x0) * 0.84f), text);
         } else {
@@ -731,7 +819,7 @@ void Keyboard::DrawKeys(UiRenderer& R) {
                 const float r = h * 0.1f, s = r / 0.48f, sx = x1 - h * 0.17f, sy = y0 + h * 0.17f;
                 const auto& [ix, iy, iw, ih] = st->second;
                 R.ImageRegion(m_icons.id, {sx - s / 2, sy - s / 2, s, s}, ix / m_iconsW, iy / m_iconsH, (ix + iw) / m_iconsW,
-                              (iy + ih) / m_iconsH, Color(1, 1, 1, 1));
+                              (iy + ih) / m_iconsH, lightTheme ? colAccent : Color(1, 1, 1, 1));
             }
         }
     }
@@ -739,6 +827,12 @@ void Keyboard::DrawKeys(UiRenderer& R) {
 
 void Keyboard::DrawOverlays(UiRenderer& R, float now) {
     const Data& d = Data::Get();
+    const bool lightTheme = g_kbCache.owner == this && g_kbCache.palReady
+                                ? g_kbCache.lightTheme
+                                : Luminance(m_pal.count("panel") ? Pal("panel") : Pal("key")) > 0.5f;
+    bool swiping = false;
+    for (Slot& s : m_slots)
+        swiping = swiping || (s.swipe && !s.swipe->held && s.swipe->pts.size() > 1 && RealSwipe(*s.swipe));
     // the swipe line: a glowing stroke fading toward its tail, the last moment of the swipe only
     for (Slot& s : m_slots) {
         if (!s.swipe || s.swipe->held || s.swipe->pts.size() < 2 || !DrawSwipe(*s.swipe)) continue;
@@ -766,11 +860,16 @@ void Keyboard::DrawOverlays(UiRenderer& R, float now) {
             const Pt a = pts[j], b = pts[j + 1];
             const float segLen = std::hypot(b.x - a.x, b.y - a.y);
             if (!std::isfinite(segLen)) continue;
-            const int steps = std::clamp(int(segLen / 5.f), 1, 128);
+            const int steps = std::clamp(int(segLen / 9.f), 1, 64);
             for (int k = 0; k <= steps; k++) {
                 const float x = a.x + (b.x - a.x) * k / steps, y = a.y + (b.y - a.y) * k / steps;
-                R.Circle(x, y, 7, Color(90 / 255.f, 160 / 255.f, 1, v * 0.12f));
-                R.Circle(x, y, 3, Color(235 / 255.f, 244 / 255.f, 1, v * 0.45f));
+                if (lightTheme) {
+                    R.Circle(x, y, 7, Pal("accent", v * 0.20f));
+                    R.Circle(x, y, 3, Pal("accent", v * 0.72f));
+                } else {
+                    R.Circle(x, y, 7, Color(90 / 255.f, 160 / 255.f, 1, v * 0.12f));
+                    R.Circle(x, y, 3, Color(235 / 255.f, 244 / 255.f, 1, v * 0.45f));
+                }
             }
         }
     }
@@ -789,15 +888,13 @@ void Keyboard::DrawOverlays(UiRenderer& R, float now) {
             }
             DrawText(R, text, cx, cy, size, c);
         };
-        bool swiping = false;
-        for (Slot& s : m_slots)
-            swiping = swiping || (s.swipe && !s.swipe->held && s.swipe->pts.size() > 1 && RealSwipe(*s.swipe));
         if (swiping) {
             if (!m_previewWord.empty()) {
                 const float w = std::min(tw * 0.7f, R.Measure(m_previewWord, std::floor(H * 0.5f), Face::Keys) + H * 0.9f);
                 const float cx = m_gx0 + tw / 2;
-                R.RectFill({cx - w / 2, m_stripY0 + H * 0.12f, w, H * 0.76f}, Pal("accent"), H * 0.38f);
-                put(m_previewWord, cx, tw * 0.6f, Pal("text"), H * 0.5f);
+                const Color accent = Pal("accent");
+                R.RectFill({cx - w / 2, m_stripY0 + H * 0.12f, w, H * 0.76f}, accent, H * 0.38f);
+                put(m_previewWord, cx, tw * 0.6f, ContrastText(accent, Pal("text")), H * 0.5f);
             }
         } else {
             for (int i = 0; i < 3; i++) {
@@ -805,10 +902,14 @@ void Keyboard::DrawOverlays(UiRenderer& R, float now) {
                 if (i && !m_wordList.empty())
                     R.RectFill({x0 - H * 0.05f, m_stripY0 + H * 0.28f, 1, H * 0.44f}, Pal("sub", 90 / 255.f));
                 if (i < int(m_wordList.size())) {
-                    if (m_wordMode == "swipe" && i == m_wordSel)
+                    const bool swipeSel = m_wordMode == "swipe" && i == m_wordSel;
+                    if (swipeSel)
                         R.RectFill({x0 + H * 0.12f, m_stripY0 + H * 0.12f, x1 - x0 - H * 0.24f, H * 0.76f}, Pal("accent"), H * 0.38f);
+                    else if (m_wordMode == "type" && i > 0)  // a suggestion, not the word typed: its own soft pill
+                        R.RectFill({x0 + H * 0.16f, m_stripY0 + H * 0.18f, x1 - x0 - H * 0.32f, H * 0.64f}, Pal("mod", 0.55f), H * 0.32f);
                     const bool dim = m_wordMode == "type" && i == 0;
-                    put(m_wordList[i], (x0 + x1) / 2, x1 - x0, Pal(dim ? "sub" : "text"), H * 0.48f);
+                    const Color wordCol = swipeSel ? ContrastText(Pal("accent"), Pal("text")) : Pal(dim ? "sub" : "text");
+                    put(m_wordList[i], (x0 + x1) / 2, x1 - x0, wordCol, H * 0.48f);
                 }
             }
         }
@@ -818,14 +919,21 @@ void Keyboard::DrawOverlays(UiRenderer& R, float now) {
         Slot& s = m_slots[sl];
         if (s.hover < 0 || s.hover >= int(m_items.size())) continue;
         const Item& it = m_items[s.hover];
-        if (it.k.ghost && m_wordList.empty()) continue;
+        if (it.k.ghost) {  // the word bar's empty spots: only a word that is there can be under the ray
+            int slot = -1;
+            if (it.k.act.rfind("sugg:", 0) != 0 || !ParseInt(it.k.act, 5, slot)) continue;
+            if (swiping || slot < 0 || slot >= int(m_wordList.size())) continue;
+        }
         const bool pressed = now < s.pressedUntil;
         const float tint = pressed ? 0.55f : 1.0f;
         const float kh = it.H(), lw = std::max(2.f, std::floor(kh * 0.03f));
         const Color glow = Pal("glow");
         // (BetterFrame lays a white of 34/255 over the key; blended in linear light, as here, this looks the same)
-        R.RectBorder({it.x0 + lw / 2, it.y0 + lw / 2, it.W() - lw, kh - lw}, Color(tint, tint, tint, 0.025f), kh * 0.2f,
+        const Color hoverFill = lightTheme ? Pal("accent", pressed ? 0.12f : 0.08f) : Color(tint, tint, tint, 0.025f);
+        R.RectBorder({it.x0 + lw / 2, it.y0 + lw / 2, it.W() - lw, kh - lw}, hoverFill, kh * 0.2f,
                      Color(glow.r * tint, glow.g * tint, glow.b * tint, glow.a), lw);
+        if (pressed)  // a clear press: an accent wash inside the rim, so a tap reads as done at a glance
+            R.RectFill({it.x0 + lw * 2, it.y0 + lw * 2, it.W() - lw * 4, kh - lw * 4}, Pal("accent", 0.35f), kh * 0.16f);
         if (s.flick >= 0) continue;
         const Key& k = it.k;
         std::string text;
@@ -836,11 +944,12 @@ void Keyboard::DrawOverlays(UiRenderer& R, float now) {
         if (tip) text = m_conf.tips ? k.tip : "";
         else if (!m_conf.preview) text.clear();
         if (text.empty() || text == " ") continue;
-        if (tip) {  // a small dark label above an icon
+        if (tip) {  // a small dark label above an icon, kept inside the keyboard's width
             const float th = kh * 0.85f, f = std::floor(th * 0.5f);
-            const float w = R.Measure(text, f, Face::Keys) + th * 0.9f, cx = (it.x0 + it.x1) / 2;
-            const float cy = it.y0 - (th / 2 + kh * 0.18f);
-            R.RectBorder({cx - w / 2, cy - th / 2, w, th}, Color(12 / 255.f, 16 / 255.f, 22 / 255.f, 240 / 255.f), th * 0.45f,
+            const float w = R.Measure(text, f, Face::Keys) + th * 0.9f;
+            const float bx = kb::ClampTooltipLeft((it.x0 + it.x1) / 2, w, m_W, 6.f);
+            const float cx = bx + w / 2, cy = it.y0 - (th / 2 + kh * 0.18f);
+            R.RectBorder({bx, cy - th / 2, w, th}, Color(12 / 255.f, 16 / 255.f, 22 / 255.f, 240 / 255.f), th * 0.45f,
                          Color(1, 1, 1, 50 / 255.f), std::max(1.f, th * 2 / 44));
             DrawText(R, text, cx, cy, f, Color(1, 1, 1, 1));
         } else {  // the letter in a bubble just above the key, pointing at it
@@ -869,14 +978,26 @@ void Keyboard::DrawOverlays(UiRenderer& R, float now) {
         std::vector<std::string> chars = it.k.flick;
         if (m_st.shift != m_st.caps)
             for (auto& c : chars) c = d.Upper(c, d.Language(m_st.lang));
-        const float cell = std::min(it.W(), it.H()) * 1.05f, cx = (it.x0 + it.x1) / 2, cy = (it.y0 + it.y1) / 2;
+        const float baseCell = std::min(it.W(), it.H()) * 1.05f, cx = (it.x0 + it.x1) / 2, cy = (it.y0 + it.y1) / 2;
+        // the guide reaches 1.45 cells from the key's center in each direction: keep every cell on
+        // the canvas (lifted off the bottom edge, and only shrunk if there is no room to lift it)
+        float cell = baseCell, gyc = cy;
+        if (const float over = gyc + 1.45f * cell + 4.f - m_H; over > 0) {
+            const float lift = std::min(over, std::max(0.f, gyc - 1.45f * cell - 2.f));
+            gyc -= lift;
+            if (gyc + 1.45f * cell + 4.f > m_H) cell = std::max(4.f, (m_H - gyc - 4.f) / 1.45f);
+        }
+        cell = std::max(4.f, std::min({cell, (cx - 2.f) / 1.45f, (m_W - 2.f - cx) / 1.45f}));
         const int spots[5][2] = {{1, 1}, {0, 1}, {1, 0}, {2, 1}, {1, 2}};
         for (size_t i = 0; i < chars.size() && i < 5; i++) {
-            const float x = cx + (spots[i][0] - 1.5f) * cell + cell * 0.05f, y = cy + (spots[i][1] - 1.5f) * cell + cell * 0.05f;
+            const float x = cx + (spots[i][0] - 1.5f) * cell + cell * 0.05f, y = gyc + (spots[i][1] - 1.5f) * cell + cell * 0.05f;
             const float w = cell * 0.9f;
             R.RectFill({x + 2, y + 3, w, w}, Color(0, 0, 0, 90 / 255.f), cell * 0.18f);
-            R.RectBorder({x, y, w, w}, Pal(int(i) == s.flickDir ? "go" : "key"), cell * 0.18f, Color(1, 1, 1, 60 / 255.f), 2);
-            DrawText(R, chars[i], x + w / 2, y + w / 2, cell * 0.55f, Pal("text"));
+            const Color cellFill = Pal(int(i) == s.flickDir ? "go" : "key");
+            const Color cellRim = lightTheme ? Color(15 / 255.f, 23 / 255.f, 42 / 255.f, 48 / 255.f)
+                                             : Color(1, 1, 1, 60 / 255.f);
+            R.RectBorder({x, y, w, w}, cellFill, cell * 0.18f, cellRim, 2);
+            DrawText(R, chars[i], x + w / 2, y + w / 2, cell * 0.55f, ContrastText(cellFill, Pal("text")));
         }
     }
     // a short message in a pop-up just above the keys
@@ -886,9 +1007,11 @@ void Keyboard::DrawOverlays(UiRenderer& R, float now) {
         const float ph = m_uph * 0.62f, f = std::floor(ph * 0.42f), pad = ph * 0.42f;
         const float w = std::min(m_W * 0.82f, R.Measure(m_msg, f, Face::Keys) + pad * 2);
         const float cx = m_W / 2, cy = top - ph * 0.95f;
-        R.RectBorder({cx - w / 2, cy - ph / 2, w, ph}, Color(16 / 255.f, 20 / 255.f, 27 / 255.f, 238 / 255.f), ph / 2,
-                     Color(1, 1, 1, 40 / 255.f), std::max(1.f, ph * 2 / 96));
-        DrawText(R, m_msg, cx - w / 2 + pad, cy, f, Pal("text"), true);
+        const Color toastBg = lightTheme ? Pal("panel", 0.96f) : Color(16 / 255.f, 20 / 255.f, 27 / 255.f, 238 / 255.f);
+        const Color toastRim = lightTheme ? Color(15 / 255.f, 23 / 255.f, 42 / 255.f, 44 / 255.f)
+                                          : Color(1, 1, 1, 40 / 255.f);
+        R.RectBorder({cx - w / 2, cy - ph / 2, w, ph}, toastBg, ph / 2, toastRim, std::max(1.f, ph * 2 / 96));
+        DrawText(R, m_msg, cx - w / 2 + pad, cy, FitFont(R, m_msg, f, w - pad * 2), Pal("text"), true);
     }
 }
 
@@ -905,32 +1028,98 @@ void Keyboard::Build(UiRenderer& R, Window& w, float now) {
     Draw(R, now);
 }
 
+void Keyboard::SetPcImeState(ImeMode mode, const std::string& lang) {
+    ImeState now;
+    now.mode = mode;
+    now.lang = lang;
+    const ImeState before = m_st.ime;
+    if (now == m_st.ime) return;
+    m_st.ime = std::move(now);
+    m_visualDirty = true;
+    // What the bar shows and why it changed: the PC reports the window in front, or nothing (the PC is gone).
+    const auto named = [](const ImeState& s) {
+        return s.mode == ImeMode::Unknown ? std::string("unknown")
+                                          : s.lang + (s.mode == ImeMode::Native ? " native" : " alphanumeric");
+    };
+    RC_LOGI("Keyboard: the PC's input method is now %s, was %s (bar badge '%s')", named(m_st.ime).c_str(),
+            named(before).c_str(), ImeBadge(m_st.ime).c_str());
+}
+
 void Keyboard::Size(Window& w) {
     const bool directVk = DirectVkActive();
+    const std::string ime = ImeBadge(m_st.ime);
     const bool sameOwner = g_kbCache.owner == this && g_kbCache.sigValid && !m_layoutKey.empty();
-    const LayoutSig& prev = g_kbCache.sig;
-    const bool unchanged =
-        sameOwner && prev.words == m_st.words && prev.directVk == directVk && prev.swipe == m_st.swipe &&
-        prev.curved == m_st.curved && prev.panel == m_st.panel && prev.lpage == m_st.lpage && prev.ecat == m_st.ecat &&
-        prev.epage == m_st.epage && prev.etone == m_st.etone && prev.efavSize == m_st.efav.size() &&
-        prev.erecentSize == m_st.erecent.size() && prev.emojiListVersion == m_emojiListVersion &&
-        prev.layout == m_st.layout && prev.page == m_st.page && prev.lang == m_st.lang && prev.fmt == m_st.fmt &&
-        prev.bar == m_conf.bar && prev.bottom == m_conf.bottom && prev.theme == m_conf.theme &&
-        prev.lgroup == m_st.lgroup;
-    if (!unchanged) {
+    const LayoutSig cur{m_st.layout, m_st.page, m_st.lang, m_st.fmt, m_conf.bar, m_conf.bottom, m_st.lgroup,
+                        !ime.empty(), m_st.words, directVk, m_st.lpage, m_st.ecat, m_st.epage, m_st.etone,
+                        m_st.efav.size(), m_st.erecent.size(), m_emojiListVersion, m_conf.theme, ime, m_st.swipe,
+                        m_st.curved, m_st.panel};
+    const bool sameGeom = sameOwner && g_kbCache.sig.sameGeometry(cur);
+    const bool sameStyle = sameOwner && g_kbCache.sig.sameStyle(cur);
+    bool relaid = false;
+    if (!sameGeom) {
         // a new layout: no key is held across it
         for (int sl = 0; sl < 2; sl++) CancelSlot(sl);
         kb::ResetTransientMods(m_st.caps, m_st.locks, m_st.shift, m_st.ctrl, m_st.altm, m_st.meta, m_st.fn, m_shiftTyped);
         m_repeat.reset();
         m_shiftLock.reset();
         Layout();
-        g_kbCache.sig = {m_st.layout, m_st.page, m_st.lang, m_st.fmt, m_conf.bar, m_conf.bottom, m_conf.theme,
-                         m_st.lgroup, m_st.words, directVk, m_st.swipe, m_st.curved, m_st.panel, m_st.lpage,
-                         m_st.ecat, m_st.epage, m_st.etone, m_st.efav.size(), m_st.erecent.size(), m_emojiListVersion};
+        g_kbCache.sig = cur;
         g_kbCache.sigValid = true;
         m_layoutKey = "1";
+        relaid = true;
+    } else if (!sameStyle) {
+        // only how it looks changed (theme, the PC's input method badge, a bar switch): what is
+        // being typed or held carries on
+        Layout();
+        g_kbCache.sig = cur;
+        relaid = true;
     }
+    if (relaid) m_visualDirty = true;
+    if (relaid && m_st.swipe && m_st.page == "abc") WarmSwipe();
     SizeWindow(w);
+    if (m_swipeProbe) {  // the swipe button asked whether this language has a word list: the worker knows
+        const Lang& lang = Data::Get().Language(m_st.lang);
+        const std::string code = lang.code.substr(0, lang.code.find('-'));
+        bool done = false, ok = false;
+        {
+            std::lock_guard<std::mutex> l(m_warmLock);
+            done = m_warmDoneCode == code;
+            ok = m_warmDoneOk;
+        }
+        if (!m_st.swipe || DirectVkActive() || !m_decoder || lang.kana || lang.romaji || !lang.ime.empty() || lang.flick) {
+            m_swipeProbe = false;  // switched off, or no swipe for this language / mode
+        } else if (done) {
+            m_swipeProbe = false;
+            if (!ok) Flash("Swipe typing isn't available for " + lang.name + " yet");
+        }
+    }
+}
+
+void Keyboard::SyncRedraw(Window& w, float now) {
+    // Keep m_now current even while idle redraws are skipped so Flash() computes valid expiry times.
+    m_now = now;
+    bool dirty = m_visualDirty;
+    m_visualDirty = false;
+    if (m_conf.backdrop != m_lastBackdrop) {
+        m_lastBackdrop = m_conf.backdrop;
+        dirty = true;
+    }
+    if (!m_msg.empty() && now > m_msgUntil) {
+        m_msg.clear();
+        m_msgUntil = 0.f;
+        dirty = true;
+    }
+    for (Slot& s : m_slots) {
+        if (s.pressedUntil > 0.f && now >= s.pressedUntil) {
+            s.pressedUntil = 0.f;
+            dirty = true;
+        }
+    }
+    if (m_repeat || m_shiftLock || m_wordsDue || m_slots[0].swipe || m_slots[1].swipe ||
+        m_slots[0].ehold >= 0 || m_slots[1].ehold >= 0) {
+        dirty = true;
+    }
+    if (dirty) w.needsRedraw = true;
 }
 
 int Keyboard::ItemAt(float x, float y) const {
@@ -938,7 +1127,23 @@ int Keyboard::ItemAt(float x, float y) const {
         const Item& it = m_items[i];
         if (x >= it.x0 && x <= it.x1 && y >= it.y0 && y <= it.y1) return int(i);
     }
-    return -1;
+    // a ray that falls in the gap between two keys lands on the nearest one, a little past the
+    // edge: the panel is full of keys, and a point between them is still on the keyboard
+    const float tol = m_gap * 0.55f;
+    int best = -1;
+    float bestD = tol * tol;
+    for (size_t i = 0; i < m_items.size(); i++) {
+        const Item& it = m_items[i];
+        if (it.k.ghost) continue;
+        const float dx = x < it.x0 ? it.x0 - x : x > it.x1 ? x - it.x1 : 0.f;
+        const float dy = y < it.y0 ? it.y0 - y : y > it.y1 ? y - it.y1 : 0.f;
+        const float d = dx * dx + dy * dy;
+        if (d < bestD) {
+            bestD = d;
+            best = int(i);
+        }
+    }
+    return best;
 }
 
 void Keyboard::Input(const PointerState* hands, float now) {
@@ -978,6 +1183,8 @@ void Keyboard::Input(const PointerState* hands, float now) {
             } else {
                 s.hover = h;
             }
+        } else if (!p.pressed) {
+            s.hover = -1;  // the ray left the keyboard (or its position went bad): nothing under it, and a held key stops repeating
         }
         if (p.pressed) Pressed(sl, h, now);
         if (p.released ||
@@ -992,18 +1199,19 @@ void Keyboard::Input(const PointerState* hands, float now) {
 void Keyboard::Pressed(int sl, int h, float now) {
     if (sl < 0 || sl >= 2) return;
     Slot& s = m_slots[sl];
-    if (s.swipe || s.ehold >= 0 || s.flick >= 0) Release(sl, now);  // the last press never let go: finish it first
+    if (s.held >= 0 || s.swipe || s.ehold >= 0 || s.flick >= 0) Release(sl, now);  // the last press never let go: finish it first
     if (m_repeat && m_repeat->slot != sl) {
-        // a new key pressed: the old one stops repeating, like a real keyboard
-        const int o = m_repeat->slot;
-        if (o >= 0 && o < 2 && m_slots[o].swipe && !m_slots[o].swipe->held) m_repeat.reset();
-        else if (o >= 0 && o < 2) Release(o, now);
-        else m_repeat.reset();
+        // a new key pressed: the old one stops repeating, like a real keyboard (its own slot
+        // stays as it is: what the other hand holds is its own)
+        m_repeat.reset();
     }
-    if (h < 0 || h >= int(m_items.size())) return;
+    if (h < 0 || h >= int(m_items.size())) {
+        s.hover = -1;
+        return;
+    }
     const Key k = m_items[h].k;
     s.hover = s.held = h;
-    s.pressedUntil = now + 0.09f;
+    s.pressedUntil = now + 0.11f;
     if (k.isFlick) {  // nothing types yet: where the ray goes before letting go picks the kana
         s.flick = h;
         s.flickDir = 0;
@@ -1037,9 +1245,14 @@ void Keyboard::Pressed(int sl, int h, float now) {
         s.eholdDone = false;
         Sound(false);
     } else {
-        const std::string text = RepeatText(k);
         const uint16_t fnKey = m_st.fn ? FnKey(k.act) : 0;
+        const bool modsBefore = m_st.ctrl || m_st.altm || m_st.meta || m_st.fn;
+        // hold="shift" swaps the character just typed, so keep the one from before the press
+        // (which uses up a one-shot Shift or accent); hold="repeat" reads after the press, so a
+        // held letter repeats in the case it was typed in ("Aa..." not "AAAA")
+        const std::string typedBefore = m_conf.hold == "shift" ? RepeatText(k) : std::string();
         Press(k);
+        const std::string text = m_conf.hold == "shift" ? typedBefore : (modsBefore ? std::string() : RepeatText(k));
         if (k.act == "shift" && m_st.shift) m_shiftLock.reset(new ShiftLock{sl, h, now + 0.6f});  // hold Shift: Caps Lock
         if (Repeatable(k) || fnKey == VK_HOME || fnKey == VK_END || fnKey == VK_PGUP || fnKey == VK_PGDN || fnKey == VK_VOLUP ||
             fnKey == VK_VOLDOWN)
@@ -1086,9 +1299,9 @@ void Keyboard::Timers(float now) {
         r = nullptr;
     }
     if (r && now >= r->next) {  // hold a key to repeat it
-        if (sw) sw->held = true;  // held still on one letter: that's repeating, not a swipe
         const Slot& s = m_slots[r->slot];
         if (r->item >= 0 && r->item < int(m_items.size()) && s.held == r->item && s.hover == r->item) {
+            if (sw) sw->held = true;  // held still on one letter: that's repeating, not a swipe
             const Key k = m_items[r->item].k;
             if (!r->fn.empty()) {
                 int vkInt = 0;
@@ -1102,30 +1315,48 @@ void Keyboard::Timers(float now) {
                 std::string alt = HeldVariant(k, r->text);
                 if (alt.empty()) alt = r->text;
                 if (r->first) {
-                    TypeText(alt);
+                    TypeChar(alt);
+                    NoteWord(k, alt);
                     Sound(false);
                     m_lastPress = now;
-                    if (m_st.shift && !ShiftHeld()) m_st.shift = false;
                 } else if (alt != r->text) {
                     Tap(VK_BACK, false, false);
-                    TypeText(alt);
+                    TypeChar(alt);
+                    NoteWordReplaceLast(alt);
                     Sound(false);
+                }
+                if (r->first || alt != r->text) m_lastChar = Length(alt) == 1 ? alt : "";
+                if (m_st.shift) {
+                    if (ShiftHeld()) m_shiftTyped = true;
+                    else m_st.shift = false;
                 }
                 m_repeat.reset();
                 r = nullptr;
             } else if (!r->text.empty()) {
                 Sound(false);
-                TypeText(r->text);
+                TypeChar(r->text);
+                NoteWord(k, r->text);
+                m_lastChar = Length(r->text) == 1 ? r->text : "";
                 if (r->first) {  // a swipe-typing letter: its first one now, repeats after a moment
                     r->first = false;
                     r->next = now + 0.3f;
                     m_lastPress = now;
-                    if (m_st.shift && !ShiftHeld()) m_st.shift = false;
+                    if (m_st.shift) {
+                        if (ShiftHeld()) m_shiftTyped = true;
+                        else m_st.shift = false;
+                    }
+                    // a one-shot Shift is used up by the first letter: keep repeating in that case ("Aaaa")
+                    r->text = RepeatText(k);
                 }
             } else {
                 Press(k, true);
             }
-            if (m_repeat && m_repeat->next <= now) m_repeat->next = now + 0.05f;
+            if (m_repeat && m_repeat->next <= now) {
+                // held longer, faster: Backspace, Delete and the arrows accelerate, the rest keep a steady pace
+                if (m_repeat->since < 0) m_repeat->since = now;
+                const bool accelerates = k.act == "back" || k.act == "del" || k.act == "left" || k.act == "right";
+                m_repeat->next = now + kb::RepeatInterval(now - m_repeat->since, accelerates);
+            }
         } else {
             m_repeat.reset();
         }
@@ -1155,7 +1386,8 @@ void Keyboard::Timers(float now) {
         const ShiftLock sl = *m_shiftLock;
         m_shiftLock.reset();
         if (sl.slot >= 0 && sl.slot < 2 && sl.item >= 0 && m_slots[sl.slot].held == sl.item &&
-            m_slots[sl.slot].hover == sl.item && m_st.shift && !m_st.caps && !m_shiftTyped) {
+            m_slots[sl.slot].hover == sl.item && m_st.shift && !m_st.caps && !m_shiftTyped &&
+            !(g_kbCache.owner == this && g_kbCache.hasCapsKey)) {  // (a layout with a Caps key of its own keeps hold-Shift a plain Shift)
             m_st.caps = true;  // Shift held: Caps Lock
             m_st.shift = false;
         }
@@ -1209,7 +1441,9 @@ std::string Keyboard::HeldVariant(const Key& k, const std::string& typed) const 
 }
 
 std::string Keyboard::RepeatText(const Key& k) const {
-    if (DirectVkActive()) return "";
+    // typing straight to the PC repeats by pressing the key again; holding for the other
+    // character still needs to know what was typed
+    if (DirectVkActive() && m_conf.hold != "shift") return "";
     if (!k.np.empty() && !m_st.numlock) return "";
     const Lang& lang = Data::Get().Language(m_st.lang);
     if (m_st.ctrl || m_st.altm || m_st.meta || m_st.fn || lang.romaji || !lang.ime.empty()) return "";  // (a held key presses again instead)
@@ -1251,6 +1485,7 @@ bool Keyboard::ShiftHeld() const {
 void Keyboard::Flash(const std::string& msg, float secs) {
     m_msg = msg;
     m_msgUntil = m_now + secs;
+    m_visualDirty = true;
 }
 
 void Keyboard::Sound(bool big) {
@@ -1279,8 +1514,51 @@ void Keyboard::Combo(std::initializer_list<uint16_t> keys) {
     for (auto it = std::rbegin(keys); it != std::rend(keys); ++it) m_out.key(*it, false);
 }
 
+bool Keyboard::TapCharVk(const std::string& c, bool mods) {
+    if (c.size() != 1) return false;
+    uint16_t vk = 0;
+    bool needShift = false;
+    const char ch = c[0];
+    if (ch >= 'a' && ch <= 'z') {
+        vk = uint16_t('A' + (ch - 'a'));
+    } else if (ch >= 'A' && ch <= 'Z') {
+        vk = uint16_t(ch);
+        needShift = !mods;
+    } else if (ch >= '0' && ch <= '9') {
+        vk = uint16_t(ch);
+    } else if (ch == ' ') {
+        vk = VK_SPACE;
+    } else {
+        static const struct { char ch; uint16_t vk; bool shift; } kPunct[] = {
+            {',', 0xBC, false}, {'<', 0xBC, true},  {'.', 0xBE, false}, {'>', 0xBE, true},
+            {'/', 0xBF, false}, {'?', 0xBF, true},  {';', 0xBA, false}, {':', 0xBA, true},
+            {'\'', 0xDE, false},{'"', 0xDE, true},  {'[', 0xDB, false}, {'{', 0xDB, true},
+            {']', 0xDD, false}, {'}', 0xDD, true},  {'\\', 0xDC, false},{'|', 0xDC, true},
+            {'-', 0xBD, false}, {'_', 0xBD, true},  {'=', 0xBB, false}, {'+', 0xBB, true},
+            {'`', 0xC0, false}, {'~', 0xC0, true},  {'!', '1', true},   {'@', '2', true},
+            {'#', '3', true},   {'$', '4', true},   {'%', '5', true},   {'^', '6', true},
+            {'&', '7', true},   {'*', '8', true},   {'(', '9', true},   {')', '0', true},
+        };
+        for (const auto& p : kPunct) {
+            if (p.ch == ch) { vk = p.vk; needShift = p.shift; break; }
+        }
+    }
+    if (!vk) return false;
+    const bool pressShift = needShift || (mods && m_st.shift);
+    if (pressShift && m_out.key) m_out.key(VK_SHIFT, true);
+    Tap(vk, true, false);
+    if (pressShift && m_out.key) m_out.key(VK_SHIFT, false);
+    return true;
+}
+
 void Keyboard::TypeText(const std::string& s) {
     if (!s.empty() && m_out.text) m_out.text(s);
+}
+
+void Keyboard::TypeChar(const std::string& c) {
+    // typing straight to the PC, a repeated or replaced character goes as its key press
+    if (DirectVkActive() && c.size() == 1 && TapCharVk(c, false)) return;
+    TypeText(c);
 }
 
 void Keyboard::ReplaceTyped(size_t n, const std::string& text) {
@@ -1301,10 +1579,10 @@ void Keyboard::Press(const Key& k, bool quiet) {
         NoteWord(k);
         const bool keepAutoSpace = k.act == "shift" || k.act == "caps" || k.act == "p123" || k.act == "psym" ||
                                    k.act == "abc" || k.act == "alt" || k.act == "panel" || k.act == "curve" ||
-                                   k.act == "swipe";
+                                   k.act == "swipe" || k.act == "ime";
         if (m_autoSpace && !keepAutoSpace) {
             m_autoSpace = false;
-            const std::string c = (!mods && (k.np.empty() || m_st.numlock) && (k.ch || k.sym || k.ins)) ? CharFor(k) : "";
+            const std::string c = (!mods && !m_st.fn && (k.np.empty() || m_st.numlock) && (k.ch || k.sym || k.ins)) ? CharFor(k) : "";
             if (c.size() == 1 && std::string(".,!?;:").find(c) != std::string::npos) {  // "word." not "word ."
                 Tap(VK_BACK, false, false);
                 TypeText(c + " ");
@@ -1332,11 +1610,12 @@ void Keyboard::Press(const Key& k, bool quiet) {
     }
     if (m_st.fn && m_st.layout == "minimal") {
         const std::string* digitKey = k.ch ? &*k.ch : k.ins ? &*k.ins : k.sym ? &(*k.sym)[0] : nullptr;
-        if (digitKey && digitKey->size() == 1 && (*digitKey)[0] >= '0' && (*digitKey)[0] <= '9') {
-            const int n = (*digitKey)[0] - '0';  // Fn + a number on Minimal: F1 to F10
-            Tap(uint16_t(VK_F1 + (n ? n : 10) - 1), true, true);
-            ModsUsed();
-            return;
+        if (digitKey && digitKey->size() == 1) {
+            if (const uint16_t fnVk = ResolveMinimalFnKey((*digitKey)[0])) {
+                Tap(fnVk, true, true);
+                ModsUsed();
+                return;
+            }
         }
     }
     if (k.ch || k.sym || k.ins) {
@@ -1353,41 +1632,7 @@ void Keyboard::Press(const Key& k, bool quiet) {
                 TypeText(d.JaPunct(c));
             }
         } else if ((mods || DirectVkActive()) && c.size() == 1) {
-            uint16_t vk = 0;
-            bool needShift = false;
-            const char ch = c[0];
-            if (ch >= 'a' && ch <= 'z') {
-                vk = uint16_t('A' + (ch - 'a'));
-            } else if (ch >= 'A' && ch <= 'Z') {
-                vk = uint16_t(ch);
-                needShift = !mods;
-            } else if (ch >= '0' && ch <= '9') {
-                vk = uint16_t(ch);
-            } else if (ch == ' ') {
-                vk = VK_SPACE;
-            } else {
-                static const struct { char ch; uint16_t vk; bool shift; } kPunct[] = {
-                    {',', 0xBC, false}, {'<', 0xBC, true},  {'.', 0xBE, false}, {'>', 0xBE, true},
-                    {'/', 0xBF, false}, {'?', 0xBF, true},  {';', 0xBA, false}, {':', 0xBA, true},
-                    {'\'', 0xDE, false},{'"', 0xDE, true},  {'[', 0xDB, false}, {'{', 0xDB, true},
-                    {']', 0xDD, false}, {'}', 0xDD, true},  {'\\', 0xDC, false},{'|', 0xDC, true},
-                    {'-', 0xBD, false}, {'_', 0xBD, true},  {'=', 0xBB, false}, {'+', 0xBB, true},
-                    {'`', 0xC0, false}, {'~', 0xC0, true},  {'!', '1', true},   {'@', '2', true},
-                    {'#', '3', true},   {'$', '4', true},   {'%', '5', true},   {'^', '6', true},
-                    {'&', '7', true},   {'*', '8', true},   {'(', '9', true},   {')', '0', true},
-                };
-                for (const auto& p : kPunct) {
-                    if (p.ch == ch) { vk = p.vk; needShift = p.shift; break; }
-                }
-            }
-            if (vk) {
-                const bool pressShift = needShift || (mods && m_st.shift);
-                if (pressShift && m_out.key) m_out.key(VK_SHIFT, true);
-                Tap(vk, true, false);
-                if (pressShift && m_out.key) m_out.key(VK_SHIFT, false);
-            } else {
-                TypeText(c);
-            }
+            if (!TapCharVk(c, mods)) TypeText(c);
         } else {
             TypeText(c);
         }
@@ -1406,7 +1651,7 @@ void Keyboard::Press(const Key& k, bool quiet) {
     } else {
         const std::string& a = k.act;
         if (lang.romaji) {
-            if (a == "back") {
+            if (a == "back" && !mods) {
                 if (!m_romajiBuf.empty()) m_romajiBuf.pop_back();
             } else if (a == "space" || a == "enter" || a == "tab") {
                 auto [n, kana] = RomajiFlush();
@@ -1441,7 +1686,18 @@ void Keyboard::Press(const Key& k, bool quiet) {
         } else if (a == "swipe") {
             m_st.swipe = !m_st.swipe;
             Save();
-            if (m_st.swipe && SwipeLang().empty()) Flash("Swipe typing isn't available for " + lang.name + " yet");
+            if (!m_st.swipe) {
+                m_swipeProbe = false;
+            } else if (lang.kana || lang.romaji || !lang.ime.empty() || lang.flick) {
+                Flash("Swipe typing isn't available for " + lang.name + " yet");
+            } else if (DirectVkActive()) {
+                Flash("Swipe typing is off while typing to the PC directly");
+            } else {
+                // no word-list parse here (this is the render thread): the warming worker checks
+                // it and Size() flashes the answer when it arrives
+                m_swipeProbe = true;
+                WarmSwipe();
+            }
         } else if (StartsWith(a, "sugg:")) {
             int idx = -1;
             if (ParseInt(a, 5, idx)) PickSuggestion(idx);
@@ -1454,6 +1710,8 @@ void Keyboard::Press(const Key& k, bool quiet) {
             }
         } else if (a == "fn") {
             m_st.fn = LockTap("fn", m_st.fn, m_now);
+        } else if (a == "super") {
+            m_st.meta = LockTap("super", m_st.meta, m_now);
         } else if (a == "start") {  // the Windows key
             Tap(VK_WIN, false, false);
         } else if (a == "numlock") {
@@ -1491,9 +1749,19 @@ void Keyboard::Press(const Key& k, bool quiet) {
             m_st.page = "sym";
         } else if (a == "abc") {
             m_st.page = "abc";
+        } else if (a == "ime") {  // the PC's input method: the badge that shows its mode switches it
+            RC_LOGI("Keyboard: asked the PC to switch its input method");
+            if (m_out.imeToggle) m_out.imeToggle();
         } else if (a == "undo" || a == "cut" || a == "copy" || a == "paste" || a == "selall") {
             const uint16_t letter = a == "undo" ? 'Z' : a == "cut" ? 'X' : a == "copy" ? 'C' : a == "paste" ? 'V' : 'A';
+            // Shortcut names only: what the wearer types is never written to the log.
+            RC_LOGI("Keyboard: shortcut Ctrl+%c sent to the PC", int(letter));
             Combo({VK_CTRL, letter});
+        } else if (uint16_t combo[3]{}; const int comboLen = ResolveShortcutCombo(a, combo)) {
+            if (comboLen == 2) Combo({combo[0], combo[1]});
+            else if (comboLen == 3) Combo({combo[0], combo[1], combo[2]});
+            RC_LOGI("Keyboard: shortcut %s sent to the PC (%d keys)", a.c_str(), comboLen);
+            if (a == "ctrl-alt-del") Flash("Ctrl+Alt+Del", 1.2f);
         } else if (a == "etone") {  // skin tone: none, then light to dark
             m_st.etone = m_st.etone < 4 ? m_st.etone + 1 : -1;
             Save();
@@ -1536,11 +1804,11 @@ void Keyboard::Press(const Key& k, bool quiet) {
             if (m_out.hide) m_out.hide();
         }
     }
-    if ((k.ch || k.sym) && m_st.shift) {
+    if ((k.ch || k.sym || k.ins) && m_st.shift) {
         if (ShiftHeld()) m_shiftTyped = true;  // Shift held down with the other hand: on until it's let go
         else m_st.shift = false;
     }
-    if (m_st.fn && k.act != "fn" && k.act != "ctrl" && k.act != "alt-mod" && k.act != "shift" && k.act != "caps" &&
+    if (m_st.fn && k.act != "fn" && k.act != "ctrl" && k.act != "alt-mod" && k.act != "super" && k.act != "shift" && k.act != "caps" &&
         !m_st.locks.count("fn"))
         m_st.fn = false;  // Fn is for one key
     if ((m_st.ctrl || m_st.altm || m_st.meta) && k.act != "ctrl" && k.act != "alt-mod" && k.act != "super" && k.act != "shift" &&
@@ -1790,7 +2058,7 @@ std::string Keyboard::Compose() const {
 bool Keyboard::ComposePress(const Key& k) {
     const Lang& lang = Data::Get().Language(m_st.lang);
     if (lang.ime != "ko" && lang.ime != "vi") return false;
-    const bool mods = m_st.ctrl || m_st.altm || m_st.meta;
+    const bool mods = m_st.ctrl || m_st.altm || m_st.meta || m_st.fn;
     auto update = [&] {
         const std::string now = Compose();
         ReplaceTyped(Length(m_composed), now);
@@ -1805,7 +2073,7 @@ bool Keyboard::ComposePress(const Key& k) {
         }
         return true;
     }
-    if (k.act == "back" && !m_units.empty()) {
+    if (k.act == "back" && !mods && !m_units.empty()) {
         m_units.pop_back();
         update();
         if (m_units.empty()) m_composed.clear();
@@ -1824,16 +2092,31 @@ bool Keyboard::ComposePress(const Key& k) {
 
 std::string Keyboard::SwipeLang() const {
     const Lang& lang = Data::Get().Language(m_st.lang);
-    if (lang.kana || lang.romaji || !lang.ime.empty()) return "";
+    if (lang.kana || lang.romaji || !lang.ime.empty() || lang.flick) return "";
     const std::string code = lang.code.substr(0, lang.code.find('-'));
     if (!m_decoder) return "";
-    std::lock_guard<std::mutex> l(m_decoder->Lock());
-    return m_decoder->Available(code) ? code : "";
+    // The warming worker parses the word list and builds the index: never do that here (this
+    // runs on the render thread). Answer from its last result, the language being warmed right
+    // now, or what was checked last.
+    {
+        std::lock_guard<std::mutex> wl(m_warmLock);
+        if (m_warmDoneCode == code) return m_warmDoneOk ? code : "";
+        if (m_warmActive == code || (m_warmWanted && m_warmPendingCode == code)) return code;
+    }
+    std::unique_lock<std::recursive_mutex> l(m_decoder->Lock(), std::try_to_lock);
+    if (!l.owns_lock()) {
+        if (m_swipeCodeOk && m_swipeCode == code) return code;
+        return "";
+    }
+    const bool ok = m_decoder->Available(code);
+    m_swipeCode = code;
+    m_swipeCodeOk = ok;
+    return ok ? code : "";
 }
 
 bool Keyboard::SwipeReady(const Key& k) const {
     return !DirectVkActive() && m_st.swipe && k.ch && m_st.page == "abc" && m_st.alt < 0 &&
-           !(m_st.ctrl || m_st.altm || m_st.meta) && !SwipeLang().empty();
+           !(m_st.ctrl || m_st.altm || m_st.meta || m_st.fn) && !SwipeLang().empty();
 }
 
 float Keyboard::KeyW() const {
@@ -1851,7 +2134,7 @@ bool Keyboard::RealSwipe(Swipe& sw) const {
     if (sw.real) return true;
     float length = 0;
     for (size_t i = 1; i < sw.pts.size(); i++) length += std::hypot(sw.pts[i].x - sw.pts[i - 1].x, sw.pts[i].y - sw.pts[i - 1].y);
-    if (sw.keys.size() >= 2 && length >= KeyW() * 1.3f) sw.real = true;
+    if (kb::IsSwipeTrajectory(sw.keys.size(), length, KeyW())) sw.real = true;
     return sw.real;
 }
 
@@ -1889,17 +2172,67 @@ std::map<std::string, Pt> Keyboard::SwipeKeys(float* kw) const {
 }
 
 void Keyboard::WarmSwipe() {
-    // Warming parses the whole word list into a resident index (~10 MB for en), so
-    // skip it when the user has swipe typing off. ConfChanged() has already copied
-    // m_conf.swipe into m_st by the time Init() gets here.
+    // Warming parses the whole word list into a resident index (~10 MB for en): that runs on a
+    // worker thread, never on the render thread. A newer request replaces one still waiting;
+    // the index remembers which language and keys it was built for. Swipe off: nothing to do.
     if (!m_decoder || !m_st.swipe) return;
-    const std::string lang2 = SwipeLang();
-    if (!lang2.empty()) {
-        const auto keys = SwipeKeys(nullptr);
-        m_decoder->Warm(lang2, keys);
+    const Lang& lang = Data::Get().Language(m_st.lang);
+    if (lang.kana || lang.romaji || !lang.ime.empty() || lang.flick) return;
+    const std::string code = lang.code.substr(0, lang.code.find('-'));
+    // Off the letters page the swipe button still asks whether this language has a word list:
+    // an empty key map warms just that answer (Decoder::Warm skips the index build for it)
+    auto keys = m_st.page == "abc" ? SwipeKeys(nullptr) : std::map<std::string, Pt>{};
+    if (keys.empty() && !m_swipeProbe) return;
+    {
+        std::lock_guard<std::mutex> l(m_warmLock);
+        m_warmPendingCode = code;
+        m_warmPendingKeys = std::move(keys);
+        m_warmWanted = true;
     }
-    if (lang2 != "en") {
-        m_decoder->Warm("en", {});
+    if (!m_warmThread.joinable()) m_warmThread = std::thread([this] { WarmLoop(); });
+    m_warmCv.notify_one();
+}
+
+void Keyboard::WarmLoop() {
+    for (;;) {
+        std::string code;
+        std::map<std::string, Pt> keys;
+        {
+            std::unique_lock<std::mutex> l(m_warmLock);
+            m_warmCv.wait(l, [this] { return m_warmStop || m_warmWanted; });
+            if (m_warmStop) return;
+            code = std::move(m_warmPendingCode);
+            keys = std::move(m_warmPendingKeys);
+            m_warmPendingCode.clear();
+            m_warmPendingKeys.clear();
+            m_warmWanted = false;
+            m_warmActive = code;
+        }
+        if (!code.empty() && m_decoder) {
+            m_decoder->Warm(code, keys);
+            bool ok = false;
+            {
+                std::lock_guard<std::recursive_mutex> dl(m_decoder->Lock());
+                ok = m_decoder->Available(code);  // (cached by now: no parse)
+            }
+            {
+                std::lock_guard<std::mutex> l(m_warmLock);
+                m_warmDoneCode = code;
+                m_warmDoneOk = ok;
+            }
+            if (code != "en") {  // English is the fallback for the languages without a list of their own
+                bool more = false;
+                {
+                    std::lock_guard<std::mutex> l(m_warmLock);
+                    more = m_warmWanted || m_warmStop;
+                }
+                if (!more) m_decoder->Warm("en", {});
+            }
+        }
+        {
+            std::lock_guard<std::mutex> l(m_warmLock);
+            if (m_warmActive == code) m_warmActive.clear();
+        }
     }
 }
 
@@ -1915,16 +2248,16 @@ void Keyboard::FinishSwipe(int sl, float now) {
     const bool hasStart = sw->start >= 0 && sw->start < int(m_items.size());
     const Key start = hasStart ? m_items[sw->start].k : Key{};
     // a tap where the ray drifted a little is still a tap: only a real sweep counts as a swipe
-    if (sw->keys.size() < 2 || length < kw * 1.3f || (sw->keys.size() < 3 && length < kw * 2.0f)) {
+    if (!kb::IsSwipeTrajectory(sw->keys.size(), length, kw)) {
         if (hasStart) {
-            m_slots[sl].pressedUntil = now + 0.09f;
+            m_slots[sl].pressedUntil = now + 0.11f;
             Press(start, true);  // (its click already played when it was pressed)
         }
         return;
     }
     const Data& d = Data::Get();
     const Lang& lang = d.Language(m_st.lang);
-    const bool langSupportsSwipe = !lang.kana && !lang.romaji && lang.ime.empty();
+    const bool langSupportsSwipe = !lang.kana && !lang.romaji && lang.ime.empty() && !lang.flick;
     const std::string code = langSupportsSwipe ? lang.code.substr(0, lang.code.find('-')) : "";
     if (!m_decoder || code.empty()) {
         if (hasStart) Press(start, true);
@@ -1933,7 +2266,7 @@ void Keyboard::FinishSwipe(int sl, float now) {
     bool avail = false;
     std::vector<std::string> words;
     {
-        std::lock_guard<std::mutex> l(m_decoder->Lock());
+        std::lock_guard<std::recursive_mutex> l(m_decoder->Lock());
         avail = m_decoder->Available(code);
         if (avail) words = m_decoder->Decode(code, sw->pts, keys, kw);
     }
@@ -1944,6 +2277,7 @@ void Keyboard::FinishSwipe(int sl, float now) {
     m_previewWord.clear();
     if (words.empty()) {
         Flash("Didn't catch that word");
+        Sound(false);
         return;
     }
     for (std::string& w : words) {  // Shift / Caps Lock apply to swiped words too
@@ -1993,10 +2327,10 @@ void Keyboard::PickSuggestion(int i) {
     if (m_st.shift && !m_st.caps) m_st.shift = false;
 }
 
-void Keyboard::NoteWord(const Key& k) {
+void Keyboard::NoteWord(const Key& k, const std::string& typed) {
     if (!m_st.words || DirectVkActive()) return;
     const Data& d = Data::Get();
-    const std::string c = k.ch ? CharFor(k) : "";
+    const std::string c = k.ch ? (typed.empty() ? CharFor(k) : typed) : "";
     if (Length(c) == 1 && (d.IsAlpha(c) || c == "'") && !(m_st.ctrl || m_st.altm || m_st.meta)) {
         m_curWord += c;
     } else if (k.act == "back") {
@@ -2009,6 +2343,22 @@ void Keyboard::NoteWord(const Key& k) {
     } else {
         m_curWord.clear();
     }
+    m_wordMode = "type";
+    m_wordSel = -1;
+    m_wordsDue = true;
+}
+
+void Keyboard::NoteWordReplaceLast(const std::string& c) {
+    // a held key turned the character just typed into another (a → A, , → <): the word
+    // being typed ends with the one that's really there now
+    if (!m_st.words || DirectVkActive() || m_curWord.empty() || Length(c) != 1) return;
+    const Data& d = Data::Get();
+    if (!(d.IsAlpha(c) || c == "'")) return;
+    auto cs = Chars(m_curWord);
+    if (cs.empty()) return;
+    cs.back() = c;
+    m_curWord.clear();
+    for (const auto& x : cs) m_curWord += x;
     m_wordMode = "type";
     m_wordSel = -1;
     m_wordsDue = true;
@@ -2030,11 +2380,11 @@ void Keyboard::UpdateWords(float now) {
         if ((now < m_previewT || now - m_previewT > 0.12f) && sw->pts.size() != lastPreviewN) {
             const Data& d = Data::Get();
             const Lang& lang = d.Language(m_st.lang);
-            if (!lang.kana && !lang.romaji && lang.ime.empty()) {
+            if (!lang.kana && !lang.romaji && lang.ime.empty() && !lang.flick) {
                 const std::string code = lang.code.substr(0, lang.code.find('-'));
                 float kw = 60.f;
                 const auto keys = SwipeKeys(&kw);
-                std::unique_lock<std::mutex> tryLock(m_decoder->Lock(), std::try_to_lock);
+                std::unique_lock<std::recursive_mutex> tryLock(m_decoder->Lock(), std::try_to_lock);
                 if (tryLock.owns_lock()) {
                     const bool avail = m_decoder->Available(code);
                     if (avail) {
@@ -2065,7 +2415,7 @@ void Keyboard::UpdateWords(float now) {
         }
         const Data& d = Data::Get();
         const Lang& lang = d.Language(m_st.lang);
-        if (lang.kana || lang.romaji || !lang.ime.empty()) {
+        if (lang.kana || lang.romaji || !lang.ime.empty() || lang.flick) {
             m_wordsDue = false;
             m_wordList = {m_curWord};
             return;
@@ -2078,7 +2428,7 @@ void Keyboard::UpdateWords(float now) {
         const bool firstUpper = !first.empty() && d.LowerWord(first) != first;
         std::vector<std::string> rawComps;
         {
-            std::unique_lock<std::mutex> tryLock(m_decoder->Lock(), std::try_to_lock);
+            std::unique_lock<std::recursive_mutex> tryLock(m_decoder->Lock(), std::try_to_lock);
             if (!tryLock.owns_lock()) return;  // retry next frame instead of stalling the VR render thread
             m_wordsDue = false;
             if (m_decoder->Available(code)) rawComps = m_decoder->Completions(code, low, 2);

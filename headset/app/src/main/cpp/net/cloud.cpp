@@ -190,7 +190,7 @@ void Cloud::CancelSignIn() {
 
 void Cloud::SignOut() {
     m_signInRequested = false;
-    std::lock_guard refreshLock(m_refreshMutex);
+    std::unique_lock refreshLock(m_refreshMutex, std::try_to_lock);
     std::string refresh;
     std::function<void(const std::string&, const std::string&)> persist;
     {
@@ -209,7 +209,22 @@ void Cloud::SignOut() {
         m_codeExpiry = 0;
         m_state = SignInState::SignedOut;
     }
-    if (persist && m_running) persist("", "");
+    if (refreshLock.owns_lock()) {
+        if (persist && m_running) persist("", "");
+        refreshLock.unlock();
+    } else if (persist && m_running) {
+        // EnsureAccess() holds m_refreshMutex across a blocking HTTP refresh; never stall the
+        // UI/render thread waiting for it. Serialize the disk clear on m_requestThread instead.
+        EnqueueRequest([this, persist] {
+            std::lock_guard deferredRefreshLock(m_refreshMutex);
+            bool stillSignedOut = false;
+            {
+                std::lock_guard lock(m_mutex);
+                stillSignedOut = m_refresh.empty() && m_state != SignInState::SignedIn;
+            }
+            if (stillSignedOut && m_running) persist("", "");
+        });
+    }
     if (!refresh.empty()) EnqueueRequest([this, refresh] { Api("POST", "/auth/logout", json{{"refreshToken", refresh}}); });
 }
 
@@ -404,27 +419,33 @@ void Cloud::Run() {
                 std::function<void(const std::string&, const std::string&)> persist;
                 bool committed = false;
                 {
-                    std::lock_guard lock(m_mutex);
-                    if (m_deviceCode == deviceCode && m_state == SignInState::WaitingForApproval) {
-                        m_access = access;
-                        m_refresh = JsonStr(r, "refreshToken");
-                        const int64_t windowSec = ComputeCloudAccessWindowSec(JsonInt64(r, "expiresIn", 3600));
-                        m_accessExpiry = rc::NowNs() + windowSec * 1'000'000'000LL;
-                        const json user = JsonObj(r, "user");
-                        m_userName = JsonStr(user, "name");
-                        m_deviceCode.clear();
-                        m_userCode.clear();
-                        m_verificationUrl.clear();
-                        m_error.clear();
-                        refresh = m_refresh;
-                        name = m_userName;
-                        persist = m_persist;
-                        m_state = SignInState::SignedIn;
-                        committed = true;
+                    // Serialize device-flow token commit + persist() with SignOut()/EnsureAccess()
+                    // (lock order: m_refreshMutex before m_mutex) so a concurrent SignOut cannot
+                    // be overwritten on disk by stale credentials.
+                    std::lock_guard refreshLock(m_refreshMutex);
+                    {
+                        std::lock_guard lock(m_mutex);
+                        if (m_deviceCode == deviceCode && m_state == SignInState::WaitingForApproval) {
+                            m_access = access;
+                            m_refresh = JsonStr(r, "refreshToken");
+                            const int64_t windowSec = ComputeCloudAccessWindowSec(JsonInt64(r, "expiresIn", 3600));
+                            m_accessExpiry = rc::NowNs() + windowSec * 1'000'000'000LL;
+                            const json user = JsonObj(r, "user");
+                            m_userName = JsonStr(user, "name");
+                            m_deviceCode.clear();
+                            m_userCode.clear();
+                            m_verificationUrl.clear();
+                            m_error.clear();
+                            refresh = m_refresh;
+                            name = m_userName;
+                            persist = m_persist;
+                            m_state = SignInState::SignedIn;
+                            committed = true;
+                        }
                     }
+                    if (committed && persist && m_running) persist(refresh, name);
                 }
                 if (committed) {
-                    if (persist && m_running) persist(refresh, name);
                     m_refreshNow = true;
                 }
             } else if (JsonStr(r, "error") == "expired_token") {

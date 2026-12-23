@@ -56,13 +56,17 @@ float2 ExpectedPixels(uint2 block) {
     const float localX = float(eye == 1 ? block.x - eyeBlocks : block.x);
     const float2 c = float2(eye * eyeW + (localX + 0.5) * 32.0, (float(block.y) + 0.5) * 32.0);
     const float4 f = fov[eye];
+    const float fovW = f.x + f.y;
+    const float fovH = f.z + f.w;
+    if (!(fovW > 1e-4) || !(fovH > 1e-4)) return float2(0, 0);
     const float u = (c.x - eye * eyeW) / eyeW, v = c.y / size.y;
-    const float3 ray = float3(-f.x + u * (f.x + f.y), f.z - v * (f.z + f.w), -1.0);
+    const float3 ray = float3(-f.x + u * fovW, f.z - v * fovH, -1.0);
     const float3 r = float3(dot(turn0.xyz, ray), dot(turn1.xyz, ray), dot(turn2.xyz, ray));
-    if (r.z > -0.05) return float2(0, 0);
+    if (!(r.z <= -0.05)) return float2(0, 0);
     const float tx = r.x / -r.z, ty = r.y / -r.z;
-    const float un = (tx + f.x) / (f.x + f.y), vn = (f.z - ty) / (f.z + f.w);
-    return float2((un - u) * eyeW, (vn - v) * size.y);
+    const float un = (tx + f.x) / fovW, vn = (f.z - ty) / fovH;
+    const float2 expected = float2((un - u) * eyeW, (vn - v) * size.y);
+    return all(isfinite(expected)) ? expected : float2(0, 0);
 }
 // The other eye's picture is no match. The current block chooses the eye; a shifted window
 // never does. Coordinates are pixels of an image size / scale.
@@ -362,6 +366,8 @@ bool MotionEstimator::Init(ID3D11Device* device, uint32_t width, uint32_t height
         m_median = {};
         m_field = {};
         for (auto& staging : m_staging) staging.Reset();
+        for (auto& query : m_readQuery) query.Reset();
+        m_device.Reset();
         m_width = m_height = 0;
         m_quarterW = m_quarterH = 0;
         m_sixteenthW = m_sixteenthH = 0;
@@ -369,7 +375,6 @@ bool MotionEstimator::Init(ID3D11Device* device, uint32_t width, uint32_t height
         Reset();
     };
     clearResources();
-    m_device.Reset();
     if (!device || width < kBlockSize * 2 || height < kBlockSize) return false;
     m_device = device;
     m_width = width;
@@ -493,7 +498,8 @@ void MotionEstimator::Decode(const D3D11_MAPPED_SUBRESOURCE& map, std::vector<fl
         const auto* row =
             reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(map.pData) + size_t(y) * map.RowPitch);
         for (uint32_t x = 0; x < m_gridWidth * 2; x++) {
-            out[size_t(y) * m_gridWidth * 2 + x] = DecodeMotionHalf(row[x]);
+            const float v = DecodeMotionHalf(row[x]);
+            out[size_t(y) * m_gridWidth * 2 + x] = std::isfinite(v) ? v : 0.0f;
         }
     }
 }

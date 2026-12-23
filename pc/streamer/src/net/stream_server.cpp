@@ -39,10 +39,15 @@ void EvictEarliest(Map& m) {
 // thing the user is currently looking at (and therefore what the approval is bound to).
 constexpr int64_t kPromptNs = 15'000'000'000LL;
 
-// Optional A/B override for UDP IP TOS / DSCP (default 0xB8 = DSCP EF / WMM AC_VO;
-// e.g. 0x80 = CS4 / AC_VI, 0x88 = AF41 / AC_VI, 0x00 = AC_BE).
+// Cap on the per-device maps (keyed by strings off the network) kept by PruneDeviceState.
+constexpr size_t kMaxDevices = 64;
+
+// Optional A/B override for UDP IP TOS / DSCP (default 0x88 = DSCP AF41 / WMM AC_VI;
+// e.g. 0xB8 = DSCP EF / AC_VO, 0x80 = CS4 / AC_VI, 0x00 = AC_BE).
+// Not EF (0xB8): 100-200 Mbps video bursts land in the voice queue, which Wi-Fi 5/6
+// routers give the shortest TXOP and shallowest hardware queue - tail drops and jitter.
 int StreamDscpTos() {
-    constexpr int kDefaultTos = 0xB8;
+    constexpr int kDefaultTos = 0x88;
     std::string raw;
 #ifdef _WIN32
     char* buf = nullptr;
@@ -69,19 +74,27 @@ int StreamDscpTos() {
 StreamServer::~StreamServer() { Stop(); }
 
 bool StreamServer::Start() {
-    if (m_running || m_receiveThread.joinable() || m_discoveryThread.joinable() || m_discoveryV6Thread.joinable())
+    if (m_running || m_receiveThread.joinable() || m_discoveryThread.joinable() || m_discoveryV6Thread.joinable() ||
+        m_teardown.Running())
         return false;
     rc::NetInit();
+    // R32 P0-4: App::Start calls this once and nothing restarts the server, but a restart after a Stop
+    // that had to leave the handle open (a session still holding it) would re-bind underneath that
+    // session - UdpSocket::Open closes first. Say so instead of silently writing into another socket.
+    if (m_socket.IsOpen())
+        RC_LOGW("Stream server: starting while the stream socket is still held open (%zu reference(s))",
+                size_t(m_streamSocket.use_count()) - 1);
     if (!m_socket.Open(rc::kStreamPort)) {
         RC_LOGW("Stream port %u busy, using an ephemeral port", rc::kStreamPort);
         if (!m_socket.Open(0)) return false;
     }
     m_socket.SetBuffers(8 << 20, 8 << 20);  // absorb high-res IDR bursts without kernel send drops
     const int dscpTos = StreamDscpTos();
-    m_socket.SetTos(dscpTos);  // default 0xB8 (DSCP EF); override via RINCAST_DSCP_TOS for WMM A/B
-    if (dscpTos != 0xB8) RC_LOGI("Stream server: experimental DSCP/TOS override = 0x%02X", dscpTos);
+    m_socket.SetTos(dscpTos);  // default 0x88 (DSCP AF41 / WMM AC_VI); override via RINCAST_DSCP_TOS for WMM A/B
+    if (dscpTos != 0x88) RC_LOGI("Stream server: experimental DSCP/TOS override = 0x%02X", dscpTos);
     if (!m_discovery.Open(rc::kDiscoveryPort, true, true)) RC_LOGW("Discovery port %u busy", rc::kDiscoveryPort);
     if (!m_discoveryV6.OpenV6(rc::kDiscoveryPort, true)) RC_LOGW("IPv6 discovery port %u busy", rc::kDiscoveryPort);
+    m_teardown.Start();
     m_running = true;
     m_receiveThread = std::thread([this] { ReceiveLoop(); });
     if (m_discovery.IsOpen()) m_discoveryThread = std::thread([this] { DiscoveryLoop(); });
@@ -102,15 +115,41 @@ void StreamServer::Stop() {
     // receive thread and can install a new session at any moment, so tearing the session down
     // first leaves a window in which a fresh session is created and then has its socket closed
     // under it. Every loop waits on RecvFrom with a timeout (2 ms, 250 ms), so they notice
-    // m_running on their own within a quarter second; ClientSession::Close has already joined the
-    // session's own threads, so after these joins nothing else holds the sockets.
+    // m_running on their own within a quarter second.
     if (m_receiveThread.joinable()) m_receiveThread.join();
     if (m_discoveryThread.joinable()) m_discoveryThread.join();
     if (m_discoveryV6Thread.joinable()) m_discoveryV6Thread.join();
+    // With no receive/discovery thread left, nothing can enqueue more teardown work. Queue the
+    // last session's shutdown, then drain and join the teardown thread while the socket is still
+    // open: Close sends Disconnect and destroys the streams that transmit on it.
     DisconnectActive("server_shutdown");
-    m_socket.Close();
+    m_teardown.Stop();
+    // R32 P0-4: that last sentence was the broken assumption. Draining the queue does not mean the
+    // session's threads are done: Close hands its streams to the retire pool precisely because their
+    // destructors may block for seconds, and App::OnSessionEnded / the UI handlers keep a shared_ptr of
+    // their own and can still send control messages. So: wait for the pool with a bound, then let the
+    // last holder close the socket instead of pulling the handle out from under a live sender (Windows
+    // recycles socket numbers, so a late send on a closed handle can land in an unrelated socket).
+    // Worst case bound: kRetireWaitMs (5000 ms, net/teardown_queue.h) for the pool, and one socket
+    // handle that stays open until the last session reference goes - a detached pool thread, or the
+    // deliberately leaked session of ClientSession::Close when its worker never returned.
+    if (!RetirePool::Global().WaitIdle(kRetireWaitMs))
+        RC_LOGW("Stream server: retired streams still running after %d ms", kRetireWaitMs);
+    if (m_socket.IsOpen()) {
+        if (m_streamSocket.use_count() == 1) {
+            m_socket.Close();
+        } else {
+            RC_LOGW("Stream server: %zu session reference(s) still hold the stream socket, its last owner closes it",
+                    size_t(m_streamSocket.use_count()) - 1);
+        }
+    }
+    // Discovery belongs to this object alone: both loops are joined above and no session ever
+    // transmits on them.
     m_discovery.Close();
     m_discoveryV6.Close();
+    // Only a task of this queue could have stopped it from inside itself, and no code path does that;
+    // if it ever happens, the drain above may still be running on a thread nobody joined.
+    if (m_teardown.SelfStopped()) RC_LOGW("Stream server: the teardown queue stopped on its own worker");
 }
 
 std::shared_ptr<ClientSession> StreamServer::ActiveSession() {
@@ -118,15 +157,32 @@ std::shared_ptr<ClientSession> StreamServer::ActiveSession() {
     return m_session;
 }
 
+void StreamServer::ScheduleTeardown(std::function<void()> task) {
+    if (!task) return;
+    m_teardown.Post([task = std::move(task)] {
+        try {
+            task();
+        } catch (const std::exception& e) {
+            RC_LOGW("Session teardown failed: %s", e.what());
+        } catch (...) {
+            RC_LOGW("Session teardown failed");
+        }
+    });
+}
+
 void StreamServer::DisconnectActive(const std::string& reason) {
     std::shared_ptr<ClientSession> s;
     {
         std::lock_guard lock(m_mutex);
         s = std::move(m_session);
-    }
-    if (s) {
-        s->Close(reason);
-        App::Get().OnSessionEnded(s.get(), reason);
+        if (!s) return;
+        // Close + OnSessionEnded wait for the session's worker thread; never do that on the receive
+        // or discovery thread, or a wedged old session blocks Hello handling and reconnect for good.
+        // Post under m_mutex so a concurrent Stop() cannot drain m_teardown before this task is queued.
+        ScheduleTeardown([s, reason] {
+            s->Close(reason);
+            App::Get().OnSessionEnded(s.get(), reason);
+        });
     }
 }
 
@@ -177,7 +233,9 @@ void StreamServer::PruneDeviceState(int64_t now) {
     }
     for (auto it = m_askedAt.begin(); it != m_askedAt.end();) {
         if (now - it->second > keepNs) {
-            m_approvalKey.erase(it->first);
+            // An "Allow" just clicked stays valid for its whole window: its approval key is
+            // the identity binding HelloIsTrusted checks, so keep it while m_approved holds it.
+            if (m_approved.find(it->first) == m_approved.end()) m_approvalKey.erase(it->first);
             m_promptedAt.erase(it->first);
             it = m_askedAt.erase(it);
         } else {
@@ -188,7 +246,7 @@ void StreamServer::PruneDeviceState(int64_t now) {
         it = now - it->second > keepNs ? m_promptedAt.erase(it) : std::next(it);
     }
     for (auto it = m_approvalKey.begin(); it != m_approvalKey.end();) {
-        it = m_askedAt.count(it->first) ? std::next(it) : m_approvalKey.erase(it);
+        it = (m_askedAt.count(it->first) || m_approved.count(it->first)) ? std::next(it) : m_approvalKey.erase(it);
     }
     for (auto it = m_cloudSessions.begin(); it != m_cloudSessions.end();) {
         it = it->second.expiresNs < now ? m_cloudSessions.erase(it) : std::next(it);
@@ -196,11 +254,13 @@ void StreamServer::PruneDeviceState(int64_t now) {
     // Backstop for a clock that jumped backwards (deadlines then look far in the future) and
     // for a flood inside the window above. Dropping an entry only costs that device one more
     // round of "ask again", so the policy is simply: keep the newest handful.
-    const size_t kMaxDevices = 64;
     while (m_askedAt.size() > kMaxDevices) {
-        auto oldest = m_askedAt.begin();
-        for (auto it = std::next(oldest); it != m_askedAt.end(); ++it)
-            if (it->second < oldest->second) oldest = it;
+        auto oldest = m_askedAt.end();
+        for (auto it = m_askedAt.begin(); it != m_askedAt.end(); ++it) {
+            if (m_approved.count(it->first)) continue;  // never drop an approved device's binding
+            if (oldest == m_askedAt.end() || it->second < oldest->second) oldest = it;
+        }
+        if (oldest == m_askedAt.end()) break;
         m_approvalKey.erase(oldest->first);
         m_promptedAt.erase(oldest->first);
         m_askedAt.erase(oldest);
@@ -340,6 +400,10 @@ void StreamServer::HandleHello(const uint8_t* data, size_t size, const rc::NetAd
                            "RinCast Streamer on your PC.");
                 return;
             }
+            // The periodic prune runs at most once per 10 s; a flood of fresh device IDs inside
+            // that window would otherwise grow m_askedAt without bound, so trim before adding.
+            if (m_askedAt.size() >= kMaxDevices && m_askedAt.find(info.deviceId) == m_askedAt.end())
+                PruneDeviceState(now);
             m_approvalKey[info.deviceId] = NextApprovalKey(bound, info.deviceKey);
             m_askedAt[info.deviceId] = now;
             auto& last = m_promptedAt[info.deviceId];
@@ -425,33 +489,59 @@ void StreamServer::HandleHello(const uint8_t* data, size_t size, const rc::NetAd
     // A VPN needs no account, but its tunnel leaves less room per packet (Tailscale: 1280 bytes).
     const bool vpn = !remote && !from.v6 && rc::RoutesThroughTunnel(from.ip);
     const size_t mtu = remote || vpn ? rc::kMaxDatagramWan : rc::kMaxDatagramLan;
+    // R32 P0-4: the connection keeps the raw pointer rc::Connection was built for, and the session keeps
+    // a reference-counted one, so the socket object cannot die while this session's threads still send.
     auto connection = std::make_unique<rc::Connection>(&m_socket, from, hs.sessionId, keys, true, mtu);
-    auto session = std::make_shared<ClientSession>(std::move(connection), info, pkHex, welcomeBytes, remote, vpn);
+    auto session =
+        std::make_shared<ClientSession>(std::move(connection), info, pkHex, welcomeBytes, remote, vpn, m_streamSocket);
     m_handshakes.erase(pkHex);
     if (!info.cloudSession.empty()) m_cloudSessions.erase(info.cloudSession);
     m_approved.erase(info.deviceId);
     auto previous = std::move(m_session);
-    lock.unlock();
-
-    if (previous) {
-        previous->Close("replaced");
-        App::Get().OnSessionEnded(previous.get(), "replaced");
-    }
-    lock.lock();
     if (!m_running) {
         lock.unlock();
+        if (previous) {
+            ScheduleTeardown([previous]() {
+                previous->Close("server_shutdown");
+                App::Get().OnSessionEnded(previous.get(), "server_shutdown");
+            });
+        }
         return;
     }
     m_session = session;
+    (void)authorized;
+    // Post under m_mutex (matching DisconnectActive) so a concurrent DisconnectActive cannot enqueue
+    // session->Close() ahead of this handover task and leave `previous` running past global cleanup.
+    // One queued task for the whole handover (R32 P1-6), posted only once m_session is this session so
+    // the task can tell a completed handover from a superseded one. App::OnSessionEnded is the
+    // disconnect report - it drops the streaming flag, clears the face-share cache and pushes
+    // "connected: false" - and on a handover the OnSessionStarted below replaces it a moment later, so
+    // the two tasks of the old code used to flash a disconnect through the UI for a headset that never
+    // went away. Close of the old session stays first either way.
+    ScheduleTeardown([this, previous, session]() {
+        if (previous) {
+            // R32 P1-6: marked before Close, which is where the headset-wide side effects live (bridge
+            // flag, default audio devices, released input): a real disconnect runs them, a replaced
+            // session must not, because the replacement's Start is queued right behind it and would be
+            // undone. Thread order is the queue's, not the receive thread's, so the mark cannot race
+            // with the Close below.
+            previous->MarkReplaced();
+            previous->Close("replaced");
+        }
+        // Anything but "still running and still the active session" - the server stopped, or a newer
+        // Hello superseded this one while the old session was being closed - means the previous session
+        // really did end, and this one must not start.
+        const bool live = m_running.load() && ActiveSession() == session;
+        if (previous && !live) App::Get().OnSessionEnded(previous.get(), "replaced");
+        if (!live) return;
+        session->Start();
+        if (ActiveSession() == session) App::Get().OnSessionStarted(session.get());
+    });
     lock.unlock();
 
     m_socket.SendTo(from, welcomeBytes.data(), welcomeBytes.size());
     RC_LOGI("Headset %s (%s) connected from %s%s", info.deviceName.c_str(), info.model.c_str(),
             from.ToString().c_str(), remote ? " [remote]" : "");
-    (void)authorized;
-    if (ActiveSession() != session) return;
-    session->Start();
-    if (ActiveSession() == session) App::Get().OnSessionStarted(session.get());
 }
 
 void StreamServer::ReceiveLoop() {

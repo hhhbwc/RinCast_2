@@ -937,9 +937,12 @@ std::vector<Row> Data::RowsFor(const std::string& layoutIn, const std::string& p
         }
         while (int(rows.size()) < kLangRows) rows.push_back({Spacer(U / kLangCols)});
         if (pages > 1) {
-            Key l = pickKey("", U / 8, "lpage:-1", false), r = pickKey("", U / 8, "lpage:+1", false);
+            Key l = pickKey("", U / 8, pg > 0 ? "lpage:-1" : "noop", false),
+                r = pickKey("", U / 8, pg < pages - 1 ? "lpage:+1" : "noop", false);
             l.icon = "left";
             r.icon = "right";
+            l.off = pg == 0;
+            r.off = pg >= pages - 1;
             l.pick.reset();
             r.pick.reset();
             Key n = pickKey(std::to_string(pg + 1) + " / " + std::to_string(pages), U / 6, "noop", false);
@@ -955,7 +958,7 @@ std::vector<Row> Data::RowsFor(const std::string& layoutIn, const std::string& p
         for (Row& r : rows) Fit(r, U);
         return rows;
     }
-    if (lang.kana) layout = "minimal";
+    if (lang.kana || lang.flick) layout = "minimal";  // Flick's digits and symbols use the compact 11-unit rows
     const bool mini = layout == "minimal";
     const float f = mini ? 11.f / 15 : 1.0f, cw = mini ? 1.1f : 1.5f;
     const float s = 15.f / 11 * f;
@@ -1008,10 +1011,33 @@ Row Data::BarItems(const State& st) const {
     curve.off = !st.curved;
     Key panel = b("panel", "panel", "Backdrop");
     panel.off = !st.panel;
+    auto t = [](const std::string& act, const std::string& label, const std::string& tip, bool wide = true) {
+        Key k = K(label, 0.95f);
+        k.bar = true;
+        k.act = act;
+        k.tip = tip;
+        k.wide = wide;
+        k.fitlabel = true;
+        return k;
+    };
     // (BetterFrame's voice typing button isn't here: RinCast has no voice typing)
-    return {b("undo", "undo", "Undo"), b("cut", "cut", "Cut"), b("copy", "copy", "Copy"), b("paste", "paste", "Paste"),
-            b("selall", "selall", "Select all"), Spacer(0.5f), minimal, full, advanced, Spacer(0.5f),
+    // Ctrl+Alt+Del sits by itself between the layout switches and Recenter, a gap either side,
+    // so no neighbouring common key can be hit instead of it
+    Row bar{b("undo", "undo", "Undo"), b("cut", "cut", "Cut"), b("copy", "copy", "Copy"), b("paste", "paste", "Paste"),
+            b("selall", "selall", "Select all"), Spacer(0.5f),
+            t("win-v", "Win+V", "Clipboard history (Win+V)"), Spacer(0.5f),
+            minimal, full, advanced, Spacer(0.75f),
+            t("ctrl-alt-del", "Ctrl+Alt+Del", "Send Ctrl+Alt+Del"), Spacer(0.75f),
             b("recenter", "recenter", "Recenter"), Spacer(0.5f), emoji, swipe, curve, panel, b("hide", "close", "Close keyboard")};
+    // The PC's input method leads the bar once the PC has said what it is: the mode it is in,
+    // and a tap switches it over.
+    const std::string ime = ImeBadge(st.ime);
+    if (!ime.empty()) {
+        Key badge = t("ime", ime, "Input method", false);
+        badge.on = st.ime.mode == ImeMode::Native;
+        bar.insert(bar.begin(), badge);
+    }
+    return bar;
 }
 
 }  // namespace rv::kb

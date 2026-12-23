@@ -32,6 +32,7 @@ PY_GATES = [
     "test-setting-sync",
     "test-pc-video-settings",
     "test-pc-runtime-contracts",
+    "test-offline-suite-contracts",
     "test-diagnostic-logging-contracts",
     "test-decoder-contracts",
     "test-headset-layer-contracts",
@@ -41,6 +42,7 @@ PY_GATES = [
     "test-shader-coordinate-pixels",
     "test-image-effect-contracts",
     "triage",
+    "export-diagnostics",
 ]
 # Per-gate extra args; gates not listed run bare. "--out" writes its report into gate-out/.
 GATE_ARGS = {
@@ -50,10 +52,12 @@ GATE_ARGS = {
     "test-shader-coordinate-pixels": ["--out"],
     "test-image-effect-contracts": ["--selftest", "--out"],
     "triage": ["--selftest"],
+    "export-diagnostics": ["--selftest"],
 }
 NODE_CHECKS = ["app.js", "i18n.js"]
 PC_EXES = ["rincast-streamer-tests", "rincast-core-tests", "rincast-headset-tests",
-           "vr-motion-test", "json-field-test", "hello-trust-test", "portmap-test"]
+           "vr-motion-test", "json-field-test", "hello-trust-test", "portmap-test",
+           "rincast-input-ipc-test"]
 
 
 def _execute_item(name, cmd, cwd, log_dir, timeout=1200, advisory=False, env=None):

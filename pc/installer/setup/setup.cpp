@@ -19,12 +19,14 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -63,6 +65,531 @@ std::string Narrow(const std::wstring& w) {
     return s;
 }
 
+enum class Lang { En, ZhCN, ZhTW, De, Es, Fr, Ja };
+
+bool IsTraditionalChineseLocale(std::wstring_view localeName) {
+    std::wstring lower;
+    lower.reserve(localeName.size());
+    for (wchar_t c : localeName) {
+        if (c >= L'A' && c <= L'Z') c = wchar_t(c - L'A' + L'a');
+        else if (c == L'_') c = L'-';
+        lower.push_back(c);
+    }
+    return lower.find(L"zh-tw") != std::wstring::npos || lower.find(L"zh-hk") != std::wstring::npos ||
+           lower.find(L"zh-mo") != std::wstring::npos || lower.find(L"zh-hant") != std::wstring::npos;
+}
+
+Lang DetectLangFrom(LANGID langId, std::wstring_view localeName) {
+    const WORD primary = PRIMARYLANGID(langId);
+    const WORD sub = SUBLANGID(langId);
+    switch (primary) {
+        case LANG_CHINESE:
+            if (sub == SUBLANG_CHINESE_TRADITIONAL || sub == SUBLANG_CHINESE_HONGKONG ||
+                sub == SUBLANG_CHINESE_MACAU || IsTraditionalChineseLocale(localeName)) {
+                return Lang::ZhTW;
+            }
+            return Lang::ZhCN;
+        case LANG_GERMAN: return Lang::De;
+        case LANG_SPANISH: return Lang::Es;
+        case LANG_FRENCH: return Lang::Fr;
+        case LANG_JAPANESE: return Lang::Ja;
+        default: return Lang::En;
+    }
+}
+
+Lang CurrentLang() {
+    static const Lang lang = [] {
+        wchar_t locale[LOCALE_NAME_MAX_LENGTH]{};
+        GetUserDefaultLocaleName(locale, LOCALE_NAME_MAX_LENGTH);
+        return DetectLangFrom(GetUserDefaultUILanguage(), locale);
+    }();
+    return lang;
+}
+
+struct UiStrings {
+    const wchar_t* windowInstall;
+    const wchar_t* windowUninstall;
+    const wchar_t* pickFolderTitle;
+    const wchar_t* headingReinstall;
+    const wchar_t* headingUpdate;
+    const wchar_t* headingInstall;
+    const wchar_t* descUpdate;
+    const wchar_t* descInstall;
+    const wchar_t* labelFolder;
+    const wchar_t* btnChange;
+    const wchar_t* checkPublic;
+    const wchar_t* checkOpenWhenDone;
+    const wchar_t* warnClosingApps;
+    const wchar_t* btnCancel;
+    const wchar_t* btnUpdate;
+    const wchar_t* btnInstall;
+    const wchar_t* headingRemove;
+    const wchar_t* descRemove;
+    const wchar_t* warnDeleteSettings;
+    const wchar_t* checkKeepSettings;
+    const wchar_t* btnRemove;
+    const wchar_t* headingUpdating;
+    const wchar_t* headingInstalling;
+    const wchar_t* headingRemoving;
+    const wchar_t* stepStarting;
+    const wchar_t* headingUpdated;
+    const wchar_t* headingInstalled;
+    const wchar_t* descInstalled;
+    const wchar_t* linkGetQuest;
+    const wchar_t* headingRemoved;
+    const wchar_t* descRemovedKept;
+    const wchar_t* descRemovedAudioWarn;
+    const wchar_t* descRemovedDeleted;
+    const wchar_t* btnClose;
+    const wchar_t* btnOpenStreamer;
+    const wchar_t* headingPartial;
+    const wchar_t* headingInstallFailed;
+    const wchar_t* headingRemoveFailed;
+    const wchar_t* errUnknown;
+    const wchar_t* labelIssues;
+    const wchar_t* linkShowDetails;
+    const wchar_t* msgAdminRequired;
+    const wchar_t* msgMissingPayload;
+    // C++-generated user-facing lines. Everything shown on the Failed page must come from here
+    // or from the scripts; a hardcoded English literal on a zh/ja system reads as a bug report.
+    const wchar_t* msgUnpackStep;
+    const wchar_t* msgStagingFailed;
+    const wchar_t* msgDamagedSetup;
+    const wchar_t* msgInvalidDir;
+    const wchar_t* msgUninstMissing;     // {path}
+    const wchar_t* msgUninstUntrusted;   // {path}
+    const wchar_t* msgPipeFail;
+    const wchar_t* msgPsFail;
+    const wchar_t* msgPartial;
+    const wchar_t* msgStopped;           // {code}
+    const wchar_t* msgTimeout;
+};
+
+const UiStrings& StringsFor(Lang lang) {
+    static constexpr UiStrings kEn{
+        L"RinCast Setup",
+        L"Uninstall RinCast",
+        L"Install RinCast in",
+        L"Reinstall RinCast",
+        L"Update RinCast",
+        L"Install RinCast",
+        L"RinCast {old} is installed. This puts {new} in its place and keeps your settings and paired headsets.",
+        L"RinCast Streamer and its SteamVR driver. Then open RinCast on your headset to play this PC's games and use its desktop.",
+        L"Folder",
+        L"Change",
+        L"Allow headsets on Public networks\nOnly where you trust the network. You can change it in RinCast Streamer.",
+        L"Open RinCast Streamer when it's done",
+        L"RinCast Streamer and SteamVR close while this runs.",
+        L"Cancel",
+        L"Update",
+        L"Install",
+        L"Remove RinCast",
+        L"This removes RinCast Streamer, its SteamVR driver, its firewall rules and its shortcuts. RinCast on your headset stays.",
+        L"If \"Keep my settings\" is unchecked, %LOCALAPPDATA%\\RinCast (including settings.json and your PC ID) will also be deleted.",
+        L"Keep my settings\nKeep %LOCALAPPDATA%\\RinCast (settings.json, PC ID, and paired headsets) for reinstalling later.",
+        L"Remove",
+        L"Updating RinCast",
+        L"Installing RinCast",
+        L"Removing RinCast",
+        L"Starting",
+        L"RinCast is updated",
+        L"RinCast is installed",
+        L"Open RinCast on your headset and choose this PC. The first time, allow the headset here on the PC.",
+        L"Get RinCast for the headset",
+        L"RinCast was removed",
+        L"Your settings in %LOCALAPPDATA%\\RinCast stay, for installing again later.",
+        L"%LOCALAPPDATA%\\RinCast stays because the default audio devices could not be restored. replaced-audio-defaults.txt in it is what you need to undo that by hand.",
+        L"%LOCALAPPDATA%\\RinCast (settings.json and PC ID) was removed too.",
+        L"Close",
+        L"Open RinCast Streamer",
+        L"RinCast installed with issues",
+        L"RinCast wasn't installed",
+        L"RinCast wasn't removed",
+        L"Something went wrong.",
+        L"Issues ({n}):",
+        L"Show the details",
+        L"Administrator permission is required to install or remove RinCast.",
+        L"This is RinCast's setup program without RinCast in it. Download RinCast-Setup.exe again.",
+        L"Unpacking",
+        L"Could not create a secure temporary setup folder.",
+        L"This setup file is damaged. Download it again.",
+        L"Invalid install directory path.",
+        L"RinCast's uninstaller is missing from {path}.",
+        L"The install folder is writable by normal users, so the elevated uninstaller was not run from it: {path}.",
+        L"Could not create output pipe.",
+        L"PowerShell didn't start.",
+        L"RinCast was installed, but one or more setup steps failed. See details below.",
+        L"The operation stopped (code {code}).",
+        L"A setup step did not finish within 20 minutes and was stopped. Close other installers or antivirus prompts, then try again.",
+    };
+    static constexpr UiStrings kZhCN{
+        L"RinCast 安装程序",
+        L"卸载 RinCast",
+        L"选择 RinCast 安装文件夹",
+        L"重装 RinCast",
+        L"更新 RinCast",
+        L"安装 RinCast",
+        L"已安装 RinCast {old}，将更新为 {new}，你的设置和已配对头显都会保留。",
+        L"将安装 RinCast Streamer 及 SteamVR 驱动。安装完成后，在头显中打开 RinCast 即可游玩此电脑的游戏并使用桌面。",
+        L"文件夹",
+        L"更改",
+        L"允许公用网络上的头显连接\n仅在信任的网络中开启，之后也可在 RinCast Streamer 中修改。",
+        L"完成后打开 RinCast Streamer",
+        L"运行期间将关闭 RinCast Streamer 和 SteamVR。",
+        L"取消",
+        L"更新",
+        L"安装",
+        L"移除 RinCast",
+        L"将移除 RinCast Streamer、SteamVR 驱动、防火墙规则及快捷方式。头显上的 RinCast 不会被删除。",
+        L"如果取消勾选“保留我的设置”，%LOCALAPPDATA%\\RinCast（包含 settings.json 和电脑 ID）也会被一并删除。",
+        L"保留我的设置\n保留 %LOCALAPPDATA%\\RinCast（settings.json、电脑 ID 和已配对头显），方便日后重装。",
+        L"移除",
+        L"正在更新 RinCast",
+        L"正在安装 RinCast",
+        L"正在移除 RinCast",
+        L"正在启动",
+        L"RinCast 已更新",
+        L"RinCast 已安装",
+        L"在头显上打开 RinCast 并选择此电脑。首次连接时，请在电脑端允许该头显连接。",
+        L"获取头显版 RinCast",
+        L"RinCast 已移除",
+        L"你的设置已保留在 %LOCALAPPDATA%\\RinCast 中，方便日后重新安装。",
+        L"由于未能自动恢复默认音频设备，%LOCALAPPDATA%\\RinCast 已保留，可使用其中的 replaced-audio-defaults.txt 手动还原。",
+        L"%LOCALAPPDATA%\\RinCast（settings.json 和电脑 ID）也已一并移除。",
+        L"关闭",
+        L"打开 RinCast Streamer",
+        L"RinCast 已安装，但存在问题",
+        L"RinCast 未能安装",
+        L"RinCast 未能移除",
+        L"发生未知错误。",
+        L"问题（{n}）：",
+        L"查看详细信息",
+        L"安装或移除 RinCast 需要管理员权限。",
+        L"此安装程序不包含 RinCast 安装包，请重新下载 RinCast-Setup.exe。",
+        L"正在解包",
+        L"无法创建安全的临时安装文件夹。",
+        L"此安装程序已损坏，请重新下载。",
+        L"安装目录路径无效。",
+        L"{path} 中缺少 RinCast 的卸载程序。",
+        L"安装文件夹允许普通用户写入，出于安全未在该目录运行提权卸载：{path}。",
+        L"无法创建输出管道。",
+        L"PowerShell 未能启动。",
+        L"RinCast 已安装，但部分步骤失败，请查看下方详情。",
+        L"操作已中止（代码 {code}）。",
+        L"某个安装步骤超过 20 分钟未完成，已被停止。请关闭其他安装程序或安全软件的提示窗口后重试。",
+    };
+    static constexpr UiStrings kZhTW{
+        L"RinCast 安裝程式",
+        L"解除安裝 RinCast",
+        L"選擇 RinCast 安裝資料夾",
+        L"重新安裝 RinCast",
+        L"更新 RinCast",
+        L"安裝 RinCast",
+        L"已安裝 RinCast {old}，將更新為 {new}，你的設定和已配對的頭戴裝置都會保留。",
+        L"將安裝 RinCast Streamer 與 SteamVR 驅動程式。完成後，在頭戴裝置上開啟 RinCast，即可遊玩這台電腦的遊戲並使用桌面。",
+        L"資料夾",
+        L"變更",
+        L"允許公用網路上的頭戴裝置連線\n僅在信任的網路中開啟，之後也可在 RinCast Streamer 中修改。",
+        L"完成後開啟 RinCast Streamer",
+        L"執行期間將會關閉 RinCast Streamer 和 SteamVR。",
+        L"取消",
+        L"更新",
+        L"安裝",
+        L"移除 RinCast",
+        L"將移除 RinCast Streamer、SteamVR 驅動程式、防火牆規則及捷徑。頭戴裝置上的 RinCast 不會被刪除。",
+        L"若取消勾選「保留我的設定」，%LOCALAPPDATA%\\RinCast（包含 settings.json 和電腦 ID）也會一併刪除。",
+        L"保留我的設定\n保留 %LOCALAPPDATA%\\RinCast（settings.json、電腦 ID 與已配對的頭戴裝置），方便日後重新安裝。",
+        L"移除",
+        L"正在更新 RinCast",
+        L"正在安裝 RinCast",
+        L"正在移除 RinCast",
+        L"正在啟動",
+        L"RinCast 已更新",
+        L"RinCast 已安裝",
+        L"在頭戴裝置上開啟 RinCast 並選擇這台電腦。首次連線時，請在這台電腦上允許該頭戴裝置連線。",
+        L"取得頭戴裝置版 RinCast",
+        L"RinCast 已移除",
+        L"你的設定已保留在 %LOCALAPPDATA%\\RinCast 中，方便日後重新安裝。",
+        L"由於未能自動還原預設音訊裝置，%LOCALAPPDATA%\\RinCast 已保留，可使用其中的 replaced-audio-defaults.txt 手動還原。",
+        L"%LOCALAPPDATA%\\RinCast（settings.json 和電腦 ID）也已一併移除。",
+        L"關閉",
+        L"開啟 RinCast Streamer",
+        L"RinCast 已安裝，但有部分問題",
+        L"RinCast 安裝失敗",
+        L"RinCast 移除失敗",
+        L"發生未知錯誤。",
+        L"問題（{n}）：",
+        L"檢視詳細資訊",
+        L"安裝或移除 RinCast 需要系統管理員權限。",
+        L"此安裝程式缺少 RinCast 安裝檔，請重新下載 RinCast-Setup.exe。",
+        L"正在解壓縮",
+        L"無法建立安全的暫存安裝資料夾。",
+        L"此安裝檔案已損毀，請重新下載。",
+        L"安裝路徑無效。",
+        L"{path} 缺少 RinCast 的解除安裝程式。",
+        L"安裝資料夾允許一般使用者寫入，基於安全未在此目錄執行提權解除安裝：{path}。",
+        L"無法建立輸出管道。",
+        L"PowerShell 未能啟動。",
+        L"RinCast 已安裝，但部分步驟失敗，請檢視下方詳細資訊。",
+        L"操作已中止（代碼 {code}）。",
+        L"某個安裝步驟超過 20 分鐘未完成，已停止執行。請關閉其他安裝程式或防毒軟體的提示視窗後重試。",
+    };
+    static constexpr UiStrings kDe{
+        L"RinCast-Setup",
+        L"RinCast deinstallieren",
+        L"Installationsordner für RinCast wählen",
+        L"RinCast neu installieren",
+        L"RinCast aktualisieren",
+        L"RinCast installieren",
+        L"RinCast {old} ist installiert. Es wird durch {new} ersetzt; deine Einstellungen und gekoppelten Headsets bleiben erhalten.",
+        L"Installiert RinCast Streamer und den SteamVR-Treiber. Öffne danach RinCast auf deinem Headset, um Spiele dieses PCs zu spielen und seinen Desktop zu nutzen.",
+        L"Ordner",
+        L"Ändern",
+        L"Headsets in öffentlichen Netzwerken erlauben\nNur in vertrauenswürdigen Netzwerken aktivieren. Lässt sich später in RinCast Streamer ändern.",
+        L"RinCast Streamer nach Abschluss öffnen",
+        L"RinCast Streamer und SteamVR werden währenddessen geschlossen.",
+        L"Abbrechen",
+        L"Aktualisieren",
+        L"Installieren",
+        L"RinCast entfernen",
+        L"Entfernt RinCast Streamer, den SteamVR-Treiber, die Firewall-Regeln und Verknüpfungen. RinCast auf deinem Headset bleibt erhalten.",
+        L"Wenn „Meine Einstellungen behalten“ deaktiviert ist, wird %LOCALAPPDATA%\\RinCast (einschließlich settings.json und deiner PC-ID) ebenfalls gelöscht.",
+        L"Meine Einstellungen behalten\nBehält %LOCALAPPDATA%\\RinCast (settings.json, PC-ID und gekoppelte Headsets) für eine spätere Neuinstallation.",
+        L"Entfernen",
+        L"RinCast wird aktualisiert",
+        L"RinCast wird installiert",
+        L"RinCast wird entfernt",
+        L"Wird gestartet",
+        L"RinCast wurde aktualisiert",
+        L"RinCast wurde installiert",
+        L"Öffne RinCast auf deinem Headset und wähle diesen PC aus. Beim ersten Mal musst du das Headset hier am PC erlauben.",
+        L"RinCast für das Headset holen",
+        L"RinCast wurde entfernt",
+        L"Deine Einstellungen in %LOCALAPPDATA%\\RinCast bleiben für eine spätere Neuinstallation erhalten.",
+        L"%LOCALAPPDATA%\\RinCast bleibt erhalten, weil die Standard-Audiogeräte nicht wiederhergestellt werden konnten. Mit replaced-audio-defaults.txt darin kannst du das manuell rückgängig machen.",
+        L"%LOCALAPPDATA%\\RinCast (settings.json und PC-ID) wurde ebenfalls entfernt.",
+        L"Schließen",
+        L"RinCast Streamer öffnen",
+        L"RinCast mit Problemen installiert",
+        L"RinCast konnte nicht installiert werden",
+        L"RinCast konnte nicht entfernt werden",
+        L"Etwas ist schiefgelaufen.",
+        L"Probleme ({n}):",
+        L"Details anzeigen",
+        L"Zum Installieren oder Entfernen von RinCast sind Administratorrechte erforderlich.",
+        L"Dieses Setup-Programm enthält kein RinCast-Paket. Lade RinCast-Setup.exe erneut herunter.",
+        L"Dateien werden entpackt",
+        L"Konnte keinen sicheren temporären Setup-Ordner erstellen.",
+        L"Diese Setup-Datei ist beschädigt. Lade sie erneut herunter.",
+        L"Ungültiger Installationspfad.",
+        L"Der Uninstaller von RinCast fehlt in {path}.",
+        L"Der Installationsordner ist für normale Benutzer schreibbar; der erhöhte Deinstallationsvorgang wurde daraus nicht gestartet: {path}.",
+        L"Konnte die Ausgabepipe nicht erstellen.",
+        L"PowerShell wurde nicht gestartet.",
+        L"RinCast wurde installiert, aber einer oder mehrere Schritte sind fehlgeschlagen. Siehe Details unten.",
+        L"Der Vorgang wurde beendet (Code {code}).",
+        L"Ein Installationsschritt hat nach 20 Minuten nicht geendet und wurde gestoppt. Schließe andere Installer und Antivirus-Dialoge und versuche es erneut.",
+    };
+    static constexpr UiStrings kEs{
+        L"Instalador de RinCast",
+        L"Desinstalar RinCast",
+        L"Elegir carpeta de instalación de RinCast",
+        L"Reinstalar RinCast",
+        L"Actualizar RinCast",
+        L"Instalar RinCast",
+        L"RinCast {old} está instalado. Se actualizará a {new} conservando tus ajustes y cascos emparejados.",
+        L"Instala RinCast Streamer y su controlador de SteamVR. Luego abre RinCast en tu casco para jugar a los juegos de este PC y usar su escritorio.",
+        L"Carpeta",
+        L"Cambiar",
+        L"Permitir cascos en redes públicas\nSolo en redes de confianza. Puedes cambiarlo después en RinCast Streamer.",
+        L"Abrir RinCast Streamer al terminar",
+        L"RinCast Streamer y SteamVR se cerrarán durante el proceso.",
+        L"Cancelar",
+        L"Actualizar",
+        L"Instalar",
+        L"Quitar RinCast",
+        L"Elimina RinCast Streamer, su controlador de SteamVR, las reglas del firewall y los accesos directos. RinCast en tu casco no se borra.",
+        L"Si desmarcas «Conservar mis ajustes», también se eliminará %LOCALAPPDATA%\\RinCast (incluidos settings.json y el ID de tu PC).",
+        L"Conservar mis ajustes\nMantiene %LOCALAPPDATA%\\RinCast (settings.json, ID del PC y cascos emparejados) para reinstalarlo más adelante.",
+        L"Quitar",
+        L"Actualizando RinCast",
+        L"Instalando RinCast",
+        L"Quitando RinCast",
+        L"Iniciando",
+        L"RinCast se ha actualizado",
+        L"RinCast se ha instalado",
+        L"Abre RinCast en tu casco y elige este PC. La primera vez, permite el casco aquí en el PC.",
+        L"Obtener RinCast para el casco",
+        L"RinCast se ha quitado",
+        L"Tus ajustes en %LOCALAPPDATA%\\RinCast se conservan por si vuelves a instalarlo más adelante.",
+        L"%LOCALAPPDATA%\\RinCast se conservó porque no se pudieron restaurar los dispositivos de audio predeterminados. Usa replaced-audio-defaults.txt para revertirlo manualmente.",
+        L"%LOCALAPPDATA%\\RinCast (settings.json e ID del PC) también se eliminó.",
+        L"Cerrar",
+        L"Abrir RinCast Streamer",
+        L"RinCast se instaló con problemas",
+        L"No se pudo instalar RinCast",
+        L"No se pudo quitar RinCast",
+        L"Algo salió mal.",
+        L"Problemas ({n}):",
+        L"Mostrar detalles",
+        L"Se necesitan permisos de administrador para instalar o quitar RinCast.",
+        L"Este instalador no contiene los archivos de RinCast. Vuelve a descargar RinCast-Setup.exe.",
+        L"Desempaquetando archivos",
+        L"No se pudo crear una carpeta temporal segura para la instalación.",
+        L"Este archivo de instalación está dañado. Descárgalo de nuevo.",
+        L"La ruta de instalación no es válida.",
+        L"Falta el desinstalador de RinCast en {path}.",
+        L"La carpeta de instalación permite escribir a usuarios normales; el desinstalador elevado no se ejecutó desde ella: {path}.",
+        L"No se pudo crear la tubería de salida.",
+        L"PowerShell no se inició.",
+        L"RinCast se instaló, pero uno o más pasos fallaron. Consulta los detalles abajo.",
+        L"La operación se detuvo (código {code}).",
+        L"Un paso de la instalación no terminó en 20 minutos y se detuvo. Cierra otros instaladores o avisos del antivirus e inténtalo de nuevo.",
+    };
+    static constexpr UiStrings kFr{
+        L"Installation de RinCast",
+        L"Désinstaller RinCast",
+        L"Choisir le dossier d'installation de RinCast",
+        L"Réinstaller RinCast",
+        L"Mettre à jour RinCast",
+        L"Installer RinCast",
+        L"RinCast {old} est installé. Il sera remplacé par {new} tout en conservant vos paramètres et casques associés.",
+        L"Installe RinCast Streamer et son pilote SteamVR. Ouvrez ensuite RinCast sur votre casque pour jouer aux jeux de ce PC et utiliser son bureau.",
+        L"Dossier",
+        L"Modifier",
+        L"Autoriser les casques sur les réseaux publics\nUniquement sur un réseau de confiance. Modifiable ensuite dans RinCast Streamer.",
+        L"Ouvrir RinCast Streamer à la fin",
+        L"RinCast Streamer et SteamVR seront fermés pendant l'opération.",
+        L"Annuler",
+        L"Mettre à jour",
+        L"Installer",
+        L"Retirer RinCast",
+        L"Supprime RinCast Streamer, son pilote SteamVR, ses règles de pare-feu et ses raccourcis. RinCast reste installé sur votre casque.",
+        L"Si « Conserver mes paramètres » est décoché, %LOCALAPPDATA%\\RinCast (y compris settings.json et l'identifiant du PC) sera aussi supprimé.",
+        L"Conserver mes paramètres\nConserve %LOCALAPPDATA%\\RinCast (settings.json, identifiant du PC et casques associés) pour une réinstallation ultérieure.",
+        L"Retirer",
+        L"Mise à jour de RinCast",
+        L"Installation de RinCast",
+        L"Suppression de RinCast",
+        L"Démarrage",
+        L"RinCast est à jour",
+        L"RinCast est installé",
+        L"Ouvrez RinCast sur votre casque et choisissez ce PC. La première fois, autorisez le casque ici sur le PC.",
+        L"Obtenir RinCast pour le casque",
+        L"RinCast a été retiré",
+        L"Vos paramètres dans %LOCALAPPDATA%\\RinCast sont conservés pour une réinstallation ultérieure.",
+        L"%LOCALAPPDATA%\\RinCast a été conservé car les périphériques audio par défaut n'ont pas pu être restaurés. Utilisez replaced-audio-defaults.txt pour les rétablir manuellement.",
+        L"%LOCALAPPDATA%\\RinCast (settings.json et identifiant du PC) a également été supprimé.",
+        L"Fermer",
+        L"Ouvrir RinCast Streamer",
+        L"RinCast installé avec des problèmes",
+        L"Échec de l'installation de RinCast",
+        L"Échec de la suppression de RinCast",
+        L"Une erreur s'est produite.",
+        L"Problèmes ({n}) :",
+        L"Afficher les détails",
+        L"Les droits d'administrateur sont requis pour installer ou retirer RinCast.",
+        L"Ce programme d'installation ne contient pas RinCast. Téléchargez à nouveau RinCast-Setup.exe.",
+        L"Décompression des fichiers",
+        L"Impossible de créer un dossier temporaire d'installation sécurisé.",
+        L"Ce fichier d'installation est endommagé. Téléchargez-le à nouveau.",
+        L"Chemin d'installation invalide.",
+        L"Le désinstallateur de RinCast est absent de {path}.",
+        L"Le dossier d'installation est accessible en écriture aux utilisateurs normaux ; le désinstallateur élevé n'a pas été exécuté depuis ce dossier : {path}.",
+        L"Impossible de créer le tube de sortie.",
+        L"PowerShell ne s'est pas lancé.",
+        L"RinCast est installé, mais une ou plusieurs étapes ont échoué. Voir les détails ci-dessous.",
+        L"L'opération s'est arrêtée (code {code}).",
+        L"Une étape d'installation a dépassé 20 minutes et a été interrompue. Fermez les autres installateurs et les invites antivirus, puis réessayez.",
+    };
+    static constexpr UiStrings kJa{
+        L"RinCast セットアップ",
+        L"RinCast のアンインストール",
+        L"RinCast のインストール先フォルダーを選択",
+        L"RinCast を再インストール",
+        L"RinCast を更新",
+        L"RinCast をインストール",
+        L"RinCast {old} がインストールされています。設定とペアリング済みヘッドセットを保持したまま {new} に更新します。",
+        L"RinCast Streamer と SteamVR ドライバーをインストールします。完了後、ヘッドセットで RinCast を開くとこの PC のゲームやデスクトップを利用できます。",
+        L"フォルダー",
+        L"変更",
+        L"パブリック ネットワークのヘッドセットを許可\n信頼できるネットワークでのみ有効にしてください。後から RinCast Streamer で変更できます。",
+        L"完了後に RinCast Streamer を開く",
+        L"実行中は RinCast Streamer と SteamVR が終了します。",
+        L"キャンセル",
+        L"更新",
+        L"インストール",
+        L"RinCast を削除",
+        L"RinCast Streamer、SteamVR ドライバー、ファイアウォール規則、ショートカットを削除します。ヘッドセット上の RinCast は削除されません。",
+        L"「設定を保持する」のチェックを外すと、%LOCALAPPDATA%\\RinCast（settings.json と PC ID を含む）も削除されます。",
+        L"設定を保持する\n後で再インストールできるよう、%LOCALAPPDATA%\\RinCast（settings.json、PC ID、ペアリング済みヘッドセット）を残します。",
+        L"削除",
+        L"RinCast を更新中",
+        L"RinCast をインストール中",
+        L"RinCast を削除中",
+        L"開始しています",
+        L"RinCast を更新しました",
+        L"RinCast をインストールしました",
+        L"ヘッドセットで RinCast を開き、この PC を選択してください。初回接続時はこの PC 側でヘッドセットを許可します。",
+        L"ヘッドセット版 RinCast を入手",
+        L"RinCast を削除しました",
+        L"設定は %LOCALAPPDATA%\\RinCast に残っています。後で再インストールできます。",
+        L"既定のオーディオ デバイスを復元できなかったため、%LOCALAPPDATA%\\RinCast を残しています。中の replaced-audio-defaults.txt を使って手動で元に戻せます。",
+        L"%LOCALAPPDATA%\\RinCast（settings.json と PC ID）も削除しました。",
+        L"閉じる",
+        L"RinCast Streamer を開く",
+        L"RinCast は問題付きでインストールされました",
+        L"RinCast をインストールできませんでした",
+        L"RinCast を削除できませんでした",
+        L"エラーが発生しました。",
+        L"問題（{n} 件）:",
+        L"詳細を表示",
+        L"RinCast のインストールまたは削除には管理者権限が必要です。",
+        L"このセットアップには RinCast 本体が含まれていません。RinCast-Setup.exe をもう一度ダウンロードしてください。",
+        L"ファイルを展開しています",
+        L"安全な一時セットアップ フォルダーを作成できませんでした。",
+        L"このセットアップ ファイルは破損しています。もう一度ダウンロードしてください。",
+        L"インストール先のパスが無効です。",
+        L"{path} に RinCast のアンインストーラーがありません。",
+        L"インストールフォルダーは一般ユーザーが書き込みできるため、昇格したアンインストールは実行されませんでした: {path}。",
+        L"出力パイプを作成できませんでした。",
+        L"PowerShell を起動できませんでした。",
+        L"RinCast はインストールされましたが、一部のステップが失敗しました。詳細は以下を確認してください。",
+        L"操作が中止されました (コード {code})。",
+        L"あるインストール ステップが 20 分以内に完了しなかったため停止しました。他のインストーラーやセキュリティソフトのダイアログを閉じて再試行してください。",
+    };
+    switch (lang) {
+        case Lang::ZhCN: return kZhCN;
+        case Lang::ZhTW: return kZhTW;
+        case Lang::De: return kDe;
+        case Lang::Es: return kEs;
+        case Lang::Fr: return kFr;
+        case Lang::Ja: return kJa;
+        case Lang::En:
+        default: return kEn;
+    }
+}
+
+const UiStrings& S() { return StringsFor(CurrentLang()); }
+
+std::wstring ReplaceAll(std::wstring text, std::wstring_view token, std::wstring_view replacement) {
+    if (token.empty()) return text;
+    size_t pos = 0;
+    while ((pos = text.find(token, pos)) != std::wstring::npos) {
+        text.replace(pos, token.size(), replacement);
+        pos += replacement.size();
+    }
+    return text;
+}
+
+std::wstring FormatUpdateDesc(const UiStrings& s, const std::wstring& oldVer, const std::wstring& newVer) {
+    return ReplaceAll(ReplaceAll(s.descUpdate, L"{old}", oldVer), L"{new}", newVer);
+}
+
+std::wstring FormatIssuesLabel(const UiStrings& s, size_t count) {
+    return ReplaceAll(s.labelIssues, L"{n}", std::to_wstring(count));
+}
+
 std::wstring SelfPath() {
     wchar_t p[MAX_PATH * 4];
     GetModuleFileNameW(nullptr, p, MAX_PATH * 4);
@@ -95,9 +622,17 @@ bool IsAllowedAdminSid(PSID sid, bool allowCreatorOwner) {
 }
 
 bool IsAdminOnlyPathAcl(const fs::path& path) {
+    const std::wstring raw = path.wstring();
+    if (raw.empty() || raw.rfind(L"\\\\", 0) == 0) return false;
     std::error_code ec;
     fs::path cur = fs::absolute(path, ec);
     if (ec || cur.empty()) return false;
+    const std::wstring curStr = cur.wstring();
+    const bool isDriveLetter = !curStr.empty() &&
+                               ((curStr[0] >= L'A' && curStr[0] <= L'Z') || (curStr[0] >= L'a' && curStr[0] <= L'z'));
+    if (curStr.size() < 3 || curStr.rfind(L"\\\\", 0) == 0 || !isDriveLetter || curStr[1] != L':' || curStr[2] != L'\\') {
+        return false;
+    }
     const fs::path root = cur.root_path();
     while (!cur.empty()) {
         const DWORD attrs = GetFileAttributesW(cur.c_str());
@@ -175,28 +710,23 @@ bool IsServiceRunning(const wchar_t* serviceName) {
     return running;
 }
 
-void OpenOrWakeStreamerAsync(const std::wstring& exePath) {
-    // Run the service-window wait on a short background thread so Setup's UI thread never stalls.
-    std::thread([exePath] {
-        constexpr wchar_t kStreamerWindowClass[] = L"RinCastStreamerWindow";
-        constexpr UINT WM_STREAMER_SHOW = WM_APP + 3;
-        if (IsServiceRunning(L"RinCastService")) {
-            for (int i = 0; i < 25; ++i) {
-                if (HWND existing = FindWindowW(kStreamerWindowClass, nullptr)) {
-                    PostMessageW(existing, WM_STREAMER_SHOW, 0, 0);
-                    return;
-                }
-                Sleep(200);
+void OpenOrWakeStreamerSync(const std::wstring& exePath) {
+    const HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    constexpr wchar_t kStreamerWindowClass[] = L"RinCastStreamerWindow";
+    constexpr UINT WM_STREAMER_SHOW = WM_APP + 3;
+    bool woken = false;
+    if (IsServiceRunning(L"RinCastService")) {
+        for (int i = 0; i < 25; ++i) {
+            if (HWND existing = FindWindowW(kStreamerWindowClass, nullptr)) {
+                PostMessageW(existing, WM_STREAMER_SHOW, 0, 0);
+                woken = true;
+                break;
             }
-            HANDLE mutex = OpenMutexW(SYNCHRONIZE, FALSE, L"Local\\RinCast.Streamer.Singleton");
-            if (mutex) {
-                CloseHandle(mutex);
-                OpenAsUser(exePath);
-            }
-            return;
+            Sleep(200);
         }
-        OpenAsUser(exePath);
-    }).detach();
+    }
+    if (!woken) OpenAsUser(exePath);
+    if (SUCCEEDED(hr)) CoUninitialize();
 }
 
 // ---- the payload: files appended to this program ----------------------------------------
@@ -285,8 +815,9 @@ bool Extract(const fs::path& to) {
         for (uint64_t left = size; left > 0;) {
             const size_t n = size_t(std::min<uint64_t>(left, buf.size()));
             f.read(buf.data(), std::streamsize(n));
+            if (!f || f.gcount() != std::streamsize(n)) return false;  // truncated payload
             o.write(buf.data(), std::streamsize(n));
-            if (!f || !o) return false;
+            if (!o) return false;
             left -= n;
         }
         o.flush();
@@ -303,17 +834,20 @@ struct Progress {
     std::function<void(const std::wstring&)> warning;  // worth showing at the end
 };
 
+std::wstring QuoteArg(const std::wstring& s);
+
 // Runs a script hidden and reports its "-> " steps. Returns its exit code; `error` gets the
 // line that says why it failed, and `log` everything.
 int RunScript(const fs::path& script, const std::wstring& args, const Progress& p, std::wstring& error, std::wstring& log) {
     wchar_t system[MAX_PATH];
     GetSystemDirectoryW(system, MAX_PATH);
-    std::wstring cmd = L"\"" + std::wstring(system) + L"\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoProfile -NonInteractive "
-                       L"-ExecutionPolicy Bypass -File \"" + script.wstring() + L"\" " + args;
+    std::wstring cmd = QuoteArg(std::wstring(system) + L"\\WindowsPowerShell\\v1.0\\powershell.exe") +
+                       L" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File " + QuoteArg(script.wstring());
+    if (!args.empty()) cmd += L" " + args;
     SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
     HANDLE readPipe = nullptr, writePipe = nullptr;
     if (!CreatePipe(&readPipe, &writePipe, &sa, 0)) {
-        error = L"Could not create output pipe.";
+        error = S().msgPipeFail;
         return -1;
     }
     SetHandleInformation(readPipe, HANDLE_FLAG_INHERIT, 0);
@@ -324,10 +858,10 @@ int RunScript(const fs::path& script, const std::wstring& args, const Progress& 
     si.hStdError = writePipe;
     si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
     PROCESS_INFORMATION pi{};
-    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, system, &si, &pi)) {
         CloseHandle(readPipe);
         CloseHandle(writePipe);
-        error = L"PowerShell didn't start.";
+        error = S().msgPsFail;
         return -1;
     }
     CloseHandle(writePipe);
@@ -345,17 +879,47 @@ int RunScript(const fs::path& script, const std::wstring& args, const Progress& 
             error = pos != std::wstring::npos ? w.substr(pos + 2) : w;
         }
     };
-    while (ReadFile(readPipe, chunk, sizeof(chunk), &got, nullptr) && got > 0) {
-        pending.append(chunk, got);
-        for (size_t nl; (nl = pending.find('\n')) != std::string::npos; pending.erase(0, nl + 1)) line(pending.substr(0, nl));
+    // Polling read, not a blocking ReadFile: a step stuck on a driver prompt or a hung firewall
+    // call used to leave the Working page frozen forever (no output, no way out). The watchdog
+    // caps the whole script so the user always lands on a page with an explanation.
+    constexpr ULONGLONG kRunTimeoutMs = 20ull * 60ull * 1000ull;
+    const ULONGLONG deadline = GetTickCount64() + kRunTimeoutMs;
+    bool timedOut = false;
+    for (;;) {
+        DWORD avail = 0;
+        if (!PeekNamedPipe(readPipe, nullptr, 0, nullptr, &avail, nullptr)) break;  // every writer closed
+        if (avail) {
+            if (!ReadFile(readPipe, chunk, sizeof(chunk), &got, nullptr) || got == 0) break;
+            pending.append(chunk, got);
+            for (size_t nl; (nl = pending.find('\n')) != std::string::npos; pending.erase(0, nl + 1))
+                line(pending.substr(0, nl));
+            continue;
+        }
+        if (WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0) {
+            Sleep(50);  // the last bytes may still be in flight behind the exit notification
+            DWORD rest = 0;
+            if (!PeekNamedPipe(readPipe, nullptr, 0, nullptr, &rest, nullptr) || rest == 0) break;
+            continue;
+        }
+        if (GetTickCount64() >= deadline) {
+            TerminateProcess(pi.hProcess, 124);
+            timedOut = true;
+            break;
+        }
+        Sleep(80);
     }
     if (!pending.empty()) line(pending);
-    WaitForSingleObject(pi.hProcess, INFINITE);
+    WaitForSingleObject(pi.hProcess, timedOut ? 10000 : INFINITE);
     DWORD code = 1;
     GetExitCodeProcess(pi.hProcess, &code);
     CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);
     CloseHandle(readPipe);
+    if (timedOut) {
+        if (error.empty()) error = S().msgTimeout;
+        p.warning(S().msgTimeout);
+        return 124;
+    }
     return int(code);
 }
 
@@ -442,21 +1006,48 @@ bool CreateAdminStagingDir(const wchar_t* prefix, fs::path& outDir) {
     return false;
 }
 
+// Delete staging folders older than a day that earlier runs of this program left behind (a
+// killed or crashed setup can't remove them itself). Only inside the RinCastSetup folder we
+// created ourselves, only when its ACL is still admin-only, and only for our own name pattern;
+// everything is best effort with error codes swallowed.
+void SweepStaleStaging() {
+    std::error_code ec;
+    for (int csidl : {CSIDL_PROGRAM_FILES_COMMON, CSIDL_PROGRAM_FILES}) {
+        wchar_t base[MAX_PATH]{};
+        if (FAILED(SHGetFolderPathW(nullptr, csidl, nullptr, 0, base)) || !base[0]) continue;
+        const fs::path root = fs::path(base) / L"RinCastSetup";
+        if (!fs::exists(root, ec) || ec) continue;
+        if (!IsAdminOnlyPathAcl(root)) continue;  // someone else owns it now; hands off
+        for (const auto& e : fs::directory_iterator(root, ec)) {
+            std::error_code eec;
+            if (eec || !e.is_directory(eec) || eec) continue;
+            const std::wstring name = e.path().filename().wstring();
+            if (name.rfind(L"RinCast-Setup-", 0) != 0 && name.rfind(L"RinCast-Uninstall-", 0) != 0) continue;
+            const auto mtime = fs::last_write_time(e.path(), eec);
+            if (eec) continue;
+            if (mtime > fs::file_time_type::clock::now() - std::chrono::hours(24)) continue;  // another run's fresh folder
+            fs::remove_all(e.path(), eec);
+        }
+    }
+}
+
 int Install(const Options& o, const Progress& p, std::wstring& error, std::wstring& log) {
+    const UiStrings& ui = S();
     if (!IsSafeInstallDirArg(o.dir)) {
-        error = L"Invalid install directory path.";
+        error = ui.msgInvalidDir;
         return 1;
     }
     fs::path work;
     if (!CreateAdminStagingDir(L"RinCast-Setup-", work)) {
-        error = L"Could not create a secure temporary setup folder.";
+        error = ui.msgStagingFailed;
         return 1;
     }
+    SweepStaleStaging();  // crash leftovers from earlier runs of this same folder
     std::error_code ec;
-    p.step(L"Unpacking");
+    p.step(ui.msgUnpackStep);
     if (!Extract(work)) {
         fs::remove_all(work, ec);
-        error = L"This setup file is damaged. Download it again.";
+        error = ui.msgDamagedSetup;
         return 1;
     }
     std::wstring args = L"-InstallDir " + QuoteArg(o.dir) + L" -NoStart";
@@ -465,27 +1056,35 @@ int Install(const Options& o, const Progress& p, std::wstring& error, std::wstri
     const int code = RunScript(work / L"install.ps1", args, p, error, log);
     fs::remove_all(work, ec);
     if (code != 0 && error.empty()) {
-        if (code == 2) error = L"RinCast was installed, but one or more setup steps failed. See details below.";
-        else error = L"The installation stopped (" + std::to_wstring(code) + L").";
+        if (code == 2) error = ui.msgPartial;
+        else error = ReplaceAll(ui.msgStopped, L"{code}", std::to_wstring(code));
     }
     return code;
 }
 
 int Uninstall(const Options& o, const Progress& p, std::wstring& error, std::wstring& log) {
-    p.step(L"Removing RinCast");
+    const UiStrings& ui = S();
+    if (!IsSafeInstallDirArg(o.dir)) {
+        error = ui.msgInvalidDir;
+        return 1;
+    }
+    p.step(ui.headingRemoving);
     const fs::path dir(o.dir);
     const fs::path script = dir / L"uninstall.ps1";
     const fs::path sentinel = dir / L".rincast-install";
     std::error_code ec;
     if (!fs::exists(script, ec)) {
-        error = L"RinCast's uninstaller is missing from " + o.dir + L".";
+        error = ReplaceAll(ui.msgUninstMissing, L"{path}", o.dir);
         return 1;
     }
     if (!fs::exists(sentinel, ec) || !IsAdminOnlyPathAcl(dir) || !IsAdminOnlyPathAcl(script)) {
-        error = L"Refusing to run elevated uninstaller from untrusted directory: " + o.dir;
+        error = ReplaceAll(ui.msgUninstUntrusted, L"{path}", o.dir);
         return 1;
     }
-    return RunScript(script, o.keepSettings ? L"-KeepSettings" : L"", p, error, log);
+    SweepStaleStaging();
+    const int code = RunScript(script, o.keepSettings ? L"-KeepSettings" : L"", p, error, log);
+    if (code != 0 && error.empty()) error = ReplaceAll(ui.msgStopped, L"{code}", std::to_wstring(code));
+    return code;
 }
 
 // ---- the window ---------------------------------------------------------------------------
@@ -497,9 +1096,11 @@ struct Rgb {
     BYTE r, g, b;
     COLORREF c() const { return RGB(r, g, b); }
 };
-const Rgb kBg{0, 0, 0}, kText{255, 255, 255}, kMuted{200, 200, 200}, kAccent{46, 196, 255}, kAccentHover{138, 223, 255},
-    kControl{58, 58, 58}, kControlHover{77, 77, 77}, kEdge{140, 140, 140}, kHoverRow{38, 38, 38}, kWarn{255, 184, 77},
-    kDanger{168, 32, 26}, kDangerHover{198, 43, 36}, kLine{74, 74, 74};
+// Aero Paper palette (matches pc/streamer/ui/app.css :root tokens).
+const Rgb kBg{238, 243, 248}, kSurface{252, 254, 255}, kSurfaceSubtle{234, 241, 248}, kText{19, 32, 48},
+    kMuted{72, 91, 112}, kAccent{11, 92, 196}, kAccentHover{9, 82, 181}, kAccentInk{252, 254, 255},
+    kControl{228, 237, 246}, kControlHover{216, 229, 244}, kControlPress{200, 218, 240}, kEdge{115, 136, 160},
+    kHoverRow{235, 242, 250}, kWarn{166, 82, 8}, kDanger{196, 43, 53}, kDangerHover{166, 32, 41}, kLine{216, 227, 239};
 
 struct Item {
     enum Kind { Button, Check, Link } kind;
@@ -524,9 +1125,13 @@ struct App {
     int exitCode = 0;
     std::vector<Item> items;
     int hot = -1, pressed = -1;
+    int focus = -1;  // keyboard caret into items; owner-drawn UI has no real focus, so we track it here
     UINT dpi = 96;
     HFONT title = nullptr, body = nullptr, note = nullptr, bold = nullptr;
+    HICON brandIcon = nullptr;
+    int brandIconSz = 0;
     std::thread worker;
+    std::thread launcher;
 
     int S(int v) const { return MulDiv(v, int(dpi), 96); }
 };
@@ -534,16 +1139,75 @@ struct App {
 App g;
 constexpr UINT WM_STEP = WM_APP + 1, WM_WARN = WM_APP + 2, WM_FINISHED = WM_APP + 3;
 
+void DestroyBrandIcon() {
+    if (g.brandIcon) {
+        DestroyIcon(g.brandIcon);
+        g.brandIcon = nullptr;
+        g.brandIconSz = 0;
+    }
+}
+
+HICON GetBrandIcon(int iconSz) {
+    if (g.brandIcon && g.brandIconSz == iconSz) return g.brandIcon;
+    DestroyBrandIcon();
+    g.brandIcon = static_cast<HICON>(
+        LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1), IMAGE_ICON, iconSz, iconSz, LR_DEFAULTCOLOR));
+    g.brandIconSz = g.brandIcon ? iconSz : 0;
+    return g.brandIcon;
+}
+
+// GDI silently substitutes an unknown face name; ask what actually got picked. "Segoe UI
+// Variable" only ships with Windows 11, so without this a Windows 10 user would see an
+// arbitrary fallback for the whole window.
+bool FaceExists(const wchar_t* face) {
+    HDC dc = GetDC(nullptr);
+    HFONT f = CreateFontW(12, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, 0, 0, face);
+    wchar_t name[LF_FACESIZE]{};
+    bool exists = false;
+    if (f) {
+        auto old = SelectObject(dc, f);
+        if (GetTextFaceW(dc, LF_FACESIZE, name)) exists = _wcsicmp(name, face) == 0;
+        SelectObject(dc, old);
+        DeleteObject(f);
+    }
+    ReleaseDC(nullptr, dc);
+    return exists;
+}
+
 void MakeFonts() {
     for (HFONT f : {g.title, g.body, g.note, g.bold})
         if (f) DeleteObject(f);
     auto font = [](int px, int weight, const wchar_t* face) {
         return CreateFontW(-g.S(px), 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, face);
     };
-    g.title = font(28, FW_SEMIBOLD, L"Segoe UI Variable Display");
-    g.body = font(15, FW_NORMAL, L"Segoe UI Variable Text");
-    g.note = font(13, FW_NORMAL, L"Segoe UI Variable Text");
-    g.bold = font(15, FW_SEMIBOLD, L"Segoe UI Variable Text");
+    const wchar_t* displayFace = L"Segoe UI Variable Display";
+    const wchar_t* textFace = L"Segoe UI Variable Text";
+    switch (CurrentLang()) {
+        case Lang::ZhCN:
+            displayFace = L"Microsoft YaHei UI";
+            textFace = L"Microsoft YaHei UI";
+            break;
+        case Lang::ZhTW:
+            displayFace = L"Microsoft JhengHei UI";
+            textFace = L"Microsoft JhengHei UI";
+            break;
+        case Lang::Ja:
+            displayFace = L"Yu Gothic UI";
+            textFace = L"Yu Gothic UI";
+            break;
+        case Lang::En:
+        case Lang::De:
+        case Lang::Es:
+        case Lang::Fr:
+        default:
+            break;
+    }
+    if (!FaceExists(displayFace)) displayFace = L"Segoe UI";
+    if (!FaceExists(textFace)) textFace = L"Segoe UI";
+    g.title = font(28, FW_SEMIBOLD, displayFace);
+    g.body = font(15, FW_NORMAL, textFace);
+    g.note = font(13, FW_NORMAL, textFace);
+    g.bold = font(15, FW_SEMIBOLD, textFace);
 }
 
 void Fill(HDC dc, const RECT& r, const Rgb& c, int radius = 0) {
@@ -588,13 +1252,18 @@ void AddButton(const std::wstring& label, int style, RECT r, std::function<void(
 void StartWork();
 void Close() { DestroyWindow(g.hwnd); }
 
+void OpenOrWakeStreamerAsync(const std::wstring& exePath) {
+    if (g.launcher.joinable()) g.launcher.join();
+    g.launcher = std::thread([exePath] { OpenOrWakeStreamerSync(exePath); });
+}
+
 void PickFolder() {
     IFileOpenDialog* d = nullptr;
     if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&d)))) return;
     DWORD opts = 0;
     d->GetOptions(&opts);
     d->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
-    d->SetTitle(L"Install RinCast in");
+    d->SetTitle(S().pickFolderTitle);
     IShellItem* item = nullptr;
     if (SUCCEEDED(d->Show(g.hwnd)) && SUCCEEDED(d->GetResult(&item))) {
         PWSTR path = nullptr;
@@ -616,158 +1285,265 @@ void Paint(HDC dc, const RECT& client) {
     g.items.clear();
     Fill(dc, client, kBg);
     SetBkMode(dc, TRANSPARENT);
-    const int pad = g.S(36), w = client.right - 2 * pad;
-    int y = g.S(30);
+    const UiStrings& ui = S();
+    const int bh = g.S(40), by = client.bottom - g.S(24) - bh;
+    const RECT card{g.S(20), g.S(18), client.right - g.S(20), by - g.S(16)};
+    Fill(dc, card, kSurface, g.S(12));
+    Outline(dc, card, kLine, std::max(1, g.S(1)), g.S(12));
+    const int pad = g.S(40), w = client.right - 2 * pad;
+    int y = card.top + g.S(20);
+    const int contentBottom = card.bottom - g.S(12);
     const bool install = g.mode == Mode::Install;
-    auto heading = [&](const std::wstring& s) { y += Text(dc, s, pad, y, w, g.title, kText) + g.S(10); };
+    auto heading = [&](const std::wstring& s) {
+        const int iconSz = g.S(32);
+        const int iconGap = g.S(12);
+        HICON icon = GetBrandIcon(iconSz);
+        const int tx = icon ? pad + iconSz + iconGap : pad;
+        const int tw = icon ? std::max(0, w - iconSz - iconGap) : w;
+        const int th = Text(dc, s, tx, y, tw, g.title, kText);
+        const int rowH = std::max(th, icon ? iconSz : 0);
+        if (icon) {
+            const int iy = y + (rowH - iconSz) / 2;
+            DrawIconEx(dc, pad, iy, icon, iconSz, iconSz, 0, nullptr, DI_NORMAL);
+        }
+        y += rowH + g.S(10);
+    };
     auto para = [&](const std::wstring& s, const Rgb& c = kMuted) { y += Text(dc, s, pad, y, w, g.body, c) + g.S(14); };
-    const int bw = g.S(150), bh = g.S(40), by = client.bottom - g.S(28) - bh;
-    RECT right{client.right - pad - bw, by, client.right - pad, by + bh};
-    RECT left{right.left - g.S(12) - bw, by, right.left - g.S(12), by + bh};
+    // Like para, but a paragraph longer than the card's remaining space is clipped with an
+    // ellipsis instead of running under the button row (long localized error texts can do this).
+    auto paraClamped = [&](const std::wstring& s, const Rgb& c) {
+        SelectObject(dc, g.body);
+        RECT mr{pad, y, pad + w, y + 10000};
+        DrawTextW(dc, s.c_str(), -1, &mr, DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT);
+        const int h = mr.bottom - mr.top;
+        if (y + h <= contentBottom) {
+            y += Text(dc, s, pad, y, w, g.body, c) + g.S(14);
+            return;
+        }
+        const int avail = contentBottom - y;
+        if (avail > g.S(12)) {
+            RECT rr{pad, y, pad + w, y + avail};
+            SetTextColor(dc, c.c());
+            DrawTextW(dc, s.c_str(), -1, &rr, DT_WORDBREAK | DT_NOPREFIX | DT_END_ELLIPSIS);
+            y += avail;
+        }
+    };
+    auto measureButtonW = [&](const std::wstring& label, int minDip) {
+        SelectObject(dc, g.bold);
+        RECT mr{0, 0, 0, 0};
+        DrawTextW(dc, label.c_str(), -1, &mr, DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT);
+        const int maxW = std::max(g.S(minDip), int(card.right - card.left));
+        return std::min(maxW, std::max(g.S(minDip), int(mr.right - mr.left) + g.S(32)));
+    };
+    auto addBottomPair = [&](const std::wstring& secLabel, std::function<void()> secRun,
+                             const std::wstring& priLabel, int priStyle, std::function<void()> priRun) {
+        const int gap = g.S(12);
+        const int rw = measureButtonW(priLabel, 150);
+        const int lw = measureButtonW(secLabel, 150);
+        const RECT rightBtn{card.right - rw, by, card.right, by + bh};
+        const RECT leftBtn{std::max(int(card.left), int(rightBtn.left) - gap - lw), by, rightBtn.left - gap, by + bh};
+        AddButton(secLabel, 0, leftBtn, std::move(secRun));
+        AddButton(priLabel, priStyle, rightBtn, std::move(priRun));
+    };
+    auto addBottomSingle = [&](const std::wstring& label, int style, std::function<void()> run) {
+        const int rw = measureButtonW(label, 150);
+        AddButton(label, style, RECT{card.right - rw, by, card.right, by + bh}, std::move(run));
+    };
+    auto addCheck = [&](const std::wstring& label, bool* valuePtr, int minHeightDip, int gapAfterDip) {
+        const RECT rowBase{pad - g.S(8), y, pad + w, y};
+        const int tx = rowBase.left + g.S(30) + g.S(12);
+        const int tw = std::max(g.S(40), int(rowBase.right) - tx - g.S(8));
+        const size_t nl = label.find(L'\n');
+        auto measureTextH = [&](const std::wstring& s, HFONT f) {
+            SelectObject(dc, f);
+            RECT mr{0, 0, tw, 10000};
+            DrawTextW(dc, s.c_str(), -1, &mr, DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT);
+            return int(mr.bottom - mr.top);
+        };
+        int h = g.S(9) + measureTextH(label.substr(0, nl), g.body) + g.S(9);
+        if (nl != std::wstring::npos) {
+            h += g.S(2) + measureTextH(label.substr(nl + 1), g.note);
+        }
+        h = std::max(h, g.S(minHeightDip));
+        g.items.push_back({Item::Check, RECT{rowBase.left, y, rowBase.right, y + h}, label, 0, valuePtr, nullptr});
+        y += h + g.S(gapAfterDip);
+    };
 
     switch (g.page) {
         case Page::Choose:
             if (install) {
-                heading(g.updating ? (g.installedVersion == g.newVersion ? L"Reinstall RinCast" : L"Update RinCast") : L"Install RinCast");
-                para(g.updating ? L"RinCast " + g.installedVersion + L" is installed. This puts " + g.newVersion +
-                                      L" in its place and keeps your settings and paired headsets."
-                                : L"RinCast Streamer and its SteamVR driver. Then open RinCast on your Quest to play this PC's games "
-                                  L"and use its desktop.");
+                heading(g.updating ? (g.installedVersion == g.newVersion ? ui.headingReinstall : ui.headingUpdate)
+                                   : ui.headingInstall);
+                para(g.updating ? FormatUpdateDesc(ui, g.installedVersion, g.newVersion)
+                                : std::wstring(ui.descInstall));
                 y += g.S(4);
-                Text(dc, L"Folder", pad, y, w, g.note, kMuted);
+                Text(dc, ui.labelFolder, pad, y, w, g.note, kMuted);
                 y += g.S(20);
-                const int changeW = g.S(110);
-                Text(dc, g.options.dir, pad, y + g.S(9), w - changeW - g.S(16), g.body, g.updating ? kMuted : kText, DT_PATH_ELLIPSIS | DT_SINGLELINE);
-                if (!g.updating) AddButton(L"Change", 0, RECT{pad + w - changeW, y, pad + w, y + g.S(38)}, PickFolder);
-                y += g.S(56);
-                g.items.push_back({Item::Check, RECT{pad - g.S(8), y, pad + w, y + g.S(58)},
-                                   L"Allow headsets on Public networks\nOnly where you trust the network. You can change it in RinCast Streamer.",
-                                   0, &g.options.allowPublic, nullptr});
-                y += g.S(66);
-                g.items.push_back({Item::Check, RECT{pad - g.S(8), y, pad + w, y + g.S(38)}, L"Open RinCast Streamer when it's done", 0,
-                                   &g.openWhenDone, nullptr});
-                y += g.S(50);
+                const int changeW = measureButtonW(ui.btnChange, 110);
+                const RECT pathWell{pad, y, pad + w - (g.updating ? 0 : changeW + g.S(12)), y + g.S(38)};
+                Fill(dc, pathWell, kSurfaceSubtle, g.S(8));
+                Outline(dc, pathWell, kLine, std::max(1, g.S(1)), g.S(8));
+                Text(dc, g.options.dir, pathWell.left + g.S(12), y + g.S(9), pathWell.right - pathWell.left - g.S(24), g.body,
+                     g.updating ? kMuted : kText, DT_PATH_ELLIPSIS | DT_SINGLELINE);
+                if (!g.updating) AddButton(ui.btnChange, 0, RECT{pad + w - changeW, y, pad + w, y + g.S(38)}, PickFolder);
+                y += g.S(52);
+                addCheck(ui.checkPublic, &g.options.allowPublic, 58, 8);
+                addCheck(ui.checkOpenWhenDone, &g.openWhenDone, 38, 12);
                 if (ProcessRunning(L"vrserver.exe") || ProcessRunning(L"RinCast Streamer.exe"))
-                    para(L"RinCast Streamer and SteamVR close while this runs.", kWarn);
-                AddButton(L"Cancel", 0, left, Close);
-                AddButton(g.updating ? L"Update" : L"Install", 1, right, StartWork);
+                    para(ui.warnClosingApps, kWarn);
+                addBottomPair(ui.btnCancel, Close, g.updating ? ui.btnUpdate : ui.btnInstall, 1, StartWork);
             } else {
-                heading(L"Remove RinCast");
-                para(L"This removes RinCast Streamer, its SteamVR driver, its firewall rules and its shortcuts. RinCast on "
-                     L"your Quest stays.");
-                para(L"If \"Keep my settings\" is unchecked, %LOCALAPPDATA%\\RinCast (including settings.json and your PC ID) "
-                     L"will also be deleted.", kWarn);
+                heading(ui.headingRemove);
+                para(ui.descRemove);
+                para(ui.warnDeleteSettings, kWarn);
                 y += g.S(6);
-                g.items.push_back({Item::Check, RECT{pad - g.S(8), y, pad + w, y + g.S(68)},
-                                   L"Keep my settings\nKeep %LOCALAPPDATA%\\RinCast (settings.json, PC ID, and paired headsets) for reinstalling later.", 0,
-                                   &g.options.keepSettings, nullptr});
-                AddButton(L"Cancel", 0, left, Close);
-                AddButton(L"Remove", 2, right, StartWork);
+                addCheck(ui.checkKeepSettings, &g.options.keepSettings, 68, 8);
+                addBottomPair(ui.btnCancel, Close, ui.btnRemove, 2, StartWork);
             }
             break;
         case Page::Working: {
-            heading(install ? (g.updating ? L"Updating RinCast" : L"Installing RinCast") : L"Removing RinCast");
-            para(g.step.empty() ? L"Starting" : g.step);
-            // Five steps or so; the bar fills as they pass.
-            const RECT track{pad, y + g.S(6), pad + w, y + g.S(12)};
-            Fill(dc, track, kControl, g.S(3));
+            heading(install ? (g.updating ? ui.headingUpdating : ui.headingInstalling) : ui.headingRemoving);
+            para(g.step.empty() ? std::wstring(ui.stepStarting) : g.step);
+            // install.ps1 emits at most six Step lines on a full install; the bar fills as they
+            // pass and never pretends past that. The sliver keeps it visible that work started.
+            const RECT track{pad, y + g.S(6), pad + w, y + g.S(14)};
+            Fill(dc, track, kSurfaceSubtle, g.S(4));
             RECT done = track;
             done.right = track.left + (track.right - track.left) * std::min(g.steps, 6) / 6;
-            if (done.right > done.left) Fill(dc, done, kAccent, g.S(3));
+            if (done.right - done.left < g.S(8)) done.right = done.left + g.S(8);
+            if (done.right > track.right) done.right = track.right;
+            Fill(dc, done, kAccent, g.S(4));
             break;
         }
         case Page::Done:
             if (install) {
-                heading(g.updating ? L"RinCast is updated" : L"RinCast is installed");
-                para(L"Open RinCast on your Quest and choose this PC. The first time, allow the headset here on the PC.");
-                g.items.push_back({Item::Link, RECT{pad, y, pad + w, y + g.S(24)}, L"Get RinCast for the Quest", 0, nullptr,
-                                   [] { OpenAsUser(kDownloadUrl); }});
+                heading(g.updating ? ui.headingUpdated : ui.headingInstalled);
+                para(ui.descInstalled);
+                g.items.push_back({Item::Link, RECT{pad, y, pad + w, y + g.S(24)},
+                                   ui.linkGetQuest, 0, nullptr, [] { OpenAsUser(kDownloadUrl); }});
                 y += g.S(40);
             } else {
-                heading(L"RinCast was removed");
+                heading(ui.headingRemoved);
                 // uninstall.ps1 keeps %LOCALAPPDATA%\RinCast even without -KeepSettings when it
                 // could not restore the default audio devices: replaced-audio-defaults.txt in
                 // there is what a later manual restore needs, and it warns with this sentence.
                 bool audioRestoreFailed = false;
+                bool settingsKeptElevated = false;
                 for (const auto& wtext : g.warnings) {
                     if (wtext.find(L"Default audio devices could not be restored") != std::wstring::npos) {
                         audioRestoreFailed = true;
                         break;
                     }
+                    if (wtext.find(L"were kept (this uninstall ran elevated)") != std::wstring::npos) {
+                        settingsKeptElevated = true;
+                    }
                 }
-                if (g.options.keepSettings)
-                    para(L"Your settings in %LOCALAPPDATA%\\RinCast stay, for installing again later.");
+                if (g.options.keepSettings || settingsKeptElevated)
+                    para(ui.descRemovedKept);
                 else if (audioRestoreFailed)
-                    para(L"%LOCALAPPDATA%\\RinCast stays because the default audio devices could not be "
-                         L"restored. replaced-audio-defaults.txt in it is what you need to undo that by hand.");
+                    para(ui.descRemovedAudioWarn);
                 else
-                    para(L"%LOCALAPPDATA%\\RinCast (settings.json and PC ID) was removed too.");
+                    para(ui.descRemovedDeleted);
             }
             for (const auto& wtext : g.warnings) {
-                if (y + g.S(36) >= by) break;
+                if (y + g.S(36) >= contentBottom) break;
                 para(wtext, kWarn);
             }
             if (install && !g.openWhenDone) {
-                // Wider: the label is long.
-                const RECT open{client.right - pad - g.S(210), by, client.right - pad, by + bh};
-                const RECT close{open.left - g.S(12) - bw, by, open.left - g.S(12), by + bh};
-                AddButton(L"Close", 0, close, Close);
-                AddButton(L"Open RinCast Streamer", 1, open, [] {
+                addBottomPair(ui.btnClose, Close, ui.btnOpenStreamer, 1, [] {
                     OpenOrWakeStreamerAsync((fs::path(g.options.dir) / L"RinCast Streamer.exe").wstring());
                     Close();
                 });
             } else {
-                AddButton(L"Close", 1, right, Close);
+                addBottomSingle(ui.btnClose, 1, Close);
             }
             break;
         case Page::Failed:
-            heading(install ? (g.exitCode == 2 ? L"RinCast installed with issues" : L"RinCast wasn't installed")
-                            : L"RinCast wasn't removed");
-            para(g.error.empty() ? L"Something went wrong." : g.error, kText);
+            heading(install ? (g.exitCode == 2 ? ui.headingPartial : ui.headingInstallFailed) : ui.headingRemoveFailed);
+            paraClamped(g.error.empty() ? std::wstring(ui.errUnknown) : g.error, kText);
+            if (install && g.exitCode == 2) {
+                // Exit 2 means the program is on disk and only some steps failed: still tell the
+                // user the next move, same as the Done page, instead of a dead end.
+                paraClamped(ui.descInstalled, kMuted);
+                if (y + g.S(24) <= contentBottom)
+                    g.items.push_back({Item::Link, RECT{pad, y, pad + w, y + g.S(24)},
+                                       ui.linkGetQuest, 0, nullptr, [] { OpenAsUser(kDownloadUrl); }});
+                y += g.S(40);
+            }
             if (!g.warnings.empty()) {
-                para(L"Issues (" + std::to_wstring(g.warnings.size()) + L"):", kWarn);
+                para(FormatIssuesLabel(ui, g.warnings.size()), kWarn);
                 // Reserve the "Show the details" row while there is a log. HitTest returns the
                 // first rect containing the point, so a link pushed past `by` would sit on top
                 // of the Close button and swallow the clicks meant to dismiss this page.
                 const int linkRoom = g.log.empty() ? 0 : g.S(32);
                 for (const auto& wtext : g.warnings) {
-                    if (y + g.S(56) + linkRoom >= by) break;
+                    if (y + g.S(56) + linkRoom >= contentBottom) break;
                     para(L"- " + wtext, kWarn);
                 }
             }
-            if (!g.log.empty() && y + g.S(24) <= by)
-                g.items.push_back({Item::Link, RECT{pad, y, pad + w, y + g.S(24)}, L"Show the details", 0, nullptr, [] {
+            if (!g.log.empty() && y + g.S(24) <= contentBottom)
+                g.items.push_back({Item::Link, RECT{pad, y, pad + w, y + g.S(24)},
+                                   ui.linkShowDetails, 0, nullptr, [] {
                                        wchar_t temp[MAX_PATH];
-                                       GetTempPathW(MAX_PATH, temp);
-                                       const fs::path p = fs::path(temp) / L"RinCast-Setup.log";
-                                       std::ofstream(p, std::ios::binary) << Narrow(g.log);
-                                       ShellExecuteW(nullptr, L"open", L"notepad.exe", p.c_str(), nullptr, SW_SHOWNORMAL);
+                                       const DWORD tlen = GetTempPathW(MAX_PATH, temp);
+                                       if (tlen == 0 || tlen >= MAX_PATH) return;
+                                       const std::string utf8 = Narrow(g.log);
+                                       const ULONGLONG tick = GetTickCount64();
+                                       const DWORD pid = GetCurrentProcessId();
+                                       for (int attempt = 0; attempt < 16; ++attempt) {
+                                           const fs::path p = fs::path(temp) / (L"RinCast-Setup-" + std::to_wstring(pid) + L"-" +
+                                                                                std::to_wstring(tick) + L"-" + std::to_wstring(attempt) + L".txt");
+                                           HANDLE h = CreateFileW(p.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_NEW,
+                                                                  FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+                                           if (h == INVALID_HANDLE_VALUE) continue;
+                                           DWORD written = 0;
+                                           const BOOL ok = utf8.empty() || WriteFile(h, utf8.data(), DWORD(utf8.size()), &written, nullptr);
+                                           CloseHandle(h);
+                                           if (ok) {
+                                               OpenAsUser(p.wstring());
+                                           }
+                                           break;
+                                       }
                                    }});
-            AddButton(L"Close", 1, right, Close);
+            addBottomSingle(ui.btnClose, 1, Close);
             break;
+    }
+
+    // Keyboard caret: with no real child windows, Tab/Space/Enter drive the same hit-test list the
+    // mouse uses. A page gets the primary button (always added last) unless the user moved focus.
+    if (g.focus < 0 || g.focus >= int(g.items.size())) {
+        g.focus = -1;
+        for (int i = int(g.items.size()) - 1; i >= 0; --i)
+            if (g.items[i].kind == Item::Button) { g.focus = i; break; }
+        if (g.focus < 0 && !g.items.empty()) g.focus = 0;
     }
 
     // Controls, in order; the one under the pointer gets a lighter background.
     for (size_t i = 0; i < g.items.size(); i++) {
         const Item& it = g.items[i];
-        const bool hot = int(i) == g.hot, down = int(i) == g.pressed;
+        const bool hot = int(i) == g.hot, down = int(i) == g.pressed, focused = int(i) == g.focus;
         switch (it.kind) {
             case Item::Button: {
-                const Rgb bg = it.style == 1 ? (hot ? kAccentHover : kAccent) : it.style == 2 ? (hot ? kDangerHover : kDanger)
-                                                                                              : (hot ? kControlHover : kControl);
-                Fill(dc, it.r, down && it.style == 0 ? Rgb{90, 90, 90} : bg, g.S(4));
+                const Rgb bg = it.style == 1 ? (down ? kAccent : hot ? kAccentHover : kAccent)
+                               : it.style == 2 ? (down ? kDanger : hot ? kDangerHover : kDanger)
+                                               : (down ? kControlPress : hot ? kControlHover : kControl);
+                Fill(dc, it.r, bg, g.S(8));
                 SelectObject(dc, g.bold);
-                SetTextColor(dc, (it.style == 1 ? Rgb{0, 0, 0} : kText).c());
+                SetTextColor(dc, (it.style == 1 || it.style == 2 ? kAccentInk : kText).c());
                 RECT r = it.r;
                 DrawTextW(dc, it.label.c_str(), -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                if (focused)
+                    Outline(dc, RECT{it.r.left - g.S(3), it.r.top - g.S(3), it.r.right + g.S(3), it.r.bottom + g.S(3)},
+                            kAccent, std::max(1, g.S(2)), g.S(10));
                 break;
             }
             case Item::Check: {
-                if (hot) Fill(dc, it.r, kHoverRow, g.S(4));
+                if (hot) Fill(dc, it.r, kHoverRow, g.S(8));
+                if (focused) Outline(dc, it.r, kAccent, std::max(1, g.S(2)), g.S(8));
                 const RECT box{it.r.left + g.S(8), it.r.top + g.S(9), it.r.left + g.S(30), it.r.top + g.S(31)};
                 if (*it.value) {
-                    Fill(dc, box, kAccent, g.S(3));
-                    HPEN p = CreatePen(PS_SOLID, g.S(2), RGB(0, 0, 0));
+                    Fill(dc, box, kAccent, g.S(6));
+                    HPEN p = CreatePen(PS_SOLID, g.S(2), kAccentInk.c());
                     auto op = SelectObject(dc, p);
                     MoveToEx(dc, box.left + g.S(5), box.top + g.S(11), nullptr);
                     LineTo(dc, box.left + g.S(9), box.top + g.S(15));
@@ -775,7 +1551,8 @@ void Paint(HDC dc, const RECT& client) {
                     SelectObject(dc, op);
                     DeleteObject(p);
                 } else {
-                    Outline(dc, box, kEdge, g.S(2), g.S(3));
+                    Fill(dc, box, kSurface, g.S(6));
+                    Outline(dc, box, kEdge, std::max(1, g.S(2)), g.S(6));
                 }
                 const size_t nl = it.label.find(L'\n');
                 const int tx = box.right + g.S(12), tw = it.r.right - tx - g.S(8);
@@ -787,7 +1564,7 @@ void Paint(HDC dc, const RECT& client) {
                 HFONT f = g.body;
                 LOGFONTW lf;
                 GetObjectW(f, sizeof(lf), &lf);
-                lf.lfUnderline = hot;
+                lf.lfUnderline = hot || focused;
                 HFONT u = CreateFontIndirectW(&lf);
                 Text(dc, it.label, it.r.left, it.r.top, it.r.right - it.r.left, u, hot ? kAccentHover : kAccent);
                 DeleteObject(u);
@@ -833,6 +1610,7 @@ void StartWork() {
     g.items.clear();
     g.hot = -1;
     g.pressed = -1;
+    g.focus = -1;
     g.steps = 0;
     g.exitCode = 0;
     g.warnings.clear();
@@ -880,6 +1658,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             break;
         case WM_LBUTTONDOWN:
             g.pressed = HitTest(short(LOWORD(lp)), short(HIWORD(lp)));
+            if (g.pressed >= 0) g.focus = g.pressed;  // clicking sets the keyboard caret too
             SetCapture(hwnd);
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
@@ -893,10 +1672,21 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_KEYDOWN:
-            // Enter: the main button. Escape: cancel or close, unless it's busy.
+            // Enter: the focused button, else the page's main button. Space: the focused item.
+            // Tab/Shift+Tab: walk the hit-test list. Escape: cancel or close, unless it's busy.
             if (wp == VK_RETURN) {
+                if (g.page != Page::Working && g.focus >= 0 && g.focus < int(g.items.size()) &&
+                    g.items[g.focus].kind == Item::Button)
+                    return Activate(g.focus), 0;
                 for (int i = int(g.items.size()) - 1; i >= 0; i--)
                     if (g.items[i].kind == Item::Button && g.items[i].style != 0) return Activate(i), 0;
+            } else if (wp == VK_SPACE && g.page != Page::Working) {
+                if (g.focus >= 0 && g.focus < int(g.items.size())) Activate(g.focus);
+            } else if (wp == VK_TAB && g.page != Page::Working && !g.items.empty()) {
+                const int n = int(g.items.size());
+                const bool back = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+                g.focus = g.focus < 0 ? (back ? n - 1 : 0) : (g.focus + (back ? n - 1 : 1)) % n;
+                InvalidateRect(hwnd, nullptr, FALSE);
             } else if (wp == VK_ESCAPE && g.page != Page::Working) {
                 Close();
             }
@@ -923,6 +1713,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (g.worker.joinable()) g.worker.join();
             g.exitCode = int(wp);
             g.page = wp == 0 ? Page::Done : Page::Failed;
+            g.focus = -1;
             if (g.page == Page::Done && g.mode == Mode::Install && g.openWhenDone)
                 OpenOrWakeStreamerAsync((fs::path(g.options.dir) / L"RinCast Streamer.exe").wstring());
             InvalidateRect(hwnd, nullptr, FALSE);
@@ -952,21 +1743,38 @@ int RunWindow(HINSTANCE inst) {
     wc.lpszClassName = L"RinCastSetup";
     RegisterClassExW(&wc);
     const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    g.hwnd = CreateWindowExW(0, wc.lpszClassName, g.mode == Mode::Install ? L"RinCast Setup" : L"Uninstall RinCast", style,
-                             CW_USEDEFAULT, CW_USEDEFAULT, 100, 100, nullptr, nullptr, inst, nullptr);
+    g.hwnd = CreateWindowExW(0, wc.lpszClassName,
+                             g.mode == Mode::Install ? S().windowInstall : S().windowUninstall,
+                             style, CW_USEDEFAULT, CW_USEDEFAULT, 100, 100, nullptr, nullptr, inst, nullptr);
     g.dpi = GetDpiForWindow(g.hwnd);
     MakeFonts();
-    // A black title bar to go with the window.
-    const BOOL dark = TRUE;
+    // Light Aero Paper title bar matching the window canvas (Windows 11; falls back to default light bar on Windows 10).
+    const BOOL dark = FALSE;
     DwmSetWindowAttribute(g.hwnd, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &dark, sizeof(dark));
-    const COLORREF black = RGB(0, 0, 0);
-    DwmSetWindowAttribute(g.hwnd, 35 /*DWMWA_CAPTION_COLOR*/, &black, sizeof(black));
+    const COLORREF captionBg = kBg.c();
+    DwmSetWindowAttribute(g.hwnd, 35 /*DWMWA_CAPTION_COLOR*/, &captionBg, sizeof(captionBg));
+    const COLORREF captionText = kText.c();
+    DwmSetWindowAttribute(g.hwnd, 36 /*DWMWA_TEXT_COLOR*/, &captionText, sizeof(captionText));
     RECT r{0, 0, g.S(600), g.S(460)};
     AdjustWindowRectExForDpi(&r, style, FALSE, 0, g.dpi);
-    const int w = r.right - r.left, h = r.bottom - r.top;
+    int w = r.right - r.left, h = r.bottom - r.top;
+    // Center on the monitor the pointer is on (that's where the dialog just appeared from a
+    // double-click), and clamp to its work area: at 200% scaling on a small laptop screen a
+    // fixed 1200x920 window would otherwise hang off the bottom and hide the buttons.
     MONITORINFO mi{sizeof(mi)};
-    GetMonitorInfoW(MonitorFromWindow(g.hwnd, MONITOR_DEFAULTTOPRIMARY), &mi);
-    SetWindowPos(g.hwnd, nullptr, (mi.rcWork.left + mi.rcWork.right - w) / 2, (mi.rcWork.top + mi.rcWork.bottom - h) / 2, w, h, SWP_NOZORDER);
+    POINT pt{};
+    GetCursorPos(&pt);
+    HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    if (!GetMonitorInfoW(mon, &mi)) {
+        mon = MonitorFromWindow(g.hwnd, MONITOR_DEFAULTTONEAREST);
+        GetMonitorInfoW(mon, &mi);
+    }
+    const int workW = mi.rcWork.right - mi.rcWork.left - g.S(16), workH = mi.rcWork.bottom - mi.rcWork.top - g.S(16);
+    if (w > workW) w = workW;
+    if (h > workH) h = workH;
+    const int x = std::max(mi.rcWork.left + g.S(8), (mi.rcWork.left + mi.rcWork.right - w) / 2);
+    const int yPos = std::max(mi.rcWork.top + g.S(8), (mi.rcWork.top + mi.rcWork.bottom - h) / 2);
+    SetWindowPos(g.hwnd, nullptr, x, yPos, w, h, SWP_NOZORDER);
     ShowWindow(g.hwnd, SW_SHOWNORMAL);
     MSG m;
     while (GetMessageW(&m, nullptr, 0, 0)) {
@@ -974,6 +1782,8 @@ int RunWindow(HINSTANCE inst) {
         DispatchMessageW(&m);
     }
     if (g.worker.joinable()) g.worker.join();
+    if (g.launcher.joinable()) g.launcher.join();
+    DestroyBrandIcon();
     return g.page == Page::Failed ? (g.exitCode != 0 ? g.exitCode : 1) : 0;
 }
 
@@ -1013,6 +1823,7 @@ bool Render(const std::wstring& page, const fs::path& out) {
     DeleteObject(bmp);
     DeleteDC(dc);
     ReleaseDC(nullptr, screen);
+    DestroyBrandIcon();
     return bool(f);
 }
 
@@ -1056,9 +1867,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
             sei.nShow = SW_SHOWNORMAL;
             if (!ShellExecuteExW(&sei)) {
                 if (!has(L"--quiet")) {
-                    MessageBoxW(nullptr,
-                                L"Administrator permission is required to install or remove RinCast.",
-                                L"RinCast Setup", MB_ICONWARNING);
+                    MessageBoxW(nullptr, S().msgAdminRequired, S().windowInstall, MB_ICONWARNING);
                 }
                 return 1;
             }
@@ -1079,21 +1888,16 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     g.mode = has(L"--uninstall") || (!HasPayload() && self.filename().wstring().rfind(L"Uninstall", 0) == 0) ? Mode::Uninstall
                                                                                                             : Mode::Install;
     if (g.mode == Mode::Install && !HasPayload()) {
-        MessageBoxW(nullptr, L"This is RinCast's setup program without RinCast in it. Download RinCast-Setup.exe again.",
-                    L"RinCast Setup", MB_ICONERROR);
+        MessageBoxW(nullptr, S().msgMissingPayload, S().windowInstall, MB_ICONERROR);
         return 1;
     }
     g.installedVersion = RegString(L"DisplayVersion");
-    const std::wstring installedAt = RegString(L"InstallLocation");
+    const std::wstring hklmInstalledAt = RegStringIn(HKEY_LOCAL_MACHINE, L"InstallLocation");
+    const std::wstring installedAt = !hklmInstalledAt.empty() ? hklmInstalledAt : RegStringIn(HKEY_CURRENT_USER, L"InstallLocation");
     g.updating = g.mode == Mode::Install && !installedAt.empty();
     wchar_t progFiles[MAX_PATH]{};
     SHGetFolderPathW(nullptr, CSIDL_PROGRAM_FILES, nullptr, 0, progFiles);
     const std::wstring defaultProgDir = (fs::path(progFiles) / L"RinCast").wstring();
-    auto isUnderProgramFiles = [&](const std::wstring& p) {
-        if (p.empty() || !progFiles[0]) return false;
-        const std::wstring pf = std::wstring(progFiles) + L"\\";
-        return p.size() >= pf.size() && _wcsnicmp(p.c_str(), pf.c_str(), pf.size()) == 0;
-    };
     // Legacy 2.0/2.1.x installs lived in user-writable %LOCALAPPDATA%\Programs\RinCast;
     // migrate them to %ProgramFiles%\RinCast during upgrade so RinCastService never runs from a user-writable path.
     if (g.mode == Mode::Uninstall) {
@@ -1111,9 +1915,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
             if (!value(L"--dir").empty()) g.options.dir = value(L"--dir");
         }
     } else {
-        g.options.dir = !isUnderProgramFiles(installedAt)
-                            ? defaultProgDir
-                            : (!installedAt.empty() ? installedAt : defaultProgDir);
+        g.options.dir = (!hklmInstalledAt.empty() && IsAdminOnlyPathAcl(hklmInstalledAt))
+                            ? hklmInstalledAt : defaultProgDir;
         if (!value(L"--dir").empty()) g.options.dir = value(L"--dir");
     }
     g.options.allowPublic = has(L"--allow-public");
@@ -1135,7 +1938,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
                     if (g.options.keepSettings) cmd += L" --keep-settings";
                     STARTUPINFOW si{sizeof(si)};
                     PROCESS_INFORMATION pi{};
-                    if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+                    if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, copyDir.c_str(), &si, &pi)) {
                         WaitForSingleObject(pi.hProcess, quiet ? INFINITE : 0);
                         DWORD code = 0;
                         GetExitCodeProcess(pi.hProcess, &code);

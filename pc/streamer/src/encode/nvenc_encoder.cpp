@@ -268,20 +268,21 @@ class NvencEncoder final : public VideoEncoder {
         const double nominalFps = m_config.fps > 0.0f ? double(m_config.fps) : 90.0;
         const double pixelsPerSec = double(pixels) * nominalFps;
         const bool highThroughput = pixelsPerSec >= 600e6;
-        // Keep single-pass on single-engine high-res VR to prevent 2-3ms extra encode latency,
-        // while enabling quarter-resolution two-pass when dual NVENC engines have headroom
-        // or in desktop mode on RTX to curb frame-to-frame VBR pumping and IDR spikes.
-        const bool autoTwoPass = (engines > 1 && !highThroughput) || (m_config.desktop && isModernRtx);
-        const bool wantTwoPass = m_config.twoPass || autoTwoPass;
-        rc.multiPass = wantTwoPass ? NV_ENC_TWO_PASS_QUARTER_RESOLUTION : NV_ENC_MULTI_PASS_DISABLED;
+        // Keep single-pass in VR: quarter-res two-pass adds ~1.5-2.5 ms encode latency that VR
+        // needs for render headroom and Wi-Fi jitter, even with a second NVENC engine (the user's
+        // explicit twoPass setting still opts in). Desktop streams already set twoPass = !cheapEncode,
+        // so honoring m_config.twoPass directly ensures cheapEncode actually disables two-pass on RTX.
+        rc.multiPass = m_config.twoPass ? NV_ENC_TWO_PASS_QUARTER_RESOLUTION : NV_ENC_MULTI_PASS_DISABLED;
         ApplyBitrate(m_config.bitrateKbps);
         rc.zeroReorderDelay = 1;
         rc.enableAQ = m_config.adaptiveQuant ? 1 : 0;
         if (rc.enableAQ) {
             // Lower spatial AQ slightly when foveated delta-QP is active to avoid over-quantizing
-            // dark peripheral gradients; enable cap-gated temporal AQ for zero-reorder sharpness.
+            // dark peripheral gradients. Temporal AQ is desktop-only: in VR ULTRA_LOW_LATENCY with
+            // zero reorder delay and no lookahead it adds GPU time or fails the first encoder init
+            // (costing a session re-open), so VR keeps spatial AQ alone.
             rc.aqStrength = m_config.foveated ? 6u : 8u;
-            const bool canTemporalAq = GetCap(m_encoder, codec, NV_ENC_CAPS_SUPPORT_TEMPORAL_AQ) != 0;
+            const bool canTemporalAq = m_config.desktop && GetCap(m_encoder, codec, NV_ENC_CAPS_SUPPORT_TEMPORAL_AQ) != 0;
             rc.enableTemporalAQ = canTemporalAq ? 1 : 0;
         } else {
             rc.aqStrength = 0;
@@ -559,7 +560,10 @@ class NvencEncoder final : public VideoEncoder {
         TrackFrameInterval();
         auto& api = NvencLib::Get().api;
         NV_ENC_REGISTERED_PTR reg = Register(input);
-        if (!reg) return false;
+        if (!reg) {
+            if (forceKeyframe) m_forceNextIdr = true;
+            return false;
+        }
 
         bool ok = false;
         {
@@ -569,6 +573,7 @@ class NvencEncoder final : public VideoEncoder {
             const NVENCSTATUS mapSt = api.nvEncMapInputResource(m_encoder, &map);
             if (mapSt != NV_ENC_SUCCESS) {
                 RC_LOGW("NVENC: map input resource failed (%d): %s", int(mapSt), LastErrorString(api, m_encoder));
+                if (forceKeyframe) m_forceNextIdr = true;
                 return false;
             }
             ScopedUnmap unmapGuard{api, m_encoder, map.mappedResource};
@@ -584,7 +589,7 @@ class NvencEncoder final : public VideoEncoder {
             pic.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
             const uint64_t ts = m_frameCount;
             pic.inputTimeStamp = ts;
-            const bool idr = forceKeyframe || !m_hasEncodedFrame;
+            const bool idr = forceKeyframe || m_forceNextIdr || !m_hasEncodedFrame;
             if (idr) pic.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
             if (m_foveated && !m_qpMap.empty()) {
                 const uint32_t bw = (m_config.width + m_blockSize - 1) / m_blockSize;
@@ -613,6 +618,9 @@ class NvencEncoder final : public VideoEncoder {
                     const auto* p = static_cast<const uint8_t*>(lock.bitstreamBufferPtr);
                     if (!p || lock.bitstreamSizeInBytes == 0) {
                         RC_LOGW("NVENC: locked bitstream is empty (size=%u)", lock.bitstreamSizeInBytes);
+                        // The picture is already in the DPB but its bytes never left: the
+                        // decoder has a hole, so the next submitted frame must be an IDR.
+                        m_forceNextIdr = true;
                         ok = false;
                     } else {
                         m_statSubmitNs += submitEnd - submitStart;
@@ -625,6 +633,7 @@ class NvencEncoder final : public VideoEncoder {
                                            : (lock.pictureType == NV_ENC_PIC_TYPE_IDR);
                         out.timestamp = ts;
                         m_hasEncodedFrame = true;
+                        m_forceNextIdr = false;
                         // An intra frame (also what NVENC produces when an invalidation left
                         // nothing to reference) resets what older frames can be recovered from.
                         if (isIntra) m_lastIntraTs = ts;
@@ -682,6 +691,10 @@ class NvencEncoder final : public VideoEncoder {
                             RC_LOGE("NVENC: D3D11 device removed during lock (0x%08X)", unsigned(reason));
                         }
                     }
+                    // This frame was accepted by the DPB but never delivered; force the
+                    // next accepted frame to be an IDR instead of an inter frame the
+                    // decoder cannot reconstruct.
+                    m_forceNextIdr = true;
                     ok = false;
                 }
             } else {
@@ -692,6 +705,7 @@ class NvencEncoder final : public VideoEncoder {
                         RC_LOGE("NVENC: D3D11 device removed during encode (0x%08X)", unsigned(reason));
                     }
                 }
+                m_forceNextIdr = true;
             }
         }
         if (ok && out.keyframe) {
@@ -735,30 +749,13 @@ class NvencEncoder final : public VideoEncoder {
         const int previous = m_config.preset;
         const int next = NextLowerPreset(previous);
         if (next < 1 || next > 7 || next == previous) return false;
-        static const GUID presets[] = {
-            NV_ENC_PRESET_P1_GUID, NV_ENC_PRESET_P2_GUID, NV_ENC_PRESET_P3_GUID,
-            NV_ENC_PRESET_P4_GUID, NV_ENC_PRESET_P5_GUID, NV_ENC_PRESET_P6_GUID,
-            NV_ENC_PRESET_P7_GUID,
-        };
-        auto candidateInit = m_init;
-        candidateInit.presetGUID = presets[next - 1];
-        candidateInit.encodeConfig = &m_encodeConfig;
-        NV_ENC_RECONFIGURE_PARAMS re{};
-        re.version = NV_ENC_RECONFIGURE_PARAMS_VER;
-        re.reInitEncodeParams = candidateInit;
-        const int64_t start = rc::NowNs();
-        auto& api = NvencLib::Get().api;
-        const NVENCSTATUS status = api.nvEncReconfigureEncoder(m_encoder, &re);
-        if (status != NV_ENC_SUCCESS) {
-            RC_LOGW("NVENC: preset P%d -> P%d reconfigure rejected (%d): %s",
-                    previous, next, int(status), LastErrorString(api, m_encoder));
-            return false;
-        }
-        m_init = candidateInit;
-        m_init.encodeConfig = &m_encodeConfig;
-        m_config.preset = next;
-        RC_LOGI("NVENC: preset lowered P%d -> P%d in %.1f ms", previous, next, rc::NsToMs(rc::NowNs() - start));
-        return true;
+        // nvEncReconfigureEncoder with a non-NULL encodeConfig keeps the running session's
+        // custom configuration whatever the new presetGUID says, so an in-place "lower"
+        // never speeds the preset up. Refuse honestly and let the caller rebuild the
+        // encoder once at `next`.
+        RC_LOGW("NVENC: preset P%d -> P%d needs a fresh encoder session; refusing in-place reconfigure",
+                previous, next);
+        return false;
     }
 
     bool SetProfile(rc::StreamProfile profile) override {
@@ -1115,6 +1112,7 @@ class NvencEncoder final : public VideoEncoder {
         m_init = {};
         m_frameCount = 0;
         m_hasEncodedFrame = false;
+        m_forceNextIdr = false;
         m_lastIntraTs = 0;
         m_idrQpBoost = 0;
         m_normalIdrStreak = 0;
@@ -1223,6 +1221,10 @@ class NvencEncoder final : public VideoEncoder {
     uint64_t m_regUseSeq = 0;
     uint64_t m_frameCount = 0;
     bool m_hasEncodedFrame = false;
+    // Set when a submitted frame never reached the wire (lock failure, empty bitstream,
+    // failed encode submit): the next accepted frame is forced to IDR so the decoder can
+    // restart cleanly instead of receiving an inter frame with a missing reference.
+    bool m_forceNextIdr = false;
     // 请求码率与平均 QP 可被控制/监控线程无锁读取；其余状态受 m_mutex 保护。
     int64_t m_lastEncodeNs = 0;
     int64_t m_streamStartNs = 0;

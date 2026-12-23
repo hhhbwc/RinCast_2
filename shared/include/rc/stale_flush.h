@@ -42,6 +42,27 @@ constexpr int64_t kFlushKeyframeThrottleNs = 300'000'000;
 // carrying the drop count accumulated since the last line.
 constexpr int64_t kFlushLogThrottleNs = 1'000'000'000;
 
+// Backoff window for SocketRefused send failures: allow at most one immediate IDR probe
+// per window on a non-repair frame so transient refusals recover in 1-2 frames instead of
+// freezing 500 ms, while repair-frame refusals and repeat refusals inside the window stay
+// suppressed (strictly <= 1 probe per window, no IDR storm).
+//
+// The window is tumbling: a suppressed non-repair refusal leaves probeUntilNs alone, so a
+// refusal burst that outlives one frame period still gets a probe at every window edge.
+// Re-arming on every refusal would make the deadline chase "now" and starve recovery.
+// A repair-frame refusal does re-arm - the repair attempt itself consumed this window.
+constexpr int64_t kSocketRefusedBackoffNs = 500'000'000LL;
+
+inline bool ShouldProbeSocketRefusedKeyframe(bool wasRepair, int64_t nowNs,
+                                             int64_t& probeUntilNs,
+                                             int64_t windowNs = kSocketRefusedBackoffNs) {
+    const bool due = probeUntilNs <= 0 || nowNs < probeUntilNs - windowNs || nowNs >= probeUntilNs;
+    if (due || wasRepair) {
+        probeUntilNs = nowNs + windowNs;
+    }
+    return !wasRepair && due;
+}
+
 // A46 circuit breaker: a prediction/clock offset can make every frame satisfy the
 // expired test, which would drop 100% of frames forever (black screen). After this
 // many consecutive drops the sender forces one frame through and resets the streak.
@@ -153,10 +174,11 @@ inline FlushDecision StaleFlushDecide(int64_t predictedDisplayNs, int64_t nowNs,
 // The flush's chain state: once a frame is dropped, every descendant of it is
 // undecodable until a repair frame (IDR or post-invalidation recovery) gets out.
 struct StaleFlushState {
-    int64_t lastKeyframeReqNs = 0;  // 300 ms request throttle stamp (0 = never)
-    int64_t lastLogNs = 0;          // 1 s log-line throttle stamp (0 = never)
-    bool chainBroken = false;       // a frame was dropped, no repair has got out since
-    uint32_t dropStreak = 0;        // consecutive drops, the circuit breaker's count
+    int64_t lastKeyframeReqNs = 0;       // 300 ms request throttle stamp (0 = never)
+    int64_t lastLogNs = 0;               // 1 s log-line throttle stamp (0 = never)
+    bool chainBroken = false;            // a frame was dropped, no repair has got out since
+    uint32_t dropStreak = 0;             // consecutive drops, the circuit breaker's count
+    int64_t keyframeSuppressUntilNs = 0; // backoff window suppressing keyframe/debt-wipe (0 = none)
 };
 
 struct FlushGate {
@@ -185,10 +207,22 @@ inline FlushGate StaleFlushGate(bool isRepair, int64_t predictedDisplayNs, int64
         prev.chainBroken = false;
         prev.dropStreak = 0;
         prev.lastKeyframeReqNs = nowNs;  // a repair just went out: none needed yet
+        prev.keyframeSuppressUntilNs = 0;
         return {true, false, false, false, false};
     }
     FlushGate g{false, false, true, false, false};  // a drop: the debt is forgiven (A26)
     if (prev.chainBroken) {
+        if (prev.keyframeSuppressUntilNs > 0) {
+            if (nowNs >= prev.keyframeSuppressUntilNs - kSocketRefusedBackoffNs &&
+                nowNs < prev.keyframeSuppressUntilNs) {
+                g.resetDebt = false;
+                prev.dropStreak = 0;
+                g.log = due(prev.lastLogNs, nowNs, kFlushLogThrottleNs);
+                if (g.log) prev.lastLogNs = nowNs;
+                return g;
+            }
+            prev.keyframeSuppressUntilNs = 0;
+        }
         // Rule 2: with the chain broken this frame decodes against references that are
         // gone, so it never goes out - freezing on the last good picture beats sending
         // a frame that is guaranteed garbage (the card's trade: more frames dropped

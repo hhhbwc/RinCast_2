@@ -54,6 +54,9 @@ class App {
     void PushUi(const json& message);
     json StateJson();
     void Tick();  // ~1 Hz from the UI thread
+    // The Audio page's level meters: about 20 read-outs a second, and only while that page
+    // is open during a stream.
+    void SetAudioMeterWanted(bool wanted);
     // The cached firewall status, as the web UI's health() reads it. Public because
     // the session's server.info diagnosis short code (A19 audit #10) derives from
     // the same facts.
@@ -81,9 +84,13 @@ class App {
     std::atomic<bool> m_firewallChecking{false};
     int m_firewallTicks = 0;
     bool m_lastInputBlocked = false;
+    bool m_lastCaptureHostConnected = false;
     bool m_sleepPrevented = false;
     bool m_supervised = false;
     void CheckFirewall();
+    void UpdateAudioMeter();
+    void AudioMeterLoop();
+    bool ShuttingDown();
     GameLibrary m_games;
     GpuInfo m_gpu;
     EncoderCaps m_caps;
@@ -92,6 +99,11 @@ class App {
     UiSink m_uiSink;
     json m_pendingApproval;
     std::atomic<bool> m_streaming{false};
+    // m_audioMeterWanted and m_audioMeterThread are guarded by m_audioMeterMutex.
+    std::mutex m_audioMeterMutex;
+    bool m_audioMeterWanted = false;
+    std::atomic<bool> m_audioMeterStop{false};
+    std::thread m_audioMeterThread;
     struct AsyncTask {
         std::thread thread;
         std::shared_ptr<std::atomic<bool>> done;

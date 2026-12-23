@@ -26,6 +26,20 @@ inline bool ShouldRelayoutMonitors(bool alreadyLaidOut,
     return false;
 }
 
+// Places a desktop panel strictly in front of the nearest streamed monitor. The old
+// 0.85 m floor could park the taskbar menu behind a close screen (distance 0.80 m),
+// so after recenter the menu opened inside the desktop window and was covered.
+inline float PanelDistanceInFrontOfMonitor(float preferredDist, float nearestMonitorFront,
+                                           float clearanceM, float minDistM = 0.40f) {
+    const float preferred = (std::isfinite(preferredDist) && preferredDist > 0.f) ? preferredDist : minDistM;
+    if (!std::isfinite(nearestMonitorFront) || nearestMonitorFront >= 9.f) return preferred;
+    const float clearance = (std::isfinite(clearanceM) && clearanceM > 0.f) ? clearanceM : 0.05f;
+    const float minDist = (std::isfinite(minDistM) && minDistM > 0.f) ? minDistM : 0.40f;
+    float dist = std::min(preferred, nearestMonitorFront - clearance);
+    if (dist >= nearestMonitorFront - 0.02f) dist = nearestMonitorFront - clearance;
+    return std::max(minDist, dist);
+}
+
 // Computes yaw angles (in degrees, left-to-right) for monitors arranged around the user
 // at `distance` metres with at least `gapM` metres of clearance between adjacent edges.
 // When `curved` is true, uses arc span (w / d); when false (flat/low-curvature panels),

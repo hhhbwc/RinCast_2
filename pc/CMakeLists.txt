@@ -113,6 +113,13 @@ target_include_directories(hello-trust-test PRIVATE streamer/src ../third_party)
 add_executable(json-field-test ../tools/json-field-test/main.cpp)
 target_include_directories(json-field-test PRIVATE streamer/src ../third_party)
 
+# Developer test: CaptureHost input pipe server loopback (P2-4 step 2). Runs the real
+# RunInputPipeServer over a local Named Pipe with injected fake hooks: never sends real
+# input, never triggers SAS and never switches the user's desktop.
+add_executable(rincast-input-ipc-test ../tools/input-ipc-test/main.cpp)
+target_compile_definitions(rincast-input-ipc-test PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_link_libraries(rincast-input-ipc-test PRIVATE rincast-input-pipe-server advapi32)
+
 # Developer tool: checks the desktop capture -> YUV pipeline.
 add_executable(capture-test ../tools/capture-test/main.cpp
   streamer/src/capture/desktop_capture.cpp streamer/src/capture/monitors.cpp

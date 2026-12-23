@@ -3,7 +3,9 @@
 #include <android_native_app_glue.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
+#include <vector>
 
 #include "rc/platform.h"
 
@@ -14,11 +16,112 @@ JavaVM* g_vm = nullptr;
 jobject g_activity = nullptr;
 std::string g_deviceId, g_model, g_filesDir;
 
+jstring FromUtf8(JNIEnv* env, const std::string& s) {
+    std::vector<jchar> u16;
+    u16.reserve(s.size());
+    for (size_t i = 0; i < s.size();) {
+        const uint8_t c0 = static_cast<uint8_t>(s[i]);
+        uint32_t cp = 0xFFFD;
+        if (c0 < 0x80) {
+            cp = c0;
+            i += 1;
+        } else if ((c0 & 0xE0) == 0xC0) {
+            if (i + 1 < s.size() && (static_cast<uint8_t>(s[i + 1]) & 0xC0) == 0x80) {
+                const uint32_t v = ((c0 & 0x1Fu) << 6) | (static_cast<uint8_t>(s[i + 1]) & 0x3Fu);
+                if (v >= 0x80) {
+                    cp = v;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            } else {
+                i += 1;
+            }
+        } else if ((c0 & 0xF0) == 0xE0) {
+            if (i + 2 < s.size() && (static_cast<uint8_t>(s[i + 1]) & 0xC0) == 0x80 &&
+                (static_cast<uint8_t>(s[i + 2]) & 0xC0) == 0x80) {
+                const uint32_t v = ((c0 & 0x0Fu) << 12) | ((static_cast<uint8_t>(s[i + 1]) & 0x3Fu) << 6) |
+                                   (static_cast<uint8_t>(s[i + 2]) & 0x3Fu);
+                if (v >= 0x800 && !(v >= 0xD800 && v <= 0xDFFF)) {
+                    cp = v;
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+            } else {
+                i += 1;
+            }
+        } else if ((c0 & 0xF8) == 0xF0) {
+            if (i + 3 < s.size() && (static_cast<uint8_t>(s[i + 1]) & 0xC0) == 0x80 &&
+                (static_cast<uint8_t>(s[i + 2]) & 0xC0) == 0x80 && (static_cast<uint8_t>(s[i + 3]) & 0xC0) == 0x80) {
+                const uint32_t v = ((c0 & 0x07u) << 18) | ((static_cast<uint8_t>(s[i + 1]) & 0x3Fu) << 12) |
+                                   ((static_cast<uint8_t>(s[i + 2]) & 0x3Fu) << 6) |
+                                   (static_cast<uint8_t>(s[i + 3]) & 0x3Fu);
+                if (v >= 0x10000 && v <= 0x10FFFF) {
+                    cp = v;
+                    i += 4;
+                } else {
+                    i += 1;
+                }
+            } else {
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+        if (cp <= 0xFFFF) {
+            u16.push_back(static_cast<jchar>(cp));
+        } else {
+            cp -= 0x10000;
+            u16.push_back(static_cast<jchar>(0xD800u | (cp >> 10)));
+            u16.push_back(static_cast<jchar>(0xDC00u | (cp & 0x3FFu)));
+        }
+    }
+    const jchar empty = 0;
+    return env->NewString(u16.empty() ? &empty : u16.data(), static_cast<jsize>(u16.size()));
+}
+
 std::string ToString(JNIEnv* env, jstring s) {
     if (!s) return {};
-    const char* chars = env->GetStringUTFChars(s, nullptr);
-    std::string out(chars ? chars : "");
-    if (chars) env->ReleaseStringUTFChars(s, chars);
+    const jsize len = env->GetStringLength(s);
+    const jchar* chars = env->GetStringChars(s, nullptr);
+    std::string out;
+    if (chars && len > 0) {
+        out.reserve(static_cast<size_t>(len));
+        for (jsize i = 0; i < len;) {
+            uint32_t cp = chars[i];
+            if (cp >= 0xD800 && cp <= 0xDBFF) {
+                if (i + 1 < len && chars[i + 1] >= 0xDC00 && chars[i + 1] <= 0xDFFF) {
+                    cp = 0x10000u + (((cp - 0xD800u) << 10) | (static_cast<uint32_t>(chars[i + 1]) - 0xDC00u));
+                    i += 2;
+                } else {
+                    cp = 0xFFFD;
+                    i += 1;
+                }
+            } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+                cp = 0xFFFD;
+                i += 1;
+            } else {
+                i += 1;
+            }
+            if (cp < 0x80) {
+                out.push_back(static_cast<char>(cp));
+            } else if (cp < 0x800) {
+                out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+                out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+            } else if (cp < 0x10000) {
+                out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+                out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+                out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+            } else {
+                out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+                out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+                out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+                out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+            }
+        }
+    }
+    if (chars) env->ReleaseStringChars(s, chars);
     env->DeleteLocalRef(s);
     return out;
 }
@@ -137,8 +240,15 @@ void Platform::RequestPermissions(const std::vector<std::string>& permissions) {
     jclass cls = env->GetObjectClass(g_activity);
     if (!cls) return;
     jmethodID m = env->GetMethodID(cls, "requestPermissionList", "(Ljava/lang/String;)V");
-    jstring s = env->NewStringUTF(list.c_str());
-    if (m && s) env->CallVoidMethod(g_activity, m, s);
+    // GetMethodID raises NoSuchMethodError on a pending exception. JNI forbids further calls
+    // (incl. NewString inside FromUtf8) while an exception is pending; ART aborts on CheckJNI.
+    if (!m || env->ExceptionCheck()) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        env->DeleteLocalRef(cls);
+        return;
+    }
+    jstring s = FromUtf8(env, list);
+    if (s && !env->ExceptionCheck()) env->CallVoidMethod(g_activity, m, s);
     if (s) env->DeleteLocalRef(s);
     if (env->ExceptionCheck()) env->ExceptionClear();
     env->DeleteLocalRef(cls);
@@ -229,7 +339,7 @@ void Platform::Speak(const std::string& text) {
         env->DeleteLocalRef(cls);
         return;
     }
-    jstring s = env->NewStringUTF(text.c_str());
+    jstring s = FromUtf8(env, text);
     if (s) {
         env->CallVoidMethod(g_activity, m, s);
         env->DeleteLocalRef(s);
@@ -253,10 +363,42 @@ HttpResult Platform::Http(const std::string& method, const std::string& url, con
         env->DeleteLocalRef(cls);
         return {};
     }
-    jstring jm = env->NewStringUTF(method.c_str());
-    jstring ju = env->NewStringUTF(url.c_str());
-    jstring jb = env->NewStringUTF(body.c_str());
-    jstring jt = env->NewStringUTF(bearer.c_str());
+    // Each NewString (inside FromUtf8) can raise OOM; JNI forbids subsequent calls while an
+    // exception is pending. Check between allocations and bail out cleanly before CallObjectMethod.
+    jstring jm = FromUtf8(env, method);
+    if (!jm || env->ExceptionCheck()) {
+        if (jm) env->DeleteLocalRef(jm);
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        env->DeleteLocalRef(cls);
+        return {};
+    }
+    jstring ju = FromUtf8(env, url);
+    if (!ju || env->ExceptionCheck()) {
+        env->DeleteLocalRef(jm);
+        if (ju) env->DeleteLocalRef(ju);
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        env->DeleteLocalRef(cls);
+        return {};
+    }
+    jstring jb = FromUtf8(env, body);
+    if (!jb || env->ExceptionCheck()) {
+        env->DeleteLocalRef(jm);
+        env->DeleteLocalRef(ju);
+        if (jb) env->DeleteLocalRef(jb);
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        env->DeleteLocalRef(cls);
+        return {};
+    }
+    jstring jt = FromUtf8(env, bearer);
+    if (!jt || env->ExceptionCheck()) {
+        env->DeleteLocalRef(jm);
+        env->DeleteLocalRef(ju);
+        env->DeleteLocalRef(jb);
+        if (jt) env->DeleteLocalRef(jt);
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        env->DeleteLocalRef(cls);
+        return {};
+    }
     jobject res = env->CallObjectMethod(g_activity, m, jm, ju, jb, jt, timeoutMs);
     if (jm) env->DeleteLocalRef(jm);
     if (ju) env->DeleteLocalRef(ju);

@@ -61,11 +61,21 @@ std::vector<std::string> RuleInterfaces(INetFwRule* rule) {
     VariantInit(&v);
     if (FAILED(rule->get_Interfaces(&v))) return out;
     if ((v.vt & VT_ARRAY) && v.parray && v.parray->cDims == 1) {
-        VARIANT* items = nullptr;
-        if (SUCCEEDED(SafeArrayAccessData(v.parray, reinterpret_cast<void**>(&items))) && items) {
-            for (ULONG i = 0; i < v.parray->rgsabound[0].cElements; i++)
-                if (items[i].vt == VT_BSTR && items[i].bstrVal) out.push_back(Narrow(items[i].bstrVal));
-            SafeArrayUnaccessData(v.parray);
+        const VARTYPE elemType = v.vt & VT_TYPEMASK;
+        if (elemType == VT_VARIANT) {
+            VARIANT* items = nullptr;
+            if (SUCCEEDED(SafeArrayAccessData(v.parray, reinterpret_cast<void**>(&items))) && items) {
+                for (ULONG i = 0; i < v.parray->rgsabound[0].cElements; i++)
+                    if (items[i].vt == VT_BSTR && items[i].bstrVal) out.push_back(Narrow(items[i].bstrVal));
+                SafeArrayUnaccessData(v.parray);
+            }
+        } else if (elemType == VT_BSTR) {
+            BSTR* items = nullptr;
+            if (SUCCEEDED(SafeArrayAccessData(v.parray, reinterpret_cast<void**>(&items))) && items) {
+                for (ULONG i = 0; i < v.parray->rgsabound[0].cElements; i++)
+                    if (items[i]) out.push_back(Narrow(items[i]));
+                SafeArrayUnaccessData(v.parray);
+            }
         }
     }
     VariantClear(&v);
@@ -163,7 +173,7 @@ Status Query(const std::wstring& exe) {
                 if (enabled != VARIANT_FALSE && fallback == NET_FW_ACTION_BLOCK) guarded |= p;
             }
             long allowed = 0, blocked = 0;
-            bool usbRule = false;
+            long usbAllowed = 0, usbBlocked = 0;
             VARIANT item;
             VariantInit(&item);
             while (rulesEnum->Next(1, &item, nullptr) == S_OK) {
@@ -185,9 +195,14 @@ Status Query(const std::wstring& exe) {
                             const auto interfaces = RuleInterfaces(rule.Get());
                             if (interfaces.empty()) {
                                 (action == NET_FW_ACTION_ALLOW ? allowed : blocked) |= profiles;
-                            } else if (action == NET_FW_ACTION_ALLOW && !status.usbAdapter.empty()) {
+                            } else if (!status.usbAdapter.empty()) {
                                 // Limited to some adapters: only says something about those.
-                                for (const auto& i : interfaces) usbRule = usbRule || Lower(i) == Lower(status.usbAdapter);
+                                for (const auto& i : interfaces) {
+                                    if (Lower(i) == Lower(status.usbAdapter)) {
+                                        (action == NET_FW_ACTION_ALLOW ? usbAllowed : usbBlocked) |= profiles;
+                                        break;
+                                    }
+                                }
                             }
                         }
                     }
@@ -206,7 +221,8 @@ Status Query(const std::wstring& exe) {
                 const long usbProfile = usbCategory == NLM_NETWORK_CATEGORY_PRIVATE ? NET_FW_PROFILE2_PRIVATE
                                         : usbCategory == NLM_NETWORK_CATEGORY_DOMAIN_AUTHENTICATED ? NET_FW_PROFILE2_DOMAIN
                                                                                                    : NET_FW_PROFILE2_PUBLIC;
-                status.usbOpen = usbRule || (guarded & usbProfile) == 0 || (reachable & usbProfile) != 0;
+                const long usbReachable = (allowed | usbAllowed) & ~(blocked | usbBlocked);
+                status.usbOpen = (guarded & usbProfile) == 0 || (usbReachable & usbProfile) != 0;
             }
         }
     }

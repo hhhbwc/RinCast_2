@@ -36,31 +36,15 @@
 #include "capture/desktop_capture.h"
 #include "capture_video_ipc.h"
 #include "gpu.h"
+#include "input_pipe_server.h"
+#include "vr_bridge.h"
 
 namespace {
 
 using Microsoft::WRL::ComPtr;
+using namespace rcs::capture_host;
 
 constexpr const wchar_t* kStopEventName = L"Global\\RinCast.Capture.Stop";
-constexpr uint32_t kIpcMagic = 0x52434348u;  // "RCCH"
-constexpr uint32_t kOpSendInput = 1;
-constexpr uint32_t kOpAuth = 2;
-constexpr uint32_t kMaxInputsPerBatch = 64;
-
-#pragma pack(push, 1)
-struct IpcHandshake {
-    uint32_t magic;
-    uint32_t op;
-    uint8_t nonce[16];
-};
-
-struct IpcInputHeader {
-    uint32_t magic;
-    uint32_t op;
-    uint64_t seq;
-    uint32_t count;
-};
-#pragma pack(pop)
 
 std::atomic<bool> g_stop{false};
 
@@ -91,148 +75,65 @@ bool SwitchThreadToInputDesktop(std::wstring* outName = nullptr) {
     if (outName) *outName = target;
     const std::wstring current = DesktopName(GetThreadDesktop(GetCurrentThreadId()));
     bool ok = true;
-    if (target.empty() || target != current) {
+    if (target.empty() || _wcsicmp(target.c_str(), current.c_str()) != 0) {
         ok = SetThreadDesktop(inputDesk) != FALSE;
+        if (!ok) {
+            static std::atomic<ULONGLONG> lastWarnMs{0};
+            const ULONGLONG nowMs = GetTickCount64();
+            ULONGLONG prev = lastWarnMs.load(std::memory_order_relaxed);
+            if (nowMs - prev >= 5000 && lastWarnMs.compare_exchange_strong(prev, nowMs, std::memory_order_relaxed)) {
+                fwprintf(stderr, L"[WARN] CaptureHost: SetThreadDesktop(%ls -> %ls) failed (err=%lu)\n",
+                         current.c_str(), target.c_str(), GetLastError());
+            }
+        }
     }
     CloseDesktop(inputDesk);
     return ok;
 }
 
-bool ParseHex16(const std::wstring& hex, uint8_t out[16]) {
-    if (hex.size() != 32) return false;
-    auto val = [](wchar_t c) -> int {
-        if (c >= L'0' && c <= L'9') return c - L'0';
-        if (c >= L'a' && c <= L'f') return 10 + (c - L'a');
-        if (c >= L'A' && c <= L'F') return 10 + (c - L'A');
-        return -1;
-    };
-    for (int i = 0; i < 16; ++i) {
-        const int hi = val(hex[i * 2]);
-        const int lo = val(hex[i * 2 + 1]);
-        if (hi < 0 || lo < 0) return false;
-        out[i] = uint8_t((hi << 4) | lo);
+void TriggerSoftwareSas() {
+    using SendSasFn = VOID(WINAPI*)(BOOL);
+    HMODULE sasMod = LoadLibraryExW(L"sas.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!sasMod) return;
+    auto fn = reinterpret_cast<SendSasFn>(GetProcAddress(sasMod, "SendSAS"));
+    if (fn) {
+        constexpr const wchar_t* kPolicyPath = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System";
+        constexpr const wchar_t* kValueName = L"SoftwareSASGeneration";
+        HKEY key = nullptr;
+        bool hadValue = false;
+        bool modified = false;
+        DWORD oldValue = 0;
+        if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, kPolicyPath, 0, nullptr, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, nullptr,
+                            &key, nullptr) == ERROR_SUCCESS) {
+            DWORD type = 0;
+            DWORD size = sizeof(oldValue);
+            if (RegQueryValueExW(key, kValueName, nullptr, &type, reinterpret_cast<LPBYTE>(&oldValue), &size) ==
+                    ERROR_SUCCESS &&
+                type == REG_DWORD) {
+                hadValue = true;
+            }
+            if (!hadValue || (oldValue & 1u) == 0) {
+                const DWORD newValue = hadValue ? (oldValue | 1u) : 1u;
+                if (RegSetValueExW(key, kValueName, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&newValue),
+                                   sizeof(newValue)) == ERROR_SUCCESS) {
+                    modified = true;
+                }
+            }
+        }
+        fn(FALSE);
+        if (key) {
+            if (modified) {
+                if (hadValue) {
+                    RegSetValueExW(key, kValueName, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&oldValue),
+                                   sizeof(oldValue));
+                } else {
+                    RegDeleteValueW(key, kValueName);
+                }
+            }
+            RegCloseKey(key);
+        }
     }
-    return true;
-}
-
-bool IsValidSidString(const std::wstring& s) {
-    if (s.size() < 4 || s.rfind(L"S-1-", 0) != 0) return false;
-    PSID sid = nullptr;
-    if (!ConvertStringSidToSidW(s.c_str(), &sid)) return false;
-    LocalFree(sid);
-    return true;
-}
-
-bool ConstantTimeEqual16(const uint8_t a[16], const uint8_t b[16]) {
-    uint8_t diff = 0;
-    for (int i = 0; i < 16; ++i) diff |= uint8_t(a[i] ^ b[i]);
-    return diff == 0;
-}
-
-bool VerifyAuthenticode(const std::wstring& path) {
-    WINTRUST_FILE_INFO fileInfo{};
-    fileInfo.cbStruct = sizeof(fileInfo);
-    fileInfo.pcwszFilePath = path.c_str();
-    GUID action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
-    WINTRUST_DATA data{};
-    data.cbStruct = sizeof(data);
-    data.dwUIChoice = WTD_UI_NONE;
-    data.fdwRevocationChecks = WTD_REVOKE_NONE;
-    data.dwUnionChoice = WTD_CHOICE_FILE;
-    data.pFile = &fileInfo;
-    data.dwStateAction = WTD_STATEACTION_VERIFY;
-    data.dwProvFlags = WTD_CACHE_ONLY_URL_RETRIEVAL;
-    const LONG st = WinVerifyTrust(nullptr, &action, &data);
-    data.dwStateAction = WTD_STATEACTION_CLOSE;
-    WinVerifyTrust(nullptr, &action, &data);
-    return st == ERROR_SUCCESS;
-}
-
-bool VerifyPeerProcess(HANDLE pipe, const std::filesystem::path& expectedExe, bool requireSignature,
-                       ULONG* outClientPid = nullptr) {
-    ULONG clientPid = 0;
-    if (!GetNamedPipeClientProcessId(pipe, &clientPid) || clientPid == 0) {
-        fwprintf(stderr, L"[WARN] CaptureHost: GetNamedPipeClientProcessId failed (err=%lu)\n", GetLastError());
-        return false;
-    }
-    HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, clientPid);
-    if (!proc) {
-        fwprintf(stderr, L"[WARN] CaptureHost: OpenProcess(%lu) failed (err=%lu)\n", clientPid, GetLastError());
-        return false;
-    }
-    wchar_t imgBuf[MAX_PATH * 2]{};
-    DWORD imgLen = DWORD(std::size(imgBuf));
-    const BOOL ok = QueryFullProcessImageNameW(proc, 0, imgBuf, &imgLen);
-    CloseHandle(proc);
-    if (!ok) {
-        fwprintf(stderr, L"[WARN] CaptureHost: QueryFullProcessImageNameW(%lu) failed (err=%lu)\n", clientPid,
-                 GetLastError());
-        return false;
-    }
-    std::error_code ec;
-    const std::filesystem::path actual = std::filesystem::weakly_canonical(imgBuf, ec);
-    const std::filesystem::path expected = std::filesystem::weakly_canonical(expectedExe, ec);
-    if (_wcsicmp(actual.c_str(), expected.c_str()) != 0) {
-        fwprintf(stderr, L"[WARN] CaptureHost: rejected unexpected client pid=%lu image=%ls\n", clientPid,
-                 actual.c_str());
-        return false;
-    }
-    if (requireSignature && !VerifyAuthenticode(actual.wstring())) {
-        fwprintf(stderr, L"[WARN] CaptureHost: rejected unsigned/untrusted client pid=%lu image=%ls\n", clientPid,
-                 actual.c_str());
-        return false;
-    }
-    if (outClientPid) *outClientPid = clientPid;
-    return true;
-}
-
-bool ReadExact(HANDLE pipe, void* buf, DWORD bytes) {
-    auto* p = static_cast<uint8_t*>(buf);
-    DWORD total = 0;
-    while (total < bytes) {
-        DWORD got = 0;
-        if (!ReadFile(pipe, p + total, bytes - total, &got, nullptr) || got == 0) return false;
-        total += got;
-    }
-    return true;
-}
-
-bool WriteExact(HANDLE pipe, const void* buf, DWORD bytes) {
-    const auto* p = static_cast<const uint8_t*>(buf);
-    DWORD total = 0;
-    while (total < bytes) {
-        DWORD put = 0;
-        if (!WriteFile(pipe, p + total, bytes - total, &put, nullptr) || put == 0) return false;
-        total += put;
-    }
-    return true;
-}
-
-HANDLE CreateRestrictedPipe(const std::wstring& fullPipeName, const std::wstring& userSid, DWORD maxInstances = 1,
-                            bool firstInstance = false) {
-    // Allow ONLY SYSTEM (SY), Administrators (BA), and the specific logged-in user SID.
-    // Explicit access bits 0x0012019B (READ_CONTROL|SYNCHRONIZE|FILE_READ_DATA|FILE_WRITE_DATA|
-    // FILE_READ_EA|FILE_WRITE_EA|FILE_READ_ATTRIBUTES|FILE_WRITE_ATTRIBUTES) exclude
-    // FILE_CREATE_PIPE_INSTANCE (0x4) so the user cannot squat additional pipe instances.
-    const std::wstring sddl = L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019B;;;" + userSid + L")";
-    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, FALSE};
-    PSECURITY_DESCRIPTOR sd = nullptr;
-    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sd, nullptr)) {
-        return INVALID_HANDLE_VALUE;
-    }
-    sa.lpSecurityDescriptor = sd;
-    const DWORD openMode = PIPE_ACCESS_DUPLEX | (firstInstance ? FILE_FLAG_FIRST_PIPE_INSTANCE : 0u);
-    HANDLE pipe = CreateNamedPipeW(
-        fullPipeName.c_str(),
-        openMode,
-        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-        maxInstances,
-        8192,
-        8192,
-        0,
-        &sa);
-    LocalFree(sd);
-    return pipe;
+    FreeLibrary(sasMod);
 }
 
 int ProbeDesktop() {
@@ -385,6 +286,7 @@ void HandleVideoClient(HANDLE pipe, ULONG clientPid, VideoWorker* self) {
     mon.height = initReq.monitorHeight;
     mon.rotation = initReq.rotation;
 
+    SwitchThreadToInputDesktop();
     auto adapter = rcs::AdapterByLuid(mon.adapterLuid);
     if (!adapter) {
         sendInitFail();
@@ -498,8 +400,11 @@ void HandleVideoClient(HANDLE pipe, ULONG clientPid, VideoWorker* self) {
 
         if (res == rcs::DesktopCapture::Result::NewFrame) {
             const int nextSlot = (lastSlot + 1) & 1;
-            const HRESULT acqHr = slotMutex[nextSlot]->AcquireSync(0, rcs::ipc::kKeyedMutexTimeoutMs);
-            if (acqHr == S_OK) {
+            HRESULT acqHr = S_OK;
+            const bool acquired =
+                rcvr::ClassifyAcquire(slotMutex[nextSlot]->AcquireSync(0, rcs::ipc::kKeyedMutexTimeoutMs), &acqHr) ==
+                rcvr::KeyedAcquire::Acquired;
+            if (acquired) {
                 ctx->CopyResource(slotTex[nextSlot].Get(), capture.Output());
                 ctx->Flush();
                 slotMutex[nextSlot]->ReleaseSync(1);
@@ -509,9 +414,12 @@ void HandleVideoClient(HANDLE pipe, ULONG clientPid, VideoWorker* self) {
                 reply.hasDesktop = 1u;
             } else {
                 reply.result = rcs::ipc::kCapResultLost;
-                WriteExact(pipe, &reply, sizeof(reply));
+                if (!g_stop.load(std::memory_order_acquire)) {
+                    WriteExact(pipe, &reply, sizeof(reply));
+                }
                 break;
             }
+            (void)acqHr;
         } else if (res == rcs::DesktopCapture::Result::NoChange) {
             reply.result = rcs::ipc::kCapResultNoChange;
         } else if (res == rcs::DesktopCapture::Result::Lost) {
@@ -520,7 +428,9 @@ void HandleVideoClient(HANDLE pipe, ULONG clientPid, VideoWorker* self) {
             reply.result = rcs::ipc::kCapResultError;
         }
 
+        if (g_stop.load(std::memory_order_acquire)) break;
         if (!WriteExact(pipe, &reply, sizeof(reply))) break;
+        if (res == rcs::DesktopCapture::Result::Error) break;
     }
 
     capture.Shutdown();
@@ -586,6 +496,11 @@ int wmain(int argc, wchar_t** argv) {
                 CloseHandle(vpipe);
                 continue;
             }
+            if (g_stop.load(std::memory_order_acquire)) {
+                DisconnectNamedPipe(vpipe);
+                CloseHandle(vpipe);
+                break;
+            }
 
             rcs::ipc::VideoAuthReq authReq{};
             if (!ReadExact(vpipe, &authReq, sizeof(authReq)) || authReq.magic != rcs::ipc::kVideoIpcMagic ||
@@ -648,52 +563,16 @@ int wmain(int argc, wchar_t** argv) {
         }
     });
 
-    std::vector<INPUT> inputs;
-    while (!g_stop.load(std::memory_order_relaxed)) {
-        const BOOL connected = ConnectNamedPipe(pipe, nullptr) || GetLastError() == ERROR_PIPE_CONNECTED;
-        if (!connected || g_stop.load(std::memory_order_relaxed)) {
-            DisconnectNamedPipe(pipe);
-            continue;
-        }
-
-        if (VerifyPeerProcess(pipe, expectedStreamer, requireSignature)) {
-            IpcHandshake hs{};
-            if (ReadExact(pipe, &hs, sizeof(hs)) && hs.magic == kIpcMagic && hs.op == kOpAuth &&
-                ConstantTimeEqual16(hs.nonce, expectedNonce)) {
-                const uint32_t authOk = 1;
-                if (WriteExact(pipe, &authOk, sizeof(authOk))) {
-                    uint64_t lastSeq = 0;
-                    while (!g_stop.load(std::memory_order_relaxed)) {
-                        IpcInputHeader hdr{};
-                        if (!ReadExact(pipe, &hdr, sizeof(hdr))) break;
-                        if (hdr.magic != kIpcMagic || hdr.op != kOpSendInput || hdr.count == 0 ||
-                            hdr.count > kMaxInputsPerBatch) {
-                            break;
-                        }
-                        inputs.resize(hdr.count);
-                        if (!ReadExact(pipe, inputs.data(), DWORD(hdr.count * sizeof(INPUT)))) break;
-
-                        uint32_t reply = 0;
-                        if (hdr.seq > lastSeq) {
-                            lastSeq = hdr.seq;
-                            SwitchThreadToInputDesktop();
-                            UINT sent = SendInput(hdr.count, inputs.data(), sizeof(INPUT));
-                            if (sent == 0 && SwitchThreadToInputDesktop()) {
-                                sent = SendInput(hdr.count, inputs.data(), sizeof(INPUT));
-                            }
-                            reply = uint32_t(sent);
-                        }
-                        if (!WriteExact(pipe, &reply, sizeof(reply))) break;
-                    }
-                }
-            } else {
-                fwprintf(stderr, L"[WARN] CaptureHost: client failed nonce handshake\n");
-            }
-        }
-
-        if (!g_stop.load(std::memory_order_acquire)) FlushFileBuffers(pipe);
-        DisconnectNamedPipe(pipe);
-    }
+    InputPipeServerHooks inputHooks;
+    inputHooks.verifyPeer = [](HANDLE h, const std::filesystem::path& exe, bool sig, ULONG* pid) {
+        return VerifyPeerProcess(h, exe, sig, pid);
+    };
+    inputHooks.switchDesktop = [] { return SwitchThreadToInputDesktop(); };
+    inputHooks.sendInput = [](UINT count, const INPUT* inputs, int cbSize) {
+        return UINT(SendInput(count, const_cast<INPUT*>(inputs), cbSize));
+    };
+    inputHooks.sendSas = [] { TriggerSoftwareSas(); };
+    RunInputPipeServer(pipe, expectedStreamer, requireSignature, expectedNonce, g_stop, inputHooks);
 
     // Join stopWatcher before closing pipe or joining threads whose handles stopWatcher may cancel.
     if (stopWatcher.joinable()) stopWatcher.join();

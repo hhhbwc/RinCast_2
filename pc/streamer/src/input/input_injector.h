@@ -65,31 +65,76 @@ void Key(unsigned short vk, bool down);
 void Text(const std::wstring& text);
 // Builds ordered SendInput batches (<= maxBatch INPUTs each, preserving newline order)
 // so long or multi-line text never reorders newlines or drops past CaptureHost's 64-INPUT limit.
-inline std::vector<std::vector<INPUT>> BuildTextInputBatches(const std::wstring& text, size_t maxBatch = 64) {
-    const size_t limit = std::max<size_t>(2, maxBatch);
+// When useVirtualKeys is true (Windows Lock Screen / LogonUI.exe and UAC secure desktop),
+// printable ASCII (0x20..0x7E) uses real virtual-key + hardware scan codes (with Shift/Ctrl/Alt
+// modifiers from VkKeyScanExW) so password/PIN fields accept them instead of dropping KEYEVENTF_UNICODE.
+// When useVirtualKeys is false (normal Default desktop), text uses KEYEVENTF_UNICODE so CJK IMEs
+// (e.g. Microsoft Pinyin / Japanese / Korean) never hijack ASCII input into composition buffers.
+inline std::vector<std::vector<INPUT>> BuildTextInputBatches(const std::wstring& text, size_t maxBatch = 64,
+                                                             bool useVirtualKeys = false, HKL hkl = nullptr,
+                                                             bool capsLockOn = false) {
+    const size_t limit = std::max<size_t>(8, maxBatch);
+    const HKL layout = hkl ? hkl : GetKeyboardLayout(0);
     std::vector<std::vector<INPUT>> batches;
     std::vector<INPUT> cur;
-    auto pushPair = [&](const INPUT& down, const INPUT& up) {
-        if (cur.size() + 2 > limit && !cur.empty()) {
+    auto pushAtomic = [&](const std::vector<INPUT>& seq) {
+        if (seq.empty()) return;
+        if (cur.size() + seq.size() > limit && !cur.empty()) {
             batches.push_back(std::move(cur));
             cur.clear();
         }
-        cur.push_back(down);
-        cur.push_back(up);
+        cur.insert(cur.end(), seq.begin(), seq.end());
     };
-    const WORD retScan = WORD(MapVirtualKeyW(VK_RETURN, MAPVK_VK_TO_VSC_EX) & 0xFF);
+    auto makeVkInput = [&](WORD vk, bool down) -> INPUT {
+        INPUT in{};
+        in.type = INPUT_KEYBOARD;
+        in.ki.wVk = vk;
+        const UINT vsc = MapVirtualKeyExW(vk, MAPVK_VK_TO_VSC_EX, layout);
+        in.ki.wScan = WORD(vsc & 0xFFu);
+        const bool ext = (vsc & 0xFF00u) == 0xE000u || vk == VK_RMENU || vk == VK_RCONTROL ||
+                         vk == VK_INSERT || vk == VK_DELETE || vk == VK_HOME || vk == VK_END ||
+                         vk == VK_PRIOR || vk == VK_NEXT || vk == VK_LEFT || vk == VK_RIGHT ||
+                         vk == VK_UP || vk == VK_DOWN || vk == VK_DIVIDE;
+        in.ki.dwFlags = (down ? 0u : KEYEVENTF_KEYUP) | (ext ? KEYEVENTF_EXTENDEDKEY : 0u);
+        return in;
+    };
+    std::vector<INPUT> seq;
+    seq.reserve(8);
     for (size_t i = 0; i < text.size(); ++i) {
         const wchar_t c = text[i];
+        seq.clear();
         if (c == L'\r' || c == L'\n') {
             if (c == L'\r' && i + 1 < text.size() && text[i + 1] == L'\n') ++i;  // CRLF = single Return
-            INPUT down{};
-            down.type = INPUT_KEYBOARD;
-            down.ki.wVk = VK_RETURN;
-            down.ki.wScan = retScan;
-            INPUT up = down;
-            up.ki.dwFlags = KEYEVENTF_KEYUP;
-            pushPair(down, up);
+            seq.push_back(makeVkInput(VK_RETURN, true));
+            seq.push_back(makeVkInput(VK_RETURN, false));
+            pushAtomic(seq);
             continue;
+        }
+        if (c == L'\t') {
+            seq.push_back(makeVkInput(VK_TAB, true));
+            seq.push_back(makeVkInput(VK_TAB, false));
+            pushAtomic(seq);
+            continue;
+        }
+        if (useVirtualKeys && c >= 0x20 && c <= 0x7E) {
+            const SHORT vkScan = VkKeyScanExW(c, layout);
+            const BYTE vk = LOBYTE(vkScan);
+            BYTE mods = HIBYTE(vkScan);
+            if (vkScan != -1 && vk != 0 && vk != 0xFF && (mods & ~0x07u) == 0) {
+                if (capsLockOn && ((c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z'))) {
+                    mods ^= 0x01u;  // Invert Shift so ASCII letter case is exact even when CapsLock is active.
+                }
+                if (mods & 0x02u) seq.push_back(makeVkInput(VK_LCONTROL, true));
+                if (mods & 0x04u) seq.push_back(makeVkInput(VK_LMENU, true));
+                if (mods & 0x01u) seq.push_back(makeVkInput(VK_LSHIFT, true));
+                seq.push_back(makeVkInput(vk, true));
+                seq.push_back(makeVkInput(vk, false));
+                if (mods & 0x01u) seq.push_back(makeVkInput(VK_LSHIFT, false));
+                if (mods & 0x04u) seq.push_back(makeVkInput(VK_LMENU, false));
+                if (mods & 0x02u) seq.push_back(makeVkInput(VK_LCONTROL, false));
+                pushAtomic(seq);
+                continue;
+            }
         }
         INPUT down{};
         down.type = INPUT_KEYBOARD;
@@ -97,14 +142,19 @@ inline std::vector<std::vector<INPUT>> BuildTextInputBatches(const std::wstring&
         down.ki.dwFlags = KEYEVENTF_UNICODE;
         INPUT up = down;
         up.ki.dwFlags |= KEYEVENTF_KEYUP;
-        pushPair(down, up);
+        seq.push_back(down);
+        seq.push_back(up);
+        pushAtomic(seq);
     }
     if (!cur.empty()) batches.push_back(std::move(cur));
     return batches;
 }
 // Configures the authenticated random-named CaptureHost pipe (optional; when unset, local SendInput only).
 void ConfigureCaptureHost(const std::wstring& pipeName, const std::wstring& nonceHex);
+// Discovers capture-pipe.json written by RinCastService (verifying the pipe is live when not service-supervised).
+bool TryConfigureCaptureHostFromDisk(bool supervisedByService);
 bool GetCaptureHostConfig(std::wstring& outPipePath, uint8_t outNonce[16]);
+bool IsCaptureHostConnected();
 void ShutdownCaptureHost();
 // Toggles the Windows touch keyboard (TabTip / ITipInvocation, fallback osk.exe).
 void TogglePcKeyboard();

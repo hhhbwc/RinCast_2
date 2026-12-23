@@ -10,6 +10,37 @@ AUDIO_SOURCE = REPO / "headset/app/src/main/cpp/media/audio.cpp"
 MAIN_ACTIVITY = REPO / "headset/app/src/main/java/app/rincast/vr/MainActivity.java"
 NET_SEC_CFG = REPO / "headset/app/src/main/res/xml/network_security_config.xml"
 
+# A retired AImage's GLsync must still be deleted when the image is reclaimed. Two spellings are
+# accepted on purpose: the bare one, and the EGL-context-guarded one (glDeleteSync without a
+# current context is undefined, and VideoDecoder::Shutdown can run on a thread that never made
+# this context current - the guard skips the call there instead of corrupting GL state).
+# Dropping the delete entirely is what the check and its mutation must keep catching.
+RETIRE_SYNC_DELETE_FORMS = (
+    "if (fence) glDeleteSync(fence);",
+    "if (fence && eglGetCurrentContext() != EGL_NO_CONTEXT) glDeleteSync(fence);",
+)
+# Same shape for the shutdown drain: glFinish before the last ReleaseImage, with or without the
+# current-context guard.
+SHUTDOWN_GLFINISH_FORMS = (
+    "if (m_image || !m_retired.empty()) glFinish();",
+    "if (hasGlContext && (m_image || !m_retired.empty())) glFinish();",
+)
+
+
+def squash(text: str) -> str:
+    return re.sub(r"\s+", "", text)
+
+
+def first_present(source: str, forms) -> str:
+    for form in forms:
+        if form in source:
+            return form
+    return ""
+
+
+def any_form(code: str, forms) -> bool:
+    return any(squash(form) in code for form in forms)
+
 
 def compact(source: str) -> str:
     stripped = re.sub(r"//[^\n]*|/\*[\s\S]*?\*/", "", source)
@@ -52,7 +83,7 @@ def accepts_retire_fence(source: str) -> bool:
         and "DecideImageRetireAction(" in code
         and "ImageRetireWaitNs(" in code
         and "error-correction.conceal" not in code
-        and "if(fence)glDeleteSync(fence);" in code
+        and any_form(code, RETIRE_SYNC_DELETE_FORMS)
     )
 
 
@@ -64,7 +95,11 @@ def accepts_retire_lifecycle_hardening(source: str, logic_source: str) -> bool:
     acquire_pos = latch_fn.find("AImageReader_acquireLatestImage(m_reader,&image)")
     retire_push_pos = latch_fn.find("m_retired.push_back({m_image,m_eglImage,fence});")
     post_drain_pos = latch_fn.find("drainRetired(false);")
-    finish_pos = shutdown_fn.find("if(m_image||!m_retired.empty())glFinish();")
+    finish_pos = -1
+    for form in SHUTDOWN_GLFINISH_FORMS:
+        finish_pos = shutdown_fn.find(squash(form))
+        if finish_pos >= 0:
+            break
     release_pos = shutdown_fn.find("ReleaseImage(m_image,m_eglImage);")
     return (
         "if(!hasFence){returnretiredCount>=reclaimLimit?RetireAction::FinishAndRelease:RetireAction::WaitRetryLater;}"
@@ -137,7 +172,9 @@ def accepts_audio_callbacks_and_null_guard(audio_source: str) -> bool:
     err_cb = compact(extract_function(audio_source, "void AudioPlayer::ErrorCallback("))
     push_pkt = compact(extract_function(audio_source, "void AudioPlayer::PushPacket("))
     return (
-        "error==AAUDIO_ERROR_DISCONNECTED&&self&&self->m_enabled" in err_cb
+        "error!=AAUDIO_OK&&self&&self->m_enabled" in err_cb
+        and "AAUDIO_ERROR_DISCONNECTED" in err_cb
+        and "self->m_restart=true" in err_cb
         and "if(!data||size<sizeof(rc::AudioPacketHeader))return;" in push_pkt
     )
 
@@ -207,7 +244,7 @@ def main() -> int:
         code.replace("GLsyncfence=glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE,0);", "", 1),
         code.replace("glClientWaitSync(front.fence,GL_SYNC_FLUSH_COMMANDS_BIT,", "glClientWaitSync(front.fence,0,", 1),
         code.replace("DecideImageRetireAction(", "LegacyRetire(", 1),
-        code.replace("if(fence)glDeleteSync(fence);", "", 1),
+        code.replace(squash(first_present(source, RETIRE_SYNC_DELETE_FORMS)), "", 1),
     ]
     for index, mutated in enumerate(fence_mutations, 1):
         if mutated == code or accepts_retire_fence(mutated):
@@ -229,7 +266,7 @@ def main() -> int:
          source.replace("drainRetired(true);", "", 1),
          logic_source),
         ("lifecycle:drop-shutdown-glfinish",
-         source.replace("if (m_image || !m_retired.empty()) glFinish();", "", 1),
+         source.replace(first_present(source, SHUTDOWN_GLFINISH_FORMS), "", 1),
          logic_source),
     ]
     for label, mut_src, mut_logic in lifecycle_mutations:

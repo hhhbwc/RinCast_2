@@ -25,6 +25,8 @@
 
 #include "../gfx/gl.h"
 #include "decoder_chain_logic.h"
+#include "decoder_watchdog.h"
+#include "device_caps_logic.h"
 #include "rc/protocol.h"
 
 namespace rv {
@@ -33,13 +35,21 @@ namespace rv {
 struct DecoderCaps {
     bool h264 = true, hevc = true, hevc10 = false, av1 = false, av110 = false;
     int maxWidth = 4096, maxHeight = 4096;
-    // ROUND18 L3: the safe frame-rate ceiling at (or near) maxWidth x maxHeight.
-    // 0 = unknown (don't report, don't guess). Measured on our own PICO 4: HEVC at
-    // 2688x2688 could not sustain more than ~45 fps; the PC uses this as a warning
-    // only - it never changes the frame rate or render size from it (that needs a
-    // real-device A/B and the user's call).
+    // ROUND18 L3 / ROUND32 H3: the safe frame-rate ceiling at (or near) maxWidth x maxHeight.
+    // 0 = never established (don't report a guess). The PC turns a nonzero value into two encoding
+    // choices - single-slice HEVC/AV1 (stream_config.h:167) and the Auto fovea-periphery solve
+    // (foveator.h:39) - so this is a capability claim, not a statistic. media/device_caps_logic.h
+    // holds the per-model numbers with their sources and confidence.
     int maxFpsAtMaxRes = 0;
+    // Which model the table matched, for the log and the settings page ("generic" if unnamed).
+    const char* deviceClass = "generic";
 };
+
+// A connection's hello has to reflect what the headset can decode *now*: an OS update, a revoked
+// permission or a new decoder component changes it while this process is alive, which is exactly
+// the bug in the old `static const DecoderCaps` (it shipped the first probe forever). The floor
+// keeps a connect-retry loop from probing on every pass instead.
+inline constexpr int64_t kCapsRefreshMinNs = 5'000'000'000LL;
 
 struct DecodedFrameInfo {
     uint32_t frameIndex = 0;
@@ -52,10 +62,38 @@ struct DecodedFrameInfo {
 bool IsValidDecodedCrop(uint32_t width, uint32_t height, int32_t left, int32_t top, int32_t right,
                         int32_t bottom);
 
+struct HandOverDecision {
+    size_t evictCount = 0;
+    bool resetInReader = false;
+    bool handOverFront = false;
+};
+
+// Pure decision mirror of VideoDecoder::HandOver(): excess already-decoded output
+// buffers (> staleDropThreshold) are evicted before checking whether AImageReader
+// still holds a pending frame, keeping MediaCodec's output pool bounded.
+inline HandOverDecision DecideHandOver(size_t heldSize, uint32_t staleDropThreshold,
+                                       int64_t inReaderSinceNs, int64_t nowNs,
+                                       int64_t readerTimeoutNs = 100'000'000LL) {
+    HandOverDecision out{};
+    if (heldSize == 0) return out;
+    const uint32_t threshold = staleDropThreshold ? staleDropThreshold : 2u;
+    if (heldSize > threshold) out.evictCount = heldSize - threshold;
+    int64_t effectiveInReader = inReaderSinceNs;
+    if (effectiveInReader && nowNs - effectiveInReader > readerTimeoutNs) {
+        effectiveInReader = 0;
+        out.resetInReader = true;
+    }
+    if (!effectiveInReader) out.handOverFront = true;
+    return out;
+}
+
 class VideoDecoder {
    public:
     ~VideoDecoder();
     static DecoderCaps Capabilities();
+    // Capabilities() probed at most every `minRefreshNs` (see kCapsRefreshMinNs). Call this on the
+    // hello path; the log/settings paths that run per frame use it too so a re-probe stays bounded.
+    static DecoderCaps CachedCapabilities(int64_t minRefreshNs = kCapsRefreshMinNs);
     static void SetCompatPlain(bool b) { s_compatPlain = b; }
 
     // fps: the stream's frame rate, which the decoder books its share of the hardware for.
@@ -122,6 +160,8 @@ class VideoDecoder {
     uint32_t DecodedFrames() const { return m_decoded; }
     // Decoded pictures never shown: skipped to catch up, or more waiting than a display can take.
     uint32_t SkippedFrames() const { return m_skipped; }
+    uint32_t StaleDroppedFrames() const { return m_staleDropped.load(std::memory_order_relaxed); }
+    uint32_t CatchUpDroppedFrames() const { return m_catchUpDropped.load(std::memory_order_relaxed); }
     // ROUND18 L5: how many decoded pictures may wait before the oldest are dropped.
     // Default 2 keeps today's behaviour; set large (e.g. 64) to effectively disable.
     void SetStaleDropThreshold(uint32_t n) { m_staleDropThreshold.store(n ? n : 2, std::memory_order_relaxed); }
@@ -140,7 +180,7 @@ class VideoDecoder {
     rc::VideoCodec m_codec = rc::VideoCodec::HEVC;
     int m_width = 0, m_height = 0;
     int m_textureWidth = 0, m_textureHeight = 0;
-    float m_fps = 72;  // ROUND18 L4 default (was 90)
+    float m_fps = 120;  // safe high-refresh default when panel rate is unknown
 #ifdef __ANDROID__
     struct RetiredImage {
         AImage* image = nullptr;
@@ -196,8 +236,22 @@ class VideoDecoder {
     std::atomic<bool> m_running{false};
     std::atomic<bool> m_failed{false};
     std::atomic<bool> m_needKeyframe{false};
+    // ROUND32 H1: the "configured, fed, still nothing on screen" watchdog. media/decoder_watchdog.h
+    // owns the deadlines and the decision; these are the counters it reads, reset whenever the
+    // decoder is (re)configured so a rebuild starts from a clean slate.
+    std::atomic<int64_t> m_configuredNs{0};   // Configure() returned true
+    std::atomic<int64_t> m_fedNs{0};          // last queueInputBuffer that carried bitstream
+    std::atomic<int64_t> m_firstFedNs{0};     // first queueInputBuffer that carried bitstream (set-once)
+    std::atomic<int64_t> m_progressNs{0};     // last output buffer that carried a picture (size != 0)
+    std::atomic<int64_t> m_firstPictureNs{0}; // first output buffer that carried a picture (set-once)
+    std::atomic<uint32_t> m_polled{0};        // Latch() calls: the consumer is asking
+    std::atomic<uint32_t> m_readable{0};      // Latch() calls that got an image out of the reader
+    std::atomic<int64_t> m_lastReadableNs{0}; // last Latch() call that got an image out of the reader
+    void CheckDecoderStall(int64_t nowNs);    // Fail() on a verdict; free of charge while healthy
     std::atomic<uint32_t> m_decoded{0};
     std::atomic<uint32_t> m_skipped{0};
+    std::atomic<uint32_t> m_staleDropped{0};
+    std::atomic<uint32_t> m_catchUpDropped{0};
     std::atomic<uint32_t> m_staleDropThreshold{2};  // ROUND18 L5; 2 = today's behaviour
     std::atomic<int64_t> m_catchUpHeldUntilNs{0};
     void Warn(const char* what, const char* detail = nullptr);  // at most every 5 s per reason

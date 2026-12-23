@@ -13,6 +13,7 @@
 #include "rc/crypto.h"
 #include "rc/socket.h"
 #include "../util.h"
+#include "teardown_queue.h"
 
 namespace rcs {
 
@@ -74,19 +75,35 @@ class StreamServer {
     void ReceiveLoop();
     void DiscoveryLoop();
     void DiscoveryV6Loop();
+    // Session teardown runs off the receive/discovery threads: Close waits (bounded) on the session's
+    // worker thread, and even that must not stall Hello handling or discovery replies. The queue is
+    // FIFO so a replaced session's cleanup stays ordered against the new one's start; what may block
+    // longer - the stream destructors - goes to the RetirePool instead (R32 P0-3).
+    void ScheduleTeardown(std::function<void()> task);
     std::vector<uint8_t> MakeAnnounce(uint32_t nonce);
     void HandleHello(const uint8_t* data, size_t size, const rc::NetAddress& from);
     // Keeps the per-device handshake state bounded: it is keyed by strings off the network.
     void PruneDeviceState(int64_t now);
     void SendReject(const rc::NetAddress& to, const std::string& reason, const std::string& message);
 
-    rc::UdpSocket m_socket;
+    // R32 P0-4: one reference-counted stream socket for the whole process. rc::Connection stores a raw
+    // UdpSocket* (shared/ is frozen), and the streams that transmit on it outlive Close through the
+    // retire pool, so a session holds a counted reference and the object cannot die underneath them.
+    // m_socket is that same object under the plain name every use in this file already has; the handle
+    // inside it is what Stop closes - see StreamServer::Stop for who closes it when.
+    std::shared_ptr<rc::UdpSocket> m_streamSocket = std::make_shared<rc::UdpSocket>();
+    rc::UdpSocket& m_socket = *m_streamSocket;
     rc::UdpSocket m_discovery;
     rc::UdpSocket m_discoveryV6;  // link-local: a headset on a USB cable has only that
     std::thread m_receiveThread;
     std::thread m_discoveryThread;
     std::thread m_discoveryV6Thread;
     std::atomic<bool> m_running{false};
+
+    // FIFO teardown queue. Tasks are ordered so a replaced session's Close + OnSessionEnded
+    // finishes before the new session is started (global audio/input/bridge cleanup stays
+    // ordered), while the receive thread only enqueues and returns.
+    TeardownQueue m_teardown;
 
     std::mutex m_mutex;
     std::shared_ptr<ClientSession> m_session;

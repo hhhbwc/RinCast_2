@@ -15,6 +15,8 @@ class ColorConverter {
     bool Init(ID3D11Device* device, UINT width, UINT height, bool tenBit, bool isStereo = false);
     // Converts `rgb` (any size; scaled to fit) into the YUV target.
     bool Convert(ID3D11DeviceContext* ctx, ID3D11Texture2D* rgb);
+    // Releases cached input SRVs without recreating the YUV output texture.
+    void ResetInputCache();
     ID3D11Texture2D* Output() const { return m_yuv.Get(); }
     DXGI_FORMAT Format() const { return m_tenBit ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12; }
 

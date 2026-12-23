@@ -22,12 +22,15 @@ function send(msg) {
   else mock(msg);
 }
 // Resolves with the reply, or with { ok: false } if the app doesn't answer in time.
+// setSettings keeps waiting after that timeout so a late save reply can still finish.
 function request(msg, timeoutMs = 30000, onTimeout) {
   const requestId = String(nextId++);
   return new Promise((resolve) => {
     const timer = setTimeout(() => {
-      // A timeout does not cancel native work: keep a settings key in flight until its reply.
-      if (onTimeout) { onTimeout(); return; }
+      if (onTimeout) onTimeout();
+      // setSettings is not cancelled by the wait: the native save can still finish, and the
+      // late reply has to complete this request so a newer click is sent afterwards.
+      if (msg.type === "setSettings") return;
       pending.delete(requestId);
       resolve({ ok: false, error: t("err.noResponse") });
     }, timeoutMs);
@@ -58,6 +61,7 @@ let confirmedSettings = null;
 let settingsRevision = -1;
 const settingIntents = new Map();
 const history = [];
+let audioMeterOn = false;  // whether the PC is measuring levels for the Audio page right now
 
 function acceptSettings(settings) {
   if (settings._revision < settingsRevision) return false;
@@ -79,11 +83,20 @@ function toast(text) {
   toast.timer = setTimeout(() => el.classList.remove("show"), 2600);
 }
 // Failures stay until dismissed: nobody should have to catch them in a toast.
-function showError(text) {
+// The key is kept next to the text so switching language can rewrite the banner instead of
+// leaving a sentence in a language the user has just left. Errors handed over by the PC have
+// no key and stay as they are - nobody translated them in the first place.
+let lastError = null;
+function showError(text, key) {
+  lastError = { text, key: key || "" };
   $("#bannerText").textContent = text;
   $("#banner").hidden = false;
 }
-$("#bannerClose").onclick = () => { $("#banner").hidden = true; };
+function clearError() {
+  lastError = null;
+  $("#banner").hidden = true;
+}
+$("#bannerClose").onclick = clearError;
 
 const confirmDialog = $("#confirm");
 function confirmAction(title, text, action, danger = true) {
@@ -108,6 +121,7 @@ listeners.push((msg) => {
       state = msg;
       overlaySettings();
       renderAll();
+      syncAudioMeter();
       break;
     case "stats":
       if (state) state.session = msg.session;
@@ -133,7 +147,17 @@ listeners.push((msg) => {
       renderHome();
       break;
     case "inputState":
-      if (state) state.system.inputBlocked = msg.blocked;
+      // A refused click is news the moment it happens: the next stats tick is a second away.
+      if (state?.system && state.system.inputBlocked !== msg.blocked) {
+        state.system.inputBlocked = msg.blocked;
+        renderHome();
+      }
+      break;
+    case "captureHost":
+      if (state?.system) {
+        state.system.captureHostConnected = msg.connected;
+        renderHome();
+      }
       break;
     case "firewall":
       if (state) state.system.firewall = msg.firewall;
@@ -158,6 +182,9 @@ listeners.push((msg) => {
         state.oscEye = msg.oscEye;
         renderOscEyeStatus();
       }
+      break;
+    case "audioLevel":
+      renderAudioLevel(msg);
       break;
   }
 });
@@ -186,6 +213,7 @@ function goTo(page, moveFocus) {
     request({ type: "getState" });
   }
   if (state) renderStatus();
+  syncAudioMeter();
 }
 $$(".rail [data-page]").forEach((b) =>
   // detail is 0 for keyboard activation: then focus follows to the new page.
@@ -228,6 +256,8 @@ function rangeText(el, value = Number(el.value)) {
     const floor = Number(el.dataset.autoFloor || 0);
     return num <= floor + 0.005 ? t("video.encScaleAuto") : `${Math.round(num * 100)}%`;
   }
+  if (unit === "pct") return `${Math.round(num * 100)}%`;
+  if (unit === "pct-off") return num <= 0.005 ? t("video.fecOff") : `${Math.round(num * 100)}%`;
   if (unit === "deg") return `${num > 0 ? "+" : ""}${num.toFixed(1)}°`;
   if (unit === "gain") return `${num.toFixed(2)}×`;
   return `${el.value} Mbps`;
@@ -414,6 +444,7 @@ function refreshForLanguage() {
   $("#issues").dataset.key = "";
   $("#numbers").dataset.html = "";
   $("#stages").dataset.html = "";
+  if (lastError?.key) $("#bannerText").textContent = t(lastError.key);
   accountKey = "";
   renderHome.announced = "";
   fillLanguageOptions();
@@ -468,6 +499,25 @@ function streamTrouble(s) {
   return { level: "warn", title: t("trouble.remote.title"), text: t("trouble.network.text") };
 }
 
+// RinCast on its own can't click or type into a window that runs as administrator, nor into the
+// lock screen; its background service can. A click that was just refused is news at once, so
+// that card waits for nothing. The service merely missing is a standing note, and that one
+// waits a moment: the service connects shortly after RinCast starts, and a note that flashes
+// for that moment is noise.
+const kCaptureHostGraceMs = 2000;
+let captureHostMissingSince = 0;
+function captureHostMissing(sys) {
+  if (sys.elevated || sys.captureHostConnected !== false) {
+    captureHostMissingSince = 0;
+    return false;
+  }
+  if (!captureHostMissingSince) {
+    captureHostMissingSince = Date.now();
+    setTimeout(renderHome, kCaptureHostGraceMs);
+  }
+  return Date.now() - captureHostMissingSince >= kCaptureHostGraceMs;
+}
+
 function health() {
   const sys = state.system;
   const issues = [];
@@ -476,6 +526,12 @@ function health() {
   } else if (sys.encoder.hwFallback) {
     // A52: still streams, but on the software encoder - the usual reason "it got slower".
     issues.push({ level: "warn", title: t("issue.hwFallback.title"), text: t("issue.hwFallback.text") });
+  }
+  const serviceMissing = captureHostMissing(sys);
+  if (sys.inputBlocked) {
+    issues.push({ level: "warn", title: t("issue.inputBlocked.title"), text: t("issue.inputBlocked.text") });
+  } else if (serviceMissing) {
+    issues.push({ level: "info", title: t("issue.privileged.title"), text: t("issue.privileged.text") });
   }
   if (!sys.steamvr.installed) {
     issues.push({ level: "info", title: t("issue.steamvrMissing.title"), text: t("issue.steamvrMissing.text") });
@@ -699,12 +755,14 @@ function renderStages(s) {
   const rows = STAGES.filter(([key]) => typeof got[key] === "number");
   $("#stagesBox").hidden = !rows.length;
   if (!rows.length) return;
-  const total = rows.reduce((sum, [key]) => sum + Math.max(got[key], 0), 0) || 1;
-  const biggest = Math.max(...rows.map(([key]) => got[key]));
+  const biggest = Math.max(...rows.map(([key]) => Math.max(got[key], 0)), 0) || 1;
   const stagesEl = $("#stages");
+  // Bars are relative to the slowest stage, not to the total: with eight stages none of them
+  // ever reached the end of the track, so the chart was a wall of short stubs and the reader
+  // could not see which stage actually owns the latency. The real number is printed next to it.
   const html = rows.map(([key, label]) => {
     const ms = Math.max(got[key], 0);
-    return `<div class="stage${got[key] === biggest ? " big" : ""}"><span>${esc(t(label))}</span><i style="width:${((ms / total) * 100).toFixed(1)}%"></i><b>${ms < 10 ? ms.toFixed(1) : Math.round(ms)} ms</b></div>`;
+    return `<div class="stage${ms === biggest ? " big" : ""}"><span>${esc(t(label))}</span><i style="width:${((ms / biggest) * 100).toFixed(1)}%"></i><b>${ms < 10 ? ms.toFixed(1) : Math.round(ms)} ms</b></div>`;
   }).join("");
   if (stagesEl.dataset.html !== html) {
     stagesEl.dataset.html = html;
@@ -753,19 +811,67 @@ function drawSpark() {
   c.setAttribute("aria-label", t("home.sparkAria", { peak: Math.round(peak), limit }));
   const forced = matchMedia("(forced-colors: active)").matches;
   const styles = forced ? null : getComputedStyle(document.documentElement);
-  const lineColor = forced ? "CanvasText" : (styles.getPropertyValue("--line").trim() || "#555");
-  const accentColor = forced ? "CanvasText" : (styles.getPropertyValue("--accent").trim() || "#2ec4ff");
-  // The limit, as the top of the chart.
-  g.fillStyle = lineColor;
-  g.fillRect(0, 0, w, 1);
+  // The light theme's hairline (--line) is too faint for the chart's cap line; use the
+  // stronger line token (still a theme variable, so forced-colors and themes follow).
+  const lineColor = forced ? "CanvasText" : (styles.getPropertyValue("--line-strong").trim() || styles.getPropertyValue("--line").trim() || "#C5D3E3");
+  const baseLineColor = forced ? "CanvasText" : (styles.getPropertyValue("--line").trim() || "#DCE5F0");
+  const accentColor = forced ? "CanvasText" : (styles.getPropertyValue("--accent").trim() || "#0C63D6");
+  const accentSoft = forced ? "" : (styles.getPropertyValue("--accent-soft").trim() || "#DFECFD");
+  const surfaceColor = forced ? "Canvas" : (styles.getPropertyValue("--surface").trim() || "#FAFDFE");
+  const padX = 8;
+  const padTop = 8;
+  const padBottom = 8;
+  const plotW = Math.max(1, w - padX * 2);
+  const plotH = Math.max(1, h - padTop - padBottom);
+  const baseY = h - padBottom;
+  const yFor = (v) => baseY - (v / max) * plotH;
+  // Subtle baseline at 0 Mbps and dashed cap line at the configured bitrate limit.
+  g.strokeStyle = baseLineColor;
+  g.lineWidth = 1;
+  g.beginPath();
+  g.moveTo(padX, Math.round(baseY) + 0.5);
+  g.lineTo(w - padX, Math.round(baseY) + 0.5);
+  g.stroke();
+  if (limit > 0) {
+    const limitY = Math.round(yFor(limit)) + 0.5;
+    g.save();
+    g.strokeStyle = lineColor;
+    g.setLineDash([4, 4]);
+    g.beginPath();
+    g.moveTo(padX, limitY);
+    g.lineTo(w - padX, limitY);
+    g.stroke();
+    g.restore();
+  }
   if (history.length < 2) return;
-  const step = w / 59;
-  const pts = history.map((v, i) => [w - (history.length - 1 - i) * step, h - (v / max) * (h - 2)]);
+  const step = plotW / 59;
+  const pts = history.map((v, i) => [w - padX - (history.length - 1 - i) * step, yFor(v)]);
+  if (!forced && accentSoft) {
+    g.save();
+    g.beginPath();
+    pts.forEach(([x, y], i) => (i ? g.lineTo(x, y) : g.moveTo(x, y)));
+    g.lineTo(pts[pts.length - 1][0], baseY);
+    g.lineTo(pts[0][0], baseY);
+    g.closePath();
+    g.fillStyle = accentSoft;
+    g.globalAlpha = 0.45;
+    g.fill();
+    g.restore();
+  }
   g.beginPath();
   pts.forEach(([x, y], i) => (i ? g.lineTo(x, y) : g.moveTo(x, y)));
   g.strokeStyle = accentColor;
   g.lineWidth = 2;
+  g.lineCap = "round";
   g.lineJoin = "round";
+  g.stroke();
+  const [lastX, lastY] = pts[pts.length - 1];
+  g.beginPath();
+  g.arc(lastX, lastY, 3.5, 0, Math.PI * 2);
+  g.fillStyle = accentColor;
+  g.fill();
+  g.lineWidth = 1.5;
+  g.strokeStyle = surfaceColor;
   g.stroke();
 }
 
@@ -824,7 +930,13 @@ const AUDIO_SETS = {
 
 function setOff(row, off) {
   row.classList.toggle("off", off);
-  row.querySelector("input").disabled = off;
+  const inputs = row.querySelectorAll("input");
+  if (inputs.length) {
+    inputs.forEach((el) => { el.disabled = off; });
+  } else {
+    const input = row.querySelector("input");
+    if (input) input.disabled = off;
+  }
 }
 
 // ---------------------------------------------------------------- streaming: advanced fold
@@ -985,7 +1097,9 @@ function renderDependents() {
   const cbrBlockedByLink = !!session && (!!session.matchSteamVr || !!session.slowPath);
   setOff($("#cbrRow"), cbrBlockedByLink);
   setOff($("#playOnPcRow"), !state.settings.streamAudio);
-  setOff($("#micRow"), state.settings.audioDevices === "system");
+  const micBlocked = state.settings.audioDevices === "system";
+  setOff($("#micRow"), micBlocked);
+  setOff($("#micOpts"), micBlocked || !state.settings.micPassthrough);
 }
 
 function renderOscEyeStatus() {
@@ -1052,6 +1166,34 @@ function renderAudio() {
   else {
     const list = mic && active.microphone !== active.speaker ? [speaker, mic].join(t("misc.and")) : speaker;
     $("#audioDevicesHint").textContent = t("audio.using", { list });
+  }
+  // The meters need a stream; before that the heading says so and the bars are not shown.
+  const connected = !!state.session;
+  $("#audioLevels").hidden = !connected;
+  $("#audioLevelsHint").hidden = connected;
+  $("#speakerLevelRow").classList.toggle("off", !state.settings.streamAudio);
+  const micBlocked = state.settings.audioDevices === "system";
+  $("#micLevelRow").classList.toggle("off", micBlocked || !state.settings.micPassthrough);
+}
+
+// The PC measures only while this page is open during a stream, so a streamer nobody is
+// watching does no work for it. Leaving the page or losing the stream switches it back off.
+function syncAudioMeter() {
+  const on = $(".rail [data-page][aria-current]")?.dataset.page === "audio" && !!state?.session;
+  if (on === audioMeterOn) return;
+  audioMeterOn = on;
+  if (!on) renderAudioLevel({ speaker: 0, mic: 0 });
+  send({ type: "setAudioMeter", on });
+}
+
+// One bar per source. The level arrives 20 times a second, already shaped by the PC (a top
+// is held a moment, then falls), so the bar only follows it.
+function renderAudioLevel(msg) {
+  for (const [id, key] of [["#speakerLevel", "speaker"], ["#micLevel", "mic"]]) {
+    const level = Number.isFinite(msg[key]) ? Math.min(1, Math.max(0, msg[key])) : 0;
+    const meter = $(id);
+    meter.firstElementChild.style.transform = `scaleX(${level})`;
+    meter.setAttribute("aria-valuenow", String(Math.round(level * 100)));
   }
 }
 
@@ -1370,14 +1512,14 @@ function mock(msg) {
   const audio = { speaker: false, microphone: false, microphoneFeed: false, steam: { speaker: !(demo === "problem"), microphone: !(demo === "problem") }, active: demo === "problem" ? {} : { speaker: "steam", microphone: "steam" } };
   const base = mock.base ||= {
     type: "state", version: "1.0.0", downloadUrl: "https://rincast.com/#download", downloadSite: "rincast.com",
-    settings: { pcName: "Studio PC", codec: "auto", tenBit: false, vrBitrateMbps: 200, desktopBitrateMbps: 40, adaptiveBitrate: true, autoTune: false, streamProfile: 1, profileControlsVideo: false, qualityProfileCbr: false, fillMode: false, encodeScalePct: 0, pcBitrateWins: false, fecPercent: 5, foveatedEncoding: false, foveaSize: 0.4, foveaPeriphery: 0.5, externalEyeTracking: false, externalEyeOscPort: 9945, externalEyeInvertX: false, externalEyeInvertY: false, externalEyeOffsetX: 0, externalEyeOffsetY: 0, externalEyeGainX: 1, externalEyeGainY: 1, adaptiveQuantization: true, twoPassEncoding: false, vrSlicedEncoding: false, desktopMaxHeight: 0, streamAudio: true, playOnPcToo: false, micPassthrough: true, switchDefaultAudio: true, audioDevices: "auto", autoRegisterSteamVrDriver: true, requireApproval: true, desktopInput: true, startWithWindows: true, preventSleep: true, cloudUrl: "https://rincast.com", allowRemote: true,
+    settings: { pcName: "Studio PC", codec: "auto", tenBit: false, vrBitrateMbps: 200, desktopBitrateMbps: 40, adaptiveBitrate: true, autoTune: false, streamProfile: 1, profileControlsVideo: false, qualityProfileCbr: false, fillMode: false, encodeScalePct: 0, pcBitrateWins: false, fecPercent: 5, foveatedEncoding: false, foveaSize: 0.4, foveaPeriphery: 0.5, externalEyeTracking: false, externalEyeOscPort: 9945, externalEyeInvertX: false, externalEyeInvertY: false, externalEyeOffsetX: 0, externalEyeOffsetY: 0, externalEyeGainX: 1, externalEyeGainY: 1, adaptiveQuantization: true, twoPassEncoding: false, vrSlicedEncoding: false, desktopMaxHeight: 0, streamAudio: true, playOnPcToo: false, micPassthrough: true, micNoiseSuppression: 1, micNoiseStrength: 0.5, micVolume: 1.0, micMonitor: false, switchDefaultAudio: true, audioDevices: "auto", autoRegisterSteamVrDriver: true, requireApproval: true, desktopInput: true, startWithWindows: true, preventSleep: true, cloudUrl: "https://rincast.com", allowRemote: true,
       trustedDevices: none ? [] : [{ id: "q3", name: "Quest 3", model: "Meta Quest 3", lastSeen: Date.now() / 1000 }] },
     cloud: demo === "signedout" || demo === "firstrun" ? { signedIn: false } : { signedIn: true, userName: "Sam", email: "sam@example.com", status: demo === "problem" ? "error" : "online", error: demo === "problem" ? "The server didn't answer." : "", allowRemote: true },
     system: { gpu: demo === "problem" ? "Microsoft Basic Display Adapter" : "NVIDIA GeForce RTX 5070 Ti", port: 38711, addresses: ["192.168.1.20"], vpnAddresses: demo === "vpn" ? [{ name: "Tailscale", address: "100.101.102.103" }] : [], firewall: { otherNetworksOpen: demo !== "problem", publicInUse: demo === "public", publicAllowed: false, publicUnguarded: false }, encoder: demo === "problem" ? {} : { backend: "nvenc", h264: true, hevc: true, av1: true, hevc10: true },
       steamvr: { installed: true, running: false, driverRegistered: demo !== "problem" }, openxr: { rincastAvailable: false, rincastActive: false, steamvrActive: true },
-      audioDriver: audio, elevated: demo === "elevated", inputBlocked: demo === "blocked" },
+      audioDriver: audio, elevated: demo === "elevated", inputBlocked: demo === "blocked", captureHostConnected: demo !== "blocked" },
     session: demo === "connected" || demo === "lowbandwidth" || demo === "paused" ? { deviceName: "Quest 3", model: "Meta Quest 3", address: "192.168.1.42", remote: demo === "lowbandwidth", connectedSeconds: 1460, rttMs: demo === "lowbandwidth" ? 42.6 : 3.4, vrState: "running", vrApp: "Half-Life: Alyx",
-      headsetBitrateMbps: 0, headsetCodec: "auto", headsetFrameGeneration: demo === "paused" ? true : undefined, vr: { fps: demo === "lowbandwidth" || demo === "paused" ? 45 : 90, encodeMs: demo === "paused" ? 18 : 3.1, mbps: demo === "lowbandwidth" || demo === "paused" ? 7 : 182, codec: "HEVC", eyeWidth: 1536, eyeHeight: 1632, refreshRate: 90, latencyMs: demo === "lowbandwidth" || demo === "paused" ? 96 : 38, paused: demo === "paused" }, desktop: [],
+      headsetBitrateMbps: 0, headsetCodec: "auto", headsetFrameGeneration: demo === "paused" ? true : undefined, vr: { fps: demo === "lowbandwidth" || demo === "paused" ? 45 : 90, encodeMs: demo === "paused" ? 18 : 3.1, mbps: demo === "lowbandwidth" || demo === "paused" ? 7 : 182, codec: "HEVC", eyeWidth: 1536, eyeHeight: 1632, encWidth: demo === "paused" ? 0 : 3072, encHeight: demo === "paused" ? 0 : 1632, gameFps: demo === "paused" ? 45 : 90, encFps: demo === "paused" ? 45 : 90, qp: demo === "paused" ? 0 : 38.4, refreshRate: 90, latencyMs: demo === "lowbandwidth" || demo === "paused" ? 96 : 38, paused: demo === "paused" }, desktop: [],
       client: { latencyStages: demo === "lowbandwidth" ? { uplink: 21.3, game: 12.1, encoderWait: 0.7, encode: 4.4, downlink: 41.8, decode: 4.6, nextFrame: 3.1, compositor: 8 } : { uplink: 1.7, game: 11.4, encoderWait: 0.6, encode: 4.1, downlink: 5.3, decode: 4.2, nextFrame: 2.9, compositor: 7.8 } } } : null,
     pendingApproval: demo === "approval" ? { deviceId: "x", deviceName: "Quest 3", model: "Meta Quest 3", address: "192.168.1.42" } : null,
   };
@@ -1388,13 +1530,18 @@ function mock(msg) {
     else if (msg.requestId) receive({ type: "reply", requestId: msg.requestId, ok: true, settings: structuredClone(base.settings) });
   }, 30);
   if (!mock.timer && base.session) {
-    for (let i = 0; i < 40; i++) history.push(base.session.vr.mbps * (0.86 + Math.random() * 0.14));
+    // A session that has been running for 24 minutes has a full window behind it; seeding less
+    // than the chart's 60 samples left a third of the preview plot blank and read as missing data.
+    for (let i = 0; i < 60; i++) history.push(base.session.vr.mbps * (0.86 + Math.random() * 0.14));
     mock.timer = setInterval(() => {
       if (demo === "connected") {
         base.session.vr.mbps = 170 + Math.random() * 25;
         base.session.vr.latencyMs = 34 + Math.random() * 8;
       }
       receive({ type: "stats", session: base.session });
+      // The PC measures levels while the Audio page is open and pushes them. The preview has to
+      // push them too, or "Volume right now" is two empty tracks and reads as a broken feature.
+      receive({ type: "audioLevel", speaker: 0.2 + Math.random() * 0.55, mic: base.settings.micPassthrough ? 0.12 + Math.random() * 0.4 : 0 });
     }, 1000);
   }
 }

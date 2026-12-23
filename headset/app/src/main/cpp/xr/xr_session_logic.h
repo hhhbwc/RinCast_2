@@ -108,5 +108,53 @@ inline int SelectEnvironmentBlendMode(const std::vector<int>& modes, int opaqueM
     return modes.empty() ? opaqueMode : modes.front();
 }
 
+// ROUND32 H2 (review C-2): the policy behind "xrWaitSwapchainImage did not come back with
+// XR_SUCCESS", as a function so the offline tests can drive it. The call site used XR_INFINITE_DURATION,
+// which turns a compositor that never satisfies the fence into a render thread parked inside the
+// driver: no dropped frame, no log, no recovery - and on the release path it re-entered the same
+// infinite wait, so the strand was permanent. Everything here is bounded, and the worst case is a
+// dropped frame turning into a swapchain rebuild.
+//
+// 250 ms cannot be mistaken for a normal frame boundary: the fastest panel rate we render at is
+// 120 Hz (8.3 ms a frame), so a wait longer than a quarter second is tens of frames of the
+// compositor holding the image - a fence that is not coming, not a slow frame.
+inline constexpr int64_t kSwapchainWaitNs = 250'000'000LL;
+// Consecutive failed waits for the same acquired image before the swapchain is declared unusable.
+// Three covers one slow-but-recovering compositor (up to 750 ms of dropped frames) without letting a
+// genuinely dead one run the loop forever.
+inline constexpr int kSwapchainWaitFailLimit = 3;
+
+enum class SwapchainWait : uint8_t {
+    Waited = 0,     // XR_SUCCESS: the image may be drawn into and released
+    RetryLater,     // still acquired, wait again next frame (a dropped frame, nothing more)
+    Rebuild,        // the wait stopped being satisfiable: destroy this swapchain and make a new one
+};
+
+// `failedStreak` is the count of consecutive failures *before* this one.
+inline SwapchainWait DecideSwapchainWait(bool waitSucceeded, int failedStreak,
+                                         int failLimit = kSwapchainWaitFailLimit) {
+    if (waitSucceeded) return SwapchainWait::Waited;
+    const int streak = failedStreak < 0 ? 0 : failedStreak;
+    return streak + 1 >= (failLimit > 0 ? failLimit : 1) ? SwapchainWait::Rebuild : SwapchainWait::RetryLater;
+}
+
+// A swapchain image may only be released after a successful wait (XR_ERROR_CALL_ORDER_INVALID
+// otherwise), so a timed-out wait leaves the image held. The one case where a caller may destroy the
+// swapchain with the image still held is a wait that gave up: the rebuild drops the whole swapchain,
+// which is the only way the runtime gives the buffer back.
+inline bool MayDestroyWithImageHeld(bool imageAcquired, bool waitGaveUp) {
+    return !imageAcquired || waitGaveUp;
+}
+
+// The give-up flag is not permanent. Swapchains the app rebuilds clear it by being destroyed and
+// created again; the ones nobody rebuilds (the session's own eye images, which live as long as the
+// session does) would otherwise stay dead until the runtime restarts the session. Every `ttlNs` the
+// flag expires and the bounded wait is tried once more, so a compositor that recovers is followed
+// without help - at the cost of one bounded wait every two seconds, never a parked thread.
+inline constexpr int64_t kSwapchainRecheckNs = 2'000'000'000LL;
+inline bool SwapchainGiveUpExpired(int64_t gaveUpNs, int64_t nowNs, int64_t ttlNs = kSwapchainRecheckNs) {
+    return gaveUpNs > 0 && nowNs - gaveUpNs >= ttlNs;
+}
+
 }  // namespace rv
 

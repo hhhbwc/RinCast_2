@@ -1,8 +1,10 @@
 package app.rincast.vr;
 
+import android.app.Activity;
 import android.content.Context;
 import android.os.SystemClock;
 import android.util.Log;
+import android.view.WindowManager;
 
 import com.picovr.picovrlib.cvcontrollerclient.BindControllerCallback;
 import com.picovr.picovrlib.cvcontrollerclient.ControllerClient;
@@ -16,6 +18,8 @@ public final class PicoControllerBridge {
     private static final String TAG = "RinCastNeo2Ctrl";
     private static final String CTRL_UNITY_VERSION = "2.8.6.9";
     private static final long CTRL_SETTLE_MS = 1500L;
+    private static final long CTRL_RECLAIM_SETTLE_MS = 300L;
+    private static final long SINGLE_CTRL_FALLBACK_MS = 4000L;
 
     private static final int EXT_JOY_X = 0;
     private static final int EXT_JOY_Y = 5;
@@ -34,15 +38,35 @@ public final class PicoControllerBridge {
     private static volatile boolean sConn0 = false;
     private static volatile boolean sConn1 = false;
     private static volatile boolean sStarted = false;
+    private static volatile long sSettleMs = CTRL_SETTLE_MS;
     private static long sBothConnSinceMs = 0L;
+    private static long sAnyConnSinceMs = 0L;
     private static Thread sThread;
     private static Context sAppContext;
+    private static Activity sActivity;
     private static final boolean[] sLoggedFirstCtrl = new boolean[]{false, false};
     private static boolean sLoggedPollErr = false;
 
     private static final float[] sHeadData = new float[7];
 
     private PicoControllerBridge() {}
+
+    private static void setKeepScreenOn(final boolean keepOn) {
+        final Activity act = sActivity;
+        if (act == null) return;
+        try {
+            act.runOnUiThread(() -> {
+                try {
+                    if (act.isFinishing() || act.isDestroyed()) return;
+                    if (keepOn) {
+                        act.getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                    } else {
+                        act.getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                    }
+                } catch (Throwable ignored) {}
+            });
+        } catch (Throwable ignored) {}
+    }
 
     private static native void nativeLog(int level, String msg);
 
@@ -63,12 +87,16 @@ public final class PicoControllerBridge {
     public static synchronized void start(Context context) {
         if (context == null || sRunning) return;
         sAppContext = context.getApplicationContext();
+        sActivity = (context instanceof Activity) ? (Activity) context : null;
         sForeground = true;
         sStarted = false;
+        sSettleMs = CTRL_SETTLE_MS;
         sBothConnSinceMs = 0L;
+        sAnyConnSinceMs = 0L;
         sLoggedFirstCtrl[0] = false;
         sLoggedFirstCtrl[1] = false;
         sLoggedPollErr = false;
+        setKeepScreenOn(true);
         try {
             log(Log.INFO, "bindControllerService starting");
             ControllerClient.registerBindCallback(new BindControllerCallback() {
@@ -104,9 +132,25 @@ public final class PicoControllerBridge {
 
     public static synchronized void setForeground(boolean fg) {
         sForeground = fg;
+        setKeepScreenOn(fg);
+    }
+
+    public static synchronized void reclaim() {
+        if (!sRunning) return;
+        try {
+            ControllerClient.setUnityVersion(CTRL_UNITY_VERSION);
+        } catch (Throwable t) {
+            log(Log.WARN, "reclaim setUnityVersion failed: " + t.getMessage());
+        }
+        sSettleMs = CTRL_RECLAIM_SETTLE_MS;
+        sBothConnSinceMs = 0L;
+        sAnyConnSinceMs = 0L;
+        sStarted = false;
+        log(Log.INFO, "reclaiming CV controller link after surface return");
     }
 
     public static synchronized void stop() {
+        setKeepScreenOn(false);
         stopPollThread();
         if (sAppContext != null) {
             try {
@@ -114,6 +158,7 @@ public final class PicoControllerBridge {
             } catch (Throwable ignored) {}
             sAppContext = null;
         }
+        sActivity = null;
     }
 
     public static void vibrate(int hand, float strength, int durationMs) {
@@ -126,23 +171,38 @@ public final class PicoControllerBridge {
 
     private static synchronized void maybeStartControllerThread() {
         if (sStarted) return;
-        if (!(sConn0 && sConn1)) {
+        final long now = SystemClock.uptimeMillis();
+        final boolean both = sConn0 && sConn1;
+        final boolean any = sConn0 || sConn1;
+        if (!any) {
             sBothConnSinceMs = 0L;
+            sAnyConnSinceMs = 0L;
             return;
         }
-        long now = SystemClock.uptimeMillis();
-        if (sBothConnSinceMs == 0L) {
-            sBothConnSinceMs = now;
-            return;
+        if (sAnyConnSinceMs == 0L) sAnyConnSinceMs = now;
+        boolean ready = false;
+        String reason = null;
+        if (both) {
+            if (sBothConnSinceMs == 0L) sBothConnSinceMs = now;
+            if (now - sBothConnSinceMs >= sSettleMs) {
+                ready = true;
+                reason = "both controllers settled";
+            }
+        } else {
+            sBothConnSinceMs = 0L;
+            if (now - sAnyConnSinceMs >= SINGLE_CTRL_FALLBACK_MS) {
+                ready = true;
+                reason = "single-controller fallback";
+            }
         }
-        if (now - sBothConnSinceMs < CTRL_SETTLE_MS) return;
+        if (!ready) return;
         try {
             try {
                 ControllerClient.setUnityVersion(CTRL_UNITY_VERSION);
             } catch (Throwable ignored) {}
             ControllerClient.startControllerThread(1, 1);
             sStarted = true;
-            log(Log.INFO, "startControllerThread(1, 1) bound after settle");
+            log(Log.INFO, "startControllerThread(1, 1) bound (" + reason + ")");
         } catch (Throwable t) {
             log(Log.ERROR, "startControllerThread failed: " + t.getMessage());
         }
@@ -173,8 +233,8 @@ public final class PicoControllerBridge {
                             gripAnalog = ControllerClient.getControllerGripValue(h);
                         } catch (Throwable ignored) {}
                         int[] keys = new int[11];
-                        keys[0] = pick(ext, EXT_JOY_X);
-                        keys[1] = pick(ext, EXT_JOY_Y);
+                        keys[0] = pick(ext, EXT_JOY_X, 128);
+                        keys[1] = pick(ext, EXT_JOY_Y, 128);
                         keys[2] = pick(ext, EXT_TRIGGER);
                         keys[3] = pick(ext, h == 1 ? EXT_GRIP_RIGHT : EXT_GRIP_LEFT);
                         keys[4] = pick(ext, EXT_JOY_CLICK);
@@ -217,9 +277,14 @@ public final class PicoControllerBridge {
         }
         sStarted = false;
         sBothConnSinceMs = 0L;
+        sAnyConnSinceMs = 0L;
     }
 
     private static int pick(int[] arr, int idx) {
-        return (arr != null && idx >= 0 && idx < arr.length) ? arr[idx] : 0;
+        return pick(arr, idx, 0);
+    }
+
+    private static int pick(int[] arr, int idx, int fallback) {
+        return (arr != null && idx >= 0 && idx < arr.length) ? arr[idx] : fallback;
     }
 }

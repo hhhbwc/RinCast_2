@@ -10,11 +10,14 @@
 // conversion (kana are typed as they are), Steam's emoticons and the Steam Controller.
 #pragma once
 
+#include <condition_variable>
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "gfx/gl.h"
@@ -43,16 +46,22 @@ class Keyboard {
         std::function<void()> hide;
         std::function<void()> recenter;
         std::function<void()> saved;  // Config changed
+        std::function<void()> imeToggle;  // the badge was tapped: switch the PC's input method
     };
 
+    ~Keyboard();  // stops the swipe-warming worker
     bool Init(const Assets& assets, Output out);
     Config& Conf() { return m_conf; }
     // After the settings changed it from outside (the settings page).
     void ConfChanged();
+    // What the PC says about the input method of its window in front (rc::msg::kImeState).
+    void SetPcImeState(ImeMode mode, const std::string& lang);
     // Every frame its window is drawn: takes the hands, sizes the window, draws.
     void Build(UiRenderer& R, Window& w, float time);
     // Lays it out and sizes its window, before the window's canvas is made for the frame.
     void Size(Window& w);
+    // Keeps idle-skipped keyboard canvases fresh when timers expire or external state changes.
+    void SyncRedraw(Window& w, float now);
     // What a canvas point is: a key (Content), a handle, or nothing (the ray goes through).
     HitZone ZoneAt(Vec2 px) const;
     void SetVisible(bool visible);
@@ -142,7 +151,9 @@ class Keyboard {
     // ---- sending (type_text, the virtual keyboard's taps)
     void Tap(uint16_t vk, bool withMods, bool withShift);
     void Combo(std::initializer_list<uint16_t> keys);
+    bool TapCharVk(const std::string& c, bool mods);  // one character as a virtual key; false if it has none
     void TypeText(const std::string& s);
+    void TypeChar(const std::string& c);  // a repeating/held character: virtual key when typing directly, text otherwise
     void ReplaceTyped(size_t n, const std::string& text);
 
     // ---- Japanese romaji, Korean and Vietnamese
@@ -160,9 +171,11 @@ class Keyboard {
     float KeyW() const;
     std::map<std::string, Pt> SwipeKeys(float* kw) const;
     void WarmSwipe();
+    void WarmLoop();
     void FinishSwipe(int slot, float now);
     void PickSuggestion(int i);
-    void NoteWord(const Key& k);
+    void NoteWord(const Key& k, const std::string& typed = "");
+    void NoteWordReplaceLast(const std::string& c);  // a held key replaced the character just typed
     void UpdateWords(float now);
     void FinishFlick(int slot);
 
@@ -187,6 +200,7 @@ class Keyboard {
     float m_W = 1600, m_H = 700, m_top = 0;  // image size; canvas margin above it
     float m_upx = 100, m_uph = 80, m_gap = 10, m_margin = 20, m_widthM = 0.6f;
     float m_barPx = 20, m_pickCap = 20;  // the top bar's text size; the language picker's
+    bool m_pickCapDirty = true;
     Item m_grab{}, m_resize{}, m_rotate{};
     float m_stripY0 = 0, m_stripY1 = 0, m_gx0 = 0, m_gx1 = 0;
     struct Box {
@@ -216,6 +230,8 @@ class Keyboard {
     bool m_visible = false;
     bool m_directVk = true;
     float m_now = 0;
+    bool m_visualDirty = true;
+    int m_lastBackdrop = -1;
 
     // romaji, Korean, Vietnamese
     std::string m_romajiBuf;
@@ -228,6 +244,20 @@ class Keyboard {
     int m_wordSel = -1;
     bool m_wordsDue = false;
     float m_previewT = 0;
+
+    // swipe warming: parses the word list and builds the index on a worker thread, never on
+    // the render thread; SwipeLang() answers from what has been checked so far
+    std::thread m_warmThread;
+    mutable std::mutex m_warmLock;
+    std::condition_variable m_warmCv;
+    std::string m_warmPendingCode, m_warmActive;
+    std::map<std::string, Pt> m_warmPendingKeys;
+    bool m_warmWanted = false, m_warmStop = false;
+    std::string m_warmDoneCode;  // the language warmed last and whether it has a word list
+    bool m_warmDoneOk = false;
+    bool m_swipeProbe = false;  // the swipe button asked: Size() flashes the worker's answer
+    mutable std::string m_swipeCode;
+    mutable bool m_swipeCodeOk = false;
 };
 
 }  // namespace rv::kb

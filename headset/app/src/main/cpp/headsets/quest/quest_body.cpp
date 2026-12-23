@@ -101,14 +101,26 @@ bool QuestBody::Locate(XrContext& xr, XrTime time, rc::BodyTrackingPayload& out)
                 fidelity(m_tracker, XR_BODY_TRACKING_FIDELITY_HIGH_META);
         }
     }
-    XrBodyJointLocationFB joints[XR_FULL_BODY_JOINT_COUNT_META];
+    // ROUND32 H6 (review C-12): zero-filled. The isActive/locationFlags gates below hold even with a
+    // short runtime write, but a non-compliant runtime that leaves entries untouched would otherwise
+    // feed stack garbage into the tracker payload.
+    XrBodyJointLocationFB joints[XR_FULL_BODY_JOINT_COUNT_META] = {};
     XrBodyJointLocationsFB locations{XR_TYPE_BODY_JOINT_LOCATIONS_FB};
     locations.jointCount = m_fullBody ? static_cast<uint32_t>(XR_FULL_BODY_JOINT_COUNT_META) : static_cast<uint32_t>(XR_BODY_JOINT_COUNT_FB);
     locations.jointLocations = joints;
     XrBodyJointsLocateInfoFB info{XR_TYPE_BODY_JOINTS_LOCATE_INFO_FB};
     info.baseSpace = xr.AppSpace();  // the same space as the head and the controllers
     info.time = time;
-    if (XR_FAILED(m_locate(m_tracker, &info, &locations)) || !locations.isActive) return false;
+    const XrResult lr = m_locate(m_tracker, &info, &locations);
+    if (XR_FAILED(lr)) {
+        if (lr == XR_ERROR_HANDLE_INVALID) {
+            m_tracker = XR_NULL_HANDLE;
+            m_fullBody = false;
+            m_retryFrames = 120;
+        }
+        return false;
+    }
+    if (!locations.isActive) return false;
     out = {};
     constexpr XrSpaceLocationFlags kValid = XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT;
     const int* jointMap = m_fullBody ? kFullBodyJoints : kUpperBodyJoints;

@@ -2,6 +2,7 @@
 #include "../vr/face_share.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <chrono>
 #include <cstdio>  // TASK-A80 M1: snprintf for the full-precision geometry readings
@@ -57,6 +58,17 @@ int ForcedRung() {
         return (end && *end == '\0' && value >= 0 && value <= 2) ? int(value) : -1;
     }();
     return rung;
+}
+
+// Input from the headset while this PC's setting says it may not use the mouse and keyboard. A
+// headset keeps sending pointer moves, so this is said every few seconds at most, not per message.
+void NoteInputRefused(const std::string& type) {
+    static std::atomic<ULONGLONG> lastNoteMs{0};
+    const ULONGLONG now = GetTickCount64();
+    ULONGLONG prev = lastNoteMs.load(std::memory_order_relaxed);
+    if (now - prev < 5000 || !lastNoteMs.compare_exchange_strong(prev, now, std::memory_order_relaxed)) return;
+    RC_LOGI("Input: the headset sent '%s', but desktop input is turned off on this PC; nothing reached Windows",
+            type.c_str());
 }
 
 float ReadEnvFovScale(const char* name) {
@@ -257,14 +269,18 @@ std::string DiagnosisCode() {
 }  // namespace
 
 ClientSession::ClientSession(std::unique_ptr<rc::Connection> connection, const HelloInfo& hello,
-                             std::string clientPkHex, std::vector<uint8_t> welcome, bool remote, bool vpn)
+                             std::string clientPkHex, std::vector<uint8_t> welcome, bool remote, bool vpn,
+                             std::shared_ptr<rc::UdpSocket> streamSocket)
     : m_connection(std::move(connection)),
       m_hello(hello),
       m_clientPk(std::move(clientPkHex)),
       m_welcome(std::move(welcome)),
       m_remote(remote),
       m_vpn(vpn),
-      m_slowPath(remote || vpn) {
+      m_slowPath(remote || vpn),
+      // R32 P0-4: rc::Connection holds the stream socket by pointer (shared/ is frozen), so this session
+      // - and every stream thread outliving Close through the retire pool - keeps the object alive.
+      m_streamSocket(std::move(streamSocket)) {
     m_connectedAtNs = rc::NowNs();
     m_connection->SetControlHandler([this](const std::string& text) { OnControl(text); });
     m_connection->SetPacketHandler(
@@ -299,6 +315,9 @@ void ClientSession::LoadPersistedPcOwnership() {
         else if (std::string(key) == "streamAudio") m_settings.streamAudio = pc.streamAudio;
         else if (std::string(key) == "micPassthrough") m_settings.micPassthrough = pc.micPassthrough;
         else if (std::string(key) == "micNoiseSuppression") m_settings.micNoiseSuppression = std::clamp(pc.micNoiseSuppression, 0, 2);
+        else if (std::string(key) == "micNoiseStrength") m_settings.micNoiseStrength = std::clamp(pc.micNoiseStrength, rc::bounds::kMicNoiseStrengthMin, rc::bounds::kMicNoiseStrengthMax);
+        else if (std::string(key) == "micVolume") m_settings.micVolume = std::clamp(pc.micVolume, rc::bounds::kMicVolumeMin, rc::bounds::kMicVolumeMax);
+        else if (std::string(key) == "micMonitor") m_settings.micMonitor = pc.micMonitor;
         if (owner == pc.syncedSettingOwners.end() || owner->second != "pc") continue;
         const std::string uiKey = std::string(key) == "gazeFoveation" ? "foveatedEncoding" : key;
         m_ownedSettings[key] = values.at(uiKey);
@@ -306,16 +325,20 @@ void ClientSession::LoadPersistedPcOwnership() {
     }
 }
 
-void ClientSession::EnableAutoFoveationLocked() {
+bool ClientSession::EnableAutoFoveationLocked() {
+    // Caller holds m_syncMutex, not m_mutex: the store write (disk I/O) runs before
+    // m_mutex is taken for the short member updates below.
     uint64_t revision = 0;
     if (!SettingsStore::Get().Update([&](Settings& s) {
             revision = ApplyPcSettingsEdit(s, json{{"foveatedEncoding", true}});
         }))
-        throw std::runtime_error("Failed to save settings");
+        return false;
+    std::lock_guard lock(m_mutex);
     m_pcRevision = revision;
     m_ownedSettings["gazeFoveation"] = json(true);
     m_pcKeyRevisions["gazeFoveation"] = revision;
     m_settings.gazeFoveation = true;
+    return true;
 }
 
 // Picks up the setting. With announce, tells the headset when it changed, so a click that does
@@ -324,6 +347,10 @@ void ClientSession::ApplyInputSetting(bool announce) {
     const bool allowed = SettingsStore::Get().Snapshot().desktopInput;
     const bool was = m_inputAllowed.exchange(allowed);
     if (!allowed && was) input::ReleaseAll();  // nothing stays held down
+    // The headset's keyboard shows the input method only while it can type.
+    if (allowed) StartImeWatch();
+    else StopImeWatch();
+    if (allowed != was) RC_LOGI("Input: desktop input for this headset turned %s", allowed ? "on" : "off");
     if (announce && allowed != was) {
         SendControl({{"type", rc::msg::kNotice},
                      {"level", "info"},
@@ -336,24 +363,105 @@ void ClientSession::ApplyInputSetting(bool announce) {
 ClientSession::~ClientSession() { Close("destroyed"); }
 
 void ClientSession::Start() {
+    {
+        std::lock_guard lock(m_lifecycleMutex);
+        if (m_closed.load() || m_worker.joinable()) return;
+        m_workerDone = false;
+        m_worker = std::thread([this] {
+            // R32: said from inside the thread as well. The assignment below happens only once
+            // std::thread's constructor returned, and a worker already running its first message could
+            // otherwise call Close before anyone knows which thread it is.
+            {
+                std::lock_guard inner(m_lifecycleMutex);
+                m_workerThreadId = std::this_thread::get_id();
+            }
+            WorkerLoop();
+        });
+        m_workerThreadId = m_worker.get_id();
+    }
+    if (m_inputAllowed.load()) StartImeWatch();
+    // Said once per session: what follows in the log about input reads against this.
+    {
+        std::wstring pipePath;
+        uint8_t nonce[16]{};
+        const char* captureHost = input::IsCaptureHostConnected()
+                                      ? "connected"
+                                      : (input::GetCaptureHostConfig(pipePath, nonce)
+                                             ? "configured, not connected yet"
+                                             : "not configured (is RinCastService running?)");
+        RC_LOGI("Input route for this headset: desktop input %s; the streamer %s as administrator; CaptureHost %s",
+                m_inputAllowed.load() ? "allowed" : "turned off", IsElevated() ? "runs" : "does not run",
+                captureHost);
+    }
+}
+
+void ClientSession::StartImeWatch() {
     std::lock_guard lock(m_lifecycleMutex);
-    if (m_closed.load() || m_worker.joinable()) return;
-    m_worker = std::thread([this] { WorkerLoop(); });
-    m_workerThreadId = m_worker.get_id();
+    if (m_closed.load(std::memory_order_acquire) || m_imeWatcher.Running()) return;
+    m_imeWatcher.Start([this](const input::ImeState& state) {
+        SendControl({{"type", rc::msg::kImeState}, {"mode", state.ModeName()}, {"lang", state.lang}});
+    });
+}
+
+void ClientSession::StopImeWatch() {
+    // ImeWatcher serializes Start/Stop on its own mutex and its Stop latches m_stop before joining
+    // (ime_state.cpp), so the sink callback running on the watcher thread cannot be waiting on this
+    // mutex. Holding m_lifecycleMutex across that join buys no exclusion and only stalls every other
+    // m_lifecycleMutex holder (Close included) for as long as the sink is blocked in SendControl.
+    m_imeWatcher.Stop();
 }
 
 void ClientSession::Close(const std::string& reason) {
+    // R32 P1-7: one reference for the whole call. Close runs on the teardown thread, on the UI
+    // thread and sometimes on this session's own worker, and the caller's shared_ptr is not always
+    // the thing keeping `this` alive: with a reference in this frame the object cannot be freed
+    // before the last line below ran, whatever the other owners do meanwhile. weak_from_this() is
+    // empty only inside ~ClientSession, where no other owner is left to outlive the call - and that
+    // frame keeps the object valid for everything below anyway.
+    std::shared_ptr<ClientSession> selfKeepAlive = weak_from_this().lock();
     std::thread workerToJoin;
     bool firstClose = false;
+    bool closedFromWorker = false;
+    bool closeAlreadyDone = false;
     const auto selfId = std::this_thread::get_id();
     {
         std::lock_guard lock(m_lifecycleMutex);
         firstClose = !m_closed.exchange(true);
-        if (firstClose) m_closingThread = selfId;
-        if (m_worker.joinable() && m_worker.get_id() != selfId) {
-            workerToJoin = std::move(m_worker);
+        const bool selfIsWorker = m_workerThreadId == selfId || (m_worker.joinable() && m_worker.get_id() == selfId);
+        if (firstClose) {
+            m_closingThread = selfId;
+            if (m_worker.joinable()) {
+                if (selfIsWorker) {
+                    // Close called on the worker thread itself: never join/destroy a joinable
+                    // std::thread from inside that thread; it exits as soon as this call returns.
+                    m_worker.detach();
+                    closedFromWorker = true;
+                } else {
+                    workerToJoin = std::move(m_worker);
+                }
+            } else if (selfIsWorker) {
+                closedFromWorker = true;  // the worker was just created: same promise, nothing to detach
+            }
+        } else {
+            closeAlreadyDone = m_closeDone;
+            if (m_worker.joinable() && !selfIsWorker) workerToJoin = std::move(m_worker);
         }
     }
+    // Stop after m_closed is latched and serialized with StartImeWatch so a concurrent
+    // ApplyInputSetting(true) cannot restart the watcher after Close stopped it.
+    StopImeWatch();
+    if (!firstClose) {
+        // R32 P1-9: a repeat close is what the bounded waits above leave behind - the reaper still
+        // joining a wedged worker, the UI's disconnect button, ~ClientSession. It has to be visible in
+        // the log as such: the reasons differ, and a second full teardown here would be a bug.
+        RC_LOGW("Session already closing (%s asked again, first close %s)", reason.c_str(),
+                closeAlreadyDone ? "finished" : "still running");
+    }
+    if (closedFromWorker)
+        // R32 P1-9: no message handler closes its own session today, so this line should never appear.
+        // If one ever does, the worker was detached instead of joined and the reference posted at the
+        // end of this function is what keeps this object alive under its own stack.
+        RC_LOGW("Session closed from its own worker thread (%s)", reason.c_str());
     struct CloseDoneGuard {
         ClientSession* self;
         bool active;
@@ -372,22 +480,69 @@ void ClientSession::Close(const std::string& reason) {
         {
             std::lock_guard lock(m_queueMutex);
             m_queue.clear();
+            m_restartVr = m_restartDesktop = false;
+            m_restartDueNs = 0;
         }
         m_queueCv.notify_all();
     }
-    if (workerToJoin.joinable()) workerToJoin.join();
+    if (workerToJoin.joinable()) {
+        // The worker normally wakes on m_closed at once. If it is stuck inside a message
+        // handler (device/encoder/stream teardown), wait only briefly: the cleanup below must
+        // still run instead of Close deadlocking its caller forever.
+        bool exited = false;
+        {
+            std::unique_lock lock(m_lifecycleMutex);
+            exited = m_lifecycleCv.wait_for(lock, std::chrono::milliseconds(500), [this] { return m_workerDone; });
+        }
+        if (exited) {
+            workerToJoin.join();
+        } else {
+            // R32 P0-3/P1-7: the join for a wedged worker goes to the retire pool, which owns both
+            // the session reference and the thread handle until it is done. That makes the pool task
+            // (never this thread, never the worker's own stack) the last holder, and it is counted, so
+            // StreamServer::Stop can wait for it with a bound before it closes the socket.
+            std::shared_ptr<ClientSession> keepAlive = selfKeepAlive;
+            if (keepAlive && workerToJoin.get_id() != selfId) {
+                auto worker = std::make_shared<std::thread>(std::move(workerToJoin));
+                if (!RetirePool::Global().Post([worker, keepAlive]() mutable {
+                        worker->join();
+                        // Also wait for the close itself to finish its cleanup: touching the session
+                        // from another thread must end before the last reference can drop. Bounded at
+                        // kRetireWaitMs (net/teardown_queue.h), and past that the reference is kept -
+                        // leaking it is the price of not freeing the object under a worker still
+                        // inside a handler, which is the use-after-free this whole block exists for.
+                        std::unique_lock lock(keepAlive->m_lifecycleMutex);
+                        const bool cleaned = keepAlive->m_lifecycleCv.wait_for(
+                            lock, std::chrono::milliseconds(kRetireWaitMs), [keepAlive] { return keepAlive->m_closeDone; });
+                        lock.unlock();
+                        if (!cleaned) {
+                            RC_LOGW("Session cleanup still running after %d ms; its reference is kept", kRetireWaitMs);
+                            new std::shared_ptr<ClientSession>(std::move(keepAlive));
+                        }
+                    })) {
+                    if (worker->get_id() != std::this_thread::get_id()) worker->join();
+                }
+            } else {
+                workerToJoin.join();  // the destructor path: no other owner can outlive this call
+            }
+        }
+    }
     if (!firstClose) {
+        // R32 P1-9: bounded. The first closer now waits only on bounded things (the 500 ms worker
+        // wait, the slot swaps and the Quiet calls), so a timeout here means it is wedged in a
+        // handler; giving up is safe because selfKeepAlive above keeps the object valid for it.
         std::unique_lock lock(m_lifecycleMutex);
         if (selfId != m_closingThread && selfId != m_workerThreadId) {
-            m_lifecycleCv.wait(lock, [this] { return m_closeDone; });
+            if (!m_lifecycleCv.wait_for(lock, std::chrono::milliseconds(kRetireWaitMs), [this] { return m_closeDone; }))
+                RC_LOGW("Session close still running after %d ms (%s)", kRetireWaitMs, reason.c_str());
         }
         return;
     }
 
-    std::map<uint8_t, std::unique_ptr<DesktopStream>> desktop;
-    std::unique_ptr<VrStream> vr;
-    std::unique_ptr<AudioStreamer> audioOut;
-    std::unique_ptr<MicPlayer> mic;
+    std::map<uint8_t, std::shared_ptr<DesktopStream>> desktop;
+    std::shared_ptr<VrStream> vr;
+    std::shared_ptr<AudioStreamer> audioOut;
+    std::shared_ptr<MicPlayer> mic;
     {
         std::lock_guard lock(m_mutex);
         desktop.swap(m_desktop);
@@ -395,14 +550,39 @@ void ClientSession::Close(const std::string& reason) {
         audioOut.swap(m_audio);
         mic.swap(m_mic);
     }
-    desktop.clear();
-    vr.reset();
-    audioOut.reset();
-    mic.reset();
-    App::Get().Bridge().SetHeadsetConnected(false);
-    audio::RestoreDefaults();
-    input::ReleaseAll();
+    // R32 P0-3: quiet the video streams first (flags + wake-ups only), then hand the blocking
+    // teardown to the retire pool. Nothing in Close waits on a stream thread any more, so a wedged
+    // old session can no longer hold up the next session's Start in the teardown FIFO.
+    if (vr) vr->Quiet();
+    RetireDesktopStreams(std::move(desktop));
+    Retire(std::move(vr));
+    Retire(std::move(audioOut));
+    Retire(std::move(mic));
+    if (!m_replaced.load(std::memory_order_relaxed)) {
+        // R32 P1-6: only a real disconnect takes the PC back. When a replacement session already
+        // owns the headset these globals would undo what its own start does.
+        App::Get().Bridge().SetHeadsetConnected(false);
+        audio::RestoreDefaults();
+        input::ReleaseAll();
+    }
     CloseHmdLogs();
+
+    if (closedFromWorker) {
+        // The detached worker still reads `this` until it leaves WorkerLoop; hold a reference
+        // until its exit guard signals completion, then let the last reference go off-thread.
+        std::shared_ptr<ClientSession> keepAlive = selfKeepAlive;
+        if (keepAlive &&
+            !RetirePool::Global().Post([keepAlive]() mutable {
+                std::unique_lock lock(keepAlive->m_lifecycleMutex);
+                keepAlive->m_lifecycleCv.wait_for(lock, std::chrono::milliseconds(kRetireWaitMs),
+                                                  [keepAlive] { return keepAlive->m_workerDone; });
+            })) {
+            // No thread could be created, and this frame is the worker itself: the only way to keep
+            // `this` valid for the rest of WorkerLoop is to never free the session. A leaked
+            // reference on a near-out-of-memory path beats the use-after-free it would cause.
+            new std::shared_ptr<ClientSession>(std::move(keepAlive));
+        }
+    }
 }
 
 void ClientSession::HandleDatagram(const uint8_t* data, size_t size, const rc::NetAddress& from) {
@@ -436,8 +616,11 @@ ClientStreamSettings ClientSession::StreamSettings() {
 }
 
 json ClientSession::SyncedSettingsForUi() {
-    std::lock_guard lock(m_mutex);
+    // m_syncMutex keeps the store snapshot and the ownership map in step; the store
+    // mutex is never taken under m_mutex (Update holds it across a settings.json write).
+    std::lock_guard syncLock(m_syncMutex);
     const Settings s = SettingsStore::Get().Snapshot();
+    std::lock_guard lock(m_mutex);
     json out = s.ToJson(true);
     out[rc::synced::kCodec] = s.codec;
     out[rc::synced::kTenBit] = s.tenBit;
@@ -456,16 +639,29 @@ json ClientSession::SyncedSettingsForUi() {
         else if (std::string(key) == "streamAudio") out[key] = m_settings.streamAudio;
         else if (std::string(key) == "micPassthrough") out[key] = m_settings.micPassthrough;
         else if (std::string(key) == "micNoiseSuppression") out[key] = std::clamp(m_settings.micNoiseSuppression, 0, 2);
+        else if (std::string(key) == "micNoiseStrength") out[key] = std::clamp(m_settings.micNoiseStrength, rc::bounds::kMicNoiseStrengthMin, rc::bounds::kMicNoiseStrengthMax);
+        else if (std::string(key) == "micVolume") out[key] = std::clamp(m_settings.micVolume, rc::bounds::kMicVolumeMin, rc::bounds::kMicVolumeMax);
+        else if (std::string(key) == "micMonitor") out[key] = m_settings.micMonitor;
     }
     return out;
 }
 
 bool ClientSession::AdoptHeadsetOwnedSettings() {
-    // Ownership and persistence share the PC edit's lock, so no newer PC write is overwritten.
-    std::lock_guard lock(m_mutex);
-    return AdoptHeadsetOwnedSettingsLocked(m_settings, m_ownedSettings);
+    // Ownership and persistence share m_syncMutex with PC edits, so no newer PC write
+    // is overwritten; m_mutex only guards the short copies (never store I/O).
+    std::lock_guard syncLock(m_syncMutex);
+    ClientStreamSettings settings;
+    std::map<std::string, json> owned;
+    {
+        std::lock_guard lock(m_mutex);
+        settings = m_settings;
+        owned = m_ownedSettings;
+    }
+    return AdoptHeadsetOwnedSettingsLocked(settings, owned);
 }
 
+// Caller holds m_syncMutex and must not hold m_mutex: the snapshot/Update below can
+// block on the store mutex (held across a settings.json write by another Update).
 bool ClientSession::AdoptHeadsetOwnedSettingsLocked(const ClientStreamSettings& settings,
                                                     const std::map<std::string, json>& owned) {
     const Settings pc = SettingsStore::Get().Snapshot();
@@ -491,8 +687,14 @@ bool ClientSession::AdoptHeadsetOwnedSettingsLocked(const ClientStreamSettings& 
     const bool micNoiseSuppressionDiff = !owned.count("micNoiseSuppression") &&
                                          std::clamp(pc.micNoiseSuppression, 0, 2) !=
                                              std::clamp(settings.micNoiseSuppression, 0, 2);
+    const bool micNoiseStrengthDiff = !owned.count("micNoiseStrength") &&
+                                      std::fabs(pc.micNoiseStrength - settings.micNoiseStrength) > 0.001f;
+    const bool micVolumeDiff = !owned.count("micVolume") &&
+                               std::fabs(pc.micVolume - settings.micVolume) > 0.001f;
+    const bool micMonitorDiff = !owned.count("micMonitor") && pc.micMonitor != settings.micMonitor;
     if (!adaptiveDiff && !codecDiff && !tenBitDiff && !desktopFpsDiff && !foveatedDiff && !foveaSizeDiff &&
-        !foveaPeripheryDiff && !streamAudioDiff && !micPassthroughDiff && !micNoiseSuppressionDiff)
+        !foveaPeripheryDiff && !streamAudioDiff && !micPassthroughDiff && !micNoiseSuppressionDiff &&
+        !micNoiseStrengthDiff && !micVolumeDiff && !micMonitorDiff)
         return true;
     if (!SettingsStore::Get().Update([&](Settings& s) {
             if (adaptiveDiff) s.adaptiveBitrate = settings.adaptiveBitrate;
@@ -505,6 +707,14 @@ bool ClientSession::AdoptHeadsetOwnedSettingsLocked(const ClientStreamSettings& 
             if (streamAudioDiff) s.streamAudio = settings.streamAudio;
             if (micPassthroughDiff) s.micPassthrough = settings.micPassthrough;
             if (micNoiseSuppressionDiff) s.micNoiseSuppression = std::clamp(settings.micNoiseSuppression, 0, 2);
+            if (micNoiseStrengthDiff) {
+                s.micNoiseStrength = std::clamp(settings.micNoiseStrength, rc::bounds::kMicNoiseStrengthMin,
+                                                rc::bounds::kMicNoiseStrengthMax);
+                s.micNoiseSuppression = rc::bounds::NoiseStrengthToLegacyLevel(s.micNoiseStrength);
+            }
+            if (micVolumeDiff)
+                s.micVolume = std::clamp(settings.micVolume, rc::bounds::kMicVolumeMin, rc::bounds::kMicVolumeMax);
+            if (micMonitorDiff) s.micMonitor = settings.micMonitor;
             if (adaptiveDiff) s.syncedSettingOwners[rc::synced::kAdaptiveBitrate] = "headset";
             if (codecDiff) s.syncedSettingOwners[rc::synced::kCodec] = "headset";
             if (tenBitDiff) s.syncedSettingOwners[rc::synced::kTenBit] = "headset";
@@ -512,7 +722,11 @@ bool ClientSession::AdoptHeadsetOwnedSettingsLocked(const ClientStreamSettings& 
             if (foveatedDiff) s.syncedSettingOwners["gazeFoveation"] = "headset";
             if (foveaSizeDiff) s.syncedSettingOwners["foveaSize"] = "headset";
             if (foveaPeripheryDiff) s.syncedSettingOwners["foveaPeriphery"] = "headset";
-            if (micNoiseSuppressionDiff) s.syncedSettingOwners["micNoiseSuppression"] = "headset";
+            if (micNoiseSuppressionDiff || micNoiseStrengthDiff)
+                s.syncedSettingOwners["micNoiseSuppression"] = "headset";
+            if (micNoiseStrengthDiff) s.syncedSettingOwners["micNoiseStrength"] = "headset";
+            if (micVolumeDiff) s.syncedSettingOwners["micVolume"] = "headset";
+            if (micMonitorDiff) s.syncedSettingOwners["micMonitor"] = "headset";
             if (streamAudioDiff) s.syncedSettingOwners["streamAudio"] = "headset";
             if (micPassthroughDiff) s.syncedSettingOwners["micPassthrough"] = "headset";
         }))
@@ -535,9 +749,20 @@ void ClientSession::OnControl(const std::string& text) {
     // message whose "type" is a number used to end the process (json_field.h).
     const std::string type = StrField(m, "type");
     if (type.empty()) return;
-    if (!m_inputAllowed && (type == rc::msg::kMouseButton || type == rc::msg::kMouseWheel ||
-                            type == rc::msg::kKey || type == rc::msg::kText || type == rc::msg::kPcKeyboard))
+    // The control types that act on the desktop right here, on the receive thread, instead of going
+    // through the worker queue (Enqueue drops queued messages once the session is closed).
+    const bool injects = type == rc::msg::kMouseButton || type == rc::msg::kMouseWheel ||
+                         type == rc::msg::kKey || type == rc::msg::kText || type == rc::msg::kPcKeyboard ||
+                         type == rc::msg::kImeToggle;
+    // R32 P0-2: these direct injections are the only subsystem side effect left that did not check
+    // m_closed. A datagram that was already in flight when Close ran would press keys into whatever
+    // window the user has taken back - Close releases the held keys before it returns. m_closed is a
+    // one-way latch, so a relaxed read is the same one HandleDatagram does.
+    if (injects && m_closed.load(std::memory_order_relaxed)) return;
+    if (!m_inputAllowed && injects) {
+        NoteInputRefused(type);
         return;
+    }
     if (type == rc::msg::kMouseButton) {
         input::MouseButton(IntField(m, "button", 0), BoolField(m, "down", false));
         return;
@@ -556,6 +781,11 @@ void ClientSession::OnControl(const std::string& text) {
     }
     if (type == rc::msg::kPcKeyboard) {
         Enqueue(std::move(m));
+        return;
+    }
+    // Like the key presses, it is aimed at whatever window is in front at this moment.
+    if (type == rc::msg::kImeToggle) {
+        input::ToggleForegroundIme();
         return;
     }
     if (type.front() == '_') return;
@@ -664,7 +894,9 @@ void ClientSession::EnqueueLocked(json message) {
     if (m_queue.size() >= kMaxQueueSize && (type.empty() || type.front() != '_') &&
         type != rc::msg::kClientInfo && type != rc::msg::kUpdateSettings &&
         type != rc::msg::kStartVr && type != rc::msg::kStopVr &&
-        type != rc::msg::kPcKeyboard) {
+        type != rc::msg::kStartDesktop && type != rc::msg::kStopDesktop &&
+        type != rc::msg::kLaunchSteamVr && type != rc::msg::kStopSteamVr &&
+        type != rc::msg::kLaunchGame && type != rc::msg::kPcKeyboard) {
         return;
     }
     m_queue.push_back(std::move(message));
@@ -816,6 +1048,30 @@ void ClientSession::OnPacket(rc::PacketType type, const uint8_t* payload, size_t
 }
 
 void ClientSession::WorkerLoop() {
+    struct WorkerDoneGuard {
+        ClientSession* self;
+        // R32 P1-7: the worker's own reference to the session, handed over by Start of this frame and
+        // released by the guard below, never by this stack. Without it the last shared_ptr could be
+        // dropped while this thread is still inside HandleMessage, and ~ClientSession would then run
+        // either here (a member function freeing its own object) or under a Close that is still
+        // waiting for m_workerDone.
+        std::shared_ptr<ClientSession> keepAlive;
+        ~WorkerDoneGuard() {
+            {
+                std::lock_guard lock(self->m_lifecycleMutex);
+                self->m_workerDone = true;
+            }
+            self->m_lifecycleCv.notify_all();
+            if (!keepAlive) return;
+            // Dropping the last reference here would free the session while its own thread is still
+            // returning through this frame, so the release goes to the retire pool. A pool that
+            // cannot spawn a thread gets the reference leaked instead - the same trade Close makes.
+            auto* held = new std::shared_ptr<ClientSession>(std::move(keepAlive));
+            if (!RetirePool::Global().Post([held] { delete held; })) {
+                RC_LOGW("Session worker exit: no retire thread could start, the session reference is kept");
+            }
+        }
+    } workerDoneGuard{this, weak_from_this().lock()};
     ScopedCoInit com;
     // Greet: announce what this PC can do.
     SendServerInfo();
@@ -848,6 +1104,12 @@ void ClientSession::WorkerLoop() {
             HandleMessage(m);
         } catch (const std::exception& e) {
             RC_LOGW("Error handling %s: %s", StrFieldOr(m, "type", "?").c_str(), e.what());
+        } catch (...) {
+            // R32 P2-10: an unknown throw (a json type_error, an allocation failure) used to escape the
+            // thread body, and std::thread runs its thunk under a no-throw barrier: the whole streamer
+            // dies by std::terminate instead of the session. The type key is protocol state, never
+            // payload text.
+            RC_LOGW("Error handling %s: unknown exception", StrFieldOr(m, "type", "?").c_str());
         }
     }
 }
@@ -857,12 +1119,31 @@ void ClientSession::HandleMessage(const json& m) {
     if (type == "_tick") {
         // Steam VR launch timeout.
         bool launchTimedOut = false;
+        bool resyncRunning = false;
+        std::string curProducer, curApp;
         {
             std::lock_guard lock(m_mutex);
-            if (m_steamVrLaunchNs && rc::NowNs() - m_steamVrLaunchNs > 90'000'000'000LL) {
-                m_steamVrLaunchNs = 0;
-                launchTimedOut = true;
+            if (m_steamVrLaunchNs) {
+                // The stream really running means the launch worked, whatever the state says
+                // (a "launching" that landed after the stream's own "running" is the stale one).
+                if (m_vr && m_vr->Running()) {
+                    m_steamVrLaunchNs = 0;
+                    if (m_vrState == "launching") {
+                        m_vrState = "running";
+                        curProducer = m_vrProducer;
+                        curApp = m_vrApp;
+                        resyncRunning = true;
+                    }
+                } else if (rc::NowNs() - m_steamVrLaunchNs > 90'000'000'000LL) {
+                    m_steamVrLaunchNs = 0;
+                    launchTimedOut = true;
+                }
             }
+        }
+        if (resyncRunning) {
+            RC_LOGI("VR state resync on tick: launching -> running (producer=%s)", curProducer.c_str());
+            SendControl({{"type", rc::msg::kVrState}, {"state", "running"}, {"producer", curProducer}, {"app", curApp}});
+            App::Get().OnVrStateChanged("running", curProducer, curApp);
         }
         if (launchTimedOut) {
             NotifyVrState("error", "steamvr", "", "SteamVR did not start. Check SteamVR on your PC.", "notice.steamVrDidNotStart");
@@ -882,8 +1163,13 @@ void ClientSession::HandleMessage(const json& m) {
             std::lock_guard lock(m_mutex);
             if (m_vr) {
                 auto s = m_vr->Stats();
+                // Stats() no longer clears the sender's counter, so report what was lost
+                // since the previous report here.
+                const uint32_t framesLostDelta =
+                    s.framesLost >= m_lastFramesLostSent ? s.framesLost - m_lastFramesLostSent : s.framesLost;
+                m_lastFramesLostSent = s.framesLost;
                 stats["vr"] = {{"fps", s.fps}, {"encodeMs", s.encodeMs}, {"mbps", s.mbps},
-                               {"bitrateKbps", s.bitrateKbps}, {"framesLost", s.framesLost},
+                               {"bitrateKbps", s.bitrateKbps}, {"framesLost", framesLostDelta},
                                {"qp", s.qp}, {"encWidth", s.encWidth}, {"encHeight", s.encHeight},
                                {"gameFps", s.gameFps}, {"encFps", s.encFps}, {"droppedFps", s.droppedFps}};
                 // A19 audit #2: the headset is on the desktop / in a menu, the encoder
@@ -907,6 +1193,8 @@ void ClientSession::HandleMessage(const json& m) {
     if (type == "_audio") return UpdateAudio();
     if (type == "_profile") return ScheduleVideoRestart(true, true);
     if (type == "_rebuild") return RestartVideoForProfile(m.value("vr", false), m.value("desktop", false));
+    // A VR-only restart: the decode-scale ladder never touches desktop streams.
+    if (type == "_vrRebuild") return ScheduleVideoRestart(true, false);
     if (type == "_serverInfo") return SendServerInfo();
     if (type == "_pushUi") {
         App::Get().PushUi(App::Get().StateJson());
@@ -923,6 +1211,13 @@ void ClientSession::HandleMessage(const json& m) {
                     int(hs.gazeFoveation), hs.foveaSize, hs.foveaPeriphery, int(hs.eyesTracked), hs.refreshRate,
                     hs.vrBitrateMbps, int(hs.adaptiveBitrate), int(hs.streamAudio), int(hs.micPassthrough),
                     hs.debugEncodeScalePct);
+            // The sound settings in full, once per session: what the microphone and noise
+            // lines that follow are measured against.
+            RC_LOGI("Headset sound settings: PC sound to the headset=%d, headset microphone to this PC=%d, "
+                    "microphone volume=%.2f, sidetone=%d, noise suppression=%d at %.2f (the speaker volume is the "
+                    "headset's own)",
+                    int(hs.streamAudio), int(hs.micPassthrough), hs.micVolume, int(hs.micMonitor),
+                    hs.micNoiseSuppression, hs.micNoiseStrength);
         }
         LogAutoCapability();
         SendServerInfo();
@@ -964,6 +1259,10 @@ void ClientSession::HandleMessage(const json& m) {
             logBool("adaptiveBitrate", before.adaptiveBitrate, after.adaptiveBitrate);
             logBool("streamAudio", before.streamAudio, after.streamAudio);
             logBool("micPassthrough", before.micPassthrough, after.micPassthrough);
+            logFloat("micVolume", before.micVolume, after.micVolume);
+            logBool("micMonitor", before.micMonitor, after.micMonitor);
+            logInt("micNoiseSuppression", before.micNoiseSuppression, after.micNoiseSuppression);
+            logFloat("micNoiseStrength", before.micNoiseStrength, after.micNoiseStrength);
         }
         // A82-M3: the PC-visible half of the headset's rate chase. FollowDisplayRate
         // (headset/app/src/main/cpp/app/app.cpp:292-309) pushes the panel's ACTUAL rate
@@ -1016,7 +1315,11 @@ void ClientSession::HandleMessage(const json& m) {
                                       before.gazeFoveation != after.gazeFoveation ||
                                       before.vrBitrateMbps != after.vrBitrateMbps ||
                                       before.streamAudio != after.streamAudio ||
-                                      before.micPassthrough != after.micPassthrough;
+                                      before.micPassthrough != after.micPassthrough ||
+                                      std::fabs(before.micVolume - after.micVolume) > 0.001f ||
+                                      std::fabs(before.micNoiseStrength - after.micNoiseStrength) > 0.001f ||
+                                      before.micNoiseSuppression != after.micNoiseSuppression ||
+                                      before.micMonitor != after.micMonitor;
         if (uiVisibleChanged) App::Get().PushUi(App::Get().StateJson());
         return;
     }
@@ -1041,6 +1344,13 @@ void ClientSession::HandleMessage(const json& m) {
         // the bridge's shared memory while the driver goes away; steamvr::Shutdown() then kills
         // the SteamVR processes. The forced-driver note is restored by the watcher thread.
         StopVr();
+        // R32 P0-3: StopVr joins the VR threads in the retire pool now, so the invariant above needs an
+        // explicit wait. Bounded: kRetireWaitMs (5000 ms, see net/teardown_queue.h) is past the worst
+        // measured device-loss teardown, and beyond it the old code would only have hung here - the
+        // runtime would never have been closed at all.
+        if (!RetirePool::Global().WaitIdle(kRetireWaitMs))
+            RC_LOGW("SteamVR close: a stream thread is still running after %d ms, the runtime is closed anyway",
+                    kRetireWaitMs);
         steamvr::Shutdown();
         {
             std::lock_guard lock(m_mutex);
@@ -1051,7 +1361,14 @@ void ClientSession::HandleMessage(const json& m) {
         return;
     }
     if (type == "vr.restartSteamVR") {
+        StopVr();
         steamvr::Restart();
+        StartVr();
+        if (m_closed.load(std::memory_order_acquire)) return;
+        // StartVr already reported a display-setup failure. Replacing that with
+        // "launching" would hide the error and arm a 90 s timeout for a stream that
+        // was never built.
+        if (!VrOf()) return;
         {
             std::lock_guard lock(m_mutex);
             m_steamVrLaunchNs = rc::NowNs();
@@ -1062,7 +1379,9 @@ void ClientSession::HandleMessage(const json& m) {
     if (type == rc::msg::kStartVr) return StartVr();
     if (type == rc::msg::kStopVr) {
         // The headset left the VR view. The game keeps running, so don't end the stream.
-        if (m_vr) m_vr->SetPaused(true);
+        // R32 P0-1: a copy under m_mutex - the worker holds no lock here and Close can swap the slot
+        // out at any instant.
+        if (auto stream = VrOf()) stream->SetPaused(true);
         return;
     }
     if (type == rc::msg::kRecenter) {
@@ -1103,19 +1422,32 @@ void ClientSession::HandleMessage(const json& m) {
                      {"key", ok ? "notice.launchingGame" : "notice.couldNotLaunchGame"},
                      {"text", ok ? "Launching game…" : "Could not launch the game"}});
         if (ok) {
-            if (!m_vr) StartVr();
-            if (!(m_vr && m_vr->Running())) {
+            // Resume a stream the headset paused on the desktop, or build one if hello
+            // never got that far. A paused stream still reports Running(), so skipping
+            // StartVr here left the game launch with no VR video until a later kStartVr.
+            StartVr();
+            if (m_closed.load(std::memory_order_acquire) || !VrOf()) return;
+            auto stream = VrOf();
+            if (!(stream && stream->Running())) {
+                bool arm = true;
                 {
                     std::lock_guard lock(m_mutex);
-                    m_steamVrLaunchNs = rc::NowNs();
+                    // Re-check the live stream state under m_mutex: a stale m_vrState == "running"
+                    // (StopVr does not reset it) must not skip arming the launch timeout.
+                    if (m_vr && m_vr->Running()) arm = false;
+                    else m_steamVrLaunchNs = rc::NowNs();
                 }
-                NotifyVrState("launching", "steamvr", "");  // see LaunchSteamVr
+                if (arm) NotifyVrState("launching", "steamvr", "");  // see LaunchSteamVr
             }
         }
         return;
     }
     if (type == rc::msg::kStats) {
-        std::lock_guard lock(m_mutex);
+        // Snapshot before m_mutex: SettingsStore shares its mutex between Snapshot
+        // and the file-writing Update; m_mutex must never wait on that disk I/O
+        // (the UDP receive thread locks it for every pose/audio packet).
+        const Settings pcAuto = SettingsStore::Get().Snapshot();
+        std::unique_lock lock(m_mutex);
         m_clientStats = ObjectField(m, "stats");
         // ROUND19 T3: the decode-side autoscale ladder (default off). The headset's
         // decode average arrives here at ~1 Hz - the natural tick. A missing decodeMs
@@ -1125,12 +1457,14 @@ void ClientSession::HandleMessage(const json& m) {
         // once per cooldown - never the rebuild storm of 513f150. PLAN-AUTO-TUNE:
         // autoTune drives the same ladder while the user has not locked a manual
         // scale (encodeScalePct > 0 keeps it off - DECISION-TABLE §3.1).
-        const Settings pcAuto = SettingsStore::Get().Snapshot();
         // A89: the old autoTune half of this gate was always true (no key, no UI
         // switch), so only the user's explicit encode-scale choice can hold the
         // ladder back now.
         const bool vrLive = m_vr && m_vr->Running() && !m_vr->Paused();
-        if (vrLive && (pcAuto.l7Autoscale || pcAuto.encodeScalePct == 0)) {
+        // BuildVrStreamConfig pins encodeScale to 1.0 while foveation is on, so the ladder
+        // would only pay for a full VR rebuild to get the same resolution: gate it off.
+        const bool vrFoveated = m_vr && m_vr->Config().foveatedEyeWidth > 0 && m_vr->Config().foveatedEyeHeight > 0;
+        if (vrLive && !vrFoveated && (pcAuto.l7Autoscale || pcAuto.encodeScalePct == 0)) {
             rc::L7Autoscale::Config c;
             const double nominalFps = m_vr ? double(m_vr->Config().fps) : 0.0;
             c.decodeBudgetMs = rc::EffectiveDecodeBudgetMs(m_caps.maxFpsAtMaxRes, nominalFps);
@@ -1143,7 +1477,7 @@ void ClientSession::HandleMessage(const json& m) {
                         m_autoscale.Pct(), decodeMs, c.decodeBudgetMs, dropped);
             if (r.changed) {
                 m_autoTune.NoteLadderStep(rc::NowNs());  // one variable per cooldown window
-                EnqueueLocked(json{{"type", "_profile"}});
+                EnqueueLocked(json{{"type", "_vrRebuild"}});
             }
         }
         // PLAN-AUTO-TUNE / A84b §1: the decision layer, called on every stats tick
@@ -1153,7 +1487,7 @@ void ClientSession::HandleMessage(const json& m) {
         // RunAutoTune now feeds Settings::autoTune into rc::AutoTune (Config::enabled)
         // and the layer decides. The ladder gate above is a different question
         // (which scale is allowed to step - DECISION-TABLE §3.1), not this one.
-        RunAutoTune();
+        RunAutoTune(lock, pcAuto);
         return;
     }
 }
@@ -1226,7 +1560,11 @@ void ClientSession::HandleHmdLog(const json& m) {
 }
 
 bool ClientSession::ApplyClientInfo(const json& m) {
-    std::unique_lock lock(m_mutex);
+    // Everything that touches the settings store or the synced-settings ownership maps
+    // runs under m_syncMutex; m_mutex is only taken for the short member commit at the
+    // end. Holding m_mutex across the store's Snapshot/Update would park the UDP receive
+    // thread behind a settings.json write.
+    std::lock_guard syncLock(m_syncMutex);
     if (!ValidSettingsUpdateEnvelope(m, m_pcKeyRevisions)) return false;
     ClientCaps caps = m_caps;
     ClientStreamSettings settings = m_settings;
@@ -1306,8 +1644,11 @@ bool ClientSession::ApplyClientInfo(const json& m) {
             const auto rev = revisions.find(key);
             uint64_t theirs = 0;
             const bool valid = rev == revisions.end() || ReadPcRevision(*rev, theirs);
-            if (!valid || theirs > m_pcKeyRevisions[key] ||
-                (m_ownedSettings.count(key) > 0 && theirs < m_pcKeyRevisions[key]))
+            // Read-only: the UDP receive thread reads m_pcKeyRevisions under m_mutex only,
+            // so operator[] here (insert-on-missing) would race it without that lock.
+            const auto issuedIt = m_pcKeyRevisions.find(key);
+            const uint64_t pcIssued = issuedIt == m_pcKeyRevisions.end() ? 0 : issuedIt->second;
+            if (!valid || theirs > pcIssued || (m_ownedSettings.count(key) > 0 && theirs < pcIssued))
                 s.erase(key);
         }
         if (const std::string codec = StrField(s, "codec"); !codec.empty()) settings.codec = codec;
@@ -1340,11 +1681,24 @@ bool ClientSession::ApplyClientInfo(const json& m) {
             std::clamp(IntField(s, "debugEncodeScalePct", settings.debugEncodeScalePct), 0, 100);  // ROUND20 L17
         settings.streamAudio = BoolField(s, "streamAudio", settings.streamAudio);
         settings.micPassthrough = BoolField(s, "micPassthrough", settings.micPassthrough);
+        const bool hasNsStrength = s.contains("micNoiseStrength") && s["micNoiseStrength"].is_number();
+        const bool hasLegacyNs = s.contains("micNoiseSuppression") && s["micNoiseSuppression"].is_number_integer();
         settings.micNoiseSuppression = std::clamp(
-            s.contains("micNoiseSuppression") && s["micNoiseSuppression"].is_number_integer()
-                ? s["micNoiseSuppression"].get<int>()
-                : settings.micNoiseSuppression,
-            0, 2);
+            hasLegacyNs ? s["micNoiseSuppression"].get<int>() : settings.micNoiseSuppression, 0, 2);
+        if (hasNsStrength) {
+            const float hStr = FloatField(s, "micNoiseStrength", settings.micNoiseStrength);
+            settings.micNoiseStrength =
+                std::clamp(hStr, rc::bounds::kMicNoiseStrengthMin, rc::bounds::kMicNoiseStrengthMax);
+            if (!hasLegacyNs)
+                settings.micNoiseSuppression = rc::bounds::NoiseStrengthToLegacyLevel(settings.micNoiseStrength);
+        } else if (hasLegacyNs) {
+            settings.micNoiseStrength = rc::bounds::LegacyNoiseLevelToStrength(settings.micNoiseSuppression);
+        }
+        if (s.contains("micVolume") && s["micVolume"].is_number()) {
+            const float hVol = FloatField(s, "micVolume", settings.micVolume);
+            settings.micVolume = std::clamp(hVol, rc::bounds::kMicVolumeMin, rc::bounds::kMicVolumeMax);
+        }
+        settings.micMonitor = BoolField(s, "micMonitor", settings.micMonitor);
         // 头显改了某个可同步项（值与 PC 推过去的不一样）→ 这一项的所有权归它，PC 不再推。
         // §7 根因 1: the extended set adds the foveation/fovea/audio keys the UIs share.
         for (const char* key : kSessionSyncedKeys) {
@@ -1358,6 +1712,7 @@ bool ClientSession::ApplyClientInfo(const json& m) {
                                   std::fabs(it->second.get<double>() - incomingVal.get<double>()) <= 0.001);
             if (sameVal) continue;
             owned.erase(it);
+            if (std::string(key) == "micNoiseStrength") owned.erase("micNoiseSuppression");
             // A19 audit #5: an ownership move used to be silent on both ends - say
             // so on the existing notice channel instead. The same key stays quiet
             // for 10 s: one settings batch can move several keys, and repeated
@@ -1369,12 +1724,14 @@ bool ClientSession::ApplyClientInfo(const json& m) {
             }
         }
         if (!AdoptHeadsetOwnedSettingsLocked(settings, owned)) return false;
-        m_caps = std::move(caps);
-        m_settings = std::move(settings);
-        m_ownedSettings = std::move(owned);
-        m_ownershipNoticeNs = std::move(notices);
-        if (hasSettingsUpdateRevision) m_headsetSettingsUpdateRevision = settingsUpdateRevision;
-        lock.unlock();
+        {
+            std::lock_guard lock(m_mutex);
+            m_caps = std::move(caps);
+            m_settings = std::move(settings);
+            m_ownedSettings = std::move(owned);
+            m_ownershipNoticeNs = std::move(notices);
+            if (hasSettingsUpdateRevision) m_headsetSettingsUpdateRevision = settingsUpdateRevision;
+        }
         for (const auto& key : ownershipMoves) {
             SendControl({{"type", rc::msg::kNotice},
                          {"level", "info"},
@@ -1382,15 +1739,19 @@ bool ClientSession::ApplyClientInfo(const json& m) {
         }
         return true;
     }
-    m_caps = std::move(caps);
+    {
+        std::lock_guard lock(m_mutex);
+        m_caps = std::move(caps);
+    }
     return true;
 }
 
-rc::VideoCodec ClientSession::ChooseCodec(bool forVr) const {
+rc::VideoCodec ClientSession::ChooseCodec(bool forVr, const Settings& pc) const {
     // The pure decision lives in stream_config.h; this method only gathers the
-    // live inputs (TASK-COMBO-SWEEP-2026-11-21).
+    // live inputs (TASK-COMBO-SWEEP-2026-11-21). pc is the caller's store snapshot:
+    // reading the store here would run under m_mutex in StartVr/StartDesktop.
     std::string pref = m_settings.codec;
-    if (pref == "auto") pref = SettingsStore::Get().Snapshot().codec;
+    if (pref == "auto") pref = pc.codec;
     (void)forVr;
     return ChooseStreamCodec(App::Get().Caps(), m_caps, m_settings.tenBit, pref);
 }
@@ -1495,19 +1856,26 @@ json ClientSession::OwnedSettingsJson(json* revisions) {
     for (const auto& [k, v] : m_ownedSettings) {
         if (k == rc::synced::kStreamProfile) continue;
         out[k] = v;
-        if (revisions) (*revisions)[k] = m_pcKeyRevisions[k];
+        if (revisions) {
+            const auto it = m_pcKeyRevisions.find(k);
+            (*revisions)[k] = it == m_pcKeyRevisions.end() ? 0 : it->second;
+        }
     }
     return out;
 }
 
 void ClientSession::OwnSyncedSettings(const json& changed) {
-    std::lock_guard lock(m_mutex);
     const json normalized = NormalizePcSettingsChanges(changed);
+    // m_syncMutex serializes the store write and the ownership bookkeeping against
+    // ApplyClientInfo/AdoptHeadsetOwnedSettings; m_mutex is not held across the store's
+    // disk I/O (the UDP receive thread locks it for every pose packet).
+    std::lock_guard syncLock(m_syncMutex);
     uint64_t revision = 0;
     if (!SettingsStore::Get().Update([&](Settings& s) { revision = ApplyPcSettingsEdit(s, normalized); }))
         throw std::runtime_error("Failed to save settings");
     const Settings s = SettingsStore::Get().Snapshot();
     const json values = s.ToJson(true);
+    std::lock_guard lock(m_mutex);
     m_pcRevision = revision;
     // §7 根因 1: the extended set adds the foveation/fovea/audio keys the UIs share. The
     // combined gaze-foveation switch is special-cased: the PC field is foveatedEncoding,
@@ -1528,6 +1896,9 @@ void ClientSession::OwnSyncedSettings(const json& changed) {
     if (normalized.contains("streamAudio")) m_settings.streamAudio = s.streamAudio;
     if (normalized.contains("micPassthrough")) m_settings.micPassthrough = s.micPassthrough;
     if (normalized.contains("micNoiseSuppression")) m_settings.micNoiseSuppression = std::clamp(s.micNoiseSuppression, 0, 2);
+    if (normalized.contains("micNoiseStrength")) m_settings.micNoiseStrength = std::clamp(s.micNoiseStrength, rc::bounds::kMicNoiseStrengthMin, rc::bounds::kMicNoiseStrengthMax);
+    if (normalized.contains("micVolume")) m_settings.micVolume = std::clamp(s.micVolume, rc::bounds::kMicVolumeMin, rc::bounds::kMicVolumeMax);
+    if (normalized.contains("micMonitor")) m_settings.micMonitor = s.micMonitor;
     if (normalized.contains("foveaSize")) m_settings.foveaSize = s.foveaSize;
     if (normalized.contains("foveaPeriphery")) m_settings.foveaPeriphery = s.foveaPeriphery;
     if (normalized.contains(rc::synced::kCodec)) m_settings.codec = s.codec;
@@ -1670,8 +2041,9 @@ void ClientSession::LogAutoCapability() {
             pc.codec.c_str(), int(pc.tenBit), effProfile);
 }
 
-void ClientSession::RunAutoTune() {
-    const Settings pc = SettingsStore::Get().Snapshot();
+void ClientSession::RunAutoTune(std::unique_lock<std::mutex>& lock, const Settings& pc) {
+    // lock holds m_mutex on entry and on exit; pc is the store snapshot the kStats
+    // handler took before locking (never snapshot the store under m_mutex).
     // A84b §1: this used to be `if (!pc.autoTune) return;` - the enable decision
     // made here, where no test can reach it. The decision is fed INTO the layer
     // (rc::AutoTune::Config::enabled) and enforced in rc::AutoTune::Update; what is
@@ -1700,6 +2072,7 @@ void ClientSession::RunAutoTune() {
     sig.gameFps = double(vs.gameFps);
     sig.nominalFps = double(nominal);
     sig.qp = double(vs.qp);
+    sig.av1Qp = m_vr && std::string(CodecName(m_vr->Config().codec)) == "AV1";
     sig.mbps = vs.mbps;
     sig.ceilingKbps = vs.bitrateKbps;
     sig.queueMs = vs.queueMs;
@@ -1798,15 +2171,32 @@ void ClientSession::RunAutoTune() {
             r.reason);
     bool needRebuild = true;
     switch (r.action) {
-        case rc::AutoAction::CbrOff:
-            if (!SettingsStore::Get().Update([](Settings& s) { s.qualityProfileCbr = false; })) return;
+        case rc::AutoAction::CbrOff: {
+            // Settings write does disk I/O: release m_mutex, serialize on m_syncMutex.
+            lock.unlock();
+            bool saved = false;
+            {
+                std::lock_guard syncLock(m_syncMutex);
+                saved = SettingsStore::Get().Update([](Settings& s) { s.qualityProfileCbr = false; });
+            }
+            lock.lock();
+            if (!saved) return;
             EnqueueLocked(json{{"type", "_pushUi"}});
             break;
-        case rc::AutoAction::FoveaOn:
-            EnableAutoFoveationLocked();
+        }
+        case rc::AutoAction::FoveaOn: {
+            lock.unlock();
+            bool saved = false;
+            {
+                std::lock_guard syncLock(m_syncMutex);
+                saved = EnableAutoFoveationLocked();
+            }
+            lock.lock();
+            if (!saved) return;
             EnqueueLocked(json{{"type", "_serverInfo"}});
             EnqueueLocked(json{{"type", "_pushUi"}});
             break;
+        }
         // A84: the picture rung is NOT a settings write any more. Moving the synced
         // key would move the user's floor with it - which is how the slider became a
         // ceiling nobody could climb back over. It is session state.
@@ -1829,7 +2219,7 @@ void ClientSession::RunAutoTune() {
                     kStartRungForLog, r.action == rc::AutoAction::ProfileUp ? "headroom" : "pressure",
                     double(r.evidenceNs) / 1e9, in.dipAtMs, sig.queueMs, sig.decodeMs,
                     rc::BottleneckName(r.cls));
-            // m_mutex is held by RunAutoTune, so m_vr is safe to touch here. The
+            // lock holds m_mutex again here, so m_vr is safe to touch. The
             // persistent live rung feeds the sender brake, encoder QP/VBV and any
             // later internal encoder rebuild.
             const bool hasVr = bool(m_vr);
@@ -1853,7 +2243,8 @@ void ClientSession::RunAutoTune() {
 }
 
 void ClientSession::RestartVideoForProfile(bool vr, bool desktop) {
-    const bool hadVr = vr && bool(m_vr);
+    // R32 P0-1: worker thread without m_mutex - use a locked copy, never the member.
+    const bool hadVr = vr && bool(VrOf());
     if (hadVr) RestartVr();
     json monitors = json::array();
     if (desktop) {
@@ -1881,12 +2272,15 @@ void ClientSession::StartDesktop(const json& m) {
     ClientCaps caps;
     ClientStreamSettings st;
     rc::VideoCodec defaultCodec;
+    bool vrLive = false;
     {
         std::lock_guard lock(m_mutex);
         m_monitors = monitors;
         caps = m_caps;
         st = m_settings;
-        defaultCodec = ChooseCodec(false);
+        defaultCodec = ChooseCodec(false, pc);
+        // R32 P0-1: read under the lock, used below without it (the two-pass squeeze VR asks for).
+        vrLive = m_vr != nullptr;
     }
     std::vector<const MonitorInfo*> selected;
     for (const auto& mon : monitors)
@@ -1925,7 +2319,7 @@ void ClientSession::StartDesktop(const json& m) {
     // the persisted key, the UI slider and the headset ever see).
     const Settings eff = EffectiveSettings(pc);
     json streams = json::array();
-    std::map<uint8_t, std::unique_ptr<DesktopStream>> created;
+    std::map<uint8_t, std::shared_ptr<DesktopStream>> created;
     for (auto* mon : selected) {
         const EncoderCaps monCaps = capsForAdapter(mon->adapterLuid);
         const rc::VideoCodec chosenCodec =
@@ -1935,7 +2329,7 @@ void ClientSession::StartDesktop(const json& m) {
         // The settings -> config synthesis is a pure function now (stream_config.h,
         // TASK-COMBO-SWEEP-2026-11-21); the fps / bitrate / decode-limit fill moved
         // there VERBATIM. Monitor selection, stream ids and creation stay here.
-        DesktopStreamConfig cfg = BuildDesktopStreamConfig(eff, st, chosenCodec, m_slowPath, m_vr != nullptr, *mon,
+        DesktopStreamConfig cfg = BuildDesktopStreamConfig(eff, st, chosenCodec, m_slowPath, vrLive, *mon,
                                                            totalPixels, int(selected.size()), caps);
         const ResolvedCodec safe = ResolveCodecForCaps(cfg.codec, cfg.tenBit, monCaps, caps.hevc, caps.av1);
         if (safe.downgraded) {
@@ -1952,9 +2346,13 @@ void ClientSession::StartDesktop(const json& m) {
                 CodecName(cfg.codec), cfg.tenBit ? " 10-bit" : "", cfg.width, cfg.height, cfg.fps);
         const uint8_t streamId = uint8_t(rc::kFirstMonitorStreamId + mon->index);
         if (streamId >= rc::kMaxStreams) continue;
-        auto ds = std::make_unique<DesktopStream>(m_connection.get(), streamId, *mon, cfg);
+        auto ds = std::make_shared<DesktopStream>(m_connection.get(), streamId, *mon, cfg);
         streams.push_back(ds->Describe());
         created[streamId] = std::move(ds);
+    }
+    if (m_closed.load(std::memory_order_acquire)) {
+        RC_LOGW("Desktop: session closed while the streams were being built; %zu dropped instead", created.size());
+        return;
     }
     SendControl({{"type", rc::msg::kStreamConfig}, {"kind", "desktop"}, {"streams", streams}});
     if (!pc.desktopInput)
@@ -1962,13 +2360,114 @@ void ClientSession::StartDesktop(const json& m) {
                      {"level", "info"},
                      {"key", "notice.inputDisabled"},
                      {"text", "This PC has the headset's mouse and keyboard turned off. You can still watch."}});
-    for (auto& [id, ds] : created) ds->Start();
+    // Start before booking so Close cannot concurrently Quiet()/Retire() a stream whose Start()
+    // has not completed yet.
+    for (auto& [id, ds] : created) {
+        if (m_closed.load(std::memory_order_acquire)) break;
+        ds->Start();
+    }
+    if (!AdoptDesktops(created)) {
+        RC_LOGW("Desktop: session closed while the streams were being started; %zu stopped instead", created.size());
+        RetireDesktopStreams(std::move(created));  // quieted here, destroyed off this thread
+        return;
+    }
+}
+
+void ClientSession::RetireObject(std::shared_ptr<void> obj) {
+    if (!obj) return;
+    // R32 P0-1: the reference travels with the task, so the pool thread is the last holder of the
+    // subsystem: a receive/worker/UI thread that fetched it under m_mutex a moment earlier still has
+    // its own, and the blocking destructor (three joins for the VR stream) runs where nobody waits
+    // for it. The session reference is what keeps m_connection alive for the stream threads that
+    // transmit on it. weak_from_this() is empty only from ~ClientSession, where the member itself is
+    // the last owner and destroying it here is both correct and unavoidable.
+    std::shared_ptr<ClientSession> keepAlive = weak_from_this().lock();
+    if (!keepAlive) return;
+    if (RetirePool::Global().Post([obj, keepAlive]() mutable {
+            obj.reset();
+            keepAlive.reset();
+        }))
+        return;
+    obj.reset();  // no thread could be created: clean up here (blocking) rather than leak a live stream
+}
+
+void ClientSession::RetireDesktopStreams(std::map<uint8_t, std::shared_ptr<DesktopStream>> old) {
+    if (old.empty()) return;
+    // Quieted before anyone waits on them: the capture thread stops producing at its current frame,
+    // so a monitor stream restarted with the same id below never runs beside the old one
+    // (REVIEW_R32_BUG3 P1-C: the old + new dual-stream window is now one frame, not 350 ms).
+    // Known boundary of that same restart: a rebuilt stream numbers frames from 0 again (its sender is
+    // new), which the headset takes as a rewind - the stream config it is sent resets that stream's
+    // reassembler and asks for a keyframe, so the worst case is a dropped frame, not a frozen picture.
+    for (auto& [id, ds] : old) ds->Quiet();
+    // Holding a reference keeps the connection (and this object) alive while the detached
+    // thread joins the streams' capture/encode workers.
+    std::shared_ptr<ClientSession> keepAlive = weak_from_this().lock();
+    if (!keepAlive) {
+        old.clear();  // destructor path: no other owner can outlive us
+        return;
+    }
+    // A shared_ptr wrapper, because a captured std::thread is move-only and a pool task must be copyable.
+    auto streams = std::make_shared<std::map<uint8_t, std::shared_ptr<DesktopStream>>>(std::move(old));
+    if (RetirePool::Global().Post([streams, keepAlive]() mutable {
+            streams->clear();
+            keepAlive.reset();
+        }))
+        return;
+    streams->clear();  // thread creation failed: retire them on this thread instead of leaking them
+}
+
+// R32 P0-2: an install point only counts while the session is open, and the check has to live in the
+// same m_mutex section as the write. Close sets m_closed before it takes m_mutex to swap the slots,
+// so either this runs first (and Close then takes the object down with everything else) or it is
+// refused here and stopped on the spot. Nothing can be booked in between, and a second Close has
+// nothing left to reclaim: the swap and the refuse are the same critical section.
+bool ClientSession::AdoptDesktops(const std::map<uint8_t, std::shared_ptr<DesktopStream>>& created) {
+    if (m_closed.load(std::memory_order_acquire)) return false;
+    std::map<uint8_t, std::shared_ptr<DesktopStream>> replaced;
+    {
+        std::lock_guard lock(m_mutex);
+        if (m_closed.load(std::memory_order_acquire)) return false;
+        for (const auto& [id, ds] : created) {
+            auto it = m_desktop.find(id);
+            if (it != m_desktop.end()) {
+                replaced[id] = std::move(it->second);  // hand the prior stream out of the map
+                it->second = ds;
+            } else {
+                m_desktop[id] = ds;
+            }
+        }
+    }
+    // A monitor restarted under the same id used to drop its last map reference here, running the
+    // (blocking) ~DesktopStream inside m_mutex; quiet and destroy it off the lock instead.
+    if (!replaced.empty()) RetireDesktopStreams(std::move(replaced));
+    return true;
+}
+
+bool ClientSession::AdoptVr(const std::shared_ptr<VrStream>& vr) {
+    if (m_closed.load(std::memory_order_acquire)) return false;
     std::lock_guard lock(m_mutex);
-    m_desktop = std::move(created);
+    if (m_closed.load(std::memory_order_acquire)) return false;
+    m_vr = vr;
+    return true;
+}
+
+bool ClientSession::AdoptAudio(const std::shared_ptr<AudioStreamer>& audio, const std::shared_ptr<MicPlayer>& mic) {
+    if (m_closed.load(std::memory_order_acquire)) return false;
+    std::lock_guard lock(m_mutex);
+    if (m_closed.load(std::memory_order_acquire)) return false;
+    m_audio = audio;
+    m_mic = mic;
+    return true;
+}
+
+std::shared_ptr<VrStream> ClientSession::VrOf() {
+    std::lock_guard lock(m_mutex);
+    return m_vr;
 }
 
 void ClientSession::StopDesktop() {
-    std::map<uint8_t, std::unique_ptr<DesktopStream>> old;
+    std::map<uint8_t, std::shared_ptr<DesktopStream>> old;
     {
         std::lock_guard lock(m_mutex);
         old.swap(m_desktop);
@@ -1977,17 +2476,36 @@ void ClientSession::StopDesktop() {
     if (!old.empty()) {
         RC_LOGI("Desktop: stopped %zu monitor stream(s)", old.size());
         input::ReleaseAll();
+        RetireDesktopStreams(std::move(old));
     }
-    old.clear();
 }
 
 void ClientSession::StartVr() {
-    if (m_vr) {
+    // R32 P0-1: this runs on the session worker without m_mutex. A copy of the shared_ptr is the
+    // promise that the stream cannot be freed under the call below, whatever Close does meanwhile.
+    if (auto vr = VrOf()) {
+        std::string curState, curProducer, curApp;
         {
             std::lock_guard lock(m_mutex);
             m_decodeBoundSinceNs = 0;
+            curState = m_vrState;
+            curProducer = m_vrProducer;
+            curApp = m_vrApp;
         }
-        m_vr->SetPaused(false);
+        vr->SetPaused(false);
+        vr->RequestKeyframe();
+        App::Get().Bridge().SetHeadsetConnected(true);
+        if (vr->Running()) {
+            {
+                std::lock_guard lock(m_mutex);
+                m_vrState = "running";
+                m_steamVrLaunchNs = 0;
+            }
+            RC_LOGI("VR state resync on StartVr: state=running (was=%s, producer=%s)",
+                    curState.c_str(), curProducer.c_str());
+            SendControl({{"type", rc::msg::kVrState}, {"state", "running"}, {"producer", curProducer}, {"app", curApp}});
+            App::Get().OnVrStateChanged("running", curProducer, curApp);
+        }
         return;
     }
     {
@@ -2005,7 +2523,7 @@ void ClientSession::StartVr() {
         m_decodeProfileHoldUntilNs = 0;
         caps = m_caps;
         st = m_settings;
-        codec = ChooseCodec(true);
+        codec = ChooseCodec(true, pc);
     }
     // Per-eye resolution from the headset's setting, limited by codec/decoder.
     // Internet uploads rarely carry the higher ones: their pixels would only add blur.
@@ -2135,8 +2653,24 @@ void ClientSession::StartVr() {
     RC_LOGI("VR stream: encoder backend=%s codec=%s%s", App::Get().Caps().backend.c_str(), CodecName(cfg.codec),
             cfg.tenBit ? " 10-bit" : "");
 
-    const bool needsRestart = bridge.Configure(dc, cfg.tenBit);
+    if (m_closed.load(std::memory_order_acquire)) return;
+    bool needsRestart = false;
+    if (!bridge.Configure(dc, cfg.tenBit, needsRestart)) {
+        RC_LOGE("VR bridge: failed to apply the headset display configuration");
+        NotifyVrState("error", "steamvr", "", "SteamVR display setup failed.", "notice.vrError");
+        return;
+    }
+    // Restored: this line was lost in the uncommitted refactor of this file. Without it
+    // headsetConnected never becomes 1, so the driver never sees the streamer as streaming
+    // (and cannot block SteamVR standby while the headset is in VR).
     bridge.SetHeadsetConnected(true);
+    if (m_closed.load(std::memory_order_acquire)) {
+        // Close() latched while this worker was inside Configure (wedged worker retired past
+        // Close's wait): a real disconnect has taken the bridge down, and a closed session must
+        // not keep building or leave headsetConnected stuck at 1.
+        if (!m_replaced.load(std::memory_order_relaxed)) bridge.SetHeadsetConnected(false);
+        return;
+    }
     if (vrBuild.h264WidthFallback) {
         RC_LOGW("H264 unsupported at %upx, falling back to HEVC", vrBuild.h264RejectedWidth);
         // A19 audit #4: the headset saw the codec change in its stats but never the
@@ -2181,7 +2715,7 @@ void ClientSession::StartVr() {
     RC_LOGI("VR stream: encode scale %.2f of render size", cfg.encodeScale);
 
     std::weak_ptr<ClientSession> weak = shared_from_this();
-    auto vr = std::make_unique<VrStream>(m_connection.get(), &bridge, cfg,
+    auto vr = std::make_shared<VrStream>(m_connection.get(), &bridge, cfg,
                                          [weak](const std::string& state, const std::string& producer,
                                                 const std::string& app) {
                                              if (auto self = weak.lock()) self->NotifyVrState(state, producer, app);
@@ -2203,11 +2737,21 @@ void ClientSession::StartVr() {
     // in vr_stream.cpp used (both come from ScaledEncodeSize).
     if (cfg.foveatedEyeWidth)
         vrStream["foveation"] = {{"eyeWidth", codedEyeW}, {"eyeHeight", codedEyeH}, {"size", cfg.foveaSize}};
+    if (m_closed.load(std::memory_order_acquire)) {
+        RC_LOGW("VR: session closed while the stream was being built; the stream is dropped instead");
+        if (!m_replaced.load(std::memory_order_relaxed)) bridge.SetHeadsetConnected(false);
+        return;
+    }
     SendControl({{"type", rc::msg::kStreamConfig}, {"kind", "vr"}, {"streams", json::array({vrStream})}});
+    // Start before booking so Close cannot concurrently Quiet()/Retire() a stream whose Start()
+    // has not completed yet, and receive/UI threads cannot touch m_vr mid-Start.
     vr->Start();
-    {
-        std::lock_guard lock(m_mutex);
-        m_vr = std::move(vr);
+    if (!AdoptVr(vr)) {
+        RC_LOGW("VR: session closed while the stream was being started; the stream is stopped instead");
+        vr->Quiet();
+        Retire(std::move(vr));
+        if (!m_replaced.load(std::memory_order_relaxed)) bridge.SetHeadsetConnected(false);
+        return;
     }
     if (needsRestart) {
         SendControl({{"type", rc::msg::kNotice},
@@ -2264,21 +2808,32 @@ void ClientSession::FollowSteamVrResolution() {
 // A new VR stream with the current settings. One the headset had paused (it is on the
 // desktop) stays paused: restarting is no reason to start sending VR video again.
 void ClientSession::RestartVr() {
-    const bool paused = m_vr && m_vr->Paused();
+    // R32 P0-1: unlocked worker thread - read the slot through VrOf(), and re-read it after the
+    // restart instead of trusting a pointer that StopVr has already retired.
+    bool paused = false;
+    if (auto old = VrOf()) paused = old->Paused();
     StopVr();
     StartVr();
-    if (paused && m_vr) m_vr->SetPaused(true);
+    if (paused) {
+        if (auto fresh = VrOf()) fresh->SetPaused(true);
+    }
 }
 
 void ClientSession::StopVr() {
-    std::unique_ptr<VrStream> old;
+    std::shared_ptr<VrStream> old;
     {
         std::lock_guard lock(m_mutex);
         old.swap(m_vr);
         m_decodeBoundSinceNs = 0;
         m_decodeProfileHoldUntilNs = 0;
+        m_lastFramesLostSent = 0;
     }
-    old.reset();
+    if (!old) return;
+    // R32 P0-3: Quiet is synchronous (flags + wake-ups only), the joins move to the retire pool.
+    // They used to run on this thread - the session worker - so a VR pool thread stuck inside the
+    // SteamVR runtime stalled every queued message (input included) until it returned.
+    old->Quiet();
+    Retire(std::move(old));
 }
 
 void ClientSession::LaunchSteamVr() {
@@ -2288,21 +2843,38 @@ void ClientSession::LaunchSteamVr() {
     }
     if (SettingsStore::Get().Snapshot().autoRegisterSteamVrDriver) steamvr::RegisterDriver();
     StartVr();
+    // StartVr reports its own failure (display setup, or the session closing). Do not
+    // launch SteamVR or replace that error with "launching".
+    if (m_closed.load(std::memory_order_acquire) || !VrOf()) return;
     // Already streaming, for example when coming back from the desktop: the stream reports
     // only changes, so nothing would ever take the state back from "launching".
-    if (m_vr && m_vr->Running()) {
-        m_vr->RequestKeyframe();
-        return;
+    // R32 P0-1: the slot is read under m_mutex - this thread holds no lock around it.
+    if (auto stream = VrOf()) {
+        if (stream->Running()) {
+            std::string curProducer, curApp;
+            {
+                std::lock_guard lock(m_mutex);
+                m_vrState = "running";
+                m_steamVrLaunchNs = 0;
+                curProducer = m_vrProducer;
+                curApp = m_vrApp;
+            }
+            stream->RequestKeyframe();
+            SendControl({{"type", rc::msg::kVrState}, {"state", "running"}, {"producer", curProducer}, {"app", curApp}});
+            App::Get().OnVrStateChanged("running", curProducer, curApp);
+            return;
+        }
     }
+    bool arm = true;
     {
         std::lock_guard lock(m_mutex);
-        m_steamVrLaunchNs = rc::NowNs();
+        // Re-check the live stream state under m_mutex: a stale m_vrState == "running"
+        // (StopVr does not reset it) must not skip arming the launch timeout.
+        if (m_vr && m_vr->Running()) arm = false;
+        else m_steamVrLaunchNs = rc::NowNs();
     }
-    NotifyVrState("launching", "steamvr", "");
-    {
-        std::lock_guard lock(m_mutex);
-        if (m_vr) m_vr->RequestKeyframe();
-    }
+    if (arm) NotifyVrState("launching", "steamvr", "");
+    if (auto stream = VrOf()) stream->RequestKeyframe();
     if (!steamvr::IsRunning()) {
         steamvr::Launch();
     } else if (App::Get().Bridge().ActiveProducer() != rcvr::ProducerKind::SteamVR) {
@@ -2316,15 +2888,25 @@ void ClientSession::NotifyVrState(const std::string& state, const std::string& p
                                   const std::string& error, const std::string& errorKey) {
     // While SteamVR is starting, "waiting" means "still launching" to the headset.
     std::string effective = state;
+    std::string prevState;
     {
         std::lock_guard lock(m_mutex);
         if (state == "running") m_steamVrLaunchNs = 0;
+        if (state == "launching" && (m_steamVrLaunchNs == 0 || (m_vr && m_vr->Running()))) {
+            // A "launching" that lands after the launch already resolved (stream running, or the
+            // "running" callback cleared the launch marker meanwhile) must not walk the state back.
+            m_steamVrLaunchNs = 0;
+            return;
+        }
         if (state == "waiting" && m_steamVrLaunchNs) effective = "launching";
         if (m_vrState == effective && m_vrProducer == producer && m_vrApp == app && error.empty() && errorKey.empty()) return;
+        prevState = m_vrState;
         m_vrState = effective;
         m_vrProducer = producer;
         m_vrApp = app;
     }
+    RC_LOGI("VR state: %s -> %s (raw=%s, producer=%s)", prevState.c_str(), effective.c_str(), state.c_str(),
+            producer.c_str());
     json msg{{"type", rc::msg::kVrState}, {"state", effective}, {"producer", producer}, {"app", app}};
     if (!error.empty()) msg["error"] = error;
     if (!errorKey.empty()) msg["errorKey"] = errorKey;
@@ -2339,15 +2921,18 @@ void ClientSession::UpdateAudio() {
     const bool streamAudio = pc.streamAudio && st.streamAudio;
     const bool mic = pc.micPassthrough && st.micPassthrough && route.micFeed;
 
-    std::unique_ptr<AudioStreamer> oldAudio;
-    std::unique_ptr<MicPlayer> oldMic;
+    std::shared_ptr<AudioStreamer> oldAudio;
+    std::shared_ptr<MicPlayer> oldMic;
     {
         std::lock_guard lock(m_mutex);
         oldAudio.swap(m_audio);
         oldMic.swap(m_mic);
     }
-    oldAudio.reset();
-    oldMic.reset();
+    // R32 P0-1/P0-3: both destructors join a WASAPI thread. Retiring them keeps that join off the
+    // session worker - a device the driver is holding can take seconds there, and the whole message
+    // queue (input included) waits with it.
+    Retire(std::move(oldAudio));
+    Retire(std::move(oldMic));
     audio::RestoreDefaults();
 
     // "Also play on this PC" keeps the user's speakers: capture the default device instead.
@@ -2355,24 +2940,40 @@ void ClientSession::UpdateAudio() {
     RC_LOGI("Audio (%s): speaker %s, microphone %s", pc.audioDevices.c_str(),
             speaker ? Narrow(speaker).c_str() : "default device",
             mic ? Narrow(route.mic).c_str() : "off");
-    if (pc.switchDefaultAudio) audio::SwitchDefaults(route, streamAudio && speaker, mic);
 
-    std::unique_ptr<AudioStreamer> a;
-    std::unique_ptr<MicPlayer> mp;
+    std::shared_ptr<AudioStreamer> a;
+    std::shared_ptr<MicPlayer> mp;
     if (streamAudio) {
-        a = std::make_unique<AudioStreamer>();
+        a = std::make_shared<AudioStreamer>();
         a->Start(m_connection.get(), speaker, m_slowPath ? 96000 : 192000);
     }
     if (mic) {
-        mp = std::make_unique<MicPlayer>();
+        mp = std::make_shared<MicPlayer>();
         mp->Start(route.micFeed, route.mic);
     }
-    std::lock_guard lock(m_mutex);
-    m_audio = std::move(a);
-    m_mic = std::move(mp);
+    // R32 P0-2: an audio update that finishes after Close is refused, and the pair is retired instead
+    // of being booked into slots nobody will ever empty a second time.
+    if (!AdoptAudio(a, mp)) {
+        RC_LOGW("Audio: session closed while the streamers were being built; they are dropped instead");
+        Retire(std::move(mp));
+        Retire(std::move(a));
+        return;
+    }
+    // R32 P0-2: the system-default write moves to the end, after the slots are booked. It used to run
+    // before them, which left a window in which a late update pointed the user's speakers at a
+    // virtual cable for a session Close had already torn down - the "no sound after disconnecting"
+    // symptom. Booking is the authoritative gate (AdoptAudio re-checks m_closed under m_mutex), and
+    // Close latches m_closed before it takes m_mutex, so if the closer is already past its latch this
+    // read sees it and skips: its own RestoreDefaults runs later still, and it wins either way. The
+    // capture devices above are picked by id, so switching late cannot change what is being streamed.
+    if (pc.switchDefaultAudio && !m_closed.load(std::memory_order_acquire))
+        audio::SwitchDefaults(route, streamAudio && speaker, mic, &m_closed);
 }
 
 json ClientSession::StatusJson() {
+    // Before taking m_mutex: the store mutex is held across a settings file write by any
+    // concurrent Update(), and m_mutex must never wait behind that disk I/O.
+    const Settings pcStatus = SettingsStore::Get().Snapshot();
     json j{{"deviceId", m_hello.deviceId},
            {"deviceName", m_hello.deviceName},
            {"model", m_hello.model},
@@ -2417,12 +3018,13 @@ json ClientSession::StatusJson() {
         // numbers above froze. Additive key; the page stops the poor counts and the
         // trouble card while it is set, and reads the numbers as live again without it.
         if (m_vr->Paused()) j["vr"]["paused"] = true;
-        // ROUND19 T3: read-only ladder level for the page (null when the switch is off).
-        // No lock here: StatusJson already holds m_mutex (taken at the top), and re-locking
-        // it on the same thread throws resource_deadlock_would_occur - the streamer died
-        // exactly this way on the first UI tick after a session started (ROUND20 L16).
-        j["vr"]["autoscaleLevel"] =
-            SettingsStore::Get().Snapshot().l7Autoscale ? json(m_autoscale.Pct()) : json(nullptr);
+        // ROUND19 T3: read-only ladder level for the page (null when the switch is off, or
+        // when a fixed foveation encode scale keeps the ladder from driving VR).
+        // The snapshot was taken before m_mutex: re-locking the store inside this block
+        // (or m_mutex itself) on the same thread throws resource_deadlock_would_occur.
+        j["vr"]["autoscaleLevel"] = (pcStatus.l7Autoscale && !j["headsetFoveaEffective"].get<bool>())
+                                        ? json(m_autoscale.Pct())
+                                        : json(nullptr);
     }
     json desk = json::array();
     for (auto& [id, d] : m_desktop) {

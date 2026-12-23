@@ -255,12 +255,41 @@ inline bool ReadHand(const Shared* s, int hand, HandSnapshot& out) {
     return false;
 }
 
-// Keyed-mutex acquire that also accepts ownership inherited from a crashed
-// process (WAIT_ABANDONED), which otherwise wedges the texture forever.
-template <typename KeyedMutex>
-inline bool AcquireKeyed(KeyedMutex* mutex, DWORD timeoutMs) {
-    const HRESULT hr = mutex->AcquireSync(0, timeoutMs);
-    return hr == S_OK || hr == static_cast<HRESULT>(WAIT_ABANDONED);
+// What a keyed-mutex acquire actually did. IDXGIKeyedMutex::AcquireSync reports the wait
+// result *as a win32 wait code in an HRESULT*, and WAIT_TIMEOUT (0x102) / WAIT_ABANDONED
+// (0x80) both have SEVERITY_SUCCESS, so `FAILED(hr)` cannot tell the outcomes apart and
+// `hr == S_OK` throws away the ones that still granted ownership. A bool return also made it
+// impossible to tell "the peer is slow" from "the D3D device is gone", which is why the
+// driver's sync-texture handling never surfaced 0x887A0005 (DXGI_ERROR_DEVICE_REMOVED).
+enum class KeyedAcquire : uint32_t {
+    Acquired = 0,   // we own the mutex now and MUST ReleaseSync it
+    TimedOut = 1,   // we do not own it
+    DeviceLost = 2, // we do not own it; the device is removed/hung/reset
+    Error = 3,      // we do not own it; unexpected code, logged by the caller
+};
+
+// Classifies an AcquireSync result and reports the raw HRESULT back through outHr.
+// Note: there is no DXGI_ERROR_ABANDONED. The abandoned-inheritance codes are the win32
+// wait codes; every one of them means ownership was handed to us from a dead process, so
+// all of them are treated as Acquired and released normally.
+inline KeyedAcquire ClassifyAcquire(HRESULT hr, HRESULT* outHr = nullptr) {
+    if (outHr) *outHr = hr;
+    // 0x80 = WAIT_ABANDONED; newer SDKs also define WAIT_ABANDONED_WRITE (0x82) and
+    // WAIT_ABANDONED_EXECUTE (0x83) for the same inheritance. Named by value because
+    // only WAIT_ABANDONED exists in every SDK this builds against.
+    if (hr == S_OK) return KeyedAcquire::Acquired;
+    if (static_cast<DWORD>(hr) >= 0x80u && static_cast<DWORD>(hr) <= 0x83u) return KeyedAcquire::Acquired;
+    switch (static_cast<DWORD>(hr)) {
+        case WAIT_TIMEOUT:                                    // 0x00000102
+        case static_cast<DWORD>(DXGI_ERROR_WAIT_TIMEOUT):     // 0x887A0027
+            return KeyedAcquire::TimedOut;
+        case static_cast<DWORD>(DXGI_ERROR_DEVICE_REMOVED):   // 0x887A0005
+        case static_cast<DWORD>(DXGI_ERROR_DEVICE_HUNG):      // 0x887A0006
+        case static_cast<DWORD>(DXGI_ERROR_DEVICE_RESET):     // 0x887A0007
+            return KeyedAcquire::DeviceLost;
+        default:
+            return KeyedAcquire::Error;
+    }
 }
 
 inline int64_t QpcNowNs() {
@@ -272,6 +301,62 @@ inline int64_t QpcNowNs() {
     LARGE_INTEGER c;
     QueryPerformanceCounter(&c);
     return (c.QuadPart / freq) * 1000000000LL + (c.QuadPart % freq) * 1000000000LL / freq;
+}
+
+// Keyed-mutex acquire that also accepts ownership inherited from a crashed
+// process (WAIT_ABANDONED and its WRITE/EXECUTE variants), which otherwise
+// wedges the texture forever. Every state it reports as Acquired must be
+// paired with a ReleaseSync, which is why callers keep the mutex in an RAII
+// guard instead of a bare bool.
+//
+// One AcquireSync call. Its millisecond timeout is a wall-clock deadline only
+// while this device is otherwise idle. On a multithread-protected device, a
+// second thread doing heavy GPU work can make the call return long after the
+// timeout; polling AcquireSync(0) does not fix that, and Sleep(1) between polls
+// adds about one 15.6 ms timer tick after the mutex is released. Measured on
+// this GPU with the mutex released after a short hold: one AcquireSync returned
+// in 14.9 ms on average, while the poll loop returned in 30.7 ms. The streamer
+// therefore keeps the encoder off the VR device for the acquire, and this
+// function stays a single AcquireSync so a brief mutex hold wakes immediately.
+template <typename KeyedMutex>
+inline KeyedAcquire AcquireKeyedResult(KeyedMutex* mutex, DWORD timeoutMs, HRESULT* outHr) {
+    if (!mutex) {
+        if (outHr) *outHr = E_POINTER;
+        return KeyedAcquire::Error;
+    }
+    return ClassifyAcquire(mutex->AcquireSync(0, timeoutMs), outHr);
+}
+
+template <typename KeyedMutex>
+inline bool AcquireKeyed(KeyedMutex* mutex, DWORD timeoutMs) {
+    return AcquireKeyedResult(mutex, timeoutMs, nullptr) == KeyedAcquire::Acquired;
+}
+
+// Host side of the slot-leak contract (P1-2). A producer that dies mid-frame - or that is racing
+// a configGeneration bump - leaves its slot in kSlotWriting, and three of those starve every later
+// producer, because nothing else ever moves a Writing slot: CreateTextures resets slots only when
+// the resolution or format changed, and a refresh-rate / IPD / FOV change bumps the generation
+// without new textures. Both reclaim entries are CAS-only, so a producer that is in fact alive
+// either wins the race (its own guard publishes or abandons the frame) or loses it and drops
+// exactly that one frame; no slot can be freed twice and no Ready/Reading slot (the streamer's)
+// is touched. Returns how many slots went back to kSlotFree.
+inline int ReclaimWritingSlots(Shared* shared) {
+    if (!shared) return 0;
+    int reclaimed = 0;
+    for (int i = 0; i < kFrameSlots; i++) {
+        if (InterlockedCompareExchange(&shared->slots[i].state, kSlotFree, kSlotWriting) == kSlotWriting)
+            reclaimed++;
+    }
+    return reclaimed;
+}
+
+// The grace-period form, for a producer that may still be running: only reclaim once its
+// heartbeat has been quiet for heartbeatStaleNs. Compare ActiveProducerLocked's window in
+// vr_bridge_host.cpp, which decides the same thing for the "who is producing" label.
+inline int ReclaimStaleWritingSlots(Shared* shared, int64_t heartbeatStaleNs) {
+    if (!shared) return 0;
+    if (QpcNowNs() - shared->producerHeartbeatNs <= heartbeatStaleNs) return 0;
+    return ReclaimWritingSlots(shared);
 }
 
 // Producer side helper: maps the bridge (returns nullptr if the streamer is
@@ -339,15 +424,30 @@ class BridgeClient {
         return -1;
     }
 
-    void PublishSlot(int slot) {
+    // Slot hand-off is compare-exchange on purpose: Writing -> Ready only succeeds while this
+    // producer still owns the slot. A streamer-side config change (CreateTextures, or the
+    // reclaim in Configure) may have reset it to Free mid-frame, and an unconditional
+    // exchange there would publish a half-written frame over a texture the streamer may
+    // already be re-handing out. False = the frame was voided, nothing was signalled.
+    bool PublishSlot(int slot) {
+        if (!m_shared || slot < 0 || slot >= kFrameSlots) return false;
         MemoryBarrier();
-        InterlockedExchange(&m_shared->slots[slot].state, kSlotReady);
+        if (InterlockedCompareExchange(&m_shared->slots[slot].state, kSlotReady, kSlotWriting) != kSlotWriting)
+            return false;
         InterlockedExchange64(&m_shared->latestReadySlot,
                               LONG64(slot) | LONG64(m_shared->slots[slot].frameIndex << 8));
         SignalFrame();
+        return true;
     }
 
-    void AbandonSlot(int slot) { InterlockedExchange(&m_shared->slots[slot].state, kSlotFree); }
+    // Give back a slot this producer still owns. CAS instead of exchange so a slot the
+    // streamer already moved on (or the host reset together with new textures) is left
+    // alone; false = we no longer owned it. Every Present() path must reach this or a
+    // PublishSlot, otherwise kSlotWriting leaks and the producer eventually starves.
+    bool AbandonSlot(int slot) {
+        if (!m_shared || slot < 0 || slot >= kFrameSlots) return false;
+        return InterlockedCompareExchange(&m_shared->slots[slot].state, kSlotFree, kSlotWriting) == kSlotWriting;
+    }
 
     // Pacing to the encoder: whether the streamer still has to take the frame published in
     // `slot` as `frameIndex`. While a headset streams, the streamer takes a frame only when its

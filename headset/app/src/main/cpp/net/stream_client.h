@@ -71,6 +71,29 @@ inline bool SanitizeDecodeSampleUs(double decodeMs, uint32_t& outUs) {
     return true;
 }
 
+// Accumulates a per-window diagnostic average weighted by valid sample/frame count so
+// short 5 ms urgent feedback windows do not outweigh 100 ms regular windows.
+inline void AccumulateWeightedDiagSample(double& weightedSum, uint32_t& totalWeight,
+                                         double windowAvg, uint32_t windowWeight) {
+    if (!std::isfinite(windowAvg) || windowWeight == 0) return;
+    weightedSum += windowAvg * double(windowWeight);
+    totalWeight += windowWeight;
+}
+
+// P4: poll VideoReassembler::Expire() on a 20 ms cadence independent of the 100 ms regular
+// feedback interval so LAN VR 80 ms reassembly timeouts trigger urgent feedback promptly.
+inline constexpr int64_t kReassemblyExpirePollIntervalNs = 20'000'000LL;
+
+inline int64_t StreamReassemblyExpireNs(uint8_t streamId, bool remote, bool vpn) {
+    return (streamId == rc::kVrStreamId && !remote && !vpn) ? 80'000'000LL : 250'000'000LL;
+}
+
+inline bool ShouldPollReassemblyExpire(int64_t nowNs, int64_t& nextPollNs) {
+    if (nextPollNs > 0 && nowNs < nextPollNs) return false;
+    nextPollNs = nowNs + kReassemblyExpirePollIntervalNs;
+    return true;
+}
+
 // Verifies that an incoming RCRV rendezvous control packet came from one of the configured
 // rendezvous server endpoints (prevents off-path / LAN peer injection during remote setup).
 inline bool IsAllowedRendezvousSource(const rc::NetAddress& from, const std::vector<rc::NetAddress>& rendezvous) {
@@ -229,6 +252,7 @@ class StreamClient {
     void Run(ConnectTarget target, json hello);
     void HandleRendezvous(const uint8_t* data, size_t size, const rc::NetAddress& from, const ConnectTarget& target);
     void OnPacket(rc::PacketType type, const uint8_t* payload, size_t size);
+    bool PollReassemblyTimeouts(int64_t nowNs);
 
     Callbacks m_cb;
     std::atomic<State> m_state{State::Idle};
@@ -292,6 +316,9 @@ class StreamClient {
     uint64_t m_rxDiagBytes = 0;  // bytes need 64 bits for a 1 s high-rate window
     uint32_t m_rxDiagFragRecv = 0, m_rxDiagFragLost = 0, m_rxDiagFragRecovered = 0;
     uint32_t m_rxDiagFramesLost = 0, m_rxDiagSamples = 0, m_rxDiagQueueSamples = 0;
+    // Each of the three averages below is divided by its own weight: a window that carries no
+    // figure for one of them must not pull that average down.
+    uint32_t m_rxDiagDecodeSamples = 0, m_rxDiagNetworkSamples = 0, m_rxDiagLatencySamples = 0;
     double m_rxDiagQueueMs = 0, m_rxDiagDecodeMs = 0, m_rxDiagNetworkMs = 0, m_rxDiagLatencyMs = 0;
     // A81 M3: newest DelayTracker base of the VR stream, in ms - the raw cross-clock
     // difference (firstFragmentNs - pcEncodeEndNs), so its magnitude is the unknown
@@ -312,8 +339,16 @@ class StreamClient {
     void SetLastGoodFrame(uint8_t streamId, uint32_t frame);
     // ROUND20 L17: decode p50/p95 over the last second, when the headset's diagnostics
     // switch arms it; returns {-1, -1} when off or no samples this window.
+    struct DecodeQuantiles {
+        double p50 = -1.0;
+        double p95 = -1.0;
+        double p99 = -1.0;
+    };
     void SetDecodeQuantiles(bool on);
     std::pair<double, double> TakeDecodeQuantiles();
+    // A read-only p50/p95/p99 snapshot from the 512-sample decode ring. Peek, not Take: the
+    // ring is left as it is.
+    DecodeQuantiles PeekDecodeQuantiles();
     // R3: one per-frame decode cost from the VR decoder's output thread (the old feed point
     // was the ~1 Hz feedback window average, which made p50 and p95 the same number).
     void FeedDecodeSample(double decodeMs);

@@ -8,6 +8,21 @@
 
 namespace rc {
 
+// C1-continuous soft-limiter for normalized audio samples.
+// Linear (bit-exact transparent) for |x| <= knee, smoothly compressed via C1 rational shoulder into
+// (-1.0, 1.0) above knee so boosting mic/speaker gain (e.g. 200%-300%) never harsh-clips
+// on int16_t PCM output.
+inline float SoftLimitSample(float x, float knee = 0.85f) {
+    if (!std::isfinite(x)) return 0.f;
+    const float k = std::clamp(knee, 0.1f, 0.99f);
+    const float ax = std::fabs(x);
+    if (ax <= k) return x;
+    const float headroom = 1.0f - k;
+    const float excess = ax - k;
+    const float y = k + (headroom * excess) / (headroom + excess);
+    return std::copysign(std::min(y, 0.999969f), x);
+}
+
 // Decision-directed (Ephraim-Malah) Wiener spectral noise suppressor for 48 kHz mono
 // microphone audio. Processes 480-sample (10 ms) frames via two 240-sample (5 ms) hops
 // with 50% overlap-add using a 480-sample sqrt-Hann window and a 512-point radix-2 FFT.
@@ -15,8 +30,10 @@ namespace rc {
 // Properties:
 // - Header-only, no heap allocation, no exceptions, no locks, fixed-size arrays only.
 // - Fully deterministic: identical input yields bit-identical output.
+// - Continuous suppression strength control [0.0, 1.0] (0.0 = bypass, 1.0 = maximum).
 // - Frequency-dependent per-bin gain floor (lower at low/high noise bands, higher in 1-4 kHz).
-// - Asymmetric gain smoothing (fast release on speech onset, slow attack on speech offset).
+// - Onset-aware decision-directed SNR + fast release to preserve speech attacks while
+//   strongly attenuating stationary fan/AC noise.
 // - Per-hop/per-frame global gain clamp guarantees effective spectral gain never exceeds 1.0.
 class MicDenoiseDd {
    public:
@@ -33,14 +50,34 @@ class MicDenoiseDd {
         m_noisePsd.fill(0.f);
         m_prevCleanPower.fill(0.f);
         m_gain.fill(1.f);
+        m_smoothPower.fill(0.f);
+        m_stationaryHops.fill(0);
         m_initialized = false;
         m_lastMeanGainDb = 0.f;
         m_lastSpeechProb = 0.f;
     }
 
+    // Continuous suppression strength in [0.0, 1.0]. Default 1.0 preserves full suppression
+    // for callers that do not call SetStrength().
+    void SetStrength(float strength) {
+        m_strength = std::isfinite(strength) ? std::clamp(strength, 0.f, 1.f) : 0.5f;
+    }
+    float Strength() const { return m_strength; }
+
     // Processes one 480-sample (10 ms @ 48 kHz) mono float frame in place.
     void Process(float* frame480) {
         if (!frame480) return;
+
+        const float strength = std::clamp(m_strength, 0.f, 1.f);
+        if (strength <= 0.001f) {
+            for (int i = 0; i < kWinSize; ++i) {
+                const float s = frame480[i];
+                frame480[i] = std::isfinite(s) ? std::clamp(s, -1e9f, 1e9f) : 0.f;
+            }
+            m_lastMeanGainDb = 0.f;
+            m_lastSpeechProb = 0.f;
+            return;
+        }
 
         const auto& win = SqrtHann480();
         const auto& floorTable = GainFloorTable();
@@ -53,6 +90,18 @@ class MicDenoiseDd {
 
         float sumMeanGain = 0.f;
         float sumSpeechProb = 0.f;
+
+        // Strength-scaled suppression controls:
+        // - floorExp scales the frequency-shaped gain floor in log/dB domain and is capped so the
+        //   deepest floor stays bounded:
+        //   s=0.25 -> ~ -6..-8 dB, s=0.50 -> ~ -12..-17 dB, s=0.75 -> ~ -18..-25 dB,
+        //   s=1.00 -> ~ -24 dB in the 1-4 kHz speech band (~ -28 dB at the extreme bands, hard clamp 0.04).
+        //   (The previous 1.30 * strength with a 0.008 clamp reached -28..-39 dB and let speech
+        //   flicker between full gain and near silence whenever the speech estimate dipped.)
+        // - overSub pushes stationary fan/AC noise power below unity a-posteriori SNR at higher
+        //   strength, kept moderate so moderate-SNR speech is not classified as noise.
+        const float floorExp = 1.10f * strength;
+        const float overSub = 1.0f + 1.10f * strength * strength;
 
         for (int hop = 0; hop < 2; ++hop) {
             float* cur = frame480 + hop * kHopSize;
@@ -97,13 +146,14 @@ class MicDenoiseDd {
             const float seedNoise = medianPower * 1.4427f;
 
             // Ephraim-Malah decision-directed parameters.
-            constexpr float kDdAlpha = 0.98f;
+            constexpr float kDdAlphaBase = 0.98f;
+            constexpr float kDdAlphaOnset = 0.60f;
             constexpr float kEps = 1e-12f;
             // Asymmetric gain smoothing:
-            // - Fast release (gain increasing on speech onset): preserves consonant attacks.
+            // - Very fast release (gain increasing on speech onset): preserves consonant attacks.
             // - Slow attack (gain decreasing on speech offset): damps musical noise and word tails.
-            constexpr float kSmoothRelease = 0.25f;  // prev weight when rawGain > prevGain
-            constexpr float kSmoothAttack = 0.80f;   // prev weight when rawGain <= prevGain
+            constexpr float kSmoothRelease = 0.15f;  // prev weight when rawGain > prevGain
+            constexpr float kSmoothAttack = 0.90f;   // prev weight when rawGain <= prevGain (slower fall, no on/off)
             constexpr float kMaxGain = 1.0f;
 
             // Speech band for diagnostic probability estimate: ~300 Hz .. 4000 Hz (bins 3..43).
@@ -116,7 +166,7 @@ class MicDenoiseDd {
             for (int k = 0; k < kNumBins; ++k) {
                 const std::size_t idx = static_cast<std::size_t>(k);
                 const float power = binPower[k];
-                const float gFloor = floorTable[idx];
+                const float gFloor = std::clamp(std::pow(floorTable[idx], floorExp), 0.04f, kMaxGain);
 
                 // Unbiased noise PSD estimation (speech-presence-probability-free):
                 // - Tone-safe initialization from frame median power.
@@ -124,6 +174,8 @@ class MicDenoiseDd {
                 //   stationary noise converges near the true mean PSD rather than underestimating it.
                 // - Speech-like bins (power >= 4 * noise) freeze noise tracking to protect speech.
                 if (!m_initialized) {
+                    m_smoothPower[idx] = power;
+                    m_stationaryHops[idx] = 0;
                     if (maxPower > 1e-18f) {
                         const float initVal = (seedNoise > 1e-18f) ? std::min(power, seedNoise * 2.0f) : power;
                         m_noisePsd[idx] = std::max(initVal, seedNoise * 0.5f);
@@ -135,6 +187,15 @@ class MicDenoiseDd {
                         m_gain[idx] = gFloor;
                     }
                 } else {
+                    const float prevSmooth = m_smoothPower[idx];
+                    const bool steadyBin = prevSmooth > 1e-18f && power >= prevSmooth * 0.08f && power <= prevSmooth * 5.0f;
+                    m_smoothPower[idx] = prevSmooth * 0.85f + power * 0.15f;
+                    if (steadyBin) {
+                        if (m_stationaryHops[idx] < 1000) ++m_stationaryHops[idx];
+                    } else {
+                        m_stationaryHops[idx] = 0;
+                    }
+
                     float noise = m_noisePsd[idx];
                     if (noise <= 1e-18f && power > 1e-18f) {
                         const float initVal = (seedNoise > 1e-18f) ? std::min(power, seedNoise * 2.0f) : power;
@@ -145,19 +206,44 @@ class MicDenoiseDd {
                         noise = noise * 0.96f + power * 0.04f;
                     } else if (power < noise * 4.0f) {
                         noise = noise * 0.95f + power * 0.05f;
+                    } else if (m_stationaryHops[idx] >= 25) {
+                        // Persistent unmodulated energy (>= 125 ms): adapt noise PSD upward for
+                        // low-frequency AC hum / fan rumble (< ~375 Hz, bins 0..3) and broadband or
+                        // colored noise, while protecting narrowband tonal peaks (speech harmonics
+                        // or pure tones >= 375 Hz) that stand sharply above their local neighborhood.
+                        bool allowAdapt = (k <= 3);
+                        if (!allowAdapt) {
+                            const int lo = std::max(0, k - 6);
+                            const int hi = std::min(kNumBins - 1, k + 6);
+                            float nb[13];
+                            int nbCount = 0;
+                            for (int j = lo; j <= hi; ++j) {
+                                nb[nbCount++] = m_smoothPower[static_cast<std::size_t>(j)];
+                            }
+                            const int refIdx = nbCount / 2;
+                            std::nth_element(nb, nb + refIdx, nb + nbCount);
+                            const float localBaseline = nb[refIdx];
+                            allowAdapt = (m_smoothPower[idx] <= localBaseline * 6.0f);
+                        }
+                        if (allowAdapt) {
+                            noise = noise * 0.90f + m_smoothPower[idx] * 0.10f;
+                        }
                     }
                     m_noisePsd[idx] = noise;
                 }
 
-                // A-posteriori SNR: gamma(k) = |Y(k)|^2 / N(k)
-                const float noiseDenom = m_noisePsd[idx] + kEps;
+                // A-posteriori SNR with strength-scaled over-subtraction against stationary noise.
+                const float noiseDenom = m_noisePsd[idx] * overSub + kEps;
                 const float gamma = std::clamp(power / noiseDenom, 0.f, 1e6f);
 
-                // Decision-directed a-priori SNR (Ephraim-Malah):
-                // xi(k) = alpha * (|X_hat_prev(k)|^2 / N(k)) + (1 - alpha) * max(gamma(k) - 1, 0)
+                // Onset-aware decision-directed a-priori SNR (Ephraim-Malah):
+                // Lower ddAlpha on clear speech onsets (instSnr > 2.5) so consonant attacks open
+                // within a single 5 ms hop even at 100% suppression strength.
                 const float prevSnr = std::clamp(m_prevCleanPower[idx] / noiseDenom, 0.f, 1e6f);
                 const float instSnr = std::max(gamma - 1.0f, 0.f);
-                const float xi = std::clamp(kDdAlpha * prevSnr + (1.0f - kDdAlpha) * instSnr, 0.f, 1e6f);
+                const float onsetBlend = std::clamp((instSnr - 2.5f) / 6.0f, 0.f, 1.f);
+                const float ddAlpha = kDdAlphaBase - (kDdAlphaBase - kDdAlphaOnset) * onsetBlend;
+                const float xi = std::clamp(ddAlpha * prevSnr + (1.0f - ddAlpha) * instSnr, 0.f, 1e6f);
 
                 // Wiener gain rule: G(k) = xi(k) / (1 + xi(k)), clamped to [gFloor(k), 1.0].
                 const float wienerGain = (power > 1e-18f) ? (xi / (1.0f + xi)) : gFloor;
@@ -334,10 +420,12 @@ class MicDenoiseDd {
     std::array<float, kNumBins> m_noisePsd{};
     std::array<float, kNumBins> m_prevCleanPower{};
     std::array<float, kNumBins> m_gain{};
+    std::array<float, kNumBins> m_smoothPower{};
+    std::array<uint16_t, kNumBins> m_stationaryHops{};
     bool m_initialized = false;
+    float m_strength = 1.0f;
     float m_lastMeanGainDb = 0.f;
     float m_lastSpeechProb = 0.f;
 };
 
 }  // namespace rc
-

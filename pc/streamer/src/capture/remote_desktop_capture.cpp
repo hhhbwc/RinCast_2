@@ -10,6 +10,7 @@
 #include "../util.h"
 #include "pipe_reconnect_policy.h"
 #include "rc/platform.h"
+#include "vr_bridge.h"
 
 namespace rcs {
 
@@ -126,7 +127,11 @@ bool RemoteDesktopCapture::Init(ID3D11Device* device, const MonitorInfo& monitor
             return false;
         }
     }
-    return ConnectAndInit();
+    if (!ConnectAndInit()) {
+        Shutdown();
+        return false;
+    }
+    return true;
 }
 
 void RemoteDesktopCapture::CancelIo() {
@@ -163,19 +168,20 @@ void RemoteDesktopCapture::Shutdown() {
 }
 
 void RemoteDesktopCapture::Disconnect() {
-    HANDLE p = INVALID_HANDLE_VALUE;
-    {
-        std::lock_guard lock(m_ioMutex);
-        p = m_pipe;
+    // R32 P1-8: closed inside m_ioMutex. CancelIo() cancels m_pipe under the same lock, so the
+    // handle can no longer be closed (and its value recycled to another component) between the
+    // swap and the close, where a late cancel would have hit an unrelated handle.
+    std::lock_guard lock(m_ioMutex);
+    if (m_pipe != INVALID_HANDLE_VALUE) {
+        CloseHandle(m_pipe);
         m_pipe = INVALID_HANDLE_VALUE;
-    }
-    if (p != INVALID_HANDLE_VALUE) {
-        CloseHandle(p);
     }
     for (uint32_t i = 0; i < ipc::kVideoRingSlots; ++i) {
         m_ringMutex[i].Reset();
         m_ringTex[i].Reset();
     }
+    m_hasDesktop = false;
+    m_cursorPos = {-1, -1};
 }
 
 bool RemoteDesktopCapture::ReloadPipeInfoFromDisk() {
@@ -210,7 +216,8 @@ bool RemoteDesktopCapture::ReloadPipeInfoFromDisk() {
 bool RemoteDesktopCapture::ConnectAndInit() {
     Disconnect();
     if (m_cancelled.load(std::memory_order_acquire)) return false;
-    if (!m_device || !m_ctx || !m_localTex || m_pipeBasePath.empty()) return false;
+    if (!m_device || FAILED(m_device->GetDeviceRemovedReason()) || !m_ctx || !m_localTex || m_pipeBasePath.empty())
+        return false;
     if (m_expectedServerPid == 0) ReloadPipeInfoFromDisk();
 
     ComPtr<ID3D11Device1> dev1;
@@ -250,6 +257,10 @@ bool RemoteDesktopCapture::ConnectAndInit() {
         return false;
     }
 
+    if (m_cancelled.load(std::memory_order_acquire)) {
+        CloseHandle(h);
+        return false;
+    }
     ipc::VideoInitReq initReq{};
     initReq.magic = ipc::kVideoIpcMagic;
     initReq.op = ipc::kOpVideoInit;
@@ -328,7 +339,11 @@ bool RemoteDesktopCapture::ConnectAndInit() {
 
 DesktopCapture::Result RemoteDesktopCapture::Capture(UINT timeoutMs) {
     if (m_cancelled.load(std::memory_order_acquire)) return DesktopCapture::Result::Lost;
-    if (!m_ctx || !m_localTex) return DesktopCapture::Result::Error;
+    if (!m_device || !m_ctx || !m_localTex) return DesktopCapture::Result::Error;
+    if (FAILED(m_device->GetDeviceRemovedReason())) {
+        Disconnect();
+        return DesktopCapture::Result::Error;
+    }
     BindCurrentIoThread(m_ioMutex, m_ioThread);
 
     HANDLE pipe = INVALID_HANDLE_VALUE;
@@ -353,6 +368,10 @@ DesktopCapture::Result RemoteDesktopCapture::Capture(UINT timeoutMs) {
                 m_fastRetryUsed = false;
             }
             if (!ConnectAndInit()) {
+                if (FAILED(m_device->GetDeviceRemovedReason())) {
+                    Disconnect();
+                    return DesktopCapture::Result::Error;
+                }
                 const bool postFailDiskChanged =
                     (m_pipeBasePath != prevPipe) || (std::memcmp(m_nonce, prevNonce, 16) != 0);
                 uint32_t backoff = static_cast<uint32_t>(m_backoffMs);
@@ -397,8 +416,10 @@ DesktopCapture::Result RemoteDesktopCapture::Capture(UINT timeoutMs) {
             m_nextReconnectMs = GetTickCount64() + m_backoffMs;
             return DesktopCapture::Result::Lost;
         }
-        const HRESULT hr = m_ringMutex[reply.slot]->AcquireSync(1, ipc::kKeyedMutexTimeoutMs);
-        if (hr == S_OK) {
+        HRESULT hr = S_OK;
+        const rcvr::KeyedAcquire acquired =
+            rcvr::ClassifyAcquire(m_ringMutex[reply.slot]->AcquireSync(1, ipc::kKeyedMutexTimeoutMs), &hr);
+        if (acquired == rcvr::KeyedAcquire::Acquired) {
             m_ctx->CopyResource(m_localTex.Get(), m_ringTex[reply.slot].Get());
             m_ctx->Flush();
             m_ringMutex[reply.slot]->ReleaseSync(0);
@@ -412,6 +433,8 @@ DesktopCapture::Result RemoteDesktopCapture::Capture(UINT timeoutMs) {
     }
     if (reply.result == ipc::kCapResultNoChange) return DesktopCapture::Result::NoChange;
     if (reply.result == ipc::kCapResultLost) return DesktopCapture::Result::Lost;
+    Disconnect();
+    m_nextReconnectMs = GetTickCount64() + m_backoffMs;
     return DesktopCapture::Result::Error;
 }
 
@@ -420,57 +443,101 @@ void RemoteDesktopCapture::Recompose() {
     // heartbeat/refining frames read it directly without waking CaptureHost.
 }
 
+std::shared_ptr<RemoteDesktopCapture> DesktopCaptureSource::Remote() const {
+    std::lock_guard lock(m_ownerMutex);
+    return m_remote;
+}
+
+std::shared_ptr<DesktopCapture> DesktopCaptureSource::Local() const {
+    std::lock_guard lock(m_ownerMutex);
+    return m_local;
+}
+
 bool DesktopCaptureSource::Init(ID3D11Device* device, const MonitorInfo& monitor, UINT outWidth, UINT outHeight) {
     Shutdown();
     std::wstring pipePath;
     uint8_t nonce[16]{};
-    m_useRemote = input::GetCaptureHostConfig(pipePath, nonce);
-    if (m_useRemote) {
-        m_remote = std::make_unique<RemoteDesktopCapture>();
-        return m_remote->Init(device, monitor, outWidth, outHeight);
+    const bool useRemote = input::GetCaptureHostConfig(pipePath, nonce);
+    // Built first, published second: a Quiet() that lands while the handshake runs finds the object
+    // (it is the reason the publish is not simply done inside the make_unique below), and a Quiet()
+    // that already happened ends the rebuild instead of starting a stream nobody will stop again.
+    std::shared_ptr<RemoteDesktopCapture> remote;
+    std::shared_ptr<DesktopCapture> local;
+    if (useRemote)
+        remote = std::make_shared<RemoteDesktopCapture>();
+    else
+        local = std::make_shared<DesktopCapture>();
+    {
+        std::lock_guard lock(m_ownerMutex);
+        if (m_cancelled) return false;
+        m_useRemote = useRemote;
+        m_remote = remote;
+        m_local = local;
     }
-    m_local = std::make_unique<DesktopCapture>();
-    return m_local->Init(device, monitor, outWidth, outHeight);
+    bool ok = remote ? remote->Init(device, monitor, outWidth, outHeight)
+                     : local->Init(device, monitor, outWidth, outHeight);
+    {
+        // A Quiet() that raced the handshake: RemoteDesktopCapture re-checks its own flag before it
+        // publishes the pipe handle, and this closes the one window left between that publish and
+        // the source-level latch, so a stopped stream never keeps a live pipe.
+        std::lock_guard lock(m_ownerMutex);
+        if (m_cancelled) ok = false;
+    }
+    if (!ok) Shutdown();
+    return ok;
 }
 
 void DesktopCaptureSource::Shutdown() {
-    if (m_remote) m_remote->Shutdown();
-    if (m_local) m_local->Shutdown();
-    m_remote.reset();
-    m_local.reset();
-    m_useRemote = false;
+    std::shared_ptr<RemoteDesktopCapture> remote;
+    std::shared_ptr<DesktopCapture> local;
+    {
+        std::lock_guard lock(m_ownerMutex);
+        remote = std::move(m_remote);
+        local = std::move(m_local);
+        m_useRemote = false;
+    }
+    // Outside the lock: a teardown can wait on the pipe, and CancelIo() must stay prompt.
+    if (remote) remote->Shutdown();
+    if (local) local->Shutdown();
 }
 
 void DesktopCaptureSource::CancelIo() {
-    if (m_remote) m_remote->CancelIo();
+    std::shared_ptr<RemoteDesktopCapture> remote;
+    {
+        std::lock_guard lock(m_ownerMutex);
+        m_cancelled = true;
+        remote = m_remote;
+    }
+    // The reference outlives the call, so a concurrent Init cannot free this object mid-cancel.
+    if (remote) remote->CancelIo();
 }
 
 DesktopCapture::Result DesktopCaptureSource::Capture(UINT timeoutMs) {
-    if (m_remote) return m_remote->Capture(timeoutMs);
-    if (m_local) return m_local->Capture(timeoutMs);
+    if (auto remote = Remote()) return remote->Capture(timeoutMs);
+    if (auto local = Local()) return local->Capture(timeoutMs);
     return DesktopCapture::Result::Error;
 }
 
 void DesktopCaptureSource::Recompose() {
-    if (m_remote) m_remote->Recompose();
-    else if (m_local) m_local->Recompose();
+    if (auto remote = Remote()) remote->Recompose();
+    else if (auto local = Local()) local->Recompose();
 }
 
 ID3D11Texture2D* DesktopCaptureSource::Output() const {
-    if (m_remote) return m_remote->Output();
-    if (m_local) return m_local->Output();
+    if (auto remote = Remote()) return remote->Output();
+    if (auto local = Local()) return local->Output();
     return nullptr;
 }
 
 POINT DesktopCaptureSource::CursorPosition() const {
-    if (m_remote) return m_remote->CursorPosition();
-    if (m_local) return m_local->CursorPosition();
+    if (auto remote = Remote()) return remote->CursorPosition();
+    if (auto local = Local()) return local->CursorPosition();
     return {-1, -1};
 }
 
 bool DesktopCaptureSource::HasDesktop() const {
-    if (m_remote) return m_remote->HasDesktop();
-    if (m_local) return m_local->HasDesktop();
+    if (auto remote = Remote()) return remote->HasDesktop();
+    if (auto local = Local()) return local->HasDesktop();
     return false;
 }
 

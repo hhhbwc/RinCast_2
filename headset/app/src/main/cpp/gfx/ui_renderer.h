@@ -2,7 +2,7 @@
 // Coordinates are panel pixels, origin top-left.
 #pragma once
 
-#include <map>
+#include <unordered_map>
 #include <string>
 #include <vector>
 
@@ -61,9 +61,9 @@ class Font {
     Texture m_text, m_icons, m_keys;
     float m_size = 56, m_iconSize = 64, m_padding = 8, m_keysSize = 56;
     float m_ascent[3] = {}, m_descent[3] = {};
-    std::map<uint32_t, GlyphInfo> m_glyphs[3];
-    std::map<uint32_t, float> m_kerning[3];
-    std::map<std::string, GlyphInfo> m_iconMap;
+    std::unordered_map<uint32_t, GlyphInfo> m_glyphs[3];
+    std::unordered_map<uint32_t, float> m_kerning[3];
+    std::unordered_map<std::string, GlyphInfo> m_iconMap;
 };
 
 // Decodes the next UTF-8 code point.
@@ -89,6 +89,10 @@ class UiRenderer {
                 Align align = Align::Left);
     float WrapText(const std::string& text, const Rect& r, float size, const Color& c, Face face, float lineHeight,
                    Align align = Align::Left);
+    std::vector<std::string> WrapLines(const std::string& text, float maxWidth, float size, Face face, float lineHeight,
+                                       float maxHeight = 0.f) const;
+    float DrawWrappedLines(const std::vector<std::string>& lines, const Rect& r, float size, const Color& c, Face face,
+                           float lineHeight, Align align = Align::Left);
     void Icon(const std::string& name, float cx, float cy, float size, const Color& c);
     void Image(GLuint texture, const Rect& r, float radius, const Color& tint = {});
     // Part of an image (uv 0..1), tinted: icons and emoji from a sheet.
@@ -120,6 +124,8 @@ class UiRenderer {
     };
     void Quad(const Rect& r, float u0, float v0, float u1, float v1, float kind, const Color& c0, const Color& c1,
               float radius, float border, float extra, float arcStart = 0, float arcSweep = 0);
+    void QuadLinear(const Rect& r, float u0, float v0, float u1, float v1, float kind, const float lc0[4],
+                    const float lc1[4], float radius, float border, float extra, float arcStart = 0, float arcSweep = 0);
     void Flush();
     void SetTexture(GLuint tex);
 

@@ -136,7 +136,13 @@ bool App::Init() {
         OpenStreamerLogLocked(true);
     }
     rc::SetLogSink(FileLogSink);
-    RC_LOGI("RinCast Streamer %s (%s) starting on %s", Version().c_str(), RINCAST_BUILD_ID, WindowsVersion().c_str());
+    RC_LOGI("RinCast Streamer %s (%s) starting on %s (supervised=%d, captureHostConfigured=%d)", Version().c_str(),
+            RINCAST_BUILD_ID, WindowsVersion().c_str(), int(m_supervised),
+            int([&] {
+                std::wstring p;
+                uint8_t n[16]{};
+                return input::GetCaptureHostConfig(p, n);
+            }()));
     RC_LOGI("PC settings loaded: %s", PcSettingsForLog(settings).dump().c_str());
     if (!settings.recordLogs) RC_LOGI("Diagnostic log recording is disabled in settings");
     if (m_supervised) {
@@ -226,6 +232,13 @@ void App::Shutdown() {
         toJoin.swap(m_asyncThreads);
     }
     {
+        // The level meter is the one thing that pushes to the UI on its own schedule.
+        std::lock_guard lock(m_audioMeterMutex);
+        m_audioMeterWanted = false;
+        m_audioMeterStop.store(true, std::memory_order_relaxed);
+        if (m_audioMeterThread.joinable()) m_audioMeterThread.join();
+    }
+    {
         std::lock_guard lock(m_uiMutex);
         m_uiSink = nullptr;
     }
@@ -236,6 +249,7 @@ void App::Shutdown() {
     m_cloud.Stop();
     // Stop active sessions (and their VrStream threads) before unmapping VrBridgeHost
     // shared memory and closing FrameEvent, so no VR thread dereferences unmapped memory.
+    m_bridge.SetHapticHandler(nullptr);
     m_server.Stop();
     m_bridge.Stop();
     for (auto& task : toJoin) {
@@ -309,8 +323,69 @@ void App::PushUi(const json& message) {
     if (sink) sink(message.dump());
 }
 
+// How often the Audio page's meters are read out: often enough for a meter to look live.
+constexpr int kAudioMeterPeriodMs = 50;
+
+void App::SetAudioMeterWanted(bool wanted) {
+    {
+        std::lock_guard lock(m_audioMeterMutex);
+        m_audioMeterWanted = wanted;
+    }
+    UpdateAudioMeter();
+}
+
+bool App::ShuttingDown() {
+    std::lock_guard lock(m_asyncMutex);
+    return m_shuttingDown;
+}
+
+// Starts the read-out when the Audio page is open during a stream, and signals it to stop
+// otherwise. Stopping is only signalled here, so a session ending never waits on it; the
+// thread is joined when a new one is about to start, or at shutdown.
+void App::UpdateAudioMeter() {
+    std::lock_guard lock(m_audioMeterMutex);
+    const bool run = m_audioMeterWanted && m_streaming.load(std::memory_order_relaxed) && !ShuttingDown();
+    const bool running = m_audioMeterThread.joinable() && !m_audioMeterStop.load(std::memory_order_relaxed);
+    if (run == running) return;
+    if (!run) {
+        m_audioMeterStop.store(true, std::memory_order_relaxed);
+        return;
+    }
+    if (m_audioMeterThread.joinable()) m_audioMeterThread.join();
+    m_audioMeterStop.store(false, std::memory_order_relaxed);
+    try {
+        m_audioMeterThread = std::thread([this] { AudioMeterLoop(); });
+    } catch (const std::exception& e) {
+        RC_LOGW("Failed to start the audio level meter thread: %s", e.what());
+    }
+}
+
+void App::AudioMeterLoop() {
+    // Measuring is switched on here and off on the way out, so the audio threads never
+    // measure without a reader.
+    audio::MeterNeedle speaker, mic;
+    const int64_t startedNs = rc::NowNs();
+    audio::SetLevelMetersEnabled(true);
+    RC_LOGI("Audio levels: the Audio page opened the live meters (read out every %d ms)", kAudioMeterPeriodMs);
+    int64_t lastNs = rc::NowNs();
+    while (!m_audioMeterStop.load(std::memory_order_relaxed)) {
+        rc::SleepMs(kAudioMeterPeriodMs);
+        if (m_audioMeterStop.load(std::memory_order_relaxed)) break;
+        const int64_t nowNs = rc::NowNs();
+        const float dtNs = float(std::max(0LL, nowNs - lastNs));
+        lastNs = nowNs;
+        PushUi({{"type", "audioLevel"},
+                {"speaker", speaker.Step(audio::TakeSpeakerPeak(), dtNs)},
+                {"mic", mic.Step(audio::TakeMicPeak(), dtNs)}});
+    }
+    audio::SetLevelMetersEnabled(false);
+    audio::ResetLevelMeters();
+    RC_LOGI("Audio levels: live meters closed after %.1f s", double(rc::NowNs() - startedNs) / 1e9);
+}
+
 void App::OnSessionStarted(ClientSession* session) {
     m_streaming = true;
+    UpdateAudioMeter();
     // A19 audit #13: the PC answered the approval prompt, but the wearer was still
     // showing "waiting for approval" with no idea the PC had clicked. The asking
     // device has no session of its own until now, so the answer goes out on the one
@@ -352,15 +427,13 @@ void App::OnSessionStarted(ClientSession* session) {
         m_pendingApproval = nullptr;
     }
     PushUi({{"type", "session"}, {"connected", true}, {"deviceName", session->DeviceName()}});
-    if (SettingsStore::Get().Snapshot().preventSleep)
-        SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
 }
 
 void App::OnSessionEnded(ClientSession* session, const std::string& reason) {
     m_streaming = false;
+    UpdateAudioMeter();
     FaceShare::Get().Clear();
     PushUi({{"type", "session"}, {"connected", false}, {"reason", reason}, {"deviceName", session->DeviceName()}});
-    SetThreadExecutionState(ES_CONTINUOUS);
 }
 
 void App::OnVrStateChanged(const std::string& state, const std::string& producer, const std::string& app) {
@@ -415,6 +488,7 @@ json App::StateJson() {
           {"vpnAddresses", vpnAddresses},
           {"firewall", FirewallJson()},
           {"elevated", IsElevated()},
+          {"captureHostConnected", input::IsCaptureHostConnected()},
           {"inputBlocked", input::InputBlocked()},
           {"port", m_server.Port()}}},
     };
@@ -468,10 +542,22 @@ json App::FirewallJson() {
 }
 
 void App::Tick() {
+    static int captureHostCheckTicks = 0;
+    if (!input::IsCaptureHostConnected() && captureHostCheckTicks-- <= 0) {
+        captureHostCheckTicks = 5;
+        input::TryConfigureCaptureHostFromDisk(m_supervised);
+    }
     const bool blocked = input::InputBlocked();
     if (blocked != m_lastInputBlocked) {
         m_lastInputBlocked = blocked;
         PushUi({{"type", "inputState"}, {"blocked", blocked}});
+    }
+    // The service that lets RinCast control administrator windows comes and goes on its own
+    // schedule (App::Tick retries above): the home page's note about it must follow.
+    const bool captureHost = input::IsCaptureHostConnected();
+    if (captureHost != m_lastCaptureHostConnected) {
+        m_lastCaptureHostConnected = captureHost;
+        PushUi({{"type", "captureHost"}, {"connected", captureHost}});
     }
     if (m_firewallTicks-- <= 0) {
         m_firewallTicks = 10;
@@ -544,6 +630,19 @@ std::string App::ApplySettingSideEffects(const json& changed) {
                            s.externalEyeInvertX, s.externalEyeInvertY,
                            s.externalEyeOffsetX, s.externalEyeOffsetY,
                            s.externalEyeGainX, s.externalEyeGainY);
+        const OscEyeStatus osc = m_oscEye.Status();
+        PushUi({{"type", "oscEye"},
+                {"oscEye",
+                 {{"enabled", osc.enabled},
+                  {"listening", osc.listening},
+                  {"active", osc.active},
+                  {"port", osc.port},
+                  {"bindError", osc.bindError},
+                  {"rateHz", osc.rateHz},
+                  {"lastNormX", osc.lastNormX},
+                  {"lastNormY", osc.lastNormY},
+                  {"lastAddress", osc.lastAddress},
+                  {"unrecognizedPackets", osc.unrecognizedPackets}}}});
     }
     if (auto session = m_server.ActiveSession()) {
         session->OnSettingsChanged(changed);
@@ -761,6 +860,8 @@ void App::HandleUiMessage(const std::string& text) {
         const std::string url = m.value("url", "");
         if (url.rfind("https://", 0) == 0 || url.rfind("http://", 0) == 0)
             ShellExecuteW(nullptr, L"open", Widen(url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    } else if (type == "setAudioMeter") {
+        SetAudioMeterWanted(m.contains("on") && m["on"].is_boolean() && m["on"].get<bool>());
     }
     } catch (const std::exception& e) {
         RC_LOGW("Unhandled UI message error (%s): %s", type.c_str(), e.what());

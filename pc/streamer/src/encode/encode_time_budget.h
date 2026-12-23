@@ -24,7 +24,9 @@ inline int ChooseInitialNvencPreset(bool desktop, bool isModernRtx, int encoderE
     const double engineDivisor = encoderEngines >= 2 ? 1.7 : 1.0;
     const double effectiveLoad = (mpixPerSec * bitDepthFactor) / engineDivisor;
     if (!std::isfinite(effectiveLoad) || effectiveLoad >= 650.0) return 1;
-    if (effectiveLoad >= 340.0) return 2;
+    // 320 keeps a 72 Hz 10-bit foveated VR load (~328 Mpix/s on this class of GPU) on P2.
+    // The old 340 cut started that load at P3, then rebuilt after two slow windows.
+    if (effectiveLoad >= 320.0) return 2;
     return 3;
 }
 

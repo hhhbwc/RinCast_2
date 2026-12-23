@@ -66,7 +66,14 @@ bool QuestEyes::Read(XrContext& xr, XrTime time, float gaze[2][3], uint8_t confi
     gi.baseSpace = xr.ViewSpace();
     gi.time = time;
     XrEyeGazesFB g{XR_TYPE_EYE_GAZES_FB};
-    if (XR_FAILED(m_getGazes(m_eyes, &gi, &g))) return false;
+    const XrResult gr = m_getGazes(m_eyes, &gi, &g);
+    if (XR_FAILED(gr)) {
+        if (gr == XR_ERROR_HANDLE_INVALID) {
+            m_eyes = XR_NULL_HANDLE;
+            m_retryFrames = 120;
+        }
+        return false;
+    }
     for (int eye = 0; eye < 2; eye++) {
         if (!g.gaze[eye].isValid) continue;
         valid |= eye == 0 ? rc::kGazeLeftValid : rc::kGazeRightValid;
@@ -117,7 +124,11 @@ bool QuestFace::Read(XrContext& xr, XrTime time, rc::FaceTrackingPayload& out) {
     w.confidences = confidences;
     XrFaceExpressionInfo2FB info{XR_TYPE_FACE_EXPRESSION_INFO2_FB};
     info.time = time;
-    if (XR_SUCCEEDED(m_getWeights(m_face, &info, &w)) && w.isValid) {
+    const XrResult wr = m_getWeights(m_face, &info, &w);
+    if (wr == XR_ERROR_HANDLE_INVALID) {
+        m_face = XR_NULL_HANDLE;
+        m_retryFrames = 120;
+    } else if (XR_SUCCEEDED(wr) && w.isValid) {
         out.flags |= rc::kFaceTrackedValid;
         if (w.dataSource == XR_FACE_TRACKING_DATA_SOURCE2_AUDIO_FB) out.flags |= rc::kFaceTrackedFromAudio;
         static_assert(rc::kFaceExpressionCount == XR_FACE_EXPRESSION2_COUNT_FB);

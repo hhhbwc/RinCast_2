@@ -31,16 +31,19 @@ ComPtr<ID3DBlob> CompileShader(const char* source, const char* entry, const char
 class QuadRenderer {
    public:
     enum class Blend { Opaque, Alpha, Invert };
+    enum class HdrInput { None, ScRgbFp16, Pq10 };
 
     bool Init(ID3D11Device* device);
 
     // Draws `srv` into `rtv` (size rtWidth x rtHeight) at the destination rect
     // given in pixels. uvRotation: 0, 90, 180, 270 degrees (clockwise).
-    // When hdrToSdr is true, tonemaps linear scRGB float inputs to SDR sRGB.
+    // hdrInput selects SDR pass-through (None), linear scRGB FP16 tonemap (ScRgbFp16),
+    // or ST.2084 PQ BT.2020 tonemap (Pq10). hdrSdrWhiteLevel is the Windows SDR white
+    // multiplier (1.0 = 80 nits, clamped to [1.0, 12.5]).
     void Draw(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* srv, ID3D11RenderTargetView* rtv, UINT rtWidth,
               UINT rtHeight, float dstX, float dstY, float dstW, float dstH, Blend blend = Blend::Opaque,
-              int uvRotation = 0, float uvX = 0, float uvY = 0, float uvW = 1, float uvH = 1, bool hdrToSdr = false,
-              float hdrSdrWhiteLevel = 1.0f);
+              int uvRotation = 0, float uvX = 0, float uvY = 0, float uvW = 1, float uvH = 1,
+              HdrInput hdrInput = HdrInput::None, float hdrSdrWhiteLevel = 1.0f);
 
    private:
     struct Constants {
@@ -51,6 +54,7 @@ class QuadRenderer {
     ComPtr<ID3D11VertexShader> m_vs;
     ComPtr<ID3D11PixelShader> m_ps;
     ComPtr<ID3D11PixelShader> m_psHdr;
+    ComPtr<ID3D11PixelShader> m_psPq;
     ComPtr<ID3D11Buffer> m_cb;
     ComPtr<ID3D11SamplerState> m_linear;
     ComPtr<ID3D11BlendState> m_blendAlpha;

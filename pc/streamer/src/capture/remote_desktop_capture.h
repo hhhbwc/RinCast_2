@@ -79,9 +79,20 @@ class DesktopCaptureSource {
     bool HasDesktop() const;
 
    private:
+    // R32 P1-8: CancelIo() is the one entry another thread has here - DesktopStream::Quiet calls it
+    // from the teardown thread while the capture worker may be replacing the whole pipeline after a
+    // device loss. The objects are shared_ptr and m_ownerMutex guards the members, so the cancelling
+    // thread works on a reference of its own and can never touch a freed capture object.
+    std::shared_ptr<RemoteDesktopCapture> Remote() const;
+    std::shared_ptr<DesktopCapture> Local() const;
+
+    mutable std::mutex m_ownerMutex;
     bool m_useRemote = false;
-    std::unique_ptr<DesktopCapture> m_local;
-    std::unique_ptr<RemoteDesktopCapture> m_remote;
+    // Latched by CancelIo: an Init that starts after the stream was quieted must not rebuild a
+    // capture pipeline nobody is going to stop again.
+    bool m_cancelled = false;
+    std::shared_ptr<DesktopCapture> m_local;
+    std::shared_ptr<RemoteDesktopCapture> m_remote;
 };
 
 }  // namespace rcs

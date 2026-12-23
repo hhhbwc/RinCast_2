@@ -11,6 +11,8 @@
 #include <string>
 #include <vector>
 
+#include "keyboard_logic.h"
+
 namespace rv {
 class Assets;
 }
@@ -66,6 +68,7 @@ struct State {
     int lpage = 0;
     std::vector<std::string> erecent, efav;
     std::set<std::string> locks;
+    ImeState ime;  // the PC's input method, once the PC has said what it is
 };
 
 class Data {

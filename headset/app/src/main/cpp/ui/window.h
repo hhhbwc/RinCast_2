@@ -9,6 +9,7 @@
 #include "../gfx/gl.h"
 #include "../gfx/scene.h"
 #include "ui.h"
+#include "window_redraw_logic.h"
 
 namespace rv {
 
@@ -58,6 +59,9 @@ struct Window {
     // When the canvas was last drawn and pointed at (WindowManager::RenderCanvases), the time
     // since that its next drawing animates by, and whether it was drawn this frame.
     float lastRedrawTime = -1e9f, lastPointedTime = -1e9f, pendingDt = 0;
+    float idlePollSec = 0.1f;  // <= 0 disables periodic idle polling (event/dirty-driven only)
+    PointerActivityState lastPtrActivity;
+    PointerActivityState lastHandActivity[2];
     bool canvasRedrawn = false;
     bool layerCurrent = false;  // its compositor layer already shows the canvas, fully faded in
 
@@ -109,8 +113,6 @@ class WindowManager {
         bool valid = false;
         bool isHand = false;
         Vec3 origin, dir;
-        Quat orientation;
-        bool hasOrientation = false;
         bool triggerDown = false;
         bool triggerPressed = false;
         bool triggerReleased = false;
@@ -146,7 +148,7 @@ class WindowManager {
     int HapticHand() const { return m_hapticHand; }
 
    private:
-    void RenderChrome(Window& w, HitZone hover);
+    void RenderChrome(Window& w, HitZone hover, bool dragging);
     void PurgeRemoved();
 
     UiRenderer* m_r = nullptr;
@@ -164,9 +166,6 @@ class WindowManager {
         HitZone zone = HitZone::None;
         float distance = 1;
         Vec3 offsetLocal;     // window centre relative to the grab point, in window space
-        Quat startHandRot;    // controller orientation when drag began
-        Quat startWinRot;     // window orientation when drag began
-        bool useHandRot = false;
         float startWidth = 1;
         float startSpan = 1;
         float angle0 = 0, roll0 = 0;  // tilting
@@ -174,6 +173,8 @@ class WindowManager {
     bool m_hapticPending = false;
     int m_hapticHand = 1;
     int m_pressHand = -1;  // the hand whose press on a UI window is still held (it owns the pointer)
+    std::string m_pressWindowId;  // the window that captured the press, kept while the hand holds it
+    Vec2 m_pressPos{0, 0};        // last pointer position inside that window, in its canvas pixels
 };
 
 }  // namespace rv

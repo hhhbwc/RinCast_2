@@ -66,7 +66,19 @@ class PicoHeadset : public Headset {
     std::vector<ControllerProfile> Controllers() const override {
         // No thumbrest on any of them. The PICO 4 Ultra's controllers have two profiles: PICO's
         // own and the registered one.
+        // ROUND32 H4 (review C-4): both Ultra paths are suggested, newest spelling first, and the
+        // runtime picks the one that matches the connected controller - xr_input.cpp validates every
+        // profile and only logs (and skips) the ones it rejects, so a wrong candidate costs a log line.
+        // Order basis: the vendored header defines XR_BD_ultra_controller_interaction as a
+        // guard-only extension (openxr.h:9838-9841), so it publishes no profile path; the "_bd"
+        // suffix exists nowhere else in the tree nor in a reachable registry, while NVIDIA CloudXR
+        // (controller_hand_tracking.html, fetched 2026-12-22) serves a PICO 4 Ultra through
+        // ".../pico4_controller" and PICO's own Epic-forum answer (topic 2704893, 2026-01-27) says a
+        // pico4 binding auto-maps to Ultra and later. So: un-suffixed Ultra path first, the old
+        // "_bd" string as the private-loader fallback, then the PICO 4 paths that must work anyway.
+        // Which one a real 4U accepts is a device check (report).
         return {
+            {"/interaction_profiles/bytedance/pico_ultra_controller", XR_BD_ULTRA_CONTROLLER_INTERACTION_EXTENSION_NAME, false, true},
             {"/interaction_profiles/bytedance/pico_ultra_controller_bd", XR_BD_ULTRA_CONTROLLER_INTERACTION_EXTENSION_NAME, false, true},
             {"/interaction_profiles/bytedance/pico4s_controller", XR_BD_CONTROLLER_INTERACTION_EXTENSION_NAME, false, true},
             {"/interaction_profiles/bytedance/pico4_controller", XR_BD_CONTROLLER_INTERACTION_EXTENSION_NAME, false, true},
@@ -113,7 +125,17 @@ class PicoHeadset : public Headset {
     bool FaceSupported(const XrContext&) const override { return m_face.Supported(); }
     bool ReadFace(XrContext& xr, XrTime time, rc::FaceTrackingPayload& out) override { return m_face.Read(xr, time, out); }
     void StopFace() override { m_face.Stop(); }
-    std::vector<std::string> StartupPermissions() const override { return {}; }
+    // Hand tracking was never asked for here: the override returned nothing, so XR_EXT_hand_tracking
+    // came up with the permission ungranted and the hands stayed invisible. PICO's hand tracking is
+    // its own (PICO OS >= 5.13, Neo3 / 4 / 4 Ultra: https://developer-cn.picoxr.com/document/unity-openxr/hand-tracking/,
+    // which says the user gets a permission prompt when such an app starts) and carries PICO's
+    // vendor permission name, already declared in the manifest; the Android XR name is kept as the
+    // second entry for the PICO OS 6 / Android XR based runtime, where it is Google's dangerous
+    // permission (https://developer.android.com/develop/xr/openxr/get-started). An ungrantable name
+    // is reported denied without a dialog, so asking for both costs nothing.
+    std::vector<std::string> StartupPermissions() const override {
+        return {"com.picovr.permission.HAND_TRACKING", "android.permission.HAND_TRACKING"};
+    }
     // Eye tracking (PICO 4 Pro and Enterprise) through XR_EXT_eye_gaze_interaction.
     std::vector<std::string> GazePermissions() const override { return {"com.picovr.permission.EYE_TRACKING"}; }
     std::vector<std::string> FacePermissions() const override {

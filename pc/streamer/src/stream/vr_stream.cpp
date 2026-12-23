@@ -1,12 +1,15 @@
 #include "vr_stream.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <deque>
 #include <limits>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <utility>
 #include <vector>
@@ -14,6 +17,7 @@
 #include "foveator.h"
 #include "motion_estimator.h"
 #include "vr_diag_math.h"
+#include "vr_device_gate.h"
 #include "rc/fovea_placement.h"
 #include "rc/frame_generation.h"
 #include "rc/motion_field.h"
@@ -150,6 +154,42 @@ bool EarlyJobHandoff() {
     return enabled;
 }
 
+struct EncoderLifetime {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool active = false;
+    uint64_t drainSeq = 0;
+    uint64_t drainAck = 0;
+};
+
+std::mutex& EncoderLifetimeTableMutex() {
+    static std::mutex m;
+    return m;
+}
+
+std::map<const VrStream*, std::shared_ptr<EncoderLifetime>>& EncoderLifetimeTable() {
+    static std::map<const VrStream*, std::shared_ptr<EncoderLifetime>> table;
+    return table;
+}
+
+std::shared_ptr<EncoderLifetime> GetEncoderLifetime(const VrStream* self) {
+    std::lock_guard lock(EncoderLifetimeTableMutex());
+    auto& entry = EncoderLifetimeTable()[self];
+    if (!entry) entry = std::make_shared<EncoderLifetime>();
+    return entry;
+}
+
+std::shared_ptr<EncoderLifetime> FindEncoderLifetime(const VrStream* self) {
+    std::lock_guard lock(EncoderLifetimeTableMutex());
+    auto it = EncoderLifetimeTable().find(self);
+    return it != EncoderLifetimeTable().end() ? it->second : nullptr;
+}
+
+void EraseEncoderLifetime(const VrStream* self) {
+    std::lock_guard lock(EncoderLifetimeTableMutex());
+    EncoderLifetimeTable().erase(self);
+}
+
 }  // namespace
 
 // The full-density square follows the eyes, but only moves once they look clearly elsewhere:
@@ -277,6 +317,7 @@ VrStream::VrStream(rc::Connection* connection, VrBridgeHost* bridge, const VrStr
 
 VrStream::~VrStream() {
     Stop();
+    EraseEncoderLifetime(this);
     if (m_motionWakeEvent) {
         CloseHandle(m_motionWakeEvent);
         m_motionWakeEvent = nullptr;
@@ -285,6 +326,13 @@ VrStream::~VrStream() {
 
 
 bool VrStream::Start() {
+    if (m_thread.joinable() || m_encodeThread.joinable() || m_sendThread.joinable()) return false;
+    auto encLife = GetEncoderLifetime(this);
+    {
+        std::lock_guard lock(encLife->mutex);
+        encLife->active = true;
+        encLife->drainAck = encLife->drainSeq;
+    }
     m_running = true;
     m_sendThread = std::thread([this] { RunSender(); });
     m_encodeThread = std::thread([this] { RunEncoder(); });
@@ -292,21 +340,41 @@ bool VrStream::Start() {
     return true;
 }
 
-void VrStream::Stop() {
+void VrStream::Quiet() {
     m_running = false;
     m_sender.RequestStop();
     // Under the locks: a thread between checking m_running and waiting would miss the wake-up.
     { std::lock_guard lock(m_jobMutex); }
     { std::lock_guard lock(m_sendMutex); }
     { std::lock_guard lock(m_motionSyncMutex); }
+    if (auto encLife = FindEncoderLifetime(this)) {
+        { std::lock_guard lock(encLife->mutex); }
+        encLife->cv.notify_all();
+    }
     m_jobReady.notify_all();
     m_jobTaken.notify_all();
     m_sendCv.notify_all();
     m_motionSyncCv.notify_all();
     if (m_motionWakeEvent) SetEvent(m_motionWakeEvent);
-    if (m_thread.joinable()) m_thread.join();
+}
+
+void VrStream::Stop() {
+    Quiet();
     if (m_encodeThread.joinable()) m_encodeThread.join();
+    if (m_thread.joinable()) m_thread.join();
     if (m_sendThread.joinable()) m_sendThread.join();
+    {
+        std::lock_guard lock(m_jobMutex);
+        m_job.reset();
+        m_encoding = nullptr;
+        m_jobSinceNs.store(0, std::memory_order_relaxed);
+    }
+    {
+        std::lock_guard lock(m_sendMutex);
+        m_send.reset();
+        m_sendSinceNs.store(0, std::memory_order_relaxed);
+    }
+    m_motionHasPendingRead.store(false, std::memory_order_release);
 }
 
 static const char* ProducerName(rcvr::ProducerKind k) {
@@ -355,6 +423,7 @@ void VrStream::LogFrameFlow(int64_t now) {
         std::sort(encSorted.begin(), encSorted.end());
         const double p50 = encSorted.empty() ? 0.0 : encSorted[size_t((encSorted.size() - 1) * 50 / 100)];
         const double p95 = encSorted.empty() ? 0.0 : encSorted[size_t((encSorted.size() - 1) * 95 / 100)];
+        const double p99 = encSorted.empty() ? 0.0 : encSorted[size_t((encSorted.size() - 1) * 99 / 100)];
         const double periodMs = m_config.fps > 0 ? 1000.0 / m_config.fps : 0.0;
         char seqPart[32];
         if (seqMax) snprintf(seqPart, sizeof(seqPart), ", seq %u-%u", seqMin, seqMax);
@@ -411,9 +480,48 @@ void VrStream::LogFrameFlow(int64_t now) {
         const uint32_t sendWaitEnd = m_diagSendWaitIdx.load(std::memory_order_relaxed);
         const uint32_t sendWaitCount =
             std::min<uint32_t>(m_diagSendWaitCount.exchange(0, std::memory_order_relaxed), uint32_t(kDiagRing));
+        std::vector<double> sendWaitSorted;
+        sendWaitSorted.reserve(sendWaitCount);
         VisitDiagRing(sendWaitEnd, sendWaitCount, uint32_t(kDiagRing), [&](uint32_t idx) {
-            sendWait.Add(int64_t(m_diagSendWaitUs[idx].load(std::memory_order_relaxed)) * 1000);
+            const uint32_t us = m_diagSendWaitUs[idx].load(std::memory_order_relaxed);
+            sendWait.Add(int64_t(us) * 1000);
+            sendWaitSorted.push_back(double(us) / 1000.0);
         });
+        std::sort(sendWaitSorted.begin(), sendWaitSorted.end());
+        const double sendWaitP99 =
+            sendWaitSorted.empty() ? 0.0 : sendWaitSorted[size_t((sendWaitSorted.size() - 1) * 99 / 100)];
+        // True 1 s P99 for lockWait / convertBlock / per-frame boundary debt: same ring+sort
+        // pattern as sendWait above; the rings are written once per frame on the owning thread.
+        const auto takeDiagRingP99Ms = [](const std::array<std::atomic<uint32_t>, kDiagRing>& ring,
+                                          std::atomic<uint32_t>& idx, std::atomic<uint32_t>& count) {
+            const uint32_t end = idx.load(std::memory_order_relaxed);
+            const uint32_t n = std::min<uint32_t>(count.exchange(0, std::memory_order_relaxed), uint32_t(kDiagRing));
+            std::vector<double> vals;
+            vals.reserve(n);
+            VisitDiagRing(end, n, uint32_t(kDiagRing), [&](uint32_t slot) {
+                vals.push_back(double(ring[slot].load(std::memory_order_relaxed)) / 1000.0);
+            });
+            std::sort(vals.begin(), vals.end());
+            return vals.empty() ? 0.0 : vals[size_t((vals.size() - 1) * 99 / 100)];
+        };
+        const double lockP99 = takeDiagRingP99Ms(m_diagLockWaitUs, m_diagLockWaitIdx, m_diagLockWaitCount);
+        const double convertP99 = takeDiagRingP99Ms(m_diagConvertUs, m_diagConvertIdx, m_diagConvertCount);
+        const double debtP99 = takeDiagRingP99Ms(m_diagDebtUs, m_diagDebtIdx, m_diagDebtCount);
+        // Read-only 1 s stage-latency snapshot exported via VideoSenderStats::stageLatency.
+        // Note: wire metadata pcEncodeEndNs intentionally keeps its existing encode-end
+        // semantics (before motion-wait/sendWait) so QueueGuard input stays unchanged.
+        VideoSenderStats::StageLatencyMs stageLatency{};
+        stageLatency.captureLockMaxMs = m_diagLock1s.samples ? double(m_diagLock1s.maxNs) / 1e6 : 0.0;
+        stageLatency.convertMaxMs = m_diagConvertBlock.samples ? double(m_diagConvertBlock.maxNs) / 1e6 : 0.0;
+        stageLatency.encodeP50 = p50;
+        stageLatency.encodeP95 = p95;
+        stageLatency.encodeP99 = p99;
+        stageLatency.sendWaitP99 = sendWaitP99;
+        stageLatency.lastBoundaryDebtMs = boundaryDebtMs;
+        stageLatency.captureLockP99 = lockP99;
+        stageLatency.convertP99 = convertP99;
+        stageLatency.boundaryDebtP99 = debtP99;
+        m_sender.SetStageLatency(stageLatency);
         char holdPart[96], lockPart[96], convertPart[96], motionPart[96], sendWaitPart[96], jobReplPart[40];
         fmtAvgMax(holdPart, sizeof(holdPart), "hold", m_diagHold);
         fmtAvgMax(lockPart, sizeof(lockPart), "lock", m_diagLock1s);
@@ -421,6 +529,13 @@ void VrStream::LogFrameFlow(int64_t now) {
         fmtAvgMax(motionPart, sizeof(motionPart), "motionRead", m_diagMotionRead);
         fmtAvgMax(sendWaitPart, sizeof(sendWaitPart), "sendWait", sendWait);
         snprintf(jobReplPart, sizeof(jobReplPart), ", jobRepl %u", m_diagJobRepl);
+        char headAngPart[32] = "n/a", headLinPart[32] = "n/a", headMovePart[32] = "n/a";
+        if (m_diagHeadSampled) {
+            snprintf(headAngPart, sizeof(headAngPart), "%.0f deg/s", m_diagHeadAngMaxDeg);
+            if (m_diagHeadLinKnown)
+                snprintf(headLinPart, sizeof(headLinPart), "%.1f cm/s", m_diagHeadLinMaxCmS);
+            snprintf(headMovePart, sizeof(headMovePart), "%.1f cm", m_diagHeadMoveMaxCm);
+        }
         const uint32_t overruns1s = m_diagOverrunsPrimed ? (overruns >= m_diagOverrunsPrev ? overruns - m_diagOverrunsPrev
                                                                                          : overruns)
                                                         : 0;
@@ -428,12 +543,18 @@ void VrStream::LogFrameFlow(int64_t now) {
         RC_LOGI("rc diag 1s: game %.0f/s enc %.0f/s drop %.0f/s, halfRate %s, target %u kbps, wire %.1f Mbps, "
                 "queue %.0f ms, qp %.1f, render %ux%u enc %ux%u%s, enc p50/p95 %.1f/%.1f ms"
                 ", sendBacklog %.1f ms, overruns %u, jobAge %.1f ms, sendAge %.1f ms%s%s%s"
-                "%s%s%s%s%s%s, overruns1s %u, motionPending %u, boundaryDebt %.1f ms",
+                "%s%s%s%s%s%s, overruns1s %u, motionPending %u, boundaryDebt %.1f ms, encP99 %.1f ms, sendWaitP99 %.1f ms, lockP99=%.1f ms, convP99=%.1f ms, debtP99=%.1f ms, headAng %s, headLin %s, headMove %s",
                 s.gameFps, s.encFps, s.droppedFps, m_halfRateActive.load(std::memory_order_relaxed) ? "ON" : "OFF",
                 m_sender.TargetBitrateKbps(), s.mbps, s.queueMs, s.qp, s.srcWidth, s.srcHeight, s.encWidth, s.encHeight,
                 seqPart, p50, p95, backlogMs, overruns, jobAgeMs, sendAgeMs, arrPart, subPart, s2jPart,
                 holdPart, lockPart, convertPart, motionPart, jobReplPart, sendWaitPart, overruns1s, m_diagMotionPending,
-                boundaryDebtMs);
+                boundaryDebtMs, p99, sendWaitP99, lockP99, convertP99, debtP99,
+                headAngPart, headLinPart, headMovePart);
+        m_diagHeadAngMaxDeg = 0.f;
+        m_diagHeadLinMaxCmS = 0.f;
+        m_diagHeadMoveMaxCm = 0.f;
+        m_diagHeadSampled = false;
+        m_diagHeadLinKnown = false;
         m_diagHold = {};
         m_diagLock1s = {};
         m_diagConvertBlock = {};
@@ -624,6 +745,17 @@ void VrStream::Run() {
 
     // Three YUV targets: one the encoder reads, one waiting for it, one being converted into.
     ColorConverter converters[3];
+    auto encLife = GetEncoderLifetime(this);
+    // Destroyed before converters[3]: ensures RunEncoder() has destroyed its VideoEncoder
+    // (unregistering NVENC D3D11 resource handles) before converter textures are freed.
+    struct EncoderExitBarrier {
+        std::shared_ptr<EncoderLifetime> life;
+        ~EncoderExitBarrier() {
+            if (!life) return;
+            std::unique_lock lock(life->mutex);
+            life->cv.wait(lock, [&] { return !life->active; });
+        }
+    } encoderExitBarrier{encLife};
     Foveator foveator;
     const bool foveated = m_config.foveatedEyeWidth && m_config.foveatedEyeHeight;
     uint32_t srcWidth = 0, srcHeight = 0;  // the frame from the game
@@ -631,6 +763,7 @@ void VrStream::Run() {
     bool convertersReady = false;
     uint64_t converterGen = 0;
     uint32_t lastConfigGen = shared->configGeneration;
+    uint32_t lastFoveatorConfigGen = lastConfigGen;
     rc::HalfRateState halfRateState;
     bool motionSkipPending = false;
     // Hysteresis state for the GPU-pressure motion gate: kept stack-local to Run() so
@@ -670,6 +803,12 @@ void VrStream::Run() {
         m_diagArrivalPrevNs = 0;
         m_cadPrevSubmitNs = 0;  // A83: the next frame becomes the cadence baseline again
         motionViews.clear();  // the SRVs pin the previous generation's textures
+        for (auto& c : converters) c.ResetInputCache();
+        if (foveated && convertersReady &&
+            !foveator.Init(device, srcWidth / 2, srcHeight, encWidth / 2, encHeight, m_config.foveaSize,
+                           m_config.tenBit)) {
+            convertersReady = false;
+        }
         motion.Reset();
         m_motionHasPendingRead.store(false, std::memory_order_release);
         if (m_motionWaiters.load(std::memory_order_acquire) > 0) {
@@ -685,6 +824,7 @@ void VrStream::Run() {
         m_motionResults.Clear();
         motionPose = rcvr::BridgePose{};
         motionPreviousTimestamp = 0;
+        m_diagHeadMotion = {};
         motionPrevSubmitNs = 0;
         motionLastIntervalNs = 0;
     };
@@ -743,8 +883,15 @@ void VrStream::Run() {
         }
         if (!m_running) break;
         // Not before the encoder is about to want it; the frame waits in the bridge, the game with it.
+        const auto hasReadyBridgeFrame = [&]() -> bool {
+            const LONG64 ready = shared->latestReadySlot;
+            if (ready < 0) return false;
+            const int readySlot = int(ready & 0xFF);
+            return readySlot < rcvr::kFrameSlots && shared->slots[readySlot].state == rcvr::kSlotReady;
+        };
         int64_t frameHoldNs = -1;
-        if (streaming && !m_paused) frameHoldNs = WaitForEncoder(convertAvgNs, pollPendingMotion);
+        if (streaming && !m_paused && hasReadyBridgeFrame())
+            frameHoldNs = WaitForEncoder(convertAvgNs, pollPendingMotion);
         const int64_t now = rc::NowNs();
         // A61: dead-producer recovery and a resolution change both hand out new textures.
         if (const uint32_t generation = m_bridge->TextureGeneration(); generation != lastTextureGeneration) {
@@ -799,6 +946,29 @@ void VrStream::Run() {
         if (slot >= rcvr::kFrameSlots) continue;
         rcvr::FrameSlot& fs = shared->slots[slot];
         if (InterlockedCompareExchange(&fs.state, rcvr::kSlotReading, rcvr::kSlotReady) != rcvr::kSlotReady) continue;
+        float headAngDeg = -1.f;
+        float headLinCmS = -1.f;
+        float headMoveCm = -1.f;
+        {
+            rcvr::TrackingSnapshot tracking{};
+            const bool haveTracking = rcvr::ReadTracking(shared, tracking);
+            const HeadMotionSample head = SampleHeadMotion(
+                m_diagHeadMotion, haveTracking && (tracking.flags & rc::kTrackHmdValid), tracking.hmd.position,
+                tracking.hmd.orientation, tracking.hmd.linearVelocity, tracking.hmd.angularVelocity,
+                tracking.receivedPcNs);
+            if (head.valid) {
+                m_diagHeadSampled = true;
+                headAngDeg = head.angDegS;
+                headMoveCm = head.moveCm;
+                if (head.linKnown) {
+                    m_diagHeadLinKnown = true;
+                    headLinCmS = head.linCmS;
+                    if (headLinCmS > m_diagHeadLinMaxCmS) m_diagHeadLinMaxCmS = headLinCmS;
+                }
+                if (headAngDeg > m_diagHeadAngMaxDeg) m_diagHeadAngMaxDeg = headAngDeg;
+                if (headMoveCm > m_diagHeadMoveMaxCm) m_diagHeadMoveMaxCm = headMoveCm;
+            }
+        }
         // A61: a restarted producer's counter runs backwards. Read only after a successful
         // CAS: before it, the slot's index is whatever the last wake already consumed.
         if (lastFrameIndex != 0 && fs.frameIndex <= lastFrameIndex) {
@@ -881,6 +1051,15 @@ void VrStream::Run() {
             lastConfigGen = currentConfigGen;
             motionViews.clear();
         }
+        if (currentConfigGen != lastFoveatorConfigGen) {
+            lastFoveatorConfigGen = currentConfigGen;
+            for (auto& c : converters) c.ResetInputCache();
+            if (foveated && convertersReady &&
+                !foveator.Init(device, srcWidth / 2, srcHeight, encWidth / 2, encHeight, m_config.foveaSize,
+                               m_config.tenBit)) {
+                convertersReady = false;
+            }
+        }
         D3D11_TEXTURE2D_DESC desc;
         tex->GetDesc(&desc);
         if (!firstFrameLogged) {
@@ -913,6 +1092,31 @@ void VrStream::Run() {
                 InterlockedExchange(&fs.state, rcvr::kSlotFree);
                 continue;
             }
+            if (converterGen > 0) {
+                // Release NVENC's registered handles to the previous converter textures
+                // before c.Init() destroys and recreates them.
+                uint64_t targetDrain = 0;
+                {
+                    std::lock_guard lock(encLife->mutex);
+                    targetDrain = ++encLife->drainSeq;
+                }
+                {
+                    std::lock_guard lock(m_jobMutex);
+                    m_job = EncodeJob{};
+                    m_jobSinceNs.store(0, std::memory_order_relaxed);
+                }
+                m_jobReady.notify_one();
+                {
+                    std::unique_lock lock(encLife->mutex);
+                    encLife->cv.wait(lock, [&] {
+                        return !m_running || !encLife->active || encLife->drainAck >= targetDrain;
+                    });
+                }
+                if (!m_running) {
+                    InterlockedExchange(&fs.state, rcvr::kSlotFree);
+                    break;
+                }
+            }
             bool ok = true;
             ++converterGen;
             for (auto& c : converters) ok = ok && c.Init(device, encWidth, encHeight, m_config.tenBit, true);
@@ -939,32 +1143,9 @@ void VrStream::Run() {
             m_motionGridPrev.clear();
             m_motionResults.Clear();
         }
-        ComPtr<IDXGIKeyedMutex> mutex;
-        tex->QueryInterface(IID_PPV_ARGS(&mutex));
-        // G10.3: time the keyed-mutex acquire (observation only - timeout and the
-        // success/failure decision are untouched). A long acquire is the direct sign
-        // the driver still holds the shared texture, which used to be invisible.
-        const int64_t lockWaitStart = rc::NowNs();
-        const bool lockOk = !mutex || rcvr::AcquireKeyed(mutex.Get(), 100);
-        // A83 phase M (reading only): this frame's OWN acquire wait, for the flush line -
-        // the 10 s avg/max below cannot attribute a single late frame. Timeout (100) and
-        // the success decision untouched. -1 = no keyed mutex, printed n/a.
-        int64_t frameLockWaitNs = -1;
-        if (mutex) {
-            const int64_t waited = rc::NowNs() - lockWaitStart;
-            frameLockWaitNs = waited;
-            ++m_diagLockSamples;
-            m_diagLockSumNs += waited;
-            if (waited > m_diagLockMaxNs) m_diagLockMaxNs = waited;
-            m_diagLock1s.Add(waited);
-        }
-        if (!lockOk) {
-            WarnEvery5s("VR frame dropped: the driver kept the frame locked for over 100 ms");
-            InterlockedExchange(&fs.state, rcvr::kSlotFree);
-            continue;
-        }
         // On a narrow path a clean image at half the frames beats a smeared one at all of
         // them: the headset keeps reprojecting the last frame to the current head pose.
+        // Decide before acquiring IDXGIKeyedMutex so skipped frames never stall on the driver.
         const uint32_t target = m_sender.TargetBitrateKbps();
         const double bitsPerPixel = target * 1000.0 / (double(encWidth) * encHeight * m_config.fps);
         const bool halfRateBefore = halfRateState.active;
@@ -977,8 +1158,61 @@ void VrStream::Run() {
         m_halfRateActive.store(halfRate, std::memory_order_relaxed);
         if (halfRateState.skipNext) {
             if (asyncMotion) motionSkipPending = true;
-            if (mutex) mutex->ReleaseSync(0);
             lastFrameIndex = fs.frameIndex;
+            InterlockedExchange(&fs.state, rcvr::kSlotFree);
+            continue;
+        }
+        ComPtr<IDXGIKeyedMutex> mutex;
+        tex->QueryInterface(IID_PPV_ARGS(&mutex));
+        // G10.3: time the keyed-mutex acquire (observation only - timeout and the
+        // success/failure decision are untouched). A long acquire is the direct sign
+        // the driver still holds the shared texture, which used to be invisible.
+        // The encoder uses this same multithread-protected device. AcquireSync waits
+        // for the device lock before its timeout starts, so the encoder stays off the
+        // device until this acquire returns or the 100 ms budget is spent.
+        const int64_t lockWaitStart = rc::NowNs();
+        bool deviceGateHeld = false;
+        bool lockOk = true;
+        if (mutex) {
+            const VrKeyedGateAcquire gateAcquire =
+                AcquireKeyedWithGate(m_vrD3dGate, mutex.Get(), kVrDeviceGateBudgetMs);
+            deviceGateHeld = gateAcquire.gateHeld;
+            lockOk = gateAcquire.acquired;
+        }
+        // A83 phase M (reading only): this frame's OWN acquire wait, for the flush line -
+        // the 10 s avg/max below cannot attribute a single late frame. The 100 ms budget
+        // covers both the encoder gate and the keyed-mutex acquire. -1 = no keyed mutex,
+        // printed n/a.
+        int64_t frameLockWaitNs = -1;
+        if (mutex) {
+            const int64_t waited = rc::NowNs() - lockWaitStart;
+            frameLockWaitNs = waited;
+            ++m_diagLockSamples;
+            m_diagLockSumNs += waited;
+            if (waited > m_diagLockMaxNs) m_diagLockMaxNs = waited;
+            m_diagLock1s.Add(waited);
+            const uint32_t lwIdx = uint32_t(m_diagLockWaitIdx.fetch_add(1, std::memory_order_relaxed) % kDiagRing);
+            m_diagLockWaitUs[lwIdx].store(uint32_t(std::max<int64_t>(0, waited) / 1000),
+                                          std::memory_order_relaxed);
+            m_diagLockWaitCount.fetch_add(1, std::memory_order_relaxed);
+            if (waited > 20'000'000 && now - m_diagHeadAngLogNs >= 1'000'000'000LL) {
+                m_diagHeadAngLogNs = now;
+                if (headAngDeg < 0.f) {
+                    RC_LOGI("VR lock wait %.1f ms, head angular n/a, linear n/a, move n/a", double(waited) / 1e6);
+                } else if (headLinCmS < 0.f) {
+                    RC_LOGI("VR lock wait %.1f ms, head angular %.0f deg/s, linear n/a, move %.1f cm",
+                            double(waited) / 1e6, headAngDeg, headMoveCm);
+                } else {
+                    RC_LOGI("VR lock wait %.1f ms, head angular %.0f deg/s, linear %.1f cm/s, move %.1f cm",
+                            double(waited) / 1e6, headAngDeg, headLinCmS, headMoveCm);
+                }
+            }
+        }
+        if (deviceGateHeld) m_vrD3dGate.unlock();
+        if (!lockOk) {
+            WarnEvery5s(deviceGateHeld
+                            ? "VR frame dropped: the driver kept the frame locked for over 100 ms"
+                            : "VR frame dropped: the encoder kept the graphics device for over 100 ms");
             InterlockedExchange(&fs.state, rcvr::kSlotFree);
             continue;
         }
@@ -1069,6 +1303,10 @@ void VrStream::Run() {
         m_motionHasPendingRead.store(motion.HasPendingRead(), std::memory_order_release);
         const int64_t convertBlockNs = rc::NowNs() - convertStart;
         m_diagConvertBlock.Add(convertBlockNs);
+        const uint32_t cvIdx = uint32_t(m_diagConvertIdx.fetch_add(1, std::memory_order_relaxed) % kDiagRing);
+        m_diagConvertUs[cvIdx].store(uint32_t(std::max<int64_t>(0, convertBlockNs) / 1000),
+                                     std::memory_order_relaxed);
+        m_diagConvertCount.fetch_add(1, std::memory_order_relaxed);
 
         const rcvr::FrameSlot slotCopy = fs;
         InterlockedExchange(&fs.state, rcvr::kSlotFree);
@@ -1195,6 +1433,19 @@ void VrStream::Run() {
 }
 
 void VrStream::RunEncoder() {
+    auto encLife = GetEncoderLifetime(this);
+    // Declared before `encoder` so it runs strictly after ~VideoEncoder() completes.
+    struct EncoderLifetimeGuard {
+        std::shared_ptr<EncoderLifetime> life;
+        ~EncoderLifetimeGuard() {
+            if (!life) return;
+            {
+                std::lock_guard lock(life->mutex);
+                life->active = false;
+            }
+            life->cv.notify_all();
+        }
+    } encoderLifetimeGuard{encLife};
     ScopedCoInit com;
     DWORD taskIndex = 0;
     HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIndex);
@@ -1229,6 +1480,30 @@ void VrStream::RunEncoder() {
     rcs::PresetLatencyGate presetLatencyGate;
     EncodedFrame out;
     std::vector<uint8_t> frameMeta;
+    // MF encoders with a 1-2 frame pipeline emit startup priming outputs whose pixels come
+    // from the first job's texture, so one Encode() call can return the output of an older
+    // job. Carry a FIFO of unreturned jobs so pose and timestamps always describe the
+    // pixels actually in the bitstream; a priming output (timestamp ~0) reuses the first
+    // job's metadata.
+    struct PendingEncoded {
+        std::vector<uint8_t> meta;
+        uint64_t encodeSeq = 0;  // 0-based Encode() call index since this encoder was created
+        uint64_t frameIndex = 0;
+        int64_t headsetTargetNs = 0;
+        bool motionQueued = false;
+        int64_t predictedDisplayPcNs = 0;
+        bool predictedDisplayExact = false;
+        bool predictedDisplayClockValid = false;
+        bool predictedDisplayTrackHit = false;
+        int64_t submitToJobNs = -1;
+        int64_t lockWaitNs = -1;
+        int64_t holdNs = -1;
+        int64_t convertBlockNs = -1;
+        int64_t motionReadNs = -1;
+    };
+    std::deque<PendingEncoded> pendingMeta;
+    std::optional<PendingEncoded> firstJobMeta;
+    uint64_t nextEncodeSeq = 0;
     while (m_running) {
         EncodeJob job;
         {
@@ -1244,6 +1519,39 @@ void VrStream::RunEncoder() {
             m_encodeStartNs = rc::NowNs();
         }
         m_jobTaken.notify_one();
+        if (!job.yuv) {
+            std::unique_lock<std::timed_mutex> d3dGate(m_vrD3dGate, std::defer_lock);
+            while (!d3dGate.owns_lock()) {
+                if (d3dGate.try_lock()) break;
+                if (d3dGate.try_lock_for(std::chrono::milliseconds(kVrDeviceGateBudgetMs))) break;
+            }
+            nextEncodeSeq = 0;
+            pendingMeta.clear();
+            firstJobMeta.reset();
+            encoder.reset();
+            encWidth = 0;
+            encHeight = 0;
+            srcW = 0;
+            srcH = 0;
+            encFormat = DXGI_FORMAT_UNKNOWN;
+            encConverterGen = 0;
+            {
+                std::lock_guard lock(encLife->mutex);
+                encLife->drainAck = encLife->drainSeq;
+            }
+            encLife->cv.notify_all();
+            continue;
+        }
+        // Held across encoder rebuild and Encode: both use the VR device, and the
+        // capture thread will not call AcquireSync until this section ends. The wait
+        // is bounded so a stuck acquire cannot pin this thread, including during Stop.
+        std::unique_lock<std::timed_mutex> d3dGate(m_vrD3dGate, std::defer_lock);
+        if (!d3dGate.try_lock() && !d3dGate.try_lock_for(std::chrono::milliseconds(kVrDeviceGateBudgetMs))) {
+            WarnEvery5s("VR frame dropped: the capture thread kept the graphics device for over 100 ms");
+            std::lock_guard lock(m_jobMutex);
+            m_encoding = nullptr;
+            continue;
+        }
         // A62: the NVENC backend caches nvEncRegisterResource per input texture pointer.
         // Those registrations live exactly as long as the converter outputs do, so the
         // encoder must be rebuilt whenever the converters were rebuilt - and they are
@@ -1277,6 +1585,11 @@ void VrStream::RunEncoder() {
             ec.cappedVbr = m_config.cappedVbr;
             ec.fillMode = m_config.fillMode;
             if (appliedPreset > 0) ec.preset = appliedPreset;
+            // Release the previous NVENC session and its registered D3D11 resources before opening a new one.
+            nextEncodeSeq = 0;
+            pendingMeta.clear();
+            firstJobMeta.reset();
+            encoder.reset();
             encoder = CreateEncoder(device, m_bridge->VendorId(), ec);
             if (encoder) {
                 appliedPreset = encoder->Preset();
@@ -1297,6 +1610,7 @@ void VrStream::RunEncoder() {
                 const HRESULT remHr = device->GetDeviceRemovedReason();
                 if (FAILED(remHr)) RC_LOGE("VR encoder init: D3D11 device removed (0x%08lX)", static_cast<unsigned long>(remHr));
                 WarnEvery5s("VR frame dropped: the encoder didn't start");
+                d3dGate.unlock();
                 rc::SleepMs(500);
                 continue;
             }
@@ -1352,10 +1666,14 @@ void VrStream::RunEncoder() {
             const HRESULT remHr = device->GetDeviceRemovedReason();
             if (FAILED(remHr)) RC_LOGE("VR encode: D3D11 device removed (0x%08lX)", static_cast<unsigned long>(remHr));
             WarnEvery5s("VR frame dropped: encoding failed; restarting the encoder");
+            nextEncodeSeq = 0;
+            pendingMeta.clear();
+            firstJobMeta.reset();
             encoder.reset();
             continue;
         }
         const int64_t encEnd = rc::NowNs();
+        d3dGate.unlock();
         const bool recovery = m_sender.TakeRecovery();
         m_flowEncoded++;
         m_diagEncoded.fetch_add(1, std::memory_order_relaxed);
@@ -1377,6 +1695,9 @@ void VrStream::RunEncoder() {
                     if (!encoder->LowerPreset()) {
                         RC_LOGW("VR: NVENC preset reconfiguration refused; rebuilding encoder once at P%d", next);
                         appliedPreset = next;
+                        nextEncodeSeq = 0;
+                        pendingMeta.clear();
+                        firstJobMeta.reset();
                         encoder.reset();
                         presetEncodeMs.clear();
                         presetWindowStartNs = 0;
@@ -1392,28 +1713,65 @@ void VrStream::RunEncoder() {
             }
         }
 
-        rc::VrFrameMetadata meta{};
-        meta.trackingTimestampNs = job.headsetTargetNs;
-        std::memcpy(meta.renderPose.orientation, job.renderOrientation, sizeof(job.renderOrientation));
-        std::memcpy(meta.renderPose.position, job.renderPosition, sizeof(job.renderPosition));
-        std::memcpy(meta.fovTan, job.fovTan, sizeof(meta.fovTan));
-        meta.ipd = shared->config.ipd;
-        meta.eyeWidth = job.srcWidth / 2;
-        meta.eyeHeight = job.srcHeight;
-        meta.pcSubmitNs = job.submitPcNs;
-        meta.pcEncodeStartNs = encStart;
-        meta.pcEncodeEndNs = encEnd;
-        frameMeta.assign(reinterpret_cast<const uint8_t*>(&meta), reinterpret_cast<const uint8_t*>(&meta) + sizeof(meta));
-        if (job.foveated) {
-            rc::VrFoveationMetadata fm{};
-            std::memcpy(fm.foveaStart, job.foveaStart, sizeof(fm.foveaStart));
-            frameMeta.insert(frameMeta.end(), reinterpret_cast<const uint8_t*>(&fm), reinterpret_cast<const uint8_t*>(&fm) + sizeof(fm));
+        PendingEncoded encoded;
+        {
+            rc::VrFrameMetadata meta{};
+            meta.trackingTimestampNs = job.headsetTargetNs;
+            std::memcpy(meta.renderPose.orientation, job.renderOrientation, sizeof(job.renderOrientation));
+            std::memcpy(meta.renderPose.position, job.renderPosition, sizeof(job.renderPosition));
+            std::memcpy(meta.fovTan, job.fovTan, sizeof(meta.fovTan));
+            meta.ipd = shared->config.ipd;
+            meta.eyeWidth = job.srcWidth / 2;
+            meta.eyeHeight = job.srcHeight;
+            meta.pcSubmitNs = job.submitPcNs;
+            meta.pcEncodeStartNs = encStart;
+            meta.pcEncodeEndNs = encEnd;
+            encoded.meta.assign(reinterpret_cast<const uint8_t*>(&meta),
+                                reinterpret_cast<const uint8_t*>(&meta) + sizeof(meta));
+            if (job.foveated) {
+                rc::VrFoveationMetadata fm{};
+                std::memcpy(fm.foveaStart, job.foveaStart, sizeof(fm.foveaStart));
+                encoded.meta.insert(encoded.meta.end(), reinterpret_cast<const uint8_t*>(&fm),
+                                    reinterpret_cast<const uint8_t*>(&fm) + sizeof(fm));
+            }
+            encoded.frameIndex = job.frameIndex;
+            encoded.headsetTargetNs = job.headsetTargetNs;
+            encoded.motionQueued = job.motionQueued;
+            encoded.predictedDisplayPcNs = job.predictedDisplayPcNs;
+            encoded.predictedDisplayExact = job.predictedDisplayExact;
+            encoded.predictedDisplayClockValid = job.predictedDisplayClockValid;
+            encoded.predictedDisplayTrackHit = job.predictedDisplayTrackHit;
+            encoded.submitToJobNs = job.submitToJobNs;
+            encoded.lockWaitNs = job.lockWaitNs;
+            encoded.holdNs = job.holdNs;
+            encoded.convertBlockNs = job.convertBlockNs;
+            encoded.motionReadNs = job.motionReadNs;
         }
-        if (m_config.motionField && job.motionQueued && !SkipMotionWait())
-            WaitForMotionField(job.frameIndex, job.headsetTargetNs);
+        encoded.encodeSeq = nextEncodeSeq++;
+        pendingMeta.push_back(std::move(encoded));
+        if (!firstJobMeta) firstJobMeta = pendingMeta.back();
+        const bool primingOutput = out.timestamp == ~uint64_t(0);
+        PendingEncoded matched;
+        if (primingOutput && firstJobMeta) {
+            matched = *firstJobMeta;
+            matched.motionQueued = false;  // already consumed on the first output; don't wait twice
+        } else if (!pendingMeta.empty()) {
+            // Encoders stamp each output with the 0-based sequence of the job that produced
+            // it. A frame the pipeline dropped silently leaves its older FIFO entry behind,
+            // so drop stale entries instead of handing this output another frame's pose.
+            while (pendingMeta.size() > 1 && pendingMeta.front().encodeSeq < out.timestamp)
+                pendingMeta.pop_front();
+            matched = std::move(pendingMeta.front());
+            pendingMeta.pop_front();
+        } else if (firstJobMeta) {
+            matched = *firstJobMeta;
+        }
+        frameMeta = std::move(matched.meta);
+        if (m_config.motionField && matched.motionQueued && !SkipMotionWait())
+            WaitForMotionField(matched.frameIndex, matched.headsetTargetNs);
         bool motionRejectedOversize = false;
-        rc::AttachMotionField(m_config.motionField, m_motionResults, job.frameIndex, job.headsetTargetNs, frameMeta,
-                              &motionRejectedOversize);
+        rc::AttachMotionField(m_config.motionField, m_motionResults, matched.frameIndex, matched.headsetTargetNs,
+                              frameMeta, &motionRejectedOversize);
         if (motionRejectedOversize)
             WarnEvery5s("VR motion field omitted: metadata exceeds the uint16 wire limit");
         m_diagMotionRequests.fetch_add(1, std::memory_order_release);
@@ -1424,17 +1782,17 @@ void VrStream::RunEncoder() {
         send.encodeMs = rc::NsToMs(encEnd - encStart);
         // A55: the producer counts in 64 bits, the wire's diag seq field is 32 bits by design
         // (it is a wrapping sequence number). Say so instead of letting the compiler warn.
-        send.frameIndex = static_cast<uint32_t>(job.frameIndex);  // ROUND19 T1: pass the existing counter through
+        send.frameIndex = static_cast<uint32_t>(matched.frameIndex);  // ROUND19 T1: pass the existing counter through
         send.recovery = recovery;
-        send.predictedDisplayPcNs = job.predictedDisplayPcNs;  // A26: the flush gate judges this
-        send.predictedDisplayExact = job.predictedDisplayExact;  // A75: the flush log line names it
-        send.predictedDisplayClockValid = job.predictedDisplayClockValid;
-        send.predictedDisplayTrackHit = job.predictedDisplayTrackHit;
-        send.submitToJobNs = job.submitToJobNs;  // A83 phase M: the flush line reports this frame's own upstream ages
-        send.lockWaitNs = job.lockWaitNs;
-        send.holdNs = job.holdNs;
-        send.convertBlockNs = job.convertBlockNs;
-        send.motionReadNs = job.motionReadNs;
+        send.predictedDisplayPcNs = matched.predictedDisplayPcNs;  // A26: the flush gate judges this
+        send.predictedDisplayExact = matched.predictedDisplayExact;  // A75: the flush log line names it
+        send.predictedDisplayClockValid = matched.predictedDisplayClockValid;
+        send.predictedDisplayTrackHit = matched.predictedDisplayTrackHit;
+        send.submitToJobNs = matched.submitToJobNs;  // A83 phase M: the flush line reports this frame's own upstream ages
+        send.lockWaitNs = matched.lockWaitNs;
+        send.holdNs = matched.holdNs;
+        send.convertBlockNs = matched.convertBlockNs;
+        send.motionReadNs = matched.motionReadNs;
         {
             // The one before still going out (a paced send): wait, a dropped frame would break
             // the ones referencing it.
@@ -1468,6 +1826,7 @@ void VrStream::RunSender() {
     HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIndex);
     if (mmcss) AvSetMmThreadPriority(mmcss, AVRT_PRIORITY_HIGH);
     bool firstSent = false;
+    int64_t socketRefusedProbeUntilNs = 0;
     while (m_running) {
         // A87/A99: VideoSender::m_guard is not locked, so the tier's new queue-brake
         // line is installed here on the sender's own thread. The encoder thread reads
@@ -1605,9 +1964,20 @@ void VrStream::RunSender() {
             continue;
         }
         if (!m_sender.Send(send.frame, send.meta.data(), uint16_t(send.meta.size()), send.flags, send.encodeMs, send.recovery)) {
+            const SendFailureKind fail = m_sender.LastSendFailure();
+            if (fail == SendFailureKind::Stopping) break;
             m_staleFlush.chainBroken = true;
-            m_sender.RequestKeyframe();
-            if (send.frame.keyframe) m_sender.NotifyOversizeKeyframe();
+            if (fail == SendFailureKind::SocketRefused) {
+                const int64_t failNow = rc::NowNs();
+                if (rc::ShouldProbeSocketRefusedKeyframe(send.frame.keyframe || send.recovery, failNow,
+                                                         socketRefusedProbeUntilNs)) {
+                    m_sender.RequestKeyframe();
+                }
+                m_staleFlush.keyframeSuppressUntilNs = failNow + rc::kSocketRefusedBackoffNs;
+            } else if (fail == SendFailureKind::OversizeOrInvalid) {
+                m_sender.RequestKeyframe();
+                if (send.frame.keyframe) m_sender.NotifyOversizeKeyframe();
+            }
             continue;
         }
         // ROUND19 T1: feed the diag window (telemetry only; relaxed stores, the same cost
@@ -1620,6 +1990,11 @@ void VrStream::RunSender() {
             m_diagEncUs[idx].store(uint32_t(send.encodeMs * 1000.0 + 0.5), std::memory_order_relaxed);
             m_diagSeqRing[idx].store(send.frameIndex, std::memory_order_relaxed);
             m_diagEncCount.fetch_add(1, std::memory_order_relaxed);
+            // Per-frame boundary-debt sample for the true 1 s debt P99.
+            const uint32_t dIdx = uint32_t(m_diagDebtIdx.fetch_add(1, std::memory_order_relaxed) % kDiagRing);
+            m_diagDebtUs[dIdx].store(
+                uint32_t(std::max<int64_t>(0, m_sender.BoundaryDebtNs()) / 1000), std::memory_order_relaxed);
+            m_diagDebtCount.fetch_add(1, std::memory_order_relaxed);
         }
         if (!firstSent) {
             firstSent = true;

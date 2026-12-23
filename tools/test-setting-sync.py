@@ -72,6 +72,16 @@ def _compile_cached_harness(cl_cmd, cpp_files, include_dirs, exe, build_log, cwd
         hash_file.write_text(expected + "\n", encoding="utf-8")
     return 0
 
+
+def _hard_fail(rc):
+    # run-offline-gates.py maps exit code 2 to "SKIP" (its lines 110-114). cl.exe exits with
+    # exactly 2 on a compile error, so every raw `return rc` below was a channel that demoted
+    # a broken harness into a silently-skipped gate — the root cause that let the R32 stub
+    # drift (m_closeDone / RetirePool / VrOf) go unnoticed. Any nonzero harness result here is
+    # a hard failure; collapse it to 1. Intentional SKIP signalling must stay an explicit
+    # `return 2` in this script, never a forwarded tool exit code.
+    return 1 if rc else 0
+
 REPO = Path(__file__).resolve().parents[1]
 CPP = (REPO / "pc/streamer/src/session/client_session.cpp").read_text(encoding="utf-8")
 HEADER = (REPO / "pc/streamer/src/session/client_session.h").read_text(encoding="utf-8")
@@ -352,6 +362,146 @@ def _check_r3_stub_sync(r3_prelude, r3_body):
     return True
 
 
+# ---------------------------------------------------------------------------
+# R32 P2-5 follow-up: automatic ClientSession stub <-> real-header alignment.
+#
+# Compares, by name and literal default, the m_-prefixed data members of the real
+# `class ClientSession` (pc/streamer/src/session/client_session.h) against the harness
+# stub in CLASS, and additionally asserts that every real member the *extracted
+# production blocks* reference is present in the stub. That is the exact shape of the
+# two forks this round hit: m_closeDone silently defaulted to `true` where the header
+# says `false`, and newly extracted WorkerLoop/RestartVideoForProfile references
+# (RetirePool/weak_from_this/VrOf) only surfaced as cl.exe exit 2, which the
+# orchestrator reads as SKIP.
+#
+# Deliberate false-positive surface (documented per the review ask):
+#   * name-only identity: a stub field may reuse a real name with a stub type
+#     (m_vr: shared_ptr<FakeVr> vs shared_ptr<VrStream>) — required by the CPU-only
+#     harness, not flagged.
+#   * only plain-literal initializers are compared (`= false`, `= 0`). Brace-inits
+#     ({false}), constructor-call inits, and absent inits count as "unknown" on that
+#     side and are skipped — catching e.g. a real `= true` vs stub `{true}` fork
+#     would need full C++ parsing, deliberately out of scope.
+#   * methods/constructors are excluded by the top-level-'(' rule; base classes,
+#     access specifiers, and static members are not compared at all
+#     (enable_shared_from_this / weak_from_this are invisible here by design).
+#   * m_-names owned by *other* production classes inside extracted code (e.g. a
+#     DesktopStream field) are not in the real ClientSession field set, so the
+#     containment rule ignores them — the rule is `accessed ∩ real ⊆ stub`, never
+#     `accessed ⊆ stub`.
+#   * multi-line declarations are tolerated: the chunk's trailing identifier wins.
+def _member_defaults(text, type_name):
+    masked = _mask_cpp(text)
+    kind, body = _extract_type_body(masked, type_name)
+    if body is None:
+        return None
+    fields = {}
+    depth = 0
+    stmt = []
+
+    def consume(chunk):
+        chunk = chunk.strip()
+        if not chunk:
+            return
+        if re.match(r"^(using|typedef|friend|enum|static_assert|#)\b", chunk):
+            return
+        # A method is a top-level '(' appearing *before* any top-level '=': initializers such
+        # as `json m_clientStats=json::object();` or `= std::make_unique<FakeConnection>()`
+        # have call parens, but only right of the '=', and must not be mistaken for methods.
+        angle = bracket = 0
+        is_method = False
+        for ch in chunk:
+            if ch == "<":
+                angle += 1
+            elif ch == ">":
+                angle = max(0, angle - 1)
+            elif ch == "[":
+                bracket += 1
+            elif ch == "]":
+                bracket = max(0, bracket - 1)
+            elif ch == "(" and angle == 0 and bracket == 0:
+                is_method = True
+                break
+            elif ch == "=" and angle == 0 and bracket == 0:
+                break
+        if is_method:
+            return
+        for seg in _split_top_level(chunk):
+            seg = seg.strip().rstrip(";").strip()
+            if not seg:
+                continue
+            head = _strip_initializers(seg)
+            literal = None
+            if len(head) < len(seg) and seg[len(head)] == "=":
+                raw = seg[len(head) + 1:].strip().rstrip(";").strip()
+                if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]*|-?\d[\d']*u{0,2}L{0,2}", raw):
+                    literal = raw
+            name = re.search(r"([A-Za-z_]\w*)\s*$", head)
+            if not name:
+                continue
+            nm = name.group(1)
+            if nm.startswith("m_") and nm not in _CPP_KEYWORDS:
+                fields[nm] = literal
+
+    for ch in body:
+        if ch == "{":
+            if depth == 0:
+                stmt.append(" ; ")  # inline body starts: terminate the pending declarator
+            depth += 1
+            continue
+        if ch == "}":
+            depth -= 1
+            continue
+        if depth > 0:
+            continue
+        if ch in ";\n":
+            consume("".join(stmt))
+            stmt.clear()
+        else:
+            stmt.append(ch)
+    return fields
+
+
+def _check_client_session_stub_sync(class_text, extracted_production):
+    real = _member_defaults(HEADER, "ClientSession")
+    stub = _member_defaults(class_text, "ClientSession")
+    if real is None or stub is None:
+        print("FAIL [session-stub-sync]: ClientSession unparseable "
+              f"(real={'ok' if real is not None else 'MISSING'}, "
+              f"stub={'ok' if stub is not None else 'MISSING'}); check is not running")
+        return False
+    # Parser self-test: an injected m_closeDone default flip must be visible. Without this
+    # the checker could go vacuous the same way the needle gates did.
+    probe = _member_defaults(class_text.replace("bool m_closeDone=false;",
+                                                "bool m_closeDone=true;", 1),
+                             "ClientSession")
+    if probe is None or probe.get("m_closeDone") == stub.get("m_closeDone"):
+        print("FAIL [session-stub-sync]: self-test rejected — parser cannot see an injected "
+              "literal default change; the drift check would be vacuous")
+        return False
+    masked = _mask_cpp(extracted_production)
+    accessed = set(re.findall(r"\bm_[A-Za-z0-9_]+\b", masked))
+    missing = sorted((accessed & set(real)) - set(stub))
+    drifted = sorted(n for n in set(real) & set(stub)
+                     if real[n] is not None and stub[n] is not None and real[n] != stub[n])
+    if missing or drifted:
+        if missing:
+            print(f"FAIL [session-stub-sync]: extracted production references real ClientSession "
+                  f"member(s) the harness stub lacks: {', '.join(missing)}")
+        if drifted:
+            print(f"FAIL [session-stub-sync]: harness stub literal defaults diverge from "
+                  f"client_session.h: " + "; ".join(f"{n} stub={stub[n]} real={real[n]}" for n in drifted))
+        return False
+    scaffold = sorted(set(stub) - set(real))
+    if scaffold:
+        print(f"[session-stub-sync] note: {len(scaffold)} stub-only m_* field(s) (test scaffolding, "
+              f"not in the real header): {', '.join(scaffold)}")
+    print(f"[session-stub-sync] OK: {len(accessed & set(real))} referenced real member(s) all "
+          f"present in the stub; {len(set(real) & set(stub))} shared fields, no literal-default drift "
+          f"(real class has {len(real)} m_* members)")
+    return True
+
+
 PRELUDE = r'''
 #include <nlohmann/json.hpp>
 #include "json_field.h"
@@ -405,7 +555,7 @@ std::string HexEncode(const uint8_t* bytes, size_t n) {
     for(size_t i=0;i<n;++i) { out[i*2]=hex[bytes[i]>>4]; out[i*2+1]=hex[bytes[i]&15]; }
     return out;
 }
-namespace msg { constexpr auto kUpdateSettings = "settings.update"; constexpr auto kNotice = "notice"; constexpr auto kStats = "stats"; constexpr auto kClientInfo = "client.info"; constexpr auto kStartVr = "vr.start"; constexpr auto kStopVr = "vr.stop"; constexpr auto kPcKeyboard = "pc.keyboard"; }
+namespace msg { constexpr auto kUpdateSettings = "settings.update"; constexpr auto kNotice = "notice"; constexpr auto kStats = "stats"; constexpr auto kClientInfo = "client.info"; constexpr auto kStartVr = "vr.start"; constexpr auto kStopVr = "vr.stop"; constexpr auto kStartDesktop = "desktop.start"; constexpr auto kStopDesktop = "desktop.stop"; constexpr auto kLaunchSteamVr = "vr.launchSteamVR"; constexpr auto kStopSteamVr = "vr.stopSteamVR"; constexpr auto kLaunchGame = "games.launch"; constexpr auto kPcKeyboard = "pc.keyboard"; }
 namespace synced {
 constexpr auto kCodec="codec", kTenBit="tenBit", kAdaptiveBitrate="adaptiveBitrate", kDesktopFps="desktopFps", kStreamProfile="streamProfile";
 constexpr const char* kAll[]={kCodec,kTenBit,kAdaptiveBitrate,kDesktopFps,kStreamProfile};
@@ -529,15 +679,80 @@ struct FakeVr {
     void ApplyProfileRung(int) {}
     bool Paused() { return false; }
 };
+// R32 gate fix: the extracted WorkerLoop hands its own keep-alive reference to
+// rcs::RetirePool (pc/streamer/src/net/teardown_queue.h) instead of deleting on the worker
+// stack, so the harness must carry the pool. teardown_queue.h is header-only and std-only,
+// but pulling the production header in would drag its net-layer neighbours; this is a
+// deliberate semantic mirror (immortal singleton, one detached thread per Post, WaitIdle
+// bounded by timeoutMs, Post false only when the thread could not start). If the real
+// Post/WaitIdle contract changes, mirror it here; WorkerDoneGuard's "no retire thread"
+// branch below is what pins that shape.
+namespace rcs {
+inline constexpr int kRetireWaitMs = 5000;
+class RetirePool {
+   public:
+    bool Post(std::function<void()> task) {
+        if (!task) return true;
+        { std::lock_guard lock(m_mutex); ++m_live; }
+        try {
+            std::thread([this, task = std::move(task)] {
+                struct Done { RetirePool* pool; ~Done() { pool->Finish(); } } done{this};
+                try { task(); } catch (...) { m_errors.fetch_add(1); }
+            }).detach();
+            return true;
+        } catch (const std::exception&) { Finish(); return false; }
+    }
+    bool WaitIdle(int timeoutMs) {
+        std::unique_lock lock(m_mutex);
+        return m_idleCv.wait_for(lock, std::chrono::milliseconds(timeoutMs), [this] { return m_live == 0; });
+    }
+    size_t Live() const { std::lock_guard lock(m_mutex); return m_live; }
+    unsigned Errors() const { return m_errors.load(); }
+    static RetirePool& Global() {
+        static RetirePool* pool = new RetirePool();
+        return *pool;
+    }
+   private:
+    RetirePool() = default;
+    void Finish() {
+        { std::lock_guard lock(m_mutex); if (m_live) --m_live; }
+        m_idleCv.notify_all();
+    }
+    mutable std::mutex m_mutex;
+    std::condition_variable m_idleCv;
+    size_t m_live = 0;
+    std::atomic<unsigned> m_errors{0};
+};
+}
 '''
 
 CLASS = r'''
-struct ClientSession {
-    std::mutex m_mutex, m_queueMutex;
+// R32 gate fix (REVIEW P2-5 + FIX_R32_TS_THREADS): the stub now mirrors the real
+// client_session.h class on every point the extracted production blocks depend on:
+//   * std::enable_shared_from_this base (client_session.h:70) — WorkerLoop/Close take their
+//     keep-alive through weak_from_this(). C++17 makes weak_from_this() on a non-owned
+//     (stack) object return an empty weak_ptr without throwing, so the stack-constructed
+//     test sessions exercise exactly the "if (!keepAlive) return;" early-out the real code
+//     documents for ~ClientSession.
+//   * m_vr is a shared_ptr (real: std::shared_ptr<VrStream>): VrOf() returns a locked copy,
+//     which a unique_ptr slot could not hand out.
+//   * m_closeDone defaults to false like the real header (line 233) and is flipped by Close
+//     under m_lifecycleMutex — the old `= true` fork was dead state that let a future
+//     production wait on it pass vacuously in this harness.
+struct ClientSession : std::enable_shared_from_this<ClientSession> {
+    std::mutex m_syncMutex, m_mutex, m_queueMutex;
     std::condition_variable m_queueCv;
     std::deque<json> m_queue;
     std::thread m_worker;
     std::atomic<bool> m_closed{false};
+    std::mutex m_lifecycleMutex;
+    std::condition_variable m_lifecycleCv;
+    bool m_workerDone=false;
+    bool m_closeDone=false;  // mirrors client_session.h:233; Close() flips it (was a silent `= true` fork)
+    std::thread::id m_closingThread, m_workerThreadId;  // mirror client_session.h:237-238
+    std::atomic<bool> m_replaced{false};  // mirror client_session.h:230
+    void MarkReplaced() { m_replaced.store(true, std::memory_order_relaxed); }
+    bool Replaced() const { return m_replaced.load(std::memory_order_relaxed); }
     bool m_restartVr=false, m_restartDesktop=false;
     int64_t m_restartDueNs=0, m_lastSettingsRestartNs=0;
     uint64_t m_pcRevision=0;
@@ -556,7 +771,10 @@ struct ClientSession {
     ClientCaps m_caps;
     ClientCaps Caps() const { return m_caps; }
     ClientStreamSettings m_settings;
-    std::unique_ptr<FakeVr> m_vr=std::make_unique<FakeVr>();
+    std::shared_ptr<FakeVr> m_vr=std::make_shared<FakeVr>();
+    // Mirrors client_session.cpp:2399: never read m_vr off the worker thread unlocked —
+    // the extracted RestartVideoForProfile/HandleMessage blocks go through this accessor.
+    std::shared_ptr<FakeVr> VrOf() { std::lock_guard lock(m_mutex); return m_vr; }
     std::unique_ptr<FakeConnection> m_connection=std::make_unique<FakeConnection>();
     HelloInfo m_hello;
     bool m_remote=false, m_vpn=false, m_slowPath=false;
@@ -581,7 +799,7 @@ struct ClientSession {
     void WorkerLoop();
     bool ApplyClientInfo(const json&);
     bool AdoptHeadsetOwnedSettingsLocked(const ClientStreamSettings&, const std::map<std::string,json>&);
-    void EnableAutoFoveationLocked();
+    bool EnableAutoFoveationLocked();
     void LoadPersistedPcOwnership();
     bool AdoptHeadsetOwnedSettings();
     void OwnSyncedSettings(const json&);
@@ -594,14 +812,50 @@ struct ClientSession {
     void BaselineRestartVideoForProfile();
     void HandleMessage(const json& m);
     int EffectiveProfileLocked();
-    void RunAutoTune();
-    void Start() { m_worker=std::thread([this]{WorkerLoop();}); }
-    void Close() {
+    void RunAutoTune(std::unique_lock<std::mutex>&, const Settings&);
+    // Mirrors client_session.cpp:365 Start() including the R32 P1-2 ordering fix: m_workerDone
+    // is cleared under m_lifecycleMutex *before* the worker spawns (a fresh worker's
+    // WorkerDoneGuard could otherwise be "swallowed" by a stale true), and the worker records
+    // its own thread id like the production lambda does.
+    void Start() {
+        std::lock_guard lock(m_lifecycleMutex);
+        if (m_closed.load() || m_worker.joinable()) return;
+        m_workerDone=false;
+        m_worker=std::thread([this]{
+            { std::lock_guard inner(m_lifecycleMutex); m_workerThreadId=std::this_thread::get_id(); }
+            WorkerLoop();
+        });
+    }
+    // Mirrors the real Close(reason) shape (client_session.cpp:405+): first closer records
+    // m_closingThread, moves the worker out to join it (never from inside the worker — that
+    // path detaches instead), then flips m_closeDone under m_lifecycleMutex and notifies, so a
+    // production `wait_for(..., [this]{ return m_closeDone; })` in extracted blocks has real
+    // semantics to bind to here. The queue wakeup still goes under m_queueMutex to avoid the
+    // lost-wakeup window the production queue wait has closed.
+    void Close(const std::string& reason="test") {
+        (void)reason;
+        bool first=false;
+        std::thread joiner;
+        {
+            std::lock_guard lock(m_lifecycleMutex);
+            first=!m_closed.exchange(true);
+            if (first) {
+                m_closingThread=std::this_thread::get_id();
+                if (m_worker.joinable()) {
+                    if (m_worker.get_id()==m_closingThread) m_worker.detach();
+                    else joiner=std::move(m_worker);
+                }
+            }
+        }
         { std::lock_guard lock(m_queueMutex); m_closed=true; }
         m_queueCv.notify_all();
-        if(m_worker.joinable()) m_worker.join();
+        if(joiner.joinable()) joiner.join();
+        if (first) {
+            { std::lock_guard lock(m_lifecycleMutex); m_closeDone=true; }
+            m_lifecycleCv.notify_all();
+        }
     }
-    ~ClientSession() { Close(); }
+    ~ClientSession() { Close("destroyed"); }
 };
 '''
 
@@ -631,9 +885,10 @@ int g_headsetSaveCalls=0;
 struct HeadsetSettings {
     std::string codec="auto";
     bool tenBit=false, adaptiveBitrate=true, gazeFoveation=false;
-    bool streamAudio=false, micPassthrough=false;
+    bool streamAudio=false, micPassthrough=false, micMonitor=false;
     int desktopFps=60;
     int micNoiseSuppression=1;
+    float micNoiseStrength=rc::bounds::kMicNoiseStrengthDefault;
     float foveaSize=0, foveaPeriphery=0, volume=1, micVolume=1;
     bool compatPlainOpenXr=false;
     float refreshRate=72;
@@ -648,7 +903,6 @@ struct HeadsetSettings {
     }
     json ToJson() const {
         auto j=StreamSettingsJson();
-        j["micNoiseSuppression"]=micNoiseSuppression;
         j["settingsSyncPcId"]=settingsSyncPcId;
         j["lastPc"]=lastPc;
         j["appliedPcRevisions"]=appliedPcRevisions;
@@ -659,7 +913,10 @@ struct HeadsetSettings {
         return {{"codec",codec},{"tenBit",tenBit},{"adaptiveBitrate",adaptiveBitrate},
                 {"desktopFps",desktopFps},{"gazeFoveation",gazeFoveation},
                 {"foveaSize",foveaSize},{"foveaPeriphery",foveaPeriphery},
-                {"streamAudio",streamAudio},{"micPassthrough",micPassthrough}};
+                {"streamAudio",streamAudio},{"micPassthrough",micPassthrough},
+                {"micNoiseSuppression",micNoiseSuppression},
+                {"micNoiseStrength",micNoiseStrength},
+                {"micVolume",micVolume},{"micMonitor",micMonitor}};
     }
 };
 struct FakeAddress {
@@ -715,22 +972,32 @@ struct FakeAudio {
     bool running=false;
     int starts=0, stops=0;
     float volume=0;
+    bool pcAudioEnabled=true;
+    bool monitorEnabled=false;
     bool Start(bool) { if (!running) ++starts; running=true; return true; }
-    void Stop() { if (running) ++stops; running=false; }
+    void Stop() { if (running) ++stops; running=false; monitorEnabled=false; }
     bool Running() const { return running; }
-    void SetVolume(float v) { volume=v; }
+    void SetVolume(float v) { volume=std::clamp(v,rc::bounds::kSpeakerVolumeMin,rc::bounds::kSpeakerVolumeMax); }
+    void SetPcAudioEnabled(bool enabled) { pcAudioEnabled=enabled; }
+    void SetMonitorEnabled(bool enabled) { monitorEnabled=enabled; }
+    bool MonitorEnabled() const { return monitorEnabled; }
 };
 struct FakeMic {
     bool running=false;
     int starts=0, stops=0;
     float gain=0;
     int noiseSuppression=1;
+    float noiseStrength=rc::bounds::kMicNoiseStrengthDefault;
+    FakeAudio* monitorPlayer=nullptr;
     template<class Sink> bool Start(Sink) { if (!running) ++starts; running=true; return true; }
-    void Stop() { if (running) ++stops; running=false; }
+    void Stop() { if (running) ++stops; running=false; monitorPlayer=nullptr; }
     bool Running() const { return running; }
-    void SetGain(float v) { gain=v; }
-    void SetNoiseSuppression(int level) { noiseSuppression=std::clamp(level,0,2); }
+    void SetGain(float v) { gain=std::clamp(v,rc::bounds::kMicVolumeMin,rc::bounds::kMicVolumeMax); }
+    void SetNoiseStrength(float s) { noiseStrength=std::clamp(s,rc::bounds::kMicNoiseStrengthMin,rc::bounds::kMicNoiseStrengthMax); noiseSuppression=rc::bounds::NoiseStrengthToLegacyLevel(noiseStrength); }
+    float NoiseStrength() const { return noiseStrength; }
+    void SetNoiseSuppression(int level) { noiseSuppression=std::clamp(level,0,2); noiseStrength=rc::bounds::LegacyNoiseLevelToStrength(noiseSuppression); }
     int NoiseSuppression() const { return noiseSuppression; }
+    void SetMonitorPlayer(FakeAudio* p) { monitorPlayer=p; }
 };
 struct FakeXr {
     int refreshCalls=0;
@@ -2782,7 +3049,18 @@ try {
     }
     {
         SettingsStore::Get().Update([](Settings& s) { s.l7Autoscale=true; });
+        {
+            ClientSession statsFoveated;
+            statsFoveated.m_autoscale.forceChange=true;
+            statsFoveated.HandleMessage({{"type",rc::msg::kStats},{"stats",{{"decodeMs",25}}}});
+            std::lock_guard lock(statsFoveated.m_queueMutex);
+            check(statsFoveated.m_queue.empty(),
+                  "foveated VR stream must not rebuild on an autoscale ladder step");
+        }
         ClientSession statsLock;
+        // Default FakeVr config is foveated; zero it to exercise the ladder path.
+        statsLock.m_vr->config.foveatedEyeWidth=0;
+        statsLock.m_vr->config.foveatedEyeHeight=0;
         statsLock.m_autoscale.forceChange=true;
         std::atomic<bool> statsDone{false};
         std::thread statsWorker([&] {
@@ -2870,6 +3148,43 @@ try {
         recheck(App::Get().pushUiCalls==pushesBefore+1,
                 "queued automatic UI update did not call PushUi outside the session mutex");
     }
+    {
+        SettingsStore::Get().Update([](Settings& s) {
+            s.l7Autoscale=false; s.qualityProfileCbr=false; s.foveatedEncoding=false;
+            s.externalEyeTracking=false;
+        });
+        ClientSession foveaPersistence;
+        foveaPersistence.m_settings.gazeFoveation=true;
+        foveaPersistence.m_vr->config.foveatedEyeWidth=0;
+        foveaPersistence.m_vr->config.foveatedEyeHeight=0;
+        foveaPersistence.m_vr->stats.mbps=52.3;
+        foveaPersistence.m_vr->stats.bitrateKbps=98000;
+        foveaPersistence.m_vr->stats.qp=23.8;
+        rc::AutoTune::Config cfg;
+        cfg.overNs=0; cfg.cooldownNs=0;
+        foveaPersistence.m_autoTune.Configure(cfg);
+        auto tick=[&] { foveaPersistence.HandleMessage({{"type",rc::msg::kStats},{"stats",json::object()}}); };
+        const auto updatesBefore=SettingsStore::Get().updates;
+        const auto ownedBefore=foveaPersistence.m_ownedSettings;
+        rcs::g_failSettingsWrite=true;
+        tick(); tick();
+        check(SettingsStore::Get().updates==updatesBefore+1,
+              "real RunAutoTune did not attempt the failing automatic-foveation persistence boundary");
+        recheck(!SettingsStore::Get().Snapshot().foveatedEncoding &&
+                foveaPersistence.m_ownedSettings==ownedBefore,
+                "failed auto-foveation persistence leaked ownership or settings changes");
+        {
+            std::lock_guard lock(foveaPersistence.m_queueMutex);
+            check(foveaPersistence.m_queue.empty() &&
+                  foveaPersistence.m_vr->config.foveatedEyeWidth==0,
+                  "failed auto-foveation persistence queued headset sync or rebuild");
+        }
+        rcs::g_failSettingsWrite=false;
+        tick(); tick();
+        check(SettingsStore::Get().Snapshot().foveatedEncoding &&
+              foveaPersistence.m_ownedSettings.at("gazeFoveation")==json(true),
+              "auto-foveation could not retry after persistence recovered");
+    }
     if(!recheckFailures.empty()) {
         for(const auto& failure:recheckFailures) std::fprintf(stderr,"FAIL: %s\n",failure.c_str());
         return 1;
@@ -2913,7 +3228,7 @@ def main():
                "void ClientSession::ScheduleVideoRestart(",
                "void ClientSession::WorkerLoop(", "bool ClientSession::ApplyClientInfo(",
                "void ClientSession::LoadPersistedPcOwnership(",
-               "void ClientSession::EnableAutoFoveationLocked(",
+               "bool ClientSession::EnableAutoFoveationLocked(",
                "bool ClientSession::AdoptHeadsetOwnedSettings(",
                "bool ClientSession::AdoptHeadsetOwnedSettingsLocked(", "void ClientSession::OwnSyncedSettings(",
                "json ClientSession::SyncedSettingsForUi(", "json ClientSession::OwnedSettingsJson(",
@@ -3068,7 +3383,7 @@ def main():
         assert builder in body
         assert "cfg.adaptive = slowPath || (st.adaptiveBitrate && pc.adaptiveBitrate)" in config_header
         assert f"m_restart{'Vr' if 'StartVr' in method else 'Desktop'} = false;" in body
-    auto_tune = block(CPP, "void ClientSession::RunAutoTune()")
+    auto_tune = block(CPP, "void ClientSession::RunAutoTune(")
     assert "sig.decodeMs = vs.clientDecodeMs;" in auto_tune
     assert "sig.lastFrameNs = vs.lastFrameNs;" in auto_tune
     assert "sig.lastFeedbackNs = vs.lastFeedbackNs;" in auto_tune
@@ -3092,8 +3407,10 @@ def main():
     assert 'if (!ValidSettingsUpdateEnvelope(m, m_pcKeyRevisions)) return false;' in apply_info
     assert apply_info.index("if (!AdoptHeadsetOwnedSettingsLocked(settings, owned)) return false;") < apply_info.index("m_settings = std::move(settings);")
     assert apply_info.index("m_settings = std::move(settings);") < apply_info.index("SendControl(")
-    assert 'if (!valid || theirs > m_pcKeyRevisions[key] ||' in apply_info
-    assert '(m_ownedSettings.count(key) > 0 && theirs < m_pcKeyRevisions[key])' in apply_info
+    assert 'const auto issuedIt = m_pcKeyRevisions.find(key);' in apply_info
+    assert 'const uint64_t pcIssued = issuedIt == m_pcKeyRevisions.end() ? 0 : issuedIt->second;' in apply_info
+    assert 'if (!valid || theirs > pcIssued || (m_ownedSettings.count(key) > 0 && theirs < pcIssued))' in apply_info
+    assert 'm_pcKeyRevisions[' not in apply_info
     revision_parser = block(CPP, "bool ReadPcRevision(")
     assert 'return revision < UINT64_MAX;' in revision_parser
     enqueue = block(CPP, "void ClientSession::EnqueueLocked(")
@@ -3128,8 +3445,16 @@ def main():
     assert "m_lastFrameNs.store(now, std::memory_order_release)" in send
     feedback = block(sender, "void VideoSender::OnFeedback(")
     assert feedback.index("const bool measured = fb.queueDelayMs >= 0;") < feedback.index("m_lastFeedbackNs.store(")
+    assert "StepQueueBaselineMs(m_queueBaselineMs, q, baselineDtSec)" in feedback
+    assert "UpdateLossAvg(prevLoss, total, fb.fragmentsLost, fb.framesLost, lossDtSec)" in feedback
+    assert "AdvanceLossClock(m_lossClock, total > 0 || fb.framesLost > 0, now)" in feedback
+    assert "NextAdaptiveCeilingFound(m_adaptiveCeilingFound, res.action, guardActive, brakeActive, brake.released)" in feedback
     assert feedback.index("m_lossAvg.store(") < feedback.index("m_lastFeedbackNs.store(")
     assert "m_lastFeedbackNs.store(now, std::memory_order_release)" in feedback
+    set_max = block(sender, "void VideoSender::SetMaxBitrate(")
+    assert "if (m_adaptive && kbps > oldMax)" in set_max
+    assert "ApplyAdaptiveCeilingRiseConfig(cfg, false);" in set_max
+    assert "struct StageLatencyMs {" in block(VIDEO_SENDER_HEADER, "struct VideoSenderStats {")
     stats = block(sender, "VideoSenderStats VideoSender::Stats(")
     assert "m_lastFrameNs.load(std::memory_order_acquire)" in stats
     assert "m_lastFeedbackNs.load(std::memory_order_acquire)" in stats
@@ -3224,6 +3549,7 @@ def main():
         const std::string type=m.value("type","");
         if(type=="_profile") return ScheduleVideoRestart(true,true);
         if(type=="_rebuild") return RestartVideoForProfile(m.value("vr",false),m.value("desktop",false));
+        if(type=="_vrRebuild") return ScheduleVideoRestart(true,false);
         if(type=="_pushUi") { App::Get().PushUi(App::Get().StateJson()); return; }
     ''' + handler + "\n" + stats_handler + "\n}\n"
     session_keys = block(SETTINGS_HEADER, "inline constexpr const char* kSessionSyncedKeys[] =") + ";"
@@ -3315,6 +3641,10 @@ struct UiFixture {
         "__REMOVE_TRUSTED_BODY__", remove_trusted_body)
     source += ui_fixture
     source += TESTS
+    # R32 P2-5: python-level stub <-> header alignment runs *before* cl.exe so the next
+    # production rename cannot hide behind cl's exit 2 (== orchestrator SKIP, see _hard_fail).
+    if not _check_client_session_stub_sync(CLASS, "\n".join(block(CPP, name) for name in methods)):
+        return 1
     cpp = args.out / "settings-harness.cpp"
     cpp.write_text(source, encoding="utf-8")
     cache_candidates = [REPO / "build/pc/CMakeCache.txt", REPO / "build/CMakeCache.txt"]
@@ -3334,7 +3664,7 @@ struct UiFixture {
     settings_cmd = [str(compiler_bin / "cl.exe"), "/nologo", "/utf-8", "/std:c++20", "/EHsc", "/O2", "/DNDEBUG", str(cpp), "/Fe:" + str(exe)]
     rc = _compile_cached_harness(settings_cmd, [cpp], repo_includes, exe, args.out / "settings-harness-build.log", args.out, env)
     if rc:
-        return rc
+        return _hard_fail(rc)
     result = subprocess.run([str(exe)], capture_output=True, timeout=20)
     (args.out / "settings-harness-result.json").write_bytes(result.stdout)
     print((result.stdout + result.stderr).decode("utf-8", errors="replace"))
@@ -3363,18 +3693,37 @@ struct UiFixture {
     assert "const bool restored = SettingsStore::Get().Update(" in openxr_runtime
     assert openxr_runtime.index("const bool restored = SettingsStore::Get().Update(") < openxr_runtime.rindex('reply({{"ok", false}')
     assert app.count("SettingsStore::Get().Update(") == 6, "new app.cpp settings writer bypassed persistence guards"
-    auto_tune_persistence = block(CPP, "void ClientSession::RunAutoTune()", "pc/streamer/src/session/client_session.cpp")
-    cbr_guard = "if (!SettingsStore::Get().Update([](Settings& s) { s.qualityProfileCbr = false; })) return;"
-    assert cbr_guard in auto_tune_persistence, "auto-CBR persistence failure still reaches stream rebuild"
-    assert auto_tune_persistence.index(cbr_guard) < auto_tune_persistence.index("if (needRebuild) EnqueueLocked(")
+    auto_tune_persistence = block(CPP, "void ClientSession::RunAutoTune(", "pc/streamer/src/session/client_session.cpp")
+    cbr_update = "saved = SettingsStore::Get().Update([](Settings& s) { s.qualityProfileCbr = false; });"
+    assert cbr_update in auto_tune_persistence, "auto-CBR persistence failure still reaches stream rebuild"
+    assert "if (!SettingsStore::Get().Update(" not in auto_tune_persistence, "settings-store I/O still runs with m_mutex held"
+    assert auto_tune_persistence.index(cbr_update) < auto_tune_persistence.index("if (!saved) return;")
+    assert auto_tune_persistence.index("if (!saved) return;") < auto_tune_persistence.index("if (needRebuild) EnqueueLocked(")
     cbr_start = auto_tune_persistence.index("case rc::AutoAction::CbrOff:")
     fovea_start = auto_tune_persistence.index("case rc::AutoAction::FoveaOn:")
     profile_start = auto_tune_persistence.index("case rc::AutoAction::ProfileDown:")
     cbr_case = auto_tune_persistence[cbr_start:fovea_start]
     fovea_case = auto_tune_persistence[fovea_start:profile_start]
     assert 'EnqueueLocked(json{{"type", "_pushUi"}});' in cbr_case
-    assert fovea_case.index("EnableAutoFoveationLocked();") < fovea_case.index('EnqueueLocked(json{{"type", "_serverInfo"}});')
+    assert cbr_case.index("lock.unlock();") < cbr_case.index("std::lock_guard syncLock(m_syncMutex);") < cbr_case.index(cbr_update)
+    assert cbr_case.index(cbr_update) < cbr_case.index("lock.lock();") < cbr_case.index('EnqueueLocked(json{{"type", "_pushUi"}});')
+    assert fovea_case.index("lock.unlock();") < fovea_case.index("std::lock_guard syncLock(m_syncMutex);") < fovea_case.index("EnableAutoFoveationLocked();")
+    assert fovea_case.index("EnableAutoFoveationLocked();") < fovea_case.index("lock.lock();")
+    assert fovea_case.index("lock.lock();") < fovea_case.index("if (!saved) return;") < fovea_case.index('EnqueueLocked(json{{"type", "_serverInfo"}});')
     assert 'EnqueueLocked(json{{"type", "_pushUi"}});' in fovea_case
+    stats_tick = block(CPP, "if (type == rc::msg::kStats) {", "pc/streamer/src/session/client_session.cpp")
+    assert stats_tick.index("const Settings pcAuto = SettingsStore::Get().Snapshot();") < stats_tick.index("std::unique_lock lock(m_mutex);")
+    assert "RunAutoTune(lock, pcAuto);" in stats_tick
+    assert "SettingsStore::Get()" not in stats_tick[stats_tick.index("std::unique_lock lock(m_mutex);"):]
+    enable_fovea = block(CPP, "bool ClientSession::EnableAutoFoveationLocked(")
+    assert enable_fovea.index("SettingsStore::Get().Update(") < enable_fovea.index("return false;") < enable_fovea.index("std::lock_guard lock(m_mutex);")
+    assert "throw" not in enable_fovea
+    own_fn = block(CPP, "void ClientSession::OwnSyncedSettings(")
+    assert own_fn.index("std::lock_guard syncLock(m_syncMutex);") < own_fn.index("SettingsStore::Get().Update(") < own_fn.index("std::lock_guard lock(m_mutex);")
+    adopt_fn = block(CPP, "bool ClientSession::AdoptHeadsetOwnedSettings()")
+    assert adopt_fn.index("std::lock_guard syncLock(m_syncMutex);") < adopt_fn.index("return AdoptHeadsetOwnedSettingsLocked(settings, owned);")
+    ui_fn = block(CPP, "json ClientSession::SyncedSettingsForUi(")
+    assert ui_fn.index("std::lock_guard syncLock(m_syncMutex);") < ui_fn.index("SettingsStore::Get().Snapshot();") < ui_fn.index("std::lock_guard lock(m_mutex);")
     harness_failed = result.returncode
     headset_file = "headset/app/src/main/cpp/app/app.cpp"
     r3_body = block(HEADSET_CPP, "static json HeadsetSettingsForLog(const HeadsetSettings& s) {", headset_file) + "\n"
@@ -3399,7 +3748,7 @@ struct UiFixture {
     r3_cmd = [str(compiler_bin / "cl.exe"), "/nologo", "/utf-8", "/std:c++20", "/EHsc", "/O2", "/DNDEBUG", str(r3_cpp), "/Fe:" + str(r3_exe)]
     r3_rc = _compile_cached_harness(r3_cmd, [r3_cpp], repo_includes, r3_exe, args.out / "headset-audio-harness-build.log", args.out, env)
     if r3_rc:
-        return r3_rc
+        return _hard_fail(r3_rc)
     r3_result = subprocess.run([str(r3_exe)], capture_output=True, timeout=20)
     (args.out / "headset-audio-harness-result.json").write_bytes(r3_result.stdout)
     print((r3_result.stdout + r3_result.stderr).decode("utf-8", errors="replace"))
@@ -3420,7 +3769,7 @@ struct UiFixture {
         persistence_exe, args.out / "headset-settings-persistence-build.log", args.out, persistence_env,
     )
     if persistence_rc:
-        return persistence_rc
+        return _hard_fail(persistence_rc)
     persistence_result = subprocess.run([str(persistence_exe), str(persistence_root)], capture_output=True, timeout=20)
     (args.out / "headset-settings-persistence-result.json").write_bytes(persistence_result.stdout)
     print((persistence_result.stdout + persistence_result.stderr).decode("utf-8", errors="replace"))
@@ -3436,12 +3785,12 @@ struct UiFixture {
     vr_cmd = [str(compiler_bin / "cl.exe"), "/nologo", "/utf-8", "/std:c++20", "/EHsc", "/O2", "/DNDEBUG", str(vr_cpp), "/Fe:" + str(vr_exe)]
     vr_rc = _compile_cached_harness(vr_cmd, [vr_cpp], repo_includes, vr_exe, args.out / "vr-stream-config-harness-build.log", args.out, env)
     if vr_rc:
-        return vr_rc
+        return _hard_fail(vr_rc)
     vr_result = subprocess.run([str(vr_exe)], capture_output=True, timeout=20)
     (args.out / "vr-stream-config-harness-result.json").write_bytes(vr_result.stdout)
     print((vr_result.stdout + vr_result.stderr).decode("utf-8", errors="replace"))
     failed = harness_failed or r3_result.returncode or persistence_result.returncode or vr_result.returncode
-    return failed if failed else 0
+    return _hard_fail(failed)
 
 
 if __name__ == "__main__":

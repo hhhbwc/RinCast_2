@@ -20,6 +20,7 @@
 #include "rc/protocol.h"
 #include "rc/stale_flush.h"  // A72: the flush's chain state lives in the members below
 #include "video_sender.h"
+#include "vr_diag_math.h"
 
 namespace rcs {
 
@@ -70,6 +71,10 @@ class VrStream {
     ~VrStream();
 
     bool Start();
+    // Stops production without waiting for the three threads (R32 P0-3): sets every stop flag,
+    // wakes every wait and returns immediately, so a teardown task can run on the session's FIFO
+    // without a new session's Start queueing behind a join. Stop() = Quiet() + the joins.
+    void Quiet();
     void Stop();
     void RequestKeyframe() { m_sender.RequestKeyframe(); }
     // A87/A99: a picture-tier move updates the queue brake, encoder QP floor and
@@ -214,6 +219,11 @@ class VrStream {
                                        // (A26: expired ones are dropped at the take-off - RunSender)
     std::vector<uint8_t> m_spareBitstream;
     std::vector<uint8_t> m_spareMeta;
+    // The VR device has multithread protection. AcquireSync waits for that device
+    // lock, and the wait is not covered by its millisecond timeout. The encoder
+    // holds this gate while it uses the VR device, and the capture thread takes
+    // it only for the keyed-mutex acquire, so the two do not overlap.
+    std::timed_mutex m_vrD3dGate;
     std::mutex m_jobMutex;
     std::condition_variable m_jobReady;
     std::condition_variable m_jobTaken;
@@ -285,6 +295,23 @@ class VrStream {
     std::atomic<uint32_t> m_diagSendWaitIdx{0};
     std::atomic<uint32_t> m_diagSendWaitCount{0};
     std::array<std::atomic<uint32_t>, kDiagRing> m_diagSendWaitUs{};
+    // Per-frame samples for true 1 s P99 stage latencies (read/reset by LogFrameFlow).
+    std::atomic<uint32_t> m_diagLockWaitIdx{0};
+    std::atomic<uint32_t> m_diagLockWaitCount{0};
+    float m_diagHeadAngMaxDeg = 0.f;
+    float m_diagHeadLinMaxCmS = 0.f;
+    float m_diagHeadMoveMaxCm = 0.f;
+    bool m_diagHeadSampled = false;
+    bool m_diagHeadLinKnown = false;
+    HeadMotionState m_diagHeadMotion;
+    int64_t m_diagHeadAngLogNs = 0;
+    std::array<std::atomic<uint32_t>, kDiagRing> m_diagLockWaitUs{};
+    std::atomic<uint32_t> m_diagConvertIdx{0};
+    std::atomic<uint32_t> m_diagConvertCount{0};
+    std::array<std::atomic<uint32_t>, kDiagRing> m_diagConvertUs{};
+    std::atomic<uint32_t> m_diagDebtIdx{0};
+    std::atomic<uint32_t> m_diagDebtCount{0};
+    std::array<std::atomic<uint32_t>, kDiagRing> m_diagDebtUs{};
     uint32_t m_diagOverrunsPrev = 0;
     bool m_diagOverrunsPrimed = false;
     // A83 phase M (reading only): the 1 s window behind the fields appended to `rc diag

@@ -196,6 +196,26 @@ inline Vec3 ComputeLinearVelocity(const Vec3& prevPos, const Vec3& currPos, int6
     return v;
 }
 
+// Estimates angular velocity (rad/s) from consecutive orientations, clamping to 25 rad/s
+// and returning zero when dt is outside [2 ms, 200 ms] or inputs are non-finite.
+inline Vec3 ComputeAngularVelocity(const Quat& prevQ, const Quat& currQ, int64_t dtNs) {
+    if (dtNs < 2'000'000LL || dtNs > 200'000'000LL) return Vec3{};
+    const Quat p = SanitizeUnitQuat(prevQ);
+    const Quat c = SanitizeUnitQuat(currQ);
+    Quat d = SanitizeUnitQuat(c * p.Conjugate());
+    if (d.w < 0.f) d = {-d.x, -d.y, -d.z, -d.w};
+    const float s = std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
+    if (!(s > 1e-6f) || !std::isfinite(s)) return Vec3{};
+    const float angle = 2.f * std::atan2(s, d.w);
+    const float invDt = float(1'000'000'000.0 / double(dtNs));
+    Vec3 w = Vec3{d.x, d.y, d.z} * (angle / s * invDt);
+    const float mag = Length(w);
+    if (!std::isfinite(mag)) return Vec3{};
+    constexpr float kMaxRadPerSec = 25.0f;
+    if (mag > kMaxRadPerSec) w = w * (kMaxRadPerSec / mag);
+    return w;
+}
+
 // Computes time remaining until the next vsync display slot from PVR::GetFractionalVsync().
 // Returns one full period as a safe fallback if fracVsync is non-finite or out of range.
 inline int64_t PredictDisplayOffsetNs(double fracVsync, int64_t periodNs) {

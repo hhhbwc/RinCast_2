@@ -132,6 +132,7 @@ std::pair<float, float> Passes(const std::vector<Pt>& path, const std::vector<Pt
 }  // namespace
 
 bool Decoder::Available(const std::string& lang2) {
+    std::lock_guard<std::recursive_mutex> l(m_lock);
     auto it = m_available.find(lang2);
     if (it != m_available.end()) return it->second;
     std::vector<uint8_t> probe;
@@ -160,12 +161,14 @@ bool Decoder::Available(const std::string& lang2) {
 }
 
 const std::vector<std::string>& Decoder::Words(const std::string& lang2) {
+    std::lock_guard<std::recursive_mutex> l(m_lock);
     static const std::vector<std::string> none;
     if (!Available(lang2)) return none;
     return m_lists[lang2];
 }
 
 Decoder::Index& Decoder::IndexFor(const std::string& lang2, const std::map<std::string, Pt>& keys) {
+    std::lock_guard<std::recursive_mutex> l(m_lock);
     std::string sig = lang2;
     for (const auto& [k, p] : keys) {
         const int ix = std::isfinite(p.x) ? int(p.x) : 0;
@@ -212,7 +215,7 @@ Decoder::Index& Decoder::IndexFor(const std::string& lang2, const std::map<std::
 
 void Decoder::Warm(const std::string& lang2, const std::map<std::string, Pt>& keys) {
     if (lang2.empty()) return;
-    std::lock_guard<std::mutex> l(m_lock);
+    std::lock_guard<std::recursive_mutex> l(m_lock);
     if (!Available(lang2)) return;
     if (!keys.empty()) IndexFor(lang2, keys);
 }
@@ -237,6 +240,7 @@ std::vector<std::string> Decoder::Decode(const std::string& lang2, const std::ve
         usePath = &filtered;
     }
     const float wFreq = 0.03f, wLen = 0.08f, wEnds = 0.12f, wPass = 0.3f, wWorst = 0.3f, passMax = 1.6f;
+    std::lock_guard<std::recursive_mutex> l(m_lock);
     Index& idx = IndexFor(lang2, keys);
     const Pt s = usePath->front(), e = usePath->back();
     auto near = [&](const Pt& p, float r) {
@@ -341,6 +345,7 @@ std::vector<std::string> Decoder::Decode(const std::string& lang2, const std::ve
 
 std::vector<std::string> Decoder::Completions(const std::string& lang2, const std::string& p, size_t n) {
     if (n == 0 || p.empty()) return {};
+    std::lock_guard<std::recursive_mutex> l(m_lock);
     if (m_compLang != lang2) {
         m_compIndex.clear();
         const auto& words = Words(lang2);

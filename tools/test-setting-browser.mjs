@@ -651,6 +651,98 @@ try {
   assert.notEqual(overBudget[0].text, underBudget[0].text, 'both fixtures give the same advice, so nothing discriminates');
   check('game_bound_card_replaces_network_advice', { ticks2: twoTicks.length, over: overBudget, under: underBudget, dropped: losingPackets });
 
+  // Task 3 (high-privilege input, 2026-12-18): RinCast on its own can't click into a window that
+  // runs as administrator or into the lock screen; its background service can. A click that was
+  // refused is a warning at once. No service at all is a standing note, and that one waits out
+  // the moment the service takes to connect after startup. The cards are told apart by diffing
+  // the list, so this holds whatever language the UI is in.
+  await fresh(false, 1100, 1000, null);
+  const cardsNow = `[...document.querySelectorAll('#issues li')].map(e => ({ level: e.className, text: e.innerText }))`;
+  const cardsBefore = await js(cardsNow);
+  const newCards = async () => {
+    const now = await js(cardsNow);
+    return now.filter(x => !cardsBefore.some(b => b.level === x.level && b.text === x.text));
+  };
+  await js(`__bridge.emit({ ...__bridge.base, system: { ...__bridge.base.system, elevated: false, captureHostConnected: false } })`);
+  await wait(300);
+  const early = await newCards();
+  assert.equal(early.length, 0, 'the missing-service note showed during its grace period: ' + JSON.stringify(early));
+  await wait(2300);
+  const note = await newCards();
+  assert.equal(note.length, 1, 'no service: expected exactly one new card, got ' + JSON.stringify(note));
+  assert.equal(note[0].level, 'info', 'the missing-service note is not an info card: ' + note[0].level);
+  await js(`__bridge.emit({ type: 'inputState', blocked: true })`);
+  await wait(180);
+  const refused = await newCards();
+  assert.equal(refused.length, 1, 'a refused click must replace the note, not stack on it: ' + JSON.stringify(refused));
+  assert.equal(refused[0].level, 'warn', 'a refused click is not a warning: ' + refused[0].level);
+  assert.notEqual(refused[0].text, note[0].text, 'the refused-click card repeats the standing note');
+  await js(`__bridge.emit({ type: 'inputState', blocked: false })`);
+  await wait(180);
+  assert.deepEqual(await newCards(), note, 'once the click works again only the standing note should be back');
+  await js(`__bridge.emit({ type: 'captureHost', connected: true })`);
+  await wait(180);
+  assert.deepEqual(await newCards(), [], 'a card about the service stayed after it connected');
+  await js(`__bridge.emit({ type: 'captureHost', connected: false })`);
+  await wait(2600);
+  assert.deepEqual(await newCards(), note, 'the note did not come back, after its grace period, when the service went away');
+  await js(`__bridge.emit({ ...__bridge.base, system: { ...__bridge.base.system, elevated: true, captureHostConnected: false } })`);
+  await wait(180);
+  assert.deepEqual(await newCards(), [], 'RinCast running as administrator needs no service, yet a card stayed');
+  await js(`__bridge.emit({ type: 'inputState', blocked: true })`);
+  await wait(180);
+  assert.equal((await newCards()).length, 1, 'a refused click went unreported while RinCast runs as administrator');
+  check('privileged_input_cards', { note: note[0].level, refused: refused[0].level });
+
+  // The Audio page's level meters (2026-12-18): the PC measures only while the page is open
+  // during a stream, so the page has to ask for it and has to stop asking when it leaves.
+  await fresh(false, 1100, 1000, null);
+  const meterRequests = () => js(`__bridge.sent.filter(m => m.type === 'setAudioMeter').map(m => m.on)`);
+  const bars = () => js(`(() => ['speakerLevel', 'micLevel'].map(id => {
+    const el = document.getElementById(id);
+    return { shown: !document.getElementById('audioLevels').hidden, scale: el.firstElementChild.style.transform,
+             now: el.getAttribute('aria-valuenow'), hint: document.getElementById('audioLevelsHint').hidden };
+  }))()`);
+  const dimmed = () => js(`[...document.querySelectorAll('.level')].map(e => e.classList.contains('off'))`);
+  assert.deepEqual(await meterRequests(), [], 'the meters were asked for from the Streaming page');
+  await click('.rail [data-page="audio"]'); await wait(80);
+  assert.deepEqual(await meterRequests(), [true], 'opening the Audio page during a stream did not switch the meters on');
+  // Until the first read-out the bars have no inline style at all: the stylesheet holds them
+  // at zero, so nothing can flash full-scale before the PC has said anything.
+  const initial = { shown: true, scale: '', now: '0', hint: true };
+  assert.deepEqual(await bars(), [initial, initial], 'the meters do not start empty while a headset is connected');
+  await js(`__bridge.emit({ type: 'audioLevel', speaker: 0.9, mic: 0.25 })`);
+  await wait(60);
+  assert.deepEqual(await bars(), [
+    { shown: true, scale: 'scaleX(0.9)', now: '90', hint: true },
+    { shown: true, scale: 'scaleX(0.25)', now: '25', hint: true },
+  ], 'the bars did not follow the levels');
+  // What is not a level between 0 and 1 never widens a bar; above 1 is full scale.
+  await js(`__bridge.emit({ type: 'audioLevel', speaker: 'loud', mic: 7 })`);
+  await wait(60);
+  const empty = { shown: true, scale: 'scaleX(0)', now: '0', hint: true };
+  assert.deepEqual(await bars(), [
+    empty,
+    { shown: true, scale: 'scaleX(1)', now: '100', hint: true },
+  ], 'a level that is not a number widened a bar');
+  // A source switched off above is dimmed, like the controls it belongs to.
+  assert.deepEqual(await dimmed(), [false, false]);
+  await js(`__bridge.state({ streamAudio: false, micPassthrough: false })`); await wait(80);
+  assert.deepEqual(await dimmed(), [true, true], 'a source that is switched off is not dimmed');
+  await js(`__bridge.state({ streamAudio: true, micPassthrough: true, audioDevices: 'system' })`); await wait(80);
+  assert.deepEqual(await dimmed(), [false, true], '"no microphone" does not dim the microphone meter');
+  await click('.rail [data-page="home"]'); await wait(80);
+  assert.deepEqual(await meterRequests(), [true, false], 'leaving the Audio page left the meters on');
+  // With no headset connected the heading says so, the bars stay away, and nothing is asked for.
+  await js(`__bridge.base.session = null; __bridge.emit(__bridge.base)`); await wait(80);
+  await click('.rail [data-page="audio"]'); await wait(80);
+  assert.deepEqual(await meterRequests(), [true, false], 'the meters were asked for with no headset connected');
+  assert.deepEqual(await bars(), [
+    { shown: false, scale: 'scaleX(0)', now: '0', hint: false },
+    { shown: false, scale: 'scaleX(0)', now: '0', hint: false },
+  ], 'with no headset connected the meters are shown or the note is hidden');
+  check('audio_level_meters', { requests: await meterRequests(), dimmedNoMic: await dimmed() });
+
   await fresh(); await js('__bridge.auto=false');
   await click(selector('tenBit'));
   await js('window.earlyReply=__bridge.apply(0)');

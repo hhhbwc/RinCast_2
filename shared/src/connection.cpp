@@ -83,6 +83,7 @@ bool Connection::SendPingTo(const NetAddress& to) {
 
 bool Connection::SendRaw(PacketType type, const void* a, size_t aSize, const void* b, size_t bSize,
                          const NetAddress* destOverride) {
+    if (!m_socket || (aSize && !a) || (bSize && !b)) return false;
     // A49: each part is checked against the budget BEFORE summing. aSize + bSize used to
     // wrap, slip past the bound, and the memcpys below then overran plain[kMaxDatagram].
     if (aSize > m_maxDatagram || bSize > m_maxDatagram - aSize ||
@@ -189,7 +190,7 @@ bool Connection::CheckReplay(uint64_t seq) {
 }
 
 bool Connection::HandleDatagram(const uint8_t* data, size_t size, const NetAddress& from) {
-    if (size < sizeof(PacketHeader) + kMacSize) return false;
+    if (!data || size < sizeof(PacketHeader) + kMacSize) return false;
     PacketHeader header;
     std::memcpy(&header, data, sizeof(header));
     // A49: the version byte was never checked, so a future/foreign peer's datagram was
@@ -352,8 +353,10 @@ void Connection::HandleAck(const AckPayload& ack) {
 
 void Connection::HandlePong(const PongPayload& pong) {
     const int64_t now = NowNs();
-    const double rttMs = NsToMs(now - int64_t(pong.originalSenderTimeNs));
-    if (rttMs < 0 || rttMs > 5000) return;
+    if (now < 0 || pong.originalSenderTimeNs > uint64_t(now)) return;
+    const uint64_t rttNs = uint64_t(now) - pong.originalSenderTimeNs;
+    if (rttNs > uint64_t(MsToNs(5000))) return;
+    const double rttMs = NsToMs(int64_t(rttNs));
     // A49: compute on locals, publish once - Tick reads these from the tick thread.
     double srttMs = m_srttMs.load(std::memory_order_relaxed);
     double rttVarMs = m_rttVarMs.load(std::memory_order_relaxed);
@@ -379,13 +382,18 @@ void Connection::HandlePong(const PongPayload& pong) {
             m_minRttMs = rttMs;
             m_minRttAtNs = now;
         }
-        const int64_t localMid = int64_t(pong.originalSenderTimeNs) + (now - int64_t(pong.originalSenderTimeNs)) / 2;
-        const int64_t offset = int64_t(pong.responderTimeNs) - localMid;
-        if (!m_hasClockOffset) {
-            m_clockOffsetNs = offset;
-            m_hasClockOffset = true;
-        } else {
-            m_clockOffsetNs = m_clockOffsetNs.load() + (offset - m_clockOffsetNs.load()) / 4;
+        if (pong.responderTimeNs <= uint64_t(INT64_MAX)) {
+            const int64_t localMid = int64_t(pong.originalSenderTimeNs + rttNs / 2);
+            const int64_t offset = int64_t(pong.responderTimeNs) - localMid;
+            if (!m_hasClockOffset) {
+                m_clockOffsetNs = offset;
+                m_hasClockOffset = true;
+            } else {
+                const int64_t cur = m_clockOffsetNs.load();
+                const int64_t deltaQ = (offset / 4) - (cur / 4);
+                const int64_t deltaR = (offset % 4) - (cur % 4);
+                m_clockOffsetNs = cur + deltaQ + (deltaR / 4);
+            }
         }
     }
 }

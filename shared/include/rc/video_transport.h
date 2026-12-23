@@ -137,6 +137,11 @@ class VideoPacketizer {
     // the congestion guard see nothing - the one loss source neither can explain.
     uint32_t SendFailures() const { return m_sendFailures.load(std::memory_order_relaxed); }
 
+    // True when the last SendFrame put at least one datagram on the wire and then
+    // stopped before the frame was complete. That frame index must not be reused:
+    // the headset may still be assembling the fragments that already arrived.
+    bool LastSendWasPartial() const { return m_lastPartialSend; }
+
     // A45 test-only observability (read-only; no wire-format or behaviour change).
     // The transport-robustness fixes bound internal pacing/loss state; these getters
     // let the core tests assert those bounds deterministically instead of guessing
@@ -190,6 +195,7 @@ class VideoPacketizer {
     std::vector<uint8_t> m_parity;
     std::atomic<uint32_t> m_sendFailures{0};
     int64_t m_lastSendFailLogNs = 0;
+    bool m_lastPartialSend = false;
 };
 
 struct ReceivedFrame {
@@ -228,6 +234,10 @@ class VideoReassembler {
     // Drops frames that have been pending for too long. Returns true if a frame
     // was lost since the last call (=> caller should request a keyframe).
     bool Expire(int64_t nowNs, int64_t timeoutNs);
+
+    // Lock-free read-only indicator that a frame loss (gap, eviction, or malformed drop)
+    // has occurred since the last Expire()/Reset() and has not yet been consumed.
+    bool HasPendingLoss() const { return m_hasPendingLoss.load(std::memory_order_acquire); }
 
     // Returns and resets the accumulated statistics.
     ReassemblyStats TakeStats();
@@ -271,6 +281,7 @@ class VideoReassembler {
     uint32_t m_lastCountedFrame = 0;
     bool m_hasCountedFrame = false;
     bool m_lostSinceExpire = false;
+    std::atomic<bool> m_hasPendingLoss{false};
     ReassemblyStats m_stats;
     std::mutex m_mutex;
 };

@@ -363,10 +363,16 @@ static void StartForcedDriverWatch() {
     g_watchStop = false;
     g_watchThread = std::thread([] {
         bool seenRunning = false;
+        int64_t lastLaunchNs = 0;
         for (;;) {
             {
                 std::unique_lock lock(g_watchMutex);
                 if (g_watchCv.wait_for(lock, std::chrono::seconds(2), [] { return g_watchStop; })) break;
+            }
+            const int64_t launchNs = g_launchNs.load();
+            if (launchNs != lastLaunchNs) {
+                lastLaunchNs = launchNs;
+                seenRunning = false;
             }
             std::error_code ec;
             if (!fs::exists(ForcedNoteFile(), ec)) {

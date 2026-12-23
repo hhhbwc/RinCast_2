@@ -34,6 +34,16 @@ class QuestHeadset : public Headset {
         };
     }
 
+    // Hand tracking on Horizon OS is gated by Meta's own permission name, not the Android XR one
+    // the base class asks for: https://developers.meta.com/horizon/documentation/unity/unity-handtracking-hands-setup/
+    // (the Unity plugin writes com.oculus.permission.HAND_TRACKING into the manifest for exactly
+    // this reason; the Android XR name is Google's, see
+    // https://developer.android.com/develop/xr/openxr/get-started). Both are in our manifest, and
+    // the Java side skips what is already granted, so an install-time permission here costs one
+    // checkSelfPermission call and an unknown one is reported denied without a dialog.
+    std::vector<std::string> StartupPermissions() const override {
+        return {"com.oculus.permission.HAND_TRACKING", "android.permission.HAND_TRACKING"};
+    }
 
     bool BodySupported(const XrContext& xr) const override { return QuestBody::Supported(xr); }
     bool LocateBody(XrContext& xr, XrTime time, rc::BodyTrackingPayload& out) override { return m_body.Locate(xr, time, out); }

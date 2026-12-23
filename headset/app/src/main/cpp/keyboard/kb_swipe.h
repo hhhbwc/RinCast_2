@@ -31,7 +31,7 @@ class Decoder {
     std::vector<std::string> Completions(const std::string& lang2, const std::string& lowerTyped, size_t n);
     // Builds the index for this keyboard ahead of the first swipe.
     void Warm(const std::string& lang2, const std::map<std::string, Pt>& keys);
-    std::mutex& Lock() { return m_lock; }
+    std::recursive_mutex& Lock() { return m_lock; }
 
    private:
     struct Entry {
@@ -46,7 +46,7 @@ class Decoder {
     Index& IndexFor(const std::string& lang2, const std::map<std::string, Pt>& keys);
 
     const Assets& m_assets;
-    std::mutex m_lock;
+    std::recursive_mutex m_lock;
     std::map<std::string, std::vector<std::string>> m_lists;
     std::map<std::string, bool> m_available;
     std::string m_indexSig;

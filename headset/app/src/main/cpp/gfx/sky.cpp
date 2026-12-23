@@ -567,9 +567,9 @@ bool SkyRenderer::Init(Assets&) {
     ok &= m_streaks.Build(kStreaksVs, kStreaksFs, "sky-streaks");
     // ok &= m_ring.Build(kRingVs, kRingFs, "sky-ring");
 
-    glGenFramebuffers(1, &m_bakeFbo);
+    if (!m_bakeFbo) glGenFramebuffers(1, &m_bakeFbo);
     const char* extensions = reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
-    if (extensions && std::strstr(extensions, "GL_EXT_disjoint_timer_query")) glGenQueries(1, &m_timer);
+    if (!m_timer && extensions && std::strstr(extensions, "GL_EXT_disjoint_timer_query")) glGenQueries(1, &m_timer);
     return ok;
 }
 
@@ -657,9 +657,10 @@ void SkyRenderer::CollectTimerResult() {
 
 void SkyRenderer::BakeTiles(int count) {
     const Slot& slot = m_slots[m_bake.slot];
-    const Program& program = slot.env == Environment::DayClouds ? m_bakeClouds : m_bakeSpace;
+    const bool clouds = slot.env == Environment::DayClouds;
+    const Program& program = clouds ? m_bakeClouds : m_bakeSpace;
     program.Use();
-    glUniform1i(program.Uniform("uTheme"), ThemeOf(slot.env));
+    glUniform1i(program.Uniform("uTheme"), clouds ? ThemeOf(slot.env) : std::clamp(int(slot.env), 0, 5));
     glUniformMatrix3fv(program.Uniform("uFace"), 1, GL_FALSE, kFaces[m_bake.face].m);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GLenum(GL_TEXTURE_CUBE_MAP_POSITIVE_X + m_bake.face),
                            slot.texture, 0);

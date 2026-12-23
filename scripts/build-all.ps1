@@ -312,9 +312,11 @@ if ($Package) {
             $published += Join-Path $dist $servers[$k]
         }
     }
-    $published | Sort-Object | ForEach-Object {
+    $shaLines = $published | Sort-Object | ForEach-Object {
         "$((Get-FileHash $_ -Algorithm SHA256).Hash.ToLower())  $(Split-Path $_ -Leaf)"
-    } | Set-Content (Join-Path $dist 'SHA256SUMS.txt') -Encoding Ascii
+    }
+    $shaPath = Join-Path $dist 'SHA256SUMS.txt'
+    [IO.File]::WriteAllText($shaPath, (($shaLines -join "`n") + "`n"), [Text.Encoding]::ASCII)
     $published | ForEach-Object { Write-Host "  $_" }
 }
 

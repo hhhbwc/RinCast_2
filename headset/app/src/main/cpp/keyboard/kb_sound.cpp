@@ -25,19 +25,25 @@ void ClickPlayer::Load(const Assets& assets) {
         m_clicks[i].resize(raw.size() / 2);
         std::copy_n(raw.data(), m_clicks[i].size() * 2, reinterpret_cast<uint8_t*>(m_clicks[i].data()));
     }
+    m_voices.reserve(16);
 }
 
 void ClickPlayer::SetOpen(bool open) {
-    if (open && !m_stream) Open();
-    else if (!open && m_stream) Close();
+    if (open) {
+        if (m_restart.exchange(false)) Close();
+        if (!m_stream) Open();
+    } else if (m_stream) {
+        Close();
+    }
 }
 
 void ClickPlayer::Play(const std::string& sound, bool big) {
     const int i = (sound == "light" ? 2 : 0) + (big ? 1 : 0);
     if (m_clicks[i].empty()) return;
+    if (m_restart.exchange(false)) Close();
     if (!m_stream && !Open()) return;
     std::lock_guard<std::mutex> l(m_lock);
-    m_voices.push_back({&m_clicks[i], 0});
+    if (m_voices.size() < 8) m_voices.push_back({&m_clicks[i], 0});  // a burst of repeats is not a wall of noise
 }
 
 void ClickPlayer::Render(int16_t* out, int frames) {
@@ -70,10 +76,25 @@ bool ClickPlayer::Open() {
     rc::android_compat::AudioSetUsage(b, AAUDIO_USAGE_ASSISTANCE_SONIFICATION);
     rc::android_compat::AudioSetContentType(b, AAUDIO_CONTENT_TYPE_SONIFICATION);
     AAudioStreamBuilder_setDataCallback(b, Callback, this);
-    const aaudio_result_t r = AAudioStreamBuilder_openStream(b, &m_stream);
+    AAudioStreamBuilder_setErrorCallback(b, ErrorCallback, this);
+    m_restart.store(false);
+    aaudio_result_t r = AAudioStreamBuilder_openStream(b, &m_stream);
+    if (r != AAUDIO_OK || !m_stream) {
+        // Older AAudio HALs (e.g. Android 8.1 on Neo 2) can reject a second low-latency stream.
+        AAudioStreamBuilder_setPerformanceMode(b, AAUDIO_PERFORMANCE_MODE_NONE);
+        r = AAudioStreamBuilder_openStream(b, &m_stream);
+    }
     AAudioStreamBuilder_delete(b);
     if (r != AAUDIO_OK || !m_stream) {
         RC_LOGW("Keyboard: no audio output for clicks: %s", AAudio_convertResultToText(r));
+        m_stream = nullptr;
+        return false;
+    }
+    const aaudio_format_t actualFmt = AAudioStream_getFormat(m_stream);
+    const int32_t actualCh = AAudioStream_getChannelCount(m_stream);
+    if (actualFmt != AAUDIO_FORMAT_PCM_I16 || actualCh != 2) {
+        RC_LOGW("Keyboard: unexpected AAudio format=%d channels=%d, disabling clicks", int(actualFmt), int(actualCh));
+        AAudioStream_close(m_stream);
         m_stream = nullptr;
         return false;
     }
@@ -88,17 +109,30 @@ bool ClickPlayer::Open() {
 }
 
 void ClickPlayer::Close() {
-    if (!m_stream) return;
+    if (!m_stream) {
+        m_restart.store(false);
+        return;
+    }
     AAudioStream_requestStop(m_stream);
     AAudioStream_close(m_stream);
     m_stream = nullptr;
+    m_restart.store(false);
     std::lock_guard<std::mutex> l(m_lock);
     m_voices.clear();
 }
 
 aaudio_data_callback_result_t ClickPlayer::Callback(AAudioStream*, void* user, void* audio, int32_t frames) {
+    if (!user || !audio || frames <= 0) return AAUDIO_CALLBACK_RESULT_CONTINUE;
     static_cast<ClickPlayer*>(user)->Render(static_cast<int16_t*>(audio), frames);
     return AAUDIO_CALLBACK_RESULT_CONTINUE;
+}
+
+void ClickPlayer::ErrorCallback(AAudioStream*, void* user, aaudio_result_t error) {
+    if (!user) return;
+    if (error != AAUDIO_OK) {
+        RC_LOGW("Keyboard: audio output disconnected (%s), will reopen", AAudio_convertResultToText(error));
+        static_cast<ClickPlayer*>(user)->m_restart.store(true);
+    }
 }
 
 #elif !defined(__linux__)  // the UI preview on Windows: no sound
@@ -126,24 +160,34 @@ bool ClickPlayer::Open() {
         return false;
     }
     m_stream = s;
+    m_restart.store(false);
     m_running = true;
     m_output = std::thread([this] {
         int16_t block[480 * 2];
         while (m_running) {
             Render(block, 480);
             int err = 0;
-            if (pa_simple_write(static_cast<pa_simple*>(m_stream), block, sizeof(block), &err) < 0) break;
+            if (pa_simple_write(static_cast<pa_simple*>(m_stream), block, sizeof(block), &err) < 0) {
+                m_restart.store(true);
+                break;
+            }
         }
     });
     return true;
 }
 
 void ClickPlayer::Close() {
-    if (!m_stream) return;
+    if (!m_stream) {
+        m_restart.store(false);
+        return;
+    }
     m_running = false;
     if (m_output.joinable()) m_output.join();
     pa_simple_free(static_cast<pa_simple*>(m_stream));
     m_stream = nullptr;
+    m_restart.store(false);
+    std::lock_guard<std::mutex> l(m_lock);
+    m_voices.clear();
 }
 
 #endif

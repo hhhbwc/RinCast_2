@@ -31,56 +31,74 @@ rcvr::ProducerKind ActiveProducerLocked(const rcvr::Shared* shared) {
 }  // namespace
 
 bool VrBridgeHost::Start(const rcvr::BridgeNames& names) {
-    if (m_running || m_thread.joinable() || m_mapping || m_shared || m_device || m_frameEvent || m_trackingEvent) {
-        Stop();
-    }
-    ClearTrackingCache();
+    Stop();
     m_epochBaseNs = 0;
     m_pendingShiftNs.store(0.0, std::memory_order_relaxed);
     m_pendingSlipNs.store(0.0, std::memory_order_relaxed);
     m_driftNsPerS.store(0.0, std::memory_order_relaxed);
-    m_mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(rcvr::Shared),
-                                   names.sharedMemory);
-    if (!m_mapping) {
+    HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(rcvr::Shared),
+                                        names.sharedMemory);
+    if (!mapping) {
         RC_LOGE("VR bridge: CreateFileMapping failed (%lu)", GetLastError());
         return false;
     }
     const bool alreadyExists = (GetLastError() == ERROR_ALREADY_EXISTS);
-    m_shared = static_cast<rcvr::Shared*>(MapViewOfFile(m_mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(rcvr::Shared)));
-    if (!m_shared) {
-        Stop();
+    auto* shared = static_cast<rcvr::Shared*>(MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(rcvr::Shared)));
+    HANDLE frameEvent = nullptr;
+    HANDLE trackingEvent = nullptr;
+    auto cleanupLocals = [&] {
+        if (trackingEvent) CloseHandle(trackingEvent);
+        if (frameEvent) CloseHandle(frameEvent);
+        if (shared) UnmapViewOfFile(shared);
+        if (mapping) CloseHandle(mapping);
+    };
+    if (!shared) {
+        cleanupLocals();
         return false;
     }
     const bool hadValidMagic =
-        alreadyExists && m_shared->magic == rcvr::kMagic && m_shared->version == rcvr::kVersion;
-    const LONG prevConfigGen = hadValidMagic ? m_shared->configGeneration : 0;
-    std::memset(m_shared, 0, sizeof(rcvr::Shared));
-    m_shared->latestReadySlot = -1;
+        alreadyExists && shared->magic == rcvr::kMagic && shared->version == rcvr::kVersion;
+    const LONG prevConfigGen = hadValidMagic ? shared->configGeneration : 0;
+    std::memset(shared, 0, sizeof(rcvr::Shared));
+    shared->latestReadySlot = -1;
     // Preserve monotonic configGeneration across Streamer restarts while an OpenVR
     // driver still holds the mapping open so texture generation never resets to match.
-    m_shared->configGeneration =
+    shared->configGeneration =
         (hadValidMagic && prevConfigGen >= 0 && prevConfigGen < (std::numeric_limits<LONG>::max)())
             ? (prevConfigGen + 1)
             : 0;
     MemoryBarrier();
-    m_shared->version = rcvr::kVersion;
-    m_shared->magic = rcvr::kMagic;
-    m_frameEvent = CreateEventW(nullptr, FALSE, FALSE, names.frameReady);
-    m_trackingEvent = CreateEventW(nullptr, FALSE, FALSE, names.trackingEvent);
-    if (!m_frameEvent || !m_trackingEvent) {
+    shared->version = rcvr::kVersion;
+    shared->magic = rcvr::kMagic;
+    frameEvent = CreateEventW(nullptr, FALSE, FALSE, names.frameReady);
+    trackingEvent = CreateEventW(nullptr, FALSE, FALSE, names.trackingEvent);
+    if (!frameEvent || !trackingEvent) {
         RC_LOGE("VR bridge: CreateEvent failed (%lu)", GetLastError());
-        Stop();
+        cleanupLocals();
         return false;
     }
 
     auto adapter = PreferredAdapter();
-    m_gpu = DescribeAdapter(adapter.Get());
-    m_device = CreateDevice(adapter.Get());
-    if (!m_device) {
-        Stop();
+    auto gpu = DescribeAdapter(adapter.Get());
+    auto device = CreateDevice(adapter.Get());
+    if (!device) {
+        cleanupLocals();
         return false;
     }
-    m_shared->config.adapterLuid = m_gpu.luid;
+    shared->config.adapterLuid = gpu.luid;
+    InterlockedExchange64(&shared->streamerHeartbeatNs, rcvr::QpcNowNs());
+    {
+        std::lock_guard lock(m_mutex);
+        m_mapping = mapping;
+        m_shared = shared;
+        m_frameEvent = frameEvent;
+        m_trackingEvent = trackingEvent;
+        m_gpu = std::move(gpu);
+        m_device = std::move(device);
+        m_hapticsRead = 0;
+        m_hapticsWaitTicks = 0;
+        m_hapticsWaitStartNs = 0;
+    }
 
     // Restore the last headset configuration so SteamVR can start before a
     // headset connects (it then shows as "standby").
@@ -108,10 +126,7 @@ bool VrBridgeHost::Start(const rcvr::BridgeNames& names) {
         }
     }
 
-    m_hapticsRead = 0;
-    m_hapticsWaitTicks = 0;
-    m_hapticsWaitStartNs = 0;
-    InterlockedExchange64(&m_shared->streamerHeartbeatNs, rcvr::QpcNowNs());
+    InterlockedExchange64(&shared->streamerHeartbeatNs, rcvr::QpcNowNs());
     m_running = true;
     m_thread = std::thread([this] { HeartbeatLoop(); });
     RC_LOGI("VR bridge ready on %s", m_gpu.name.c_str());
@@ -209,9 +224,16 @@ bool VrBridgeHost::CreateTextures(uint32_t width, uint32_t height, bool tenBit) 
 }
 
 bool VrBridgeHost::Configure(const rcvr::DisplayConfig& config, bool tenBit) {
-    if (config.eyeWidth == 0 || config.eyeHeight == 0) return false;
+    bool needsRestart = false;
+    return Configure(config, tenBit, needsRestart) && needsRestart;
+}
+
+bool VrBridgeHost::Configure(const rcvr::DisplayConfig& config, bool tenBit, bool& needsRestart) {
+    needsRestart = false;
+    if (config.eyeWidth == 0 || config.eyeHeight == 0 ||
+        config.eyeWidth > (std::numeric_limits<uint32_t>::max)() / 2)
+        return false;
     rcvr::DisplayConfig c = config;
-    bool needRestart = false;
     {
         std::lock_guard lock(m_mutex);
         if (!m_shared) return false;
@@ -228,14 +250,29 @@ bool VrBridgeHost::Configure(const rcvr::DisplayConfig& config, bool tenBit) {
         const bool renderSizeChanged = !m_hasConfig || renderSize(old) != renderSize(c);
         const bool displayChanged = resolutionChanged || old.refreshRate != c.refreshRate || old.ipd != c.ipd ||
                                     std::memcmp(old.fovTan, c.fovTan, sizeof(c.fovTan)) != 0;
-        if ((resolutionChanged || formatChanged) && !CreateTextures(c.eyeWidth * 2, c.eyeHeight, tenBit)) return false;
+        const bool texturesRecreated = (resolutionChanged || formatChanged);
+        if (texturesRecreated && !CreateTextures(c.eyeWidth * 2, c.eyeHeight, tenBit)) return false;
         m_shared->config = c;
         MemoryBarrier();
-        if (!m_hasConfig || displayChanged || formatChanged) InterlockedIncrement(&m_shared->configGeneration);
+        if (!m_hasConfig || displayChanged || formatChanged) {
+            InterlockedIncrement(&m_shared->configGeneration);
+            // A bump means every in-flight producer frame is void, and CreateTextures used to be
+            // the only thing that cleared kSlotWriting. Refresh-rate / IPD / FOV changes bump
+            // without it: the driver's own guard returns the slots it took, but a producer that
+            // died mid-frame (SteamVR restart, driver crash) strands kSlotWriting forever, and
+            // three stranded slots stop every later producer. Only after the heartbeat says the
+            // producer is gone, so a live one is never stolen from (P1-2, host half).
+            const int reclaimed = rcvr::ReclaimStaleWritingSlots(m_shared, 1'500'000'000LL);
+            if (reclaimed) {
+                // latestReadySlot is left alone on purpose: a Ready frame the streamer has not
+                // taken yet belongs to the consumer, not to the dead producer.
+                RC_LOGW("VR bridge: reclaimed %d frame slot(s) a dead producer left writing", reclaimed);
+            }
+        }
         m_hasConfig = true;
         // A running SteamVR keeps the resolution it started with; refresh rate, field of view,
         // IPD and the stream's size are applied live by our driver (it watches configGeneration).
-        needRestart = renderSizeChanged && m_shared->producerKind == LONG(rcvr::ProducerKind::SteamVR);
+        needsRestart = renderSizeChanged && ActiveProducerLocked(m_shared) == rcvr::ProducerKind::SteamVR;
     }
 
     json fov = json::array();
@@ -246,7 +283,7 @@ bool VrBridgeHost::Configure(const rcvr::DisplayConfig& config, bool tenBit) {
                          {"ipd", c.ipd}, {"fov", fov}, {"model", model},
                          {"renderEyeWidth", c.renderEyeWidth}, {"renderEyeHeight", c.renderEyeHeight}}
                         .dump());
-    return needRestart;
+    return true;
 }
 
 bool VrBridgeHost::SteamVrEyeSize(uint32_t& width, uint32_t& height) const {
@@ -374,17 +411,44 @@ std::string VrBridgeHost::ApplicationName() const {
 void VrBridgeHost::RecoverFromDeadProducer() {
     std::lock_guard lock(m_mutex);
     if (!m_shared) return;
+    const DWORD pid = DWORD(m_shared->producerPid);
+    if (pid == 0 && m_shared->producerKind == LONG(rcvr::ProducerKind::None) &&
+        m_shared->producerHeartbeatNs == 0) {
+        return;
+    }
+    if (pid) {
+        HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, pid);
+        const DWORD openErr = process ? ERROR_SUCCESS : GetLastError();
+        const DWORD waitRes = process ? WaitForSingleObject(process, 0) : WAIT_FAILED;
+        if (process) CloseHandle(process);
+        if (IsProducerProcessAlive(process != nullptr, openErr, waitRes, rcvr::QpcNowNs(),
+                                   m_shared->producerHeartbeatNs)) {
+            return;
+        }
+    }
     RC_LOGW("VR producer (pid %ld) exited; resetting the VR bridge", m_shared->producerPid);
     const uint32_t w = m_shared->textureWidth, h = m_shared->textureHeight;
-    m_shared->producerPid = 0;
-    m_shared->producerKind = LONG(rcvr::ProducerKind::None);
-    m_shared->renderedEyeWidth = m_shared->renderedEyeHeight = 0;
+    const bool tenBit = (m_shared->textureFormat == DXGI_FORMAT_R10G10B10A2_TYPELESS);
+    if (w && h) CreateTextures(w, h, tenBit);
+    InterlockedExchange64(&m_shared->latestReadySlot, -1);
+    // CreateTextures resets every slot, so on the normal path there is nothing left to do here.
+    // Without a configured size it is never called, and a slot the dead producer was holding would
+    // stay in kSlotWriting for the rest of the session (P1-2): the producer's own guard cannot
+    // return a slot from a process that no longer exists.
+    if (const int stranded = rcvr::ReclaimWritingSlots(m_shared)) {
+        RC_LOGW("VR bridge: reclaimed %d frame slot(s) the dead producer left writing", stranded);
+    }
     m_hapticsRead = m_shared->hapticsWrite;
     m_hapticsWaitTicks = 0;
     m_hapticsWaitStartNs = 0;
-    if (w && h) CreateTextures(w, h, m_shared->textureFormat == DXGI_FORMAT_R10G10B10A2_TYPELESS);
+    m_shared->renderedEyeWidth = m_shared->renderedEyeHeight = 0;
+    std::memset(m_shared->applicationName, 0, sizeof(m_shared->applicationName));
+    m_shared->producerKind = LONG(rcvr::ProducerKind::None);
+    InterlockedExchange64(&m_shared->producerHeartbeatNs, 0);
     MemoryBarrier();
     InterlockedIncrement(&m_shared->configGeneration);
+    MemoryBarrier();
+    InterlockedExchange(&m_shared->producerPid, 0);
 }
 
 void VrBridgeHost::HeartbeatLoop() {
@@ -426,14 +490,16 @@ void VrBridgeHost::HeartbeatLoop() {
         }
         static constexpr uint32_t kMaxHapticsWaitTicks = 50;
         static constexpr int64_t kMaxHapticsWaitNs = 50'000'000LL;
-        LONG write = m_shared->hapticsWrite;
+        std::unique_lock hapticsLock(m_mutex);
+        LONG write = m_shared ? m_shared->hapticsWrite : 0;
         const int32_t initialPending = int32_t(uint32_t(write) - uint32_t(m_hapticsRead));
-        if (initialPending < 0 || initialPending > rcvr::kHapticsRing) {
+        if (m_shared && (initialPending < 0 || initialPending > rcvr::kHapticsRing)) {
             m_hapticsRead = (initialPending < 0) ? write : LONG(uint32_t(write) - uint32_t(rcvr::kHapticsRing));
             m_hapticsWaitTicks = 0;
             m_hapticsWaitStartNs = 0;
         }
-        while (int32_t(uint32_t(write) - uint32_t(m_hapticsRead)) > 0) {
+        uint32_t hapticsBudget = uint32_t(rcvr::kHapticsRing) * 2u;
+        while (m_running && m_shared && hapticsBudget-- > 0 && int32_t(uint32_t(write) - uint32_t(m_hapticsRead)) > 0) {
             const uint32_t expectedSeq = uint32_t(m_hapticsRead) + 1u;
             const volatile rcvr::HapticEvent& slot =
                 m_shared->haptics[uint32_t(m_hapticsRead) % uint32_t(rcvr::kHapticsRing)];
@@ -484,13 +550,16 @@ void VrBridgeHost::HeartbeatLoop() {
             m_hapticsRead++;
             m_hapticsWaitTicks = 0;
             m_hapticsWaitStartNs = 0;
-            HapticHandler handler;
-            {
-                std::lock_guard lock(m_mutex);
-                handler = m_onHaptic;
+            HapticHandler handler = m_onHaptic;
+            if (handler) {
+                hapticsLock.unlock();
+                handler(copy);
+                hapticsLock.lock();
+                if (!m_shared) break;
+                write = m_shared->hapticsWrite;
             }
-            if (handler) handler(copy);
         }
+        hapticsLock.unlock();
         Sleep(1);
     }
 }
