@@ -69,6 +69,13 @@ class VrBridgeHost {
         return m_textures[slot];
     }
     uint32_t TextureGeneration() const { return m_generation.load(std::memory_order_relaxed); }
+    // One gate for every VrStream that uses this device, including a stream still
+    // retiring after RestartVr. A per-stream mutex let the old encoder and the new
+    // capture thread touch the same device at once.
+    std::timed_mutex& DeviceGate() { return m_d3dGate; }
+    // WAIT_ABANDONED left the shared surfaces inconsistent. Rebuild them and bump
+    // configGeneration so the driver reopens the new names.
+    bool RecreateSharedTextures();
 
     rcvr::ProducerKind ActiveProducer() const;
     std::string ApplicationName() const;
@@ -98,6 +105,7 @@ class VrBridgeHost {
     std::thread m_thread;
     std::atomic<bool> m_running{false};
     mutable std::mutex m_mutex;
+    std::timed_mutex m_d3dGate;
     HapticHandler m_onHaptic;
     LONG m_hapticsRead = 0;
     uint32_t m_hapticsWaitTicks = 0;

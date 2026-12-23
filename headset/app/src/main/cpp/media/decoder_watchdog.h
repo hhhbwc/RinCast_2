@@ -90,11 +90,19 @@ inline DecoderStallVerdict DecideDecoderStall(const DecoderStallState& s) {
     // render=true, a surface taken away, or a stale-depth eviction that eats everything). Judged
     // only while somebody is polling, so a stream nobody draws is never killed for it, and only
     // while frames are still arriving, so a paused stream is not either.
-    if (s.polled > 0 && s.readable == 0 &&
-        s.nowNs >= s.fedNs && s.nowNs - s.fedNs <= kDecoderUnreadableNs) {
-        const int64_t from = std::max(s.configuredNs, s.firstPictureNs);
-        if (s.nowNs - from >= kDecoderUnreadableNs) {
-            return {DecoderStall::NotReadable, s.nowNs - from};
+    if (s.polled > 0 && s.nowNs >= s.fedNs && s.nowNs - s.fedNs <= kDecoderUnreadableNs) {
+        if (s.readable == 0) {
+            const int64_t from = std::max(s.configuredNs, s.firstPictureNs);
+            if (s.nowNs - from >= kDecoderUnreadableNs) {
+                return {DecoderStall::NotReadable, s.nowNs - from};
+            }
+        } else if (s.lastReadableNs > 0) {
+            // Clamp against configuredNs/firstPictureNs so a reset or resume anchor
+            // cannot inherit a stale pre-pause timestamp.
+            const int64_t since = std::max({s.lastReadableNs, s.configuredNs, s.firstPictureNs});
+            if (s.nowNs - since >= kDecoderUnreadableNs) {
+                return {DecoderStall::NotReadable, s.nowNs - since};
+            }
         }
     }
     return {};

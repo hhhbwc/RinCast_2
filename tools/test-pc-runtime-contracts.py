@@ -27,11 +27,13 @@ NVENC = resolve_repo_file("pc/streamer/src/encode/nvenc_encoder.cpp")
 AMF = resolve_repo_file("pc/streamer/src/encode/amf_encoder.cpp")
 MF = resolve_repo_file("pc/streamer/src/encode/mf_encoder.cpp")
 FOVEATOR = resolve_repo_file("pc/streamer/src/stream/foveator.cpp")
+COLOR_CONVERT = resolve_repo_file("pc/streamer/src/encode/color_convert.cpp")
 DESKTOP_CAPTURE = resolve_repo_file(
     "pc/streamer/src/capture/desktop_capture.cpp",
     "pc/streamer/src/stream/desktop_capture.cpp",
     "pc/streamer/src/desktop/desktop_capture.cpp",
 )
+DESKTOP_CAPTURE_H = resolve_repo_file("pc/streamer/src/capture/desktop_capture.h")
 REMOTE_DESKTOP_CAPTURE = resolve_repo_file("pc/streamer/src/capture/remote_desktop_capture.cpp")
 AUDIO = resolve_repo_file("pc/streamer/src/audio/audio.cpp")
 IME_STATE = resolve_repo_file("pc/streamer/src/input/ime_state.cpp")
@@ -616,6 +618,39 @@ def check_mf_encoder_guards(mf_src: str) -> bool:
     )
 
 
+def check_color_converter_cache_release(convert_src: str) -> bool:
+    dtor = compact(extract_function(convert_src, "ColorConverter::~ColorConverter()"))
+    init_fn = compact(extract_function(convert_src, "bool ColorConverter::Init("))
+    reset = init_fn.find("ResetInputCache();")
+    drop = init_fn.find("DropSrvCache(m_yuv.Get(),kColorConvertSrvCacheGuid);")
+    yuv = init_fn.find("m_yuv.Reset();")
+    assign = compact(extract_function(convert_src, "ColorConverter& ColorConverter::operator=("))
+    convert_fn = compact(extract_function(convert_src, "bool ColorConverter::Convert("))
+    lost = convert_fn.find("GetDeviceRemovedReason()")
+    lost_reset = convert_fn.find("ResetInputCache();", lost if lost >= 0 else 0)
+    lost_drop = convert_fn.find("DropSrvCache(m_yuv.Get(),kColorConvertSrvCacheGuid);", lost_reset if lost_reset >= 0 else 0)
+    return (
+        "ResetInputCache();" in dtor
+        and "DropSrvCache(m_yuv.Get(),kColorConvertSrvCacheGuid);" in dtor
+        and "ResetInputCache();" in assign
+        and "DropSrvCache(m_yuv.Get(),kColorConvertSrvCacheGuid);" in assign
+        and 0 <= lost < lost_reset < lost_drop
+        and 0 <= reset < drop < yuv
+    )
+
+
+def check_foveator_cache_release(foveator_src: str) -> bool:
+    init_fn = compact(extract_function(foveator_src, "bool Foveator::Init("))
+    release = compact(extract_function(foveator_src, "void Foveator::ReleaseInputCache()"))
+    drop = init_fn.find("ReleaseInputCache();")
+    output = init_fn.find("m_output.Reset();")
+    return (
+        "Foveator::~Foveator()" in compact(foveator_src)
+        and "SetPrivateDataInterface(kFoveatorSrvCacheGuid,nullptr);" in release
+        and 0 <= drop < output
+    )
+
+
 def check_foveator_hdr_guards(foveator_src: str) -> bool:
     code = compact(foveator_src)
     squeeze_fn = compact(extract_function(foveator_src, "bool Foveator::Squeeze("))
@@ -778,11 +813,11 @@ def check_session_ime_watch(session_src: str) -> bool:
         # still consumes kImeToggle through the shared `injects` set, which contains exactly the
         # direct-injection types incl. kPcKeyboard/kImeToggle), not on the old spelling.
         and "constboolinjects=type==rc::msg::kMouseButton||type==rc::msg::kMouseWheel||type==rc::msg::kKey||type==rc::msg::kText||type==rc::msg::kPcKeyboard||type==rc::msg::kImeToggle;" in on_control
-        and "injects&&m_closed.load(std::memory_order_relaxed))return;" in on_control
-        and "!m_inputAllowed&&injects){NoteInputRefused(type);return;" in on_control
+        and "if(injects){std::lock_guardinputLock(m_inputMutex);if(m_closed.load(std::memory_order_acquire))return;" in on_control
+        and "if(!m_inputAllowed){NoteInputRefused(type);return;" in on_control
         # The closed-session drop must precede the permission note (a closed session says nothing).
-        and on_control.find("injects&&m_closed.load(std::memory_order_relaxed))return;")
-            < on_control.find("!m_inputAllowed&&injects){NoteInputRefused(type);return;")
+        and on_control.find("if(m_closed.load(std::memory_order_acquire))return;")
+            < on_control.find("if(!m_inputAllowed){NoteInputRefused(type);return;")
         and "type==rc::msg::kImeToggle){input::ToggleForegroundIme();return;}" in on_control
     )
 
@@ -1103,7 +1138,7 @@ def check_vr_stream_meta_fifo(vr_src: str) -> bool:
         and branch_pos > first_pos
         and fn.count("pendingMeta.clear();firstJobMeta.reset();") >= 3
         and "nextEncodeSeq=0;pendingMeta.clear();firstJobMeta.reset();encoder.reset();encoder=CreateEncoder(device," in fn
-        and "restartingtheencoder\");nextEncodeSeq=0;pendingMeta.clear();firstJobMeta.reset();encoder.reset();continue;" in fn
+        and "restartingtheencoder\");}nextEncodeSeq=0;pendingMeta.clear();firstJobMeta.reset();encoder.reset();continue;" in fn
         and "appliedPreset=next;nextEncodeSeq=0;pendingMeta.clear();firstJobMeta.reset();encoder.reset();presetEncodeMs.clear();" in fn
         and attach_pos > branch_pos
         and send_pos > branch_pos
@@ -1453,6 +1488,10 @@ def check_input_pipe_server_round12(input_pipe_src: str) -> bool:
     return 0 <= verify < hs < flush
 
 
+def check_desktop_capture_destructor_shutdown(capture_src: str) -> bool:
+    return "~DesktopCapture(){Shutdown();}" in compact(capture_src)
+
+
 def check_capture_host_main_round12(capture_main_src: str) -> bool:
     vid = compact(extract_function(capture_main_src, "void HandleVideoClient("))
     main_fn = compact(extract_function(capture_main_src, "int wmain("))
@@ -1476,7 +1515,9 @@ def main() -> int:
     amf_src = AMF.read_text(encoding="utf-8")
     mf_src = MF.read_text(encoding="utf-8")
     foveator_src = FOVEATOR.read_text(encoding="utf-8")
+    color_convert_src = COLOR_CONVERT.read_text(encoding="utf-8")
     capture_src = DESKTOP_CAPTURE.read_text(encoding="utf-8")
+    capture_h_src = DESKTOP_CAPTURE_H.read_text(encoding="utf-8")
     remote_capture_src = REMOTE_DESKTOP_CAPTURE.read_text(encoding="utf-8")
     audio_src = AUDIO.read_text(encoding="utf-8")
     ime_src = IME_STATE.read_text(encoding="utf-8")
@@ -1511,6 +1552,8 @@ def main() -> int:
         ("amf_probe_guards", check_amf_probe_guards(amf_src)),
         ("mf_encoder_guards", check_mf_encoder_guards(mf_src)),
         ("foveator_hdr_guards", check_foveator_hdr_guards(foveator_src)),
+        ("color_converter_cache_release", check_color_converter_cache_release(color_convert_src)),
+        ("foveator_cache_release", check_foveator_cache_release(foveator_src)),
         ("desktop_capture_shutdown", check_desktop_capture_shutdown(capture_src)),
         ("remote_desktop_capture_cancel_guard", check_remote_desktop_capture_cancel_guard(remote_capture_src)),
         ("pc_audio_guards", check_pc_audio_guards(audio_src)),
@@ -1548,6 +1591,7 @@ def main() -> int:
         ("service_stop_event_round12", check_service_stop_event_round12(service_src)),
         ("input_pipe_server_round12", check_input_pipe_server_round12(input_pipe_src)),
         ("capture_host_main_round12", check_capture_host_main_round12(capture_main_src)),
+        ("desktop_capture_destructor_shutdown", check_desktop_capture_destructor_shutdown(capture_h_src)),
     ]
     for name, ok in checks:
         if not ok:
@@ -1623,7 +1667,7 @@ def main() -> int:
                              "type == rc::msg::kKey || type == rc::msg::kText;", 1),
          session_src, check_session_ime_watch),
         ("session_ime_watch:closed_session_injects",
-         session_src.replace("if (injects && m_closed.load(std::memory_order_relaxed)) return;\n", "", 1),
+         session_src.replace("        if (m_closed.load(std::memory_order_acquire)) return;\n", "", 1),
          session_src, check_session_ime_watch),
         ("session_ime_watch:close_keeps_watcher",
          session_src.replace("    StopImeWatch();\n    if (!firstClose) {", "    if (!firstClose) {", 1),
@@ -1634,7 +1678,7 @@ def main() -> int:
                   "m_connection->SendDisconnect();\n        StopImeWatch();", 1),
          session_src, check_session_ime_watch),
         ("session_ime_watch:switch_request_dropped",
-         session_src.replace("if (type == rc::msg::kImeToggle) {\n        input::ToggleForegroundIme();\n        return;\n    }\n", "", 1),
+         session_src.replace("        if (type == rc::msg::kImeToggle) {\n            input::ToggleForegroundIme();\n            return;\n        }\n", "", 1),
          session_src, check_session_ime_watch),
         ("stream_server:publish_before_teardown",
          server_src.replace('previous->Close("replaced");', "", 1),
@@ -1736,6 +1780,14 @@ def main() -> int:
         ("foveator:drop_hdr_to_sdr",
          foveator_src.replace("if (layout.w > 0.5) res.rgb = ToSdrSrgb(res.rgb);", "", 1),
          foveator_src, check_foveator_hdr_guards),
+        ("color_convert:drop_dtor_cache_release",
+         color_convert_src.replace("ColorConverter::~ColorConverter() {\n    // The SRV cache lives on the YUV texture and holds views of the last inputs.\n    // Releasing those views only from the texture destructor leaves the NVIDIA\n    // driver threads that Convert started alive after the D3D device is gone.\n    ResetInputCache();\n    DropSrvCache(m_yuv.Get(), kColorConvertSrvCacheGuid);\n}",
+                                   "ColorConverter::~ColorConverter() {}", 1),
+         color_convert_src, check_color_converter_cache_release),
+        ("foveator:drop_init_cache_release",
+         foveator_src.replace("    ReleaseInputCache();\n    m_device = device;\n    m_output.Reset();",
+                              "    m_device = device;\n    m_output.Reset();", 1),
+         foveator_src, check_foveator_cache_release),
         ("desktop_capture:drop_cursor_reset",
          capture_src.replace("m_cursorColor.Reset();", "", 1),
          capture_src, check_desktop_capture_shutdown),
@@ -2319,9 +2371,8 @@ def main() -> int:
          vr_src.replace("        encoded.encodeSeq = nextEncodeSeq++;\n", "", 1),
          vr_src, check_vr_stream_meta_fifo),
         ("vr_stream:meta_fifo_seq_not_reset_on_failure",
-         vr_src.replace("            WarnEvery5s(\"VR frame dropped: encoding failed; restarting the encoder\");\n"
-                        "            nextEncodeSeq = 0;\n",
-                        "            WarnEvery5s(\"VR frame dropped: encoding failed; restarting the encoder\");\n", 1),
+         vr_src.replace("            nextEncodeSeq = 0;\n            pendingMeta.clear();\n            firstJobMeta.reset();\n            encoder.reset();\n            continue;\n",
+                        "            pendingMeta.clear();\n            firstJobMeta.reset();\n            encoder.reset();\n            continue;\n", 1),
          vr_src, check_vr_stream_meta_fifo),
         ("client_session:kstats_snapshot_under_mutex",
          session_src.replace("        const Settings pcAuto = SettingsStore::Get().Snapshot();\n        std::unique_lock lock(m_mutex);\n",

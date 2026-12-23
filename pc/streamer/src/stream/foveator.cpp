@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <utility>
 
 #include "../gpu.h"
 #include "rc/platform.h"
@@ -142,9 +143,74 @@ class D3D11ContextLock {
 // Foveator::EncodedSize moved inline into foveator.h (TASK-COMBO-SWEEP-2026-11-21):
 // the pure config builders and the offline sweep need it without the D3D side.
 
+void Foveator::ReleaseInputCache() {
+    m_inputSrv.Reset();
+    m_lastInput = nullptr;
+    m_inputIsHdrFloat = false;
+    if (!m_output) return;
+    SrvCache* rawCache = nullptr;
+    UINT cacheSize = sizeof(rawCache);
+    if (SUCCEEDED(m_output->GetPrivateData(kFoveatorSrvCacheGuid, &cacheSize, &rawCache)) && rawCache) {
+        ComPtr<SrvCache> cache;
+        cache.Attach(rawCache);
+        for (auto& entry : cache->entries) entry = {};
+        cache->nextEvict = 0;
+    }
+    m_output->SetPrivateDataInterface(kFoveatorSrvCacheGuid, nullptr);
+}
+
+Foveator::~Foveator() { ReleaseInputCache(); }
+
+Foveator::Foveator(Foveator&& other)
+    : m_device(std::move(other.m_device)),
+      m_output(std::move(other.m_output)),
+      m_rtv(std::move(other.m_rtv)),
+      m_vs(std::move(other.m_vs)),
+      m_ps(std::move(other.m_ps)),
+      m_sampler(std::move(other.m_sampler)),
+      m_params(std::move(other.m_params)),
+      m_lastInput(other.m_lastInput),
+      m_inputSrv(std::move(other.m_inputSrv)),
+      m_inputIsHdrFloat(other.m_inputIsHdrFloat),
+      m_eyeWidth(other.m_eyeWidth),
+      m_eyeHeight(other.m_eyeHeight),
+      m_encodedWidth(other.m_encodedWidth),
+      m_encodedHeight(other.m_encodedHeight),
+      m_fovea(other.m_fovea) {
+    other.m_lastInput = nullptr;
+    other.m_inputIsHdrFloat = false;
+    other.m_eyeWidth = other.m_eyeHeight = other.m_encodedWidth = other.m_encodedHeight = 0;
+}
+
+Foveator& Foveator::operator=(Foveator&& other) {
+    if (this == &other) return *this;
+    ReleaseInputCache();
+    m_device = std::move(other.m_device);
+    m_output = std::move(other.m_output);
+    m_rtv = std::move(other.m_rtv);
+    m_vs = std::move(other.m_vs);
+    m_ps = std::move(other.m_ps);
+    m_sampler = std::move(other.m_sampler);
+    m_params = std::move(other.m_params);
+    m_lastInput = other.m_lastInput;
+    m_inputSrv = std::move(other.m_inputSrv);
+    m_inputIsHdrFloat = other.m_inputIsHdrFloat;
+    m_eyeWidth = other.m_eyeWidth;
+    m_eyeHeight = other.m_eyeHeight;
+    m_encodedWidth = other.m_encodedWidth;
+    m_encodedHeight = other.m_encodedHeight;
+    m_fovea = other.m_fovea;
+    other.m_lastInput = nullptr;
+    other.m_inputIsHdrFloat = false;
+    other.m_eyeWidth = other.m_eyeHeight = other.m_encodedWidth = other.m_encodedHeight = 0;
+    return *this;
+}
+
 bool Foveator::Init(ID3D11Device* device, uint32_t eyeWidth, uint32_t eyeHeight, uint32_t encodedEyeWidth,
                     uint32_t encodedEyeHeight, float fovea, bool tenBit) {
     const bool sameDevice = (m_device.Get() == device);
+    // Drop cached input views before the output texture that owns them goes away.
+    ReleaseInputCache();
     m_device = device;
     m_output.Reset();
     m_rtv.Reset();
@@ -186,6 +252,7 @@ bool Foveator::Init(ID3D11Device* device, uint32_t eyeWidth, uint32_t eyeHeight,
     cache.Attach(new SrvCache());
     m_output->SetPrivateDataInterface(kFoveatorSrvCacheGuid, cache.Get());
     auto fail = [&]() {
+        ReleaseInputCache();
         m_rtv.Reset();
         m_output.Reset();
         m_eyeWidth = m_eyeHeight = m_encodedWidth = m_encodedHeight = 0;
@@ -223,10 +290,7 @@ bool Foveator::Squeeze(ID3D11DeviceContext* ctx, ID3D11Texture2D* frame, const f
     }
     const HRESULT removedReason = m_device->GetDeviceRemovedReason();
     if (FAILED(removedReason)) {
-        m_inputSrv.Reset();
-        m_lastInput = nullptr;
-        m_inputIsHdrFloat = false;
-        if (m_output) m_output->SetPrivateDataInterface(kFoveatorSrvCacheGuid, nullptr);
+        ReleaseInputCache();
         RC_LOGE("Foveated encoding: D3D11 device lost (%s)", HResultString(removedReason).c_str());
         return false;
     }

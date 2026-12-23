@@ -108,7 +108,10 @@ bool RemoteDesktopCapture::Init(ID3D11Device* device, const MonitorInfo& monitor
     td.SampleDesc.Count = 1;
     td.Usage = D3D11_USAGE_DEFAULT;
     td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-    if (FAILED(m_device->CreateTexture2D(&td, nullptr, &m_localTex)) || !m_localTex) {
+    const HRESULT texHr = m_device->CreateTexture2D(&td, nullptr, &m_localTex);
+    if (FAILED(texHr) || !m_localTex) {
+        RC_LOGE("RemoteDesktopCapture: CreateTexture2D %ux%u failed: %s", m_outWidth, m_outHeight,
+                HResultString(texHr).c_str());
         Shutdown();
         return false;
     }
@@ -424,6 +427,9 @@ DesktopCapture::Result RemoteDesktopCapture::Capture(UINT timeoutMs) {
             m_ctx->Flush();
             m_ringMutex[reply.slot]->ReleaseSync(0);
             return DesktopCapture::Result::NewFrame;
+        }
+        if (acquired == rcvr::KeyedAcquire::Abandoned) {
+            m_ringMutex[reply.slot]->ReleaseSync(0);
         }
         RC_LOGW("RemoteDesktopCapture: KeyedMutex acquire failed (hr=0x%08lX) on slot %d; rebuilding ring",
                 static_cast<unsigned long>(hr), reply.slot);

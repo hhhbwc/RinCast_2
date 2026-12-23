@@ -54,9 +54,24 @@ struct HeadsetSettings {
     bool fingersWithControllers = false;  // real fingers while holding controllers; not with bodyTracking
 
     // Desktop
-    float curvature = 0.35f;            // 0 flat .. 1 strongly curved
+    float curvature = 0.50f;            // 0 flat .. 1 strongly curved
     bool sharpLayers = true;            // monitors as compositor layers
-    float screenDistance = 2.4f;
+    // Headset layout chosen on 2026-12-24: 1.51 m away, 1.53 m wide, 0.15 m above eye level.
+    float screenDistance = 1.51f;
+    float screenWidthM = 1.53f;
+    float screenHeightM = 0.15f;
+    bool screenDistanceVdMigrated = true;
+    // Keyboard pose relative to the desktop window, kept across hide/show and restarts.
+    bool keyboardPoseSaved = false;
+    bool keyboardPoseMonitorAnchored = false;
+    float keyboardLocalX = 0.f;
+    float keyboardLocalY = 0.f;
+    float keyboardLocalZ = 0.f;
+    float keyboardLocalQx = 0.f;
+    float keyboardLocalQy = 0.f;
+    float keyboardLocalQz = 0.f;
+    float keyboardLocalQw = 1.f;
+    float keyboardRoll = 0.f;
     bool desktopInput = true;           // send pointer and click events to PC monitors
     bool usePcKeyboard = false;         // prefer Windows touch keyboard over built-in 3D keyboard
     bool usePcKeyboardV22Migrated = true;  // V2.2: one-time migration from legacy default usePcKeyboard=true

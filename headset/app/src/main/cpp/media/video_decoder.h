@@ -165,6 +165,8 @@ class VideoDecoder {
     // ROUND18 L5: how many decoded pictures may wait before the oldest are dropped.
     // Default 2 keeps today's behaviour; set large (e.g. 64) to effectively disable.
     void SetStaleDropThreshold(uint32_t n) { m_staleDropThreshold.store(n ? n : 2, std::memory_order_relaxed); }
+    // Suspend the stall watchdog while Desktop mode / Android onPause stops feeding VR frames.
+    void SetWatchdogSuspended(bool suspended);
     uint32_t StaleDropThreshold() const { return m_staleDropThreshold.load(std::memory_order_relaxed); }
     // Until then (rc::NowNs), Latch skips no waiting picture to catch up: whoever calls has
     // another way to let them run out, or a reason to keep one waiting.
@@ -247,6 +249,8 @@ class VideoDecoder {
     std::atomic<uint32_t> m_polled{0};        // Latch() calls: the consumer is asking
     std::atomic<uint32_t> m_readable{0};      // Latch() calls that got an image out of the reader
     std::atomic<int64_t> m_lastReadableNs{0}; // last Latch() call that got an image out of the reader
+    std::atomic<bool> m_watchdogSuspended{false};
+    std::atomic<int64_t> m_watchdogResumedNs{0};
     void CheckDecoderStall(int64_t nowNs);    // Fail() on a verdict; free of charge while healthy
     std::atomic<uint32_t> m_decoded{0};
     std::atomic<uint32_t> m_skipped{0};

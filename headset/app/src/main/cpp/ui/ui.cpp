@@ -66,6 +66,12 @@ void Ui::Begin(const std::string& scope, const PointerState& p, float dt, float 
     m_nextLabel.clear();
 }
 
+void Ui::DropScope(const std::string& scope) {
+    m_windowState.erase(scope);
+    m_anim.erase(scope);
+    m_scroll.erase(scope);
+}
+
 void Ui::End() {
     if (m_hot != m_lastHot && m_hot != 0) {
         m_hoverChanged = true;
@@ -81,7 +87,7 @@ bool Ui::IsHot(const char* id) const { return m_hot == Id(id); }
 bool Ui::IsHeld(const char* id) const { return m_active == Id(id) && m_p.down; }
 
 float Ui::Anim(const char* id, float target, float speed) {
-    return AnimHashed(m_anim, m_dt, m_animating, Id(id), target, speed);
+    return AnimHashed(AnimMap(), m_dt, m_animating, Id(id), target, speed);
 }
 
 bool Ui::Interact(uint64_t id, const Rect& r, bool enabled, bool& hovered, bool& held) {
@@ -107,8 +113,8 @@ bool Ui::Button(const char* id, const Rect& r, const std::string& label, const c
     const bool clicked = Interact(wid, r, enabled, hovered, held);
     if (hovered) m_hotLabel = !m_nextLabel.empty() ? m_nextLabel : label;
     m_nextLabel.clear();
-    const float h = AnimHashed(m_anim, m_dt, m_animating, MixKey(wid, kSaltHover), hovered ? 1.f : 0.f, 30.f);
-    const float p = AnimHashed(m_anim, m_dt, m_animating, MixKey(wid, kSaltPress), held ? 1.f : 0.f, 40.f);
+    const float h = AnimHashed(AnimMap(), m_dt, m_animating, MixKey(wid, kSaltHover), hovered ? 1.f : 0.f, 30.f);
+    const float p = AnimHashed(AnimMap(), m_dt, m_animating, MixKey(wid, kSaltPress), held ? 1.f : 0.f, 40.f);
     const bool light = IsLightTheme();
     Color bg, fg = theme::kText;
     switch (style) {
@@ -176,8 +182,8 @@ bool Ui::IconButton(const char* id, const Rect& r, const char* icon, bool active
     const bool clicked = Interact(wid, r, enabled, hovered, held);
     if (hovered) m_hotLabel = label ? label : !m_nextLabel.empty() ? m_nextLabel : icon;
     m_nextLabel.clear();
-    const float h = AnimHashed(m_anim, m_dt, m_animating, MixKey(wid, kSaltHover), hovered ? 1.f : 0.f, 30.f);
-    const float p = AnimHashed(m_anim, m_dt, m_animating, MixKey(wid, kSaltPress), held ? 1.f : 0.f, 40.f);
+    const float h = AnimHashed(AnimMap(), m_dt, m_animating, MixKey(wid, kSaltHover), hovered ? 1.f : 0.f, 30.f);
+    const float p = AnimHashed(AnimMap(), m_dt, m_animating, MixKey(wid, kSaltPress), held ? 1.f : 0.f, 40.f);
     const Rect br = r.Inset(p * 1.2f);
     if (danger && enabled) {
         if (IsLightTheme() && !held)
@@ -224,8 +230,8 @@ bool Ui::Check(const char* id, const Rect& r, const std::string& label, bool& va
                      (value ? std::string(", ") + Tr("speech.on") : std::string(", ") + Tr("speech.off"));
     if (clicked) m_speech = value ? Tr("speech.on") : Tr("speech.off");
     m_nextLabel.clear();
-    const float h = AnimHashed(m_anim, m_dt, m_animating, MixKey(wid, kSaltCheck), hovered ? 1.f : 0.f, 30.f);
-    const float t = AnimHashed(m_anim, m_dt, m_animating, MixKey(wid, kSaltToggle), value ? 1.f : 0.f, 28.f);
+    const float h = AnimHashed(AnimMap(), m_dt, m_animating, MixKey(wid, kSaltCheck), hovered ? 1.f : 0.f, 30.f);
+    const float t = AnimHashed(AnimMap(), m_dt, m_animating, MixKey(wid, kSaltToggle), value ? 1.f : 0.f, 28.f);
     if (held) m_r.RectFill(r, theme::kControlPress, theme::kRadius);
     else HoverFill(r, h);
     // A pill switch at the right end of the row: floating white knob with cobalt halo on hover/on.
@@ -260,8 +266,8 @@ bool Ui::Radio(const char* id, const Rect& r, const std::string& label, bool sel
                      (selected ? std::string(", ") + Tr("speech.selected") : std::string());
     if (clicked && !selected) m_speech = label + std::string(", ") + Tr("speech.selected");
     m_nextLabel.clear();
-    const float h = AnimHashed(m_anim, m_dt, m_animating, MixKey(wid, kSaltRadio), hovered ? 1.f : 0.f, 30.f);
-    const float p = AnimHashed(m_anim, m_dt, m_animating, MixKey(wid, kSaltPress), held ? 1.f : 0.f, 40.f);
+    const float h = AnimHashed(AnimMap(), m_dt, m_animating, MixKey(wid, kSaltRadio), hovered ? 1.f : 0.f, 30.f);
+    const float p = AnimHashed(AnimMap(), m_dt, m_animating, MixKey(wid, kSaltPress), held ? 1.f : 0.f, 40.f);
     const bool light = IsLightTheme();
     // Each option is a chip: picked chips get a crisp cobalt outline and lift, unselected sit on floating paper.
     const Rect box = r.Inset(2.f + p * 1.f, 3.f + p * 1.f);
@@ -306,28 +312,29 @@ bool Ui::Bar(const char* id, const Rect& r, float& value, float min, float max, 
     m_nextLabel.clear();
     bool changed = false;
     const uint64_t smoothKey = MixKey(wid, kSaltBarSmooth);
-    auto smoothIt = m_anim.find(smoothKey);
+    auto& anim = AnimMap();
+    auto smoothIt = anim.find(smoothKey);
     if (held && m_p.pressed) {
         m_barPressX = m_p.pos.x;
-        if (smoothIt == m_anim.end()) smoothIt = m_anim.emplace(smoothKey, m_p.pos.x).first;
+        if (smoothIt == anim.end()) smoothIt = anim.emplace(smoothKey, m_p.pos.x).first;
         else smoothIt->second = m_p.pos.x;
         m_barMoving = false;
     }
     if (held && !m_p.pressed && !m_barMoving && std::fabs(m_p.pos.x - m_barPressX) > 12.f) {
         m_barMoving = true;
         // Start smooth tracking from the press point so crossing the 12 px deadzone does not snap abruptly.
-        if (smoothIt == m_anim.end()) smoothIt = m_anim.emplace(smoothKey, m_barPressX).first;
+        if (smoothIt == anim.end()) smoothIt = anim.emplace(smoothKey, m_barPressX).first;
         else smoothIt->second = m_barPressX;
     }
     if (held && m_barMoving) {
-        if (smoothIt == m_anim.end()) smoothIt = m_anim.emplace(smoothKey, m_p.pos.x).first;
+        if (smoothIt == anim.end()) smoothIt = anim.emplace(smoothKey, m_p.pos.x).first;
         smoothIt->second = Damp(smoothIt->second, m_p.pos.x, 35.f, m_dt);
         if (std::fabs(smoothIt->second - m_p.pos.x) > 0.5f) m_animating = true;
     }
     const float span = max - min;
     const float trackW = r.w - 16.f;
     if (held && (m_p.pressed || m_barMoving) && span > 0.f && trackW > 0.f) {
-        const float sampleX = (m_p.pressed || smoothIt == m_anim.end()) ? m_p.pos.x : smoothIt->second;
+        const float sampleX = (m_p.pressed || smoothIt == anim.end()) ? m_p.pos.x : smoothIt->second;
         float v = min + Clamp01((sampleX - r.x - 8.f) / trackW) * span;
         if (step > 0) v = std::round(v / step) * step;
         v = std::clamp(v, min, max);
@@ -341,8 +348,8 @@ bool Ui::Bar(const char* id, const Rect& r, float& value, float min, float max, 
     // The line runs the full width, lining up with the label above; the handle stays on it.
     const float cy = r.y + r.h / 2, x0 = r.x, x1 = r.Right();
     const float hx = x0 + 8 + (x1 - x0 - 16) * t;
-    const float hAnim = AnimHashed(m_anim, m_dt, m_animating, MixKey(wid, kSaltHover), hovered ? 1.f : 0.f, 30.f);
-    const float heldAnim = AnimHashed(m_anim, m_dt, m_animating, MixKey(wid, kSaltBarGlow), held ? 1.f : 0.f, 40.f);
+    const float hAnim = AnimHashed(AnimMap(), m_dt, m_animating, MixKey(wid, kSaltHover), hovered ? 1.f : 0.f, 30.f);
+    const float heldAnim = AnimHashed(AnimMap(), m_dt, m_animating, MixKey(wid, kSaltBarGlow), held ? 1.f : 0.f, 40.f);
     // The hover plate stays below the label/value pill drawn above the bar rect, and clears the
     // tray/row bottom: the old -6 inset painted over the label text whenever the slider was hovered.
     HoverFill({x0 - 6.f, r.y + 6.f, r.w + 12.f, r.h - 12.f}, std::max(hAnim, heldAnim));
@@ -378,7 +385,7 @@ bool Ui::Row(const char* id, const Rect& r, bool selected, bool enabled) {
     const bool clicked = Interact(wid, r, enabled, hovered, held);
     if (hovered) m_hotLabel = m_nextLabel + (selected ? std::string(", ") + Tr("speech.selected") : std::string());
     m_nextLabel.clear();
-    const float h = AnimHashed(m_anim, m_dt, m_animating, MixKey(wid, kSaltRow), hovered ? 1.f : 0.f, 30.f);
+    const float h = AnimHashed(AnimMap(), m_dt, m_animating, MixKey(wid, kSaltRow), hovered ? 1.f : 0.f, 30.f);
     if (selected) m_r.RectFill(r, held ? theme::kSelectedPress : Mix(theme::kSelected, theme::kSelectedHover, h), theme::kRadius);
     else if (held) m_r.RectFill(r, theme::kControlPress, theme::kRadius);
     else HoverFill(r, h);
@@ -410,7 +417,7 @@ void Ui::Divider(float x, float y, float w) { m_r.RectFill({x, y, w, 2.f}, theme
 
 float Ui::BeginScroll(const char* id, const Rect& r, float contentHeight, bool dragToScroll) {
     const uint64_t key = Id(id);
-    float& offset = m_scroll[key];
+    float& offset = ScrollMap()[key];
     if (m_p.hovering && r.Contains(m_p.pos)) offset += m_p.scroll;
     // Drag to scroll. A press that turns into a drag no longer clicks what it started on.
     if (dragToScroll && m_p.pressed && m_p.hovering && r.Contains(m_p.pos)) {

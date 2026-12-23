@@ -214,12 +214,30 @@ bool VrBridgeHost::CreateTextures(uint32_t width, uint32_t height, bool tenBit) 
         m_textureHandles[i] = newHandles[i];
         m_textures[i] = std::move(newTextures[i]);
         wcscpy_s(m_shared->textureNames[i], newNames[i]);
-        m_shared->slots[i].state = rcvr::kSlotFree;
+        // A reader that already took this slot must finish against the old texture.
+        // Clearing Reading here lets a new producer publish, and the old reader's
+        // later free then wipes that publish.
+        for (;;) {
+            const LONG cur = m_shared->slots[i].state;
+            if (cur == rcvr::kSlotReading) break;
+            if (InterlockedCompareExchange(&m_shared->slots[i].state, rcvr::kSlotFree, cur) == cur) break;
+        }
     }
     m_shared->textureWidth = width;
     m_shared->textureHeight = height;
     m_shared->textureFormat = format;
     m_shared->latestReadySlot = -1;
+    return true;
+}
+
+bool VrBridgeHost::RecreateSharedTextures() {
+    std::lock_guard lock(m_mutex);
+    if (!m_shared || !m_device || m_shared->textureWidth == 0 || m_shared->textureHeight == 0) return false;
+    const bool tenBit = m_shared->textureFormat == DXGI_FORMAT_R10G10B10A2_TYPELESS;
+    if (!CreateTextures(m_shared->textureWidth, m_shared->textureHeight, tenBit)) return false;
+    MemoryBarrier();
+    InterlockedIncrement(&m_shared->configGeneration);
+    RC_LOGW("VR bridge: shared textures recreated after an abandoned keyed mutex");
     return true;
 }
 

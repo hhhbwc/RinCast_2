@@ -9,6 +9,7 @@
 #include <bcrypt.h>
 #include <sddl.h>
 #include <shlobj.h>
+#include <tlhelp32.h>
 #include <userenv.h>
 #include <wtsapi32.h>
 
@@ -18,6 +19,7 @@
 #include <filesystem>
 #include <string>
 
+#include "autostart_policy.h"
 #include "pipe_reconnect_policy.h"
 
 namespace {
@@ -249,6 +251,73 @@ void DeletePipeInfoFile(const std::filesystem::path& path) {
     DeleteFileW(path.c_str());
 }
 
+bool ReadUserStartWithWindows(const std::filesystem::path& settingsPath, bool fallbackValue) {
+    if (settingsPath.empty()) return fallbackValue;
+    if (HasReparsePointInPath(settingsPath.parent_path()) || HasReparsePointInPath(settingsPath)) {
+        return fallbackValue;
+    }
+
+    HANDLE f = INVALID_HANDLE_VALUE;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        f = CreateFileW(settingsPath.c_str(), GENERIC_READ,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (f != INVALID_HANDLE_VALUE) break;
+        const DWORD err = GetLastError();
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return true;
+        if (err != ERROR_SHARING_VIOLATION && err != ERROR_ACCESS_DENIED) return fallbackValue;
+        Sleep(10);
+    }
+    if (f == INVALID_HANDLE_VALUE) return fallbackValue;
+
+    BY_HANDLE_FILE_INFORMATION bhfi{};
+    if (!GetFileInformationByHandle(f, &bhfi) ||
+        (bhfi.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))) {
+        CloseHandle(f);
+        return fallbackValue;
+    }
+
+    constexpr ULONGLONG kMaxSettingsBytes = 1024ull * 1024ull;
+    const ULONGLONG fileSize = (ULONGLONG(bhfi.nFileSizeHigh) << 32) | bhfi.nFileSizeLow;
+    if (fileSize == 0 || fileSize > kMaxSettingsBytes) {
+        CloseHandle(f);
+        return true;
+    }
+
+    std::string content(size_t(fileSize), '\0');
+    size_t totalRead = 0;
+    while (totalRead < content.size()) {
+        DWORD chunk = 0;
+        if (!ReadFile(f, content.data() + totalRead, DWORD(content.size() - totalRead), &chunk, nullptr)) {
+            CloseHandle(f);
+            return fallbackValue;
+        }
+        if (chunk == 0) break;
+        totalRead += chunk;
+    }
+    CloseHandle(f);
+    content.resize(totalRead);
+    return rc_ipc::ParseStartWithWindowsJson(content, true);
+}
+
+bool HasStreamerProcessInSession(DWORD sessionId) {
+    if (sessionId == 0xFFFFFFFF) return false;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return false;
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    bool found = false;
+    for (BOOL more = Process32FirstW(snap, &pe); more && !found; more = Process32NextW(snap, &pe)) {
+        if (_wcsicmp(pe.szExeFile, L"RinCast Streamer.exe") != 0) continue;
+        DWORD pidSession = 0xFFFFFFFF;
+        if (ProcessIdToSessionId(pe.th32ProcessID, &pidSession) && pidSession == sessionId) {
+            found = true;
+        }
+    }
+    CloseHandle(snap);
+    return found;
+}
+
 bool LaunchCaptureHostInSession(DWORD sessionId, HANDLE jobObject, const std::wstring& pipeName,
                                 const std::wstring& nonceHex, const std::wstring& userSid, HANDLE& outProcess,
                                 DWORD& outPid) {
@@ -438,6 +507,7 @@ void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
     std::wstring activeUserSid;
     std::filesystem::path activePipeInfoPath;
     bool pipeInfoDirty = false;
+    bool lastStartWithWindows = true;
 
     auto rotatePipeSecrets = [&] {
         pipeName = L"RinCast.Capture." + RandomHex16();
@@ -466,6 +536,7 @@ void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
             activeUserSid.clear();
             activePipeInfoPath.clear();
             pipeInfoDirty = false;
+            lastStartWithWindows = true;
             pipeName.clear();
             nonceHex.clear();
             captureBackoffMs = userBackoffMs = 1000;
@@ -481,6 +552,7 @@ void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
             capturePid = 0;
             activeUserSid = userSid;
             activePipeInfoPath = pipeInfoPath;
+            lastStartWithWindows = true;
             streamerStopEvent = CreateUserStreamerStopEvent(activeUserSid);
             rotatePipeSecrets();
             // Write pipe secrets before launching Streamer so it configures CaptureHost
@@ -516,12 +588,30 @@ void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
             }
         }
 
-        if (!userProcess && userLoggedIn && nowMs >= nextUserAttemptMs) {
-            if (LaunchUserStreamerInSession(activeSession, jobObject, userProcess)) {
-                userStartMs = nowMs;
-            } else {
-                nextUserAttemptMs = nowMs + userBackoffMs;
-                userBackoffMs = std::min<DWORD>(userBackoffMs * 2, 15000);
+        const std::filesystem::path activeSettingsPath =
+            activePipeInfoPath.empty() ? std::filesystem::path{} : (activePipeInfoPath.parent_path() / L"settings.json");
+        const bool startWithWindows =
+            userLoggedIn ? ReadUserStartWithWindows(activeSettingsPath, lastStartWithWindows) : false;
+        if (userLoggedIn) lastStartWithWindows = startWithWindows;
+
+        if (!userProcess && userLoggedIn) {
+            if (!startWithWindows) {
+                userBackoffMs = 1000;
+                nextUserAttemptMs = 0;
+            } else if (nowMs >= nextUserAttemptMs) {
+                const bool existingStreamer = HasStreamerProcessInSession(activeSession);
+                if (rc_ipc::ShouldAutoLaunchUserStreamer(userLoggedIn, userProcess != nullptr, startWithWindows,
+                                                         existingStreamer)) {
+                    if (LaunchUserStreamerInSession(activeSession, jobObject, userProcess)) {
+                        userStartMs = nowMs;
+                    } else {
+                        nextUserAttemptMs = nowMs + userBackoffMs;
+                        userBackoffMs = std::min<DWORD>(userBackoffMs * 2, 15000);
+                    }
+                } else {
+                    userBackoffMs = 1000;
+                    nextUserAttemptMs = 0;
+                }
             }
         }
 
@@ -540,7 +630,7 @@ void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
         if (pipeInfoDirty && userLoggedIn) waitMs = std::min<DWORD>(waitMs, 250);
         if (!captureProcess && userLoggedIn && nextCaptureAttemptMs > nowMs)
             waitMs = std::min<DWORD>(waitMs, DWORD(nextCaptureAttemptMs - nowMs));
-        if (!userProcess && userLoggedIn && nextUserAttemptMs > nowMs)
+        if (!userProcess && userLoggedIn && startWithWindows && nextUserAttemptMs > nowMs)
             waitMs = std::min<DWORD>(waitMs, DWORD(nextUserAttemptMs - nowMs));
 
         const DWORD res = WaitForMultipleObjects(count, waits, FALSE, waitMs);

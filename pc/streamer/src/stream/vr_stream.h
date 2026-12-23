@@ -223,7 +223,7 @@ class VrStream {
     // lock, and the wait is not covered by its millisecond timeout. The encoder
     // holds this gate while it uses the VR device, and the capture thread takes
     // it only for the keyed-mutex acquire, so the two do not overlap.
-    std::timed_mutex m_vrD3dGate;
+    // DeviceGate lives on VrBridgeHost so a retiring stream and its replacement share it.
     std::mutex m_jobMutex;
     std::condition_variable m_jobReady;
     std::condition_variable m_jobTaken;
@@ -250,7 +250,11 @@ class VrStream {
     // 1 s window counters feeding m_lastGameFps/m_lastEncFps/m_lastDroppedFps in LogFrameFlow
     // so rc diag 1s, AUTO ClassifyBottleneck, and headset LinkPolicy see 1 Hz live rates
     // rather than 10 s stale step values.
-    std::atomic<uint32_t> m_diagGiven{0}, m_diagEncoded{0}, m_diagDropped{0};
+    std::atomic<uint32_t> m_diagGiven{0}, m_diagEncoded{0}, m_diagDropped{0}, m_diagLost{0};
+    std::atomic<bool> m_encoderSelfHealRequested{false};
+    int64_t m_encGateBlockedSinceNs = 0;
+    int64_t m_encSelfHealLastNs = 0;
+    uint32_t m_encGateBlockedCount = 0;
     // Frame flow since the last report: given by the game, replaced in the bridge before
     // conversion, replaced while waiting for the encoder, encoded; conversion and encoding time,
     // and how long the game's frames were held back so the encoder could keep up.

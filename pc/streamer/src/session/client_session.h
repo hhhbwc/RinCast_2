@@ -227,6 +227,8 @@ class ClientSession : public std::enable_shared_from_this<ClientSession> {
     // StreamServer::Stop leave the handle open when a retired stream thread is still transmitting.
     std::shared_ptr<rc::UdpSocket> m_streamSocket;
     std::atomic<bool> m_closed{false};
+    std::mutex m_inputMutex;  // serializes receive-thread injection with Close's ReleaseAll
+    std::atomic<uint64_t> m_vrEpoch{0};
     std::atomic<bool> m_replaced{false};  // R32 P1-6: Close skips the disconnect-only globals
     std::mutex m_lifecycleMutex;
     std::condition_variable m_lifecycleCv;

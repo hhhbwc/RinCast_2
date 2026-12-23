@@ -396,6 +396,7 @@ void VrStream::LogFrameFlow(int64_t now) {
         const uint32_t given1s = m_diagGiven.exchange(0, std::memory_order_relaxed);
         const uint32_t encoded1s = m_diagEncoded.exchange(0, std::memory_order_relaxed);
         const uint32_t dropped1s = m_diagDropped.exchange(0, std::memory_order_relaxed);
+        const uint32_t lost1s = m_diagLost.exchange(0, std::memory_order_relaxed);
         // Update live 1 s rates before Stats() so rc diag 1s, AUTO ClassifyBottleneck, and
         // the headset's 1 Hz LinkPolicy read current 1 s rates instead of a 10 s stale step
         // (which froze gameFps at 23/s for 9 s after a pause and falsely tripped half+generate).
@@ -550,6 +551,7 @@ void VrStream::LogFrameFlow(int64_t now) {
                 holdPart, lockPart, convertPart, motionPart, jobReplPart, sendWaitPart, overruns1s, m_diagMotionPending,
                 boundaryDebtMs, p99, sendWaitP99, lockP99, convertP99, debtP99,
                 headAngPart, headLinPart, headMovePart);
+        RC_LOGI("rc diag 1s lost: acquire/convert/encode drops %u (drop above is queue replacement only)", lost1s);
         m_diagHeadAngMaxDeg = 0.f;
         m_diagHeadLinMaxCmS = 0.f;
         m_diagHeadMoveMaxCm = 0.f;
@@ -918,6 +920,7 @@ void VrStream::Run() {
             m_diagGiven.store(0, std::memory_order_relaxed);
             m_diagEncoded.store(0, std::memory_order_relaxed);
             m_diagDropped.store(0, std::memory_order_relaxed);
+            m_diagLost.store(0, std::memory_order_relaxed);
         }
 
         const rcvr::ProducerKind producer = m_bridge->ActiveProducer();
@@ -1015,7 +1018,7 @@ void VrStream::Run() {
         if (m_paused) {
             lastFrameIndex = fs.frameIndex;
             lastFrameNs = now;
-            InterlockedExchange(&fs.state, rcvr::kSlotFree);
+            rcvr::ReleaseReadingSlot(&fs.state);
             motion.Reset();
             m_motionHasPendingRead.store(false, std::memory_order_release);
             if (m_motionWaiters.load(std::memory_order_acquire) > 0) {
@@ -1043,7 +1046,8 @@ void VrStream::Run() {
         ID3D11Texture2D* tex = texRef.Get();
         if (!tex) {
             WarnEvery5s("VR frame dropped: the frame's texture isn't available");
-            InterlockedExchange(&fs.state, rcvr::kSlotFree);
+            m_diagLost.fetch_add(1, std::memory_order_relaxed);
+            rcvr::ReleaseReadingSlot(&fs.state);
             continue;
         }
         const uint32_t currentConfigGen = shared->configGeneration;
@@ -1089,7 +1093,7 @@ void VrStream::Run() {
                 const HRESULT remHr = device->GetDeviceRemovedReason();
                 if (FAILED(remHr)) RC_LOGE("VR foveator init: D3D11 device removed (0x%08lX)", static_cast<unsigned long>(remHr));
                 WarnEvery5s("VR frame dropped: foveated encoding didn't start");
-                InterlockedExchange(&fs.state, rcvr::kSlotFree);
+                rcvr::ReleaseReadingSlot(&fs.state);
                 continue;
             }
             if (converterGen > 0) {
@@ -1113,7 +1117,7 @@ void VrStream::Run() {
                     });
                 }
                 if (!m_running) {
-                    InterlockedExchange(&fs.state, rcvr::kSlotFree);
+                    rcvr::ReleaseReadingSlot(&fs.state);
                     break;
                 }
             }
@@ -1124,7 +1128,7 @@ void VrStream::Run() {
                 const HRESULT remHr = device->GetDeviceRemovedReason();
                 if (FAILED(remHr)) RC_LOGE("VR color converter init: D3D11 device removed (0x%08lX)", static_cast<unsigned long>(remHr));
                 WarnEvery5s("VR frame dropped: the colour converter didn't start");
-                InterlockedExchange(&fs.state, rcvr::kSlotFree);
+                rcvr::ReleaseReadingSlot(&fs.state);
                 continue;
             }
             convertersReady = true;
@@ -1159,7 +1163,7 @@ void VrStream::Run() {
         if (halfRateState.skipNext) {
             if (asyncMotion) motionSkipPending = true;
             lastFrameIndex = fs.frameIndex;
-            InterlockedExchange(&fs.state, rcvr::kSlotFree);
+            rcvr::ReleaseReadingSlot(&fs.state);
             continue;
         }
         ComPtr<IDXGIKeyedMutex> mutex;
@@ -1175,9 +1179,19 @@ void VrStream::Run() {
         bool lockOk = true;
         if (mutex) {
             const VrKeyedGateAcquire gateAcquire =
-                AcquireKeyedWithGate(m_vrD3dGate, mutex.Get(), kVrDeviceGateBudgetMs);
+                AcquireKeyedWithGate(m_bridge->DeviceGate(), mutex.Get(), kVrDeviceGateBudgetMs);
             deviceGateHeld = gateAcquire.gateHeld;
             lockOk = gateAcquire.acquired;
+            if (gateAcquire.abandoned) {
+                if (deviceGateHeld) m_bridge->DeviceGate().unlock();
+                deviceGateHeld = false;
+                WarnEvery5s("VR frame dropped: keyed mutex was abandoned; recreating shared textures");
+                m_diagLost.fetch_add(1, std::memory_order_relaxed);
+                if (!m_bridge->RecreateSharedTextures())
+                    RC_LOGE("VR bridge: texture recreate after abandoned mutex failed");
+                rcvr::ReleaseReadingSlot(&fs.state);
+                continue;
+            }
         }
         // A83 phase M (reading only): this frame's OWN acquire wait, for the flush line -
         // the 10 s avg/max below cannot attribute a single late frame. The 100 ms budget
@@ -1208,12 +1222,13 @@ void VrStream::Run() {
                 }
             }
         }
-        if (deviceGateHeld) m_vrD3dGate.unlock();
+        if (deviceGateHeld) m_bridge->DeviceGate().unlock();
         if (!lockOk) {
             WarnEvery5s(deviceGateHeld
                             ? "VR frame dropped: the driver kept the frame locked for over 100 ms"
                             : "VR frame dropped: the encoder kept the graphics device for over 100 ms");
-            InterlockedExchange(&fs.state, rcvr::kSlotFree);
+            m_diagLost.fetch_add(1, std::memory_order_relaxed);
+            rcvr::ReleaseReadingSlot(&fs.state);
             continue;
         }
 
@@ -1309,11 +1324,12 @@ void VrStream::Run() {
         m_diagConvertCount.fetch_add(1, std::memory_order_relaxed);
 
         const rcvr::FrameSlot slotCopy = fs;
-        InterlockedExchange(&fs.state, rcvr::kSlotFree);
+        rcvr::ReleaseReadingSlot(&fs.state);
         lastFrameIndex = slotCopy.frameIndex;
         lastFrameNs = rc::NowNs();
         if (!converted) {
             WarnEvery5s("VR frame dropped: colour conversion failed");
+            m_diagLost.fetch_add(1, std::memory_order_relaxed);
             continue;
         }
 
@@ -1520,7 +1536,7 @@ void VrStream::RunEncoder() {
         }
         m_jobTaken.notify_one();
         if (!job.yuv) {
-            std::unique_lock<std::timed_mutex> d3dGate(m_vrD3dGate, std::defer_lock);
+            std::unique_lock<std::timed_mutex> d3dGate(m_bridge->DeviceGate(), std::defer_lock);
             while (!d3dGate.owns_lock()) {
                 if (d3dGate.try_lock()) break;
                 if (d3dGate.try_lock_for(std::chrono::milliseconds(kVrDeviceGateBudgetMs))) break;
@@ -1545,7 +1561,7 @@ void VrStream::RunEncoder() {
         // Held across encoder rebuild and Encode: both use the VR device, and the
         // capture thread will not call AcquireSync until this section ends. The wait
         // is bounded so a stuck acquire cannot pin this thread, including during Stop.
-        std::unique_lock<std::timed_mutex> d3dGate(m_vrD3dGate, std::defer_lock);
+        std::unique_lock<std::timed_mutex> d3dGate(m_bridge->DeviceGate(), std::defer_lock);
         if (!d3dGate.try_lock() && !d3dGate.try_lock_for(std::chrono::milliseconds(kVrDeviceGateBudgetMs))) {
             WarnEvery5s("VR frame dropped: the capture thread kept the graphics device for over 100 ms");
             std::lock_guard lock(m_jobMutex);
@@ -1662,10 +1678,16 @@ void VrStream::RunEncoder() {
         }
         const bool keyframe = m_sender.BeginFrame(*encoder);
         const int64_t encStart = rc::NowNs();
-        if (!encoder->Encode(job.yuv.Get(), keyframe, out)) {
-            const HRESULT remHr = device->GetDeviceRemovedReason();
-            if (FAILED(remHr)) RC_LOGE("VR encode: D3D11 device removed (0x%08lX)", static_cast<unsigned long>(remHr));
-            WarnEvery5s("VR frame dropped: encoding failed; restarting the encoder");
+        const bool selfHeal = m_encoderSelfHealRequested.exchange(false, std::memory_order_acq_rel);
+        if (selfHeal || !encoder->Encode(job.yuv.Get(), keyframe, out)) {
+            if (selfHeal) {
+                RC_LOGW("VR encode: self-healing encoder after prolonged device-gate stall");
+            } else {
+                const HRESULT remHr = device->GetDeviceRemovedReason();
+                if (FAILED(remHr)) RC_LOGE("VR encode: D3D11 device removed (0x%08lX)", static_cast<unsigned long>(remHr));
+                m_diagLost.fetch_add(1, std::memory_order_relaxed);
+                WarnEvery5s("VR frame dropped: encoding failed; restarting the encoder");
+            }
             nextEncodeSeq = 0;
             pendingMeta.clear();
             firstJobMeta.reset();
@@ -1673,7 +1695,6 @@ void VrStream::RunEncoder() {
             continue;
         }
         const int64_t encEnd = rc::NowNs();
-        d3dGate.unlock();
         const bool recovery = m_sender.TakeRecovery();
         m_flowEncoded++;
         m_diagEncoded.fetch_add(1, std::memory_order_relaxed);
@@ -1712,6 +1733,9 @@ void VrStream::RunEncoder() {
                 }
             }
         }
+        // Encode and any NVENC rebuild are done. Release the device before packet send
+        // so the next capture can acquire; holding it across send stalled AcquireSync.
+        d3dGate.unlock();
 
         PendingEncoded encoded;
         {

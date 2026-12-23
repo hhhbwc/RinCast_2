@@ -233,17 +233,26 @@ def main():
         bin_path = BIN / f"{exe}.exe"
         exe_items.append((item_name, bin_path))
 
-    if args.jobs == 1 or len(exe_items) <= 1:
-        for item_name, bin_path in exe_items:
-            if bin_path.exists():
-                run_item(item_name, [str(bin_path)], BIN, results, log_dir, timeout=900, env=test_env)
-            else:
-                results.append({"name": item_name, "status": "SKIP", "seconds": 0,
-                                "log": f"{bin_path} not built"})
+    # GPU tests share one adapter. Running vr-motion-test beside streamer-tests
+    # produced attached=0 once; serialize the GPU executables.
+    gpu_names = {"exe:rincast-streamer-tests", "exe:vr-motion-test"}
+    gpu_items = [item for item in exe_items if item[0] in gpu_names]
+    cpu_items = [item for item in exe_items if item[0] not in gpu_names]
+
+    def run_exe(item_name, bin_path):
+        if bin_path.exists():
+            run_item(item_name, [str(bin_path)], BIN, results, log_dir, timeout=900, env=test_env)
+        else:
+            results.append({"name": item_name, "status": "SKIP", "seconds": 0,
+                            "log": f"{bin_path} not built"})
+
+    if args.jobs == 1 or len(cpu_items) <= 1:
+        for item_name, bin_path in cpu_items:
+            run_exe(item_name, bin_path)
     else:
         with ThreadPoolExecutor(max_workers=args.jobs) as pool:
             slots = []
-            for item_name, bin_path in exe_items:
+            for item_name, bin_path in cpu_items:
                 if bin_path.exists():
                     slots.append((
                         "fut",
@@ -261,6 +270,8 @@ def main():
                     results.append(entry)
                 else:
                     results.append(payload)
+    for item_name, bin_path in gpu_items:
+        run_exe(item_name, bin_path)
 
     if args.asan:
         asan_build = REPO / "build/pc-asan"

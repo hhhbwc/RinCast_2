@@ -105,6 +105,7 @@ void WindowManager::PurgeRemoved() {
             g_chromeCache.erase(it->get());
             m_pointers.erase((*it)->id);
             m_chromeHover.erase((*it)->id);
+            if (m_ui) m_ui->DropScope((*it)->id);
             m_order.erase(std::remove(m_order.begin(), m_order.end(), it->get()), m_order.end());
             it = m_windows.erase(it);
         } else {
@@ -185,7 +186,7 @@ WindowHit WindowManager::Raycast(const Vec3& origin, const Vec3& dir) {
     WindowHit best;
     for (auto& wp : m_windows) {
         Window& w = *wp;
-        if (!w.visible || w.appear < 0.6f) continue;
+        if (!w.visible || w.appear < 0.05f) continue;
         WindowHit h;
         if (HitContent(w, origin, dir, h) && h.distance < best.distance) {
             h.window = &w;

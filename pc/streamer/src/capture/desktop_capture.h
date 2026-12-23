@@ -67,6 +67,7 @@ class DesktopCapture {
     enum class Result { NewFrame, NoChange, Lost, Error };
 
     // `device` must live on the monitor's adapter.
+    ~DesktopCapture() { Shutdown(); }
     bool Init(ID3D11Device* device, const MonitorInfo& monitor, UINT outWidth, UINT outHeight);
     void Shutdown();
 

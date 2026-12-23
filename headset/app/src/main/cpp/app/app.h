@@ -67,6 +67,7 @@ struct DesktopStreamInfo {
     int width = 0, height = 0;
     rc::VideoCodec codec = rc::VideoCodec::HEVC;
     float fps = 60;
+    bool primary = false;
 };
 
 struct GameInfo {
@@ -117,6 +118,7 @@ class App {
     void OnLegacyWindowTerm() { m_xr.DetachWindowSurface(); }
     void OnLegacyForeground(bool fg) { m_xr.SetForeground(fg); }
 #endif
+    void SetDecoderWatchdogSuspended(bool suspended);
     Headset& Device() { return *m_headset; }
     XrInput& Input() { return m_input; }
     void StartStickCalibration();
@@ -132,17 +134,25 @@ class App {
     void ConnectCloud(const CloudPc& pc);
     void Disconnect();  // requests a disconnect; handled at the start of the next frame
     void LaunchSteamVr();
-    // Asks the PC to close SteamVR. Only offered once it is running, and only from the desktop
-    // dock: starting it is one press, but until now there was no way back from the desktop.
+    // Asks the PC to close SteamVR. Only offered once it is running, from the desktop menu.
     void StopSteamVr();
     void LaunchGame(const std::string& id);
     void ExitVr(bool byUser = false);
     void Recenter();
-    // Where the keyboard opens: in front of the eyes, and always under the dock's bottom edge.
+    // Where the keyboard opens: in front of the eyes, and under the desktop window when it is up.
     // Returns the pose; callers write it to the keyboard window.
     Pose PlaceKeyboard();
+    // Puts the keyboard where the user last left it, or under the desktop the first time.
+    void PlaceOrRestoreKeyboard(Window* keyboard);
+    void SaveKeyboardPose();
+    void ClearKeyboardPose();
     // Applies the curve and distance settings to the screens where they are now.
     void UpdateScreenShape(float previousDistance);
+    void PullPanelsInFrontOfMonitors();
+    void RememberDesktopDragPoses();
+    void BeginDesktopDragLink(const Window* anchor);
+    void ApplyDesktopDragLink(const Window* anchor);
+    void SaveDesktopLayout(const Window* monitor);
     // Why the last connection failed, until retried or dismissed. While the connection is
     // being retried by itself, Reconnecting() is true.
     const std::string& ConnectionProblem() const { return m_problem; }
@@ -607,13 +617,18 @@ class App {
     int64_t m_lastMenuPressNs = 0;
     struct DockDragLink {
         bool active = false;
-        Pose dockStartPose;
-        struct MonitorRel {
+        std::string anchorId;
+        struct Snap {
+            std::string id;
+            Pose pose;
+        };
+        std::vector<Snap> rest;
+        struct Rel {
             std::string id;
             Vec3 localPos;
             Quat localRot;
         };
-        std::vector<MonitorRel> monitors;
+        std::vector<Rel> followers;
     } m_dockDragLink;
     WindowHit m_hits[2];
     WindowManager::HandRay m_rays[2];

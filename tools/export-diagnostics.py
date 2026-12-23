@@ -2,7 +2,7 @@
 """One-command RinCast diagnostics exporter (PC logs + settings + preflight + optional headset).
 
 Collects read-only diagnostics into a single zip plus a human-readable SUMMARY.md:
-  * PC logs: streamer.log, streamer.previous.log, hmd-*.log (optional --since)
+  * PC logs: streamer.log, streamer.previous.log, streamer.previous2.log, streamer.previous3.log, hmd-*.log, and SteamVR vrserver.txt when present (optional --since)
   * PC settings.json (redacted), tools/preflight.py --json output
   * optional headset via adb: logcat, package version/install time, relevant getprop lines
   * triage.py timeline/summary and key input/audio/IME/hand-switch events
@@ -31,7 +31,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 TOOLS = Path(__file__).resolve().parent
 DEFAULT_OUT_DIR = REPO / "dist" / "diagnostics"
-LOG_NAMES = ("streamer.log", "streamer.previous.log")
+LOG_NAMES = ("streamer.log", "streamer.previous.log", "streamer.previous2.log", "streamer.previous3.log")
 
 # ---------------------------------------------------------------------------
 # Redaction
@@ -177,22 +177,112 @@ def filter_log_lines(text: str, since: datetime | None) -> str:
     return "".join(kept)
 
 
+_VRSERVER_TS_RE = None
+
+
+def _parse_vrserver_ts(line: str) -> datetime | None:
+    global _VRSERVER_TS_RE
+    if _VRSERVER_TS_RE is None:
+        import re as _re
+        _VRSERVER_TS_RE = _re.compile(
+            r"^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\s+([A-Z][a-z]{2}\s+\d{1,2}\s+\d{4}\s+\d{2}:\d{2}:\d{2})(?:\.(\d{1,6}))?"
+        )
+    m = _VRSERVER_TS_RE.match(line)
+    if not m:
+        return None
+    try:
+        dt = datetime.strptime(m.group(1), "%b %d %Y %H:%M:%S")
+    except ValueError:
+        return None
+    frac = m.group(2)
+    if frac:
+        dt = dt.replace(microsecond=int(frac.ljust(6, "0")[:6]))
+    return dt
+
+
+_orig_line_ts = _line_ts
+
+
+def _line_ts(line: str) -> datetime | None:  # noqa: F811
+    ts = _orig_line_ts(line)
+    if ts is not None:
+        return ts
+    return _parse_vrserver_ts(line)
+
+
+def _discover_steam_logs_dirs() -> list[Path]:
+    import os as _os
+    candidates: list[Path] = []
+    try:
+        import winreg as _winreg
+        reg_specs = (
+            (_winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath"),
+            (_winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Valve\Steam", "InstallPath"),
+            (_winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Valve\Steam", "InstallPath"),
+        )
+        for root_key, subkey, value_name in reg_specs:
+            try:
+                with _winreg.OpenKey(root_key, subkey) as k:
+                    val, _ = _winreg.QueryValueEx(k, value_name)
+                    if isinstance(val, str) and val.strip():
+                        candidates.append(Path(val.strip()) / "logs")
+            except OSError:
+                continue
+    except ImportError:
+        pass
+    pf86 = _os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+    candidates.append(Path(pf86) / "Steam" / "logs")
+    seen: set[str] = set()
+    unique: list[Path] = []
+    for d in candidates:
+        key = str(d).lower()
+        if key not in seen and d.is_dir():
+            seen.add(key)
+            unique.append(d)
+    return unique
+
+
+def _pull_adb_hmd_logs(adb_exe: str, serial: str, timeout: int = 15) -> list[tuple[str, bytes]]:
+    import subprocess as _sp
+    pulled: list[tuple[str, bytes]] = []
+    for name in ("rincast-hmd.log", "rincast-hmd.log.old", "rincast-hmd.log.old2", "rincast-hmd.log.old3"):
+        try:
+            proc = _sp.run(
+                [adb_exe, "-s", serial, "exec-out", "run-as", "app.rincast.vr", "cat", f"files/{name}"],
+                capture_output=True,
+                timeout=timeout,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                pulled.append((name, proc.stdout))
+        except (OSError, _sp.SubprocessError):
+            continue
+    return pulled
+
+
 def _has_timestamped_lines(text: str) -> bool:
     return any(_line_ts(ln) is not None for ln in text.splitlines())
 
 
-def _candidate_log_paths(logs_dir: Path) -> list[Path]:
+def _candidate_log_paths(logs_dir: Path, include_steam: bool = True) -> list[Path]:
     out: list[Path] = []
-    if not logs_dir.is_dir():
-        return out
-    for name in LOG_NAMES:
-        p = logs_dir / name
-        if p.is_file():
-            out.append(p)
-    try:
-        out.extend(sorted(p for p in logs_dir.glob("hmd-*.log") if p.is_file()))
-    except OSError:
-        pass
+    if logs_dir.is_dir():
+        for name in LOG_NAMES:
+            p = logs_dir / name
+            if p.is_file():
+                out.append(p)
+        try:
+            out.extend(sorted(p for p in logs_dir.glob("hmd-*.log") if p.is_file()))
+        except OSError:
+            pass
+    if include_steam:
+        for steam_logs in _discover_steam_logs_dirs():
+            for name in ("vrserver.txt", "vrserver.previous.txt"):
+                p = steam_logs / name
+                if p.is_file():
+                    out.append(p)
+            if out and out[-1].parent == steam_logs:
+                break
     return out
 
 
@@ -406,7 +496,8 @@ def build_summary(entries, triage_render: str, options: dict, log_names: list[st
 def export_diagnostics(logs_dir: Path, data_dir: Path, out_dir: Path, *,
                        since: datetime | None = None, redact_ips: bool = False,
                        adb_serials: list[str] | None = None, adb_path: str | None = None,
-                       run_preflight: bool = True, timeout: int = 45) -> dict:
+                       run_preflight: bool = True, timeout: int = 45,
+                       include_steam: bool = True) -> dict:
     adb_serials = list(adb_serials or [])
     redaction_totals: dict[str, int] = {}
     manifest_files: list[dict] = []
@@ -439,7 +530,7 @@ def export_diagnostics(logs_dir: Path, data_dir: Path, out_dir: Path, *,
         # 1) PC logs (read-only; a locked/unreadable file is skipped, never blocks the exporter).
         if not logs_dir.is_dir():
             skipped.append({"path": str(logs_dir), "reason": "logs directory not found"})
-        for path in _candidate_log_paths(logs_dir):
+        for path in _candidate_log_paths(logs_dir, include_steam=include_steam):
             arc = f"logs/{path.name}"
             try:
                 raw = path.read_bytes()
@@ -633,7 +724,7 @@ def selftest() -> int:
         (root / "settings-browser-result.json").write_text('{"deviceSecret":"unrelated"}', encoding="utf-8")
 
         res = export_diagnostics(logs, data, out, since=parse_since("2026-12-18"), redact_ips=True,
-                                 run_preflight=False)
+                                 run_preflight=False, include_steam=False)
         zpath = Path(res["zip_path"])
         assert zpath.is_file() and zpath.name.startswith("RinCast-diag-") and zpath.suffix == ".zip", zpath
         with zipfile.ZipFile(zpath) as zf:

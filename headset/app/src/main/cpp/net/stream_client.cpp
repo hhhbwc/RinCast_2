@@ -531,6 +531,13 @@ void StreamClient::ResetStream(uint8_t streamId) {
     m_feedbackNow = true;
 }
 
+void StreamClient::DropStream(uint8_t streamId) {
+    std::lock_guard lock(m_streamsMutex);
+    ++m_streamGenerations[streamId];
+    m_streams.erase(streamId);
+    m_pendingKeyframe.erase(streamId);
+}
+
 void StreamClient::ReportDecode(uint8_t streamId, double decodeMs, double latencyMs) {
     std::lock_guard lock(m_streamsMutex);
     auto& s = m_streams[streamId];

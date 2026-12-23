@@ -255,6 +255,23 @@ def check_stats_mode_persistence(app_src: str) -> bool:
     )
 
 
+def check_removed_desktop_stream_drops_state(app_src: str, stream_client_src: str, window_src: str, ui_src: str) -> bool:
+    cfg = compact(extract_function(app_src, "void App::ConfigureDesktopStreams("))
+    drop = compact(extract_function(stream_client_src, "void StreamClient::DropStream("))
+    purge = compact(extract_function(window_src, "void WindowManager::PurgeRemoved("))
+    drop_scope = compact(extract_function(ui_src, "void Ui::DropScope("))
+    return (
+        "m_decoderRetryNs.erase(id);" in cfg
+        and "m_decoderFailStreak.erase(id);" in cfg
+        and "m_monitorFresh.erase(id);" in cfg
+        and "m_client.DropStream(id);" in cfg
+        and "m_pendingKeyframe.erase(streamId);" in drop
+        and "m_ui->DropScope((*it)->id);" in purge
+        and "m_anim.erase(scope);" in drop_scope
+        and "m_scroll.erase(scope);" in drop_scope
+    )
+
+
 def check_desktop_monitor_relayout(app_src: str) -> bool:
     cfg = compact(extract_function(app_src, "void App::ConfigureDesktopStreams("))
     layout = compact(extract_function(app_src, "void App::LayoutMonitors("))
@@ -262,14 +279,13 @@ def check_desktop_monitor_relayout(app_src: str) -> bool:
     return (
         "ShouldRelayoutMonitors(m_monitorsLaidOut," in cfg
         and "LayoutMonitors(relayout);" in cfg
-        and "ComputeMonitorArcYawDeg(widths,distance,gapM);" in layout
+        and "ComputeMonitorArcYawDeg(widths,distance,gapM,true,primaryIndex);" in layout
         and "ResolveMonitorArcOverlap(yaws,widths,dists,0.10f,anchorIdx,heights,yCenters)" in app_code
     )
 
 
 def check_desktop_menu_stack_and_layout_persist(app_src: str) -> bool:
     home = compact(extract_function(app_src, "Pose ComputeHomePose("))
-    dock = compact(extract_function(app_src, "Pose ComputeDockPose("))
     enter_mode = compact(extract_function(app_src, "void App::EnterMode("))
     build_layers = compact(extract_function(app_src, "void App::BuildLayers("))
     desktop_idx = enter_mode.find("caseMode::Desktop:")
@@ -279,13 +295,58 @@ def check_desktop_menu_stack_and_layout_persist(app_src: str) -> bool:
     ui_pass = build_layers.find("for(Window*w:m_windows.DrawOrder()){if(w->kind!=WindowKind::Ui)continue;")
     return (
         "PanelDistanceInFrontOfMonitor(menuDist,nearestMonitorFront,0.25f)" in home
-        and "PanelDistanceInFrontOfMonitor(dockDist,nearestMonitorFront,0.20f)" in dock
         and "std::max(0.85f,nearestMonitorFront-0.25f)" not in home
-        and "std::max(0.85f,nearestMonitorFront-0.20f)" not in dock
-        and '(prev==Mode::Vr||prev==Mode::LaunchingVr)&&m_placed.count("dock")' in desktop_branch
-        and 'ToggleWindow("dock",true);' in desktop_branch
+        and 'make("dock"' not in compact(app_src)
+        and 'ToggleWindow("dock",true);' not in desktop_branch
         and monitor_pass >= 0
         and ui_pass > monitor_pass
+    )
+
+
+def check_desktop_controls_hide_until_pointed(app_src: str) -> bool:
+    update = compact(extract_function(app_src, "void App::UpdateInput("))
+    cfg = compact(extract_function(app_src, "void App::ConfigureDesktopStreams("))
+    return (
+        "w->showChrome=false;" in cfg
+        and "UpdateDesktopDockReveal(dt);" not in update
+        and 'make("dock"' not in compact(app_src)
+        and "if(m_handState[h].menu)ToggleWindow(\"home\");" in update
+        and "m_handState[h].menuHeld>=0.6f" in update
+    )
+
+
+def check_keyboard_remembers_pose(app_src: str) -> bool:
+    toggle = compact(extract_function(app_src, "void App::ToggleWindow(const std::string& id, bool show)"))
+    restore = compact(extract_function(app_src, "void App::PlaceOrRestoreKeyboard("))
+    save = compact(extract_function(app_src, "void App::SaveKeyboardPose("))
+    recenter = compact(extract_function(app_src, "void App::Recenter("))
+    update = compact(extract_function(app_src, "void App::UpdateInput("))
+    return (
+        "PlaceOrRestoreKeyboard(w);" in toggle
+        and 'id=="keyboard"&&wasVisible&&!show' in toggle
+        and "SaveKeyboardPose();" in toggle
+        and "m_settings.keyboardPoseSaved&&anchor" in restore
+        and "keyboard->pose=anchor->pose*local;" in restore
+        and "PlaceKeyboard();" in restore
+        and "anchor->pose.Inverse()*kb->pose" in save
+        and "PlaceOrRestoreKeyboard(kb);" in recenter
+        and 'prevDragged->id=="keyboard")SaveKeyboardPose();' in update
+    )
+
+
+def check_desktop_recenter_keeps_arrangement(app_src: str) -> bool:
+    recenter = compact(extract_function(app_src, "void App::Recenter("))
+    frame = compact(extract_function(app_src, "void App::UpdateInput("))
+    toggle = compact(extract_function(app_src, "void App::ToggleWindow(const std::string& id, bool show)"))
+    return (
+        "Desktoprecenter:keptarrangement" in recenter
+        and "constPoseanchorPose=anchor->pose;" in recenter
+        and "LayoutMonitors(true);" in recenter
+        and recenter.find("Desktoprecenter:keptarrangement") < recenter.find("LayoutMonitors(true);")
+        and "BeginDesktopDragLink(nowDragged);" in frame
+        and "ApplyDesktopDragLink(nowDragged);" in frame
+        and "(void)anchor;" in compact(extract_function(app_src, "void App::BeginDesktopDragLink("))
+        and 'constbooltransient=id=="home"||id=="keyboard"||id=="vr-overlay"||id=="notices"||id=="launch";' in toggle
     )
 
 
@@ -604,7 +665,6 @@ def check_vr_overlay_state_and_audio_controls(app_src: str, screens_src: str) ->
 def check_ui_round8_fixes(screens_src: str, ui_src: str, window_src: str, ui_renderer_src: str,
                           text_wrap_src: str, window_hit_src: str, strings_src: str) -> bool:
     build_main = compact(extract_function(screens_src, "void BuildMain("))
-    build_dock = compact(extract_function(screens_src, "void BuildDock("))
     toggle_menu = compact(extract_function(screens_src, "void ToggleMenu("))
     vr_overlay = compact(extract_function(screens_src, "void BuildVrOverlay("))
     flush_fn = compact(extract_function(screens_src, "void FlushPendingSaves("))
@@ -646,18 +706,20 @@ def check_ui_round8_fixes(screens_src: str, ui_src: str, window_src: str, ui_ren
         and re.search(r"\bg_disconnectArmed\b", compact(screens_src)) is None
         and "g_disconnectArmedPage=g_disconnectArmedDock=g_disconnectArmedOverlay=-100.f;" in reset_armed
         and "g_disconnectArmedPage<4.f" in page_pcs
-        and "g_disconnectArmedDock<4.f" in build_dock
         and "g_disconnectArmedOverlay<4.f" in vr_overlay
+        and 'make("dock"' not in compact(screens_src)
+        and 'action("menu-keyboard"' not in build_main
+        and 'action("menu-recenter"' not in build_main
+        and "app.ShowMonitors(!shown)" not in build_main
+        and 'Tr("stat.latency")' in build_main
+        and 'Tr("stat.fps")' in build_main
+        and 'Tr("stat.bitrate")' in build_main
+        and 'Tr("btn.chooseGame")' not in compact(screens_src)
         # Losing the connection switches to the computers page before anything is drawn that frame.
         and 0 <= trouble_pos < nav_pos
         and "if(!connected){ResetDisconnectArmed();g_stopSteamVrArmed=-100.f;}" in build_main
         and "if(g_page!=kVrGames)FlushVrQualitySettings(app);" in build_main
-        # Dock widths sized from the normal label, reserving the longer armed label up front.
-        and 'constfloatpressAgainW=R.GetFont().Measure(Tr("btn.pressAgain"),18.f,Face::SemiBold);' in build_dock
-        and "if(isDisconnect||isStopSteamVr)measured=std::max(measured,pressAgainW);" in build_dock
-        and "constfloatkMinBtn=64.f;" in build_dock
         # Deferred slider saves flush when the page/window goes away.
-        and "FlushPendingSaves(app);Background(ui,r);" in build_dock
         and "FlushPendingSaves(app);" in toggle_menu
         and "FlushPendingSaves(app);" in vr_overlay
         and "FlushPendingSaves(app);" in build_main
@@ -928,7 +990,7 @@ def check_launching_vr_frame_gate(app_src: str) -> bool:
         'if(m_vrState=="running"&&m_vrHasFrame)EnterMode(Mode::Vr);' not in launch_branch
         and 'if(m_vrHasFrame&&m_vrState!="error"){' in launch_branch
         and 'if(m_vrState!="running"){' in launch_branch
-        and 'm_vrState="running";' in launch_branch
+        and 'm_vrState="running";' not in launch_branch
         and "EnterMode(Mode::Vr);" in launch_branch
         and "vrState=%s" in enter_mode
         and "hasFrame=%d" in enter_mode
@@ -979,7 +1041,12 @@ def main() -> int:
         ("curved_ui_cylinder_layer", check_curved_ui_cylinder_layer(app_src)),
         ("stats_mode_persistence", check_stats_mode_persistence(app_src)),
         ("desktop_monitor_relayout", check_desktop_monitor_relayout(app_src)),
+        ("removed_desktop_stream_drops_state",
+         check_removed_desktop_stream_drops_state(app_src, stream_client_src, window_src, ui_src)),
         ("desktop_menu_stack_and_layout_persist", check_desktop_menu_stack_and_layout_persist(app_src)),
+        ("desktop_controls_hide_until_pointed", check_desktop_controls_hide_until_pointed(app_src)),
+        ("desktop_recenter_keeps_arrangement", check_desktop_recenter_keeps_arrangement(app_src)),
+        ("keyboard_remembers_pose", check_keyboard_remembers_pose(app_src)),
         ("ui_overlap_guards", check_ui_overlap_guards(screens_src, ui_src)),
         ("ui_scroll_thumb_clamp", check_ui_scroll_thumb_clamp(ui_src)),
         ("desktop_mouse_and_secondary_aim", check_desktop_mouse_and_secondary_aim(app_src)),
@@ -1064,9 +1131,24 @@ def main() -> int:
         ("desktop_monitor_relayout:gate", check_desktop_monitor_relayout(
             app_src.replace("LayoutMonitors(relayout);", "LayoutMonitors(!m_monitorsLaidOut);", 1)
         )),
+        ("desktop_controls_hide_until_pointed:chrome", check_desktop_controls_hide_until_pointed(
+            app_src.replace("w->showChrome = false;", "w->showChrome = true;", 1)
+        )),
+        ("desktop_controls_hide_until_pointed:menu", check_desktop_controls_hide_until_pointed(
+            app_src.replace('if (m_handState[h].menu) ToggleWindow("home");', "", 1)
+        )),
         ("desktop_menu_stack_and_layout_persist:floor", check_desktop_menu_stack_and_layout_persist(
             app_src.replace("menuDist = PanelDistanceInFrontOfMonitor(menuDist, nearestMonitorFront, 0.25f);",
                             "menuDist = std::min(menuDist, std::max(0.85f, nearestMonitorFront - 0.25f));", 1)
+        )),
+        ("desktop_recenter_keeps_arrangement:relayout", check_desktop_recenter_keeps_arrangement(
+            app_src.replace("Desktop recenter: kept arrangement", "Desktop recenter: reset arrangement", 1)
+        )),
+        ("desktop_recenter_keeps_arrangement:unlink", check_desktop_recenter_keeps_arrangement(
+            app_src.replace("    (void)anchor;\n    m_dockDragLink.active = false;", "    m_dockDragLink.active = false;", 1)
+        )),
+        ("keyboard_remembers_pose:replace", check_keyboard_remembers_pose(
+            app_src.replace("PlaceOrRestoreKeyboard(w);", "w->pose = PlaceKeyboard();", 1)
         )),
         ("ui_overlap_guards:vrOverlay", check_ui_overlap_guards(
             screens_src.replace("if (sum > avail)", "if (false)", 1), ui_src
@@ -1356,8 +1438,8 @@ def main() -> int:
             screens_src,
         )),
         ("vr_overlay:enterModeVrReset", check_vr_overlay_state_and_audio_controls(
-            app_src.replace("case Mode::Vr:\n            m_vrOverlay = false;",
-                            "case Mode::Vr:", 1),
+            app_src.replace("case Mode::Vr:\n            SetDecoderWatchdogSuspended(false);\n            m_vrOverlay = false;",
+                            "case Mode::Vr:\n            SetDecoderWatchdogSuspended(false);", 1),
             screens_src,
         )),
         ("vr_overlay:windowHeight", check_vr_overlay_state_and_audio_controls(
@@ -1664,13 +1746,13 @@ def main() -> int:
                 "    wasTrouble = trouble;\n", 1),
             ui_src, window_src, ui_renderer_src, text_wrap_src, window_hit_src, strings_src,
         )),
-        ("ui_round8:dockPressAgainWidth", check_ui_round8_fixes(
-            screens_src.replace("if (isDisconnect || isStopSteamVr) measured = std::max(measured, pressAgainW);",
-                                "if (false) measured = std::max(measured, pressAgainW);", 1),
+        ("ui_round8:menuStatusStrip", check_ui_round8_fixes(
+            screens_src.replace('Tr("stat.latency")', 'Tr("stat.latency-removed"', 1),
             ui_src, window_src, ui_renderer_src, text_wrap_src, window_hit_src, strings_src,
         )),
         ("ui_round8:flushOnHide", check_ui_round8_fixes(
-            screens_src.replace("    FlushPendingSaves(app);\n    Background(ui, r);", "    Background(ui, r);", 1),
+            screens_src.replace("        app.ToggleWindow(\"home\");\n        if (!app.IsVisible(\"home\")) FlushPendingSaves(app);",
+                                "        app.ToggleWindow(\"home\");\n", 1),
             ui_src, window_src, ui_renderer_src, text_wrap_src, window_hit_src, strings_src,
         )),
         ("ui_round8:toggleMenuRequestGames", check_ui_round8_fixes(
@@ -1693,8 +1775,8 @@ def main() -> int:
             ui_renderer_src.replace("while (bestCut > 0 && text[bestCut - 1] == ' ') --bestCut;", "", 1),
             text_wrap_src, window_hit_src, strings_src,
         )),
-        ("ui_round8:dockWidthFloorRemoved", check_ui_round8_fixes(
-            screens_src.replace("const float kMinBtn = 64.f;", "const float kMinBtn = 0.f;", 1),
+        ("ui_round8:chooseGameRemoved", check_ui_round8_fixes(
+            screens_src.replace('if (b.Add(ui, "pc-steamvr"', 'if (b.Add(ui, "pc-games", Tr("btn.chooseGame"), ButtonStyle::Primary, true, "sports_esports")) ShowPage(app, kGames);\n        if (b.Add(ui, "pc-steamvr"', 1),
             ui_src, window_src, ui_renderer_src, text_wrap_src, window_hit_src, strings_src,
         )),
         ("ui_round8:pressClearedOnRelease", check_ui_round8_fixes(
@@ -1712,7 +1794,6 @@ def main() -> int:
                 '        if (m_vrHasFrame && m_vrState != "error") {\n'
                 '            if (m_vrState != "running") {\n'
                 '                RC_LOGW("VR: entering Mode::Vr on decoded frame while vrState=%s", m_vrState.c_str());\n'
-                '                m_vrState = "running";\n'
                 '            }\n'
                 '            EnterMode(Mode::Vr);\n'
                 '        }',

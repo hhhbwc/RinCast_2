@@ -21,6 +21,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -838,6 +839,28 @@ std::wstring QuoteArg(const std::wstring& s);
 
 // Runs a script hidden and reports its "-> " steps. Returns its exit code; `error` gets the
 // line that says why it failed, and `log` everything.
+// A 20-minute TerminateProcess skips install.ps1's trap, so the service can stay
+// stopped and disabled. The script writes ProgramData\RinCast\install-service-state.txt
+// before it stops the service; restore that state here.
+void RestoreServiceAfterKilledInstall() {
+    wchar_t programData[MAX_PATH]{};
+    if (!GetEnvironmentVariableW(L"ProgramData", programData, MAX_PATH)) return;
+    const fs::path state = fs::path(programData) / L"RinCast" / L"install-service-state.txt";
+    std::ifstream in(state);
+    if (!in) return;
+    std::string start, running, line;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.rfind("start=", 0) == 0) start = line.substr(6);
+        if (line.rfind("running=", 0) == 0) running = line.substr(8);
+    }
+    if (start == "auto" || start == "delayed-auto" || start == "demand" || start == "disabled") {
+        std::wstring cmd = L"sc.exe config RinCastService start= " + std::wstring(start.begin(), start.end());
+        _wsystem(cmd.c_str());
+    }
+    if (running == "1") _wsystem(L"sc.exe start RinCastService");
+}
+
 int RunScript(const fs::path& script, const std::wstring& args, const Progress& p, std::wstring& error, std::wstring& log) {
     wchar_t system[MAX_PATH];
     GetSystemDirectoryW(system, MAX_PATH);
@@ -918,6 +941,7 @@ int RunScript(const fs::path& script, const std::wstring& args, const Progress& 
     if (timedOut) {
         if (error.empty()) error = S().msgTimeout;
         p.warning(S().msgTimeout);
+        RestoreServiceAfterKilledInstall();
         return 124;
     }
     return int(code);

@@ -558,12 +558,18 @@ void ClientSession::Close(const std::string& reason) {
     Retire(std::move(vr));
     Retire(std::move(audioOut));
     Retire(std::move(mic));
+    {
+        // Release keys this session pressed even when a replacement is about to start.
+        // The handoff queue runs this Close before the new session's Start, so the
+        // release cannot undo keys the new session has not injected yet.
+        std::lock_guard inputLock(m_inputMutex);
+        input::ReleaseAll();
+    }
     if (!m_replaced.load(std::memory_order_relaxed)) {
         // R32 P1-6: only a real disconnect takes the PC back. When a replacement session already
         // owns the headset these globals would undo what its own start does.
         App::Get().Bridge().SetHeadsetConnected(false);
         audio::RestoreDefaults();
-        input::ReleaseAll();
     }
     CloseHmdLogs();
 
@@ -758,35 +764,37 @@ void ClientSession::OnControl(const std::string& text) {
     // m_closed. A datagram that was already in flight when Close ran would press keys into whatever
     // window the user has taken back - Close releases the held keys before it returns. m_closed is a
     // one-way latch, so a relaxed read is the same one HandleDatagram does.
-    if (injects && m_closed.load(std::memory_order_relaxed)) return;
-    if (!m_inputAllowed && injects) {
-        NoteInputRefused(type);
-        return;
-    }
-    if (type == rc::msg::kMouseButton) {
-        input::MouseButton(IntField(m, "button", 0), BoolField(m, "down", false));
-        return;
-    }
-    if (type == rc::msg::kMouseWheel) {
-        input::MouseWheel(FloatField(m, "dx", 0.f), FloatField(m, "dy", 0.f));
-        return;
-    }
-    if (type == rc::msg::kKey) {
-        input::Key(uint16_t(std::clamp(IntField(m, "vk", 0), 0, 0xFFFF)), BoolField(m, "down", false));
-        return;
-    }
-    if (type == rc::msg::kText) {
-        input::Text(Widen(StrField(m, "text")));
-        return;
-    }
-    if (type == rc::msg::kPcKeyboard) {
-        Enqueue(std::move(m));
-        return;
-    }
-    // Like the key presses, it is aimed at whatever window is in front at this moment.
-    if (type == rc::msg::kImeToggle) {
-        input::ToggleForegroundIme();
-        return;
+    if (injects) {
+        std::lock_guard inputLock(m_inputMutex);
+        if (m_closed.load(std::memory_order_acquire)) return;
+        if (!m_inputAllowed) {
+            NoteInputRefused(type);
+            return;
+        }
+        if (type == rc::msg::kMouseButton) {
+            input::MouseButton(IntField(m, "button", 0), BoolField(m, "down", false));
+            return;
+        }
+        if (type == rc::msg::kMouseWheel) {
+            input::MouseWheel(FloatField(m, "dx", 0.f), FloatField(m, "dy", 0.f));
+            return;
+        }
+        if (type == rc::msg::kKey) {
+            input::Key(uint16_t(std::clamp(IntField(m, "vk", 0), 0, 0xFFFF)), BoolField(m, "down", false));
+            return;
+        }
+        if (type == rc::msg::kText) {
+            input::Text(Widen(StrField(m, "text")));
+            return;
+        }
+        if (type == rc::msg::kPcKeyboard) {
+            Enqueue(std::move(m));
+            return;
+        }
+        if (type == rc::msg::kImeToggle) {
+            input::ToggleForegroundIme();
+            return;
+        }
     }
     if (type.front() == '_') return;
     if (m.contains("settings") && !m["settings"].is_object()) return;
@@ -2715,10 +2723,14 @@ void ClientSession::StartVr() {
     RC_LOGI("VR stream: encode scale %.2f of render size", cfg.encodeScale);
 
     std::weak_ptr<ClientSession> weak = shared_from_this();
+    const uint64_t epoch = m_vrEpoch.load(std::memory_order_acquire);
     auto vr = std::make_shared<VrStream>(m_connection.get(), &bridge, cfg,
-                                         [weak](const std::string& state, const std::string& producer,
-                                                const std::string& app) {
-                                             if (auto self = weak.lock()) self->NotifyVrState(state, producer, app);
+                                         [weak, epoch](const std::string& state, const std::string& producer,
+                                                       const std::string& app) {
+                                             if (auto self = weak.lock()) {
+                                                 if (self->m_vrEpoch.load(std::memory_order_acquire) != epoch) return;
+                                                 self->NotifyVrState(state, producer, app);
+                                             }
                                          });
     json vrStream = {{"streamId", rc::kVrStreamId},
                      {"eyeWidth", cfg.eyeWidth},
@@ -2833,6 +2845,7 @@ void ClientSession::StopVr() {
     // They used to run on this thread - the session worker - so a VR pool thread stuck inside the
     // SteamVR runtime stalled every queued message (input included) until it returned.
     old->Quiet();
+    m_vrEpoch.fetch_add(1, std::memory_order_acq_rel);
     Retire(std::move(old));
 }
 

@@ -48,6 +48,13 @@ class Foveator {
         return std::clamp(solved, rc::bounds::kFoveaPeripheryMin, kDefaultPeriphery);
     }
 
+    Foveator() = default;
+    ~Foveator();
+    Foveator(const Foveator&) = delete;
+    Foveator& operator=(const Foveator&) = delete;
+    Foveator(Foveator&& other);
+    Foveator& operator=(Foveator&& other);
+
     // eyeWidth x eyeHeight per eye in, encodedEyeWidth x encodedEyeHeight per eye out.
     bool Init(ID3D11Device* device, uint32_t eyeWidth, uint32_t eyeHeight, uint32_t encodedEyeWidth,
               uint32_t encodedEyeHeight, float fovea, bool tenBit = false);
@@ -68,6 +75,8 @@ class Foveator {
     bool m_inputIsHdrFloat = false;
     uint32_t m_eyeWidth = 0, m_eyeHeight = 0, m_encodedWidth = 0, m_encodedHeight = 0;
     float m_fovea = kFoveaSize;
+
+    void ReleaseInputCache();
 };
 
 }  // namespace rcs

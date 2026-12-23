@@ -401,10 +401,12 @@ void HandleVideoClient(HANDLE pipe, ULONG clientPid, VideoWorker* self) {
         if (res == rcs::DesktopCapture::Result::NewFrame) {
             const int nextSlot = (lastSlot + 1) & 1;
             HRESULT acqHr = S_OK;
-            const bool acquired =
-                rcvr::ClassifyAcquire(slotMutex[nextSlot]->AcquireSync(0, rcs::ipc::kKeyedMutexTimeoutMs), &acqHr) ==
-                rcvr::KeyedAcquire::Acquired;
-            if (acquired) {
+            const rcvr::KeyedAcquire acquired =
+                rcvr::ClassifyAcquire(slotMutex[nextSlot]->AcquireSync(0, rcs::ipc::kKeyedMutexTimeoutMs), &acqHr);
+            if (acquired == rcvr::KeyedAcquire::Abandoned) {
+                slotMutex[nextSlot]->ReleaseSync(1);
+            }
+            if (acquired == rcvr::KeyedAcquire::Acquired) {
                 ctx->CopyResource(slotTex[nextSlot].Get(), capture.Output());
                 ctx->Flush();
                 slotMutex[nextSlot]->ReleaseSync(1);

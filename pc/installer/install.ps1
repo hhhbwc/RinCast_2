@@ -98,6 +98,17 @@ function Wait-ProcessesExit {
 
 $script:serviceDisabledByInstall = $false
 $script:serviceOrigStartType = $null
+$script:serviceWasRunning = $false
+
+function Write-InstallServiceState {
+    try {
+        $dir = Join-Path $env:ProgramData 'RinCast'
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+        $start = if ($script:serviceOrigStartType) { $script:serviceOrigStartType } else { '' }
+        $running = if ($script:serviceWasRunning) { '1' } else { '0' }
+        Set-Content -LiteralPath (Join-Path $dir 'install-service-state.txt') -Value @("start=$start", "running=$running") -Encoding ASCII
+    } catch {}
+}
 
 function Get-ServiceScStartType([string]$Name) {
     try {
@@ -122,6 +133,17 @@ function Get-ServiceScStartType([string]$Name) {
     return $null
 }
 
+function Restore-ServiceAfterFailedInstall {
+    Restore-ServiceStartType
+    if ($script:serviceWasRunning) {
+        try {
+            Start-Service -Name 'RinCastService' -ErrorAction Stop
+        } catch {
+            Write-Warning "Could not restart RinCastService after the failed install."
+        }
+    }
+}
+
 function Restore-ServiceStartType {
     if ($script:serviceDisabledByInstall -and $script:serviceOrigStartType) {
         $restored = $false
@@ -140,7 +162,7 @@ function Restore-ServiceStartType {
 
 trap {
     $err = $_
-    Restore-ServiceStartType
+    Restore-ServiceAfterFailedInstall
     Write-Host "`nRinCast was not installed: $($err.Exception.Message) [at $(Get-ErrorAt $err), $($err.Exception.GetType().Name), $(Get-ErrorDetail $err.Exception)]" -ForegroundColor Red
     exit 1
 }
@@ -323,7 +345,10 @@ if ($prevMachineInstallDir) { $prevMachineInstallDir = $prevMachineInstallDir.Tr
 Step "Copying files to $InstallDir"
 if ($isAdmin) {
     $svc = Get-Service -Name 'RinCastService' -ErrorAction SilentlyContinue
+    if ($svc) { $script:serviceOrigStartType = Get-ServiceScStartType 'RinCastService' }
     if ($svc -and $svc.Status -ne 'Stopped') {
+        $script:serviceWasRunning = $true
+        Write-InstallServiceState
         try {
             Stop-Service -Name 'RinCastService' -Force -ErrorAction Stop
             $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(20))
@@ -342,6 +367,7 @@ if ($isAdmin) {
                     $script:serviceDisabledByInstall = $true
                 }
             }
+            Write-InstallServiceState
             $svcProcs = @(Get-Process -Name 'RinCast Service' -ErrorAction SilentlyContinue)
             if ($svcProcs) {
                 $svcProcs | Stop-Process -Force -ErrorAction SilentlyContinue

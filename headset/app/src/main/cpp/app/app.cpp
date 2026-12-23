@@ -75,12 +75,14 @@ static void OnAppCmd(android_app* app, int32_t cmd) {
 #endif
         case APP_CMD_RESUME:
             RC_LOGI("onResume");
+            if (self) self->SetDecoderWatchdogSuspended(false);
 #ifdef RINCAST_PICO_LEGACY
             if (self) self->OnLegacyForeground(true);
 #endif
             break;
         case APP_CMD_PAUSE:
             RC_LOGI("onPause");
+            if (self) self->SetDecoderWatchdogSuspended(true);
 #ifdef RINCAST_PICO_LEGACY
             if (self) self->OnLegacyForeground(false);
 #endif
@@ -303,6 +305,7 @@ void App::Init() {
     kbOut.text = [this](const std::string& t) { SendText(t); };
     kbOut.hide = [this] { ToggleWindow("keyboard", false); };
     kbOut.recenter = [this] {  // back to its spot in front of you, level again
+        ClearKeyboardPose();
         if (Window* w = m_windows.Find("keyboard")) {
             w->roll = 0;
             w->pose = PlaceKeyboard();
@@ -1006,9 +1009,10 @@ void App::DisconnectNow() {
     for (auto& [id, ds] : m_desktopStreams) m_windows.Remove("monitor-" + std::to_string(id));
     m_desktopStreams.clear();
     std::erase_if(m_monitorLayers, [&](auto& entry) {
-        m_monitorFresh[entry.first] = false;
+        m_monitorFresh.erase(entry.first);
         return m_xr.DestroySwapchain(entry.second);
     });
+    m_monitorFresh.clear();
     m_xr.DestroySwapchain(m_vrSwapchain);
     for (auto& sc : m_vrEyeSwapchains) m_xr.DestroySwapchain(sc);
     m_vrSplitEyes = false;
@@ -1094,8 +1098,6 @@ namespace {
 constexpr float kHomeDistM = 1.50f;
 constexpr float kHomeHeightNoMonM = -0.08f;
 constexpr float kHomeHeightWithMonM = -0.14f;
-constexpr float kDockDistM = 1.38f;
-constexpr float kDockHeightM = -0.38f;
 constexpr float kStatsDistM = 1.40f;
 constexpr float kStatsYawDeg = 28.f;
 constexpr float kStatsHeightM = 0.22f;
@@ -1108,7 +1110,7 @@ constexpr float kOverlayHeightM = -0.14f;
 constexpr float kPanelGapM = 0.08f;
 
 bool IsFixedRoleWindow(const std::string& id) {
-    return id == "dock" || id == "keyboard" || id == "stats" || id == "notices" || id == "launch" ||
+    return id == "keyboard" || id == "stats" || id == "notices" || id == "launch" ||
            id == "vr-overlay" || id.rfind("monitor-", 0) == 0;
 }
 
@@ -1141,13 +1143,14 @@ Pose ComputeHomePose(WindowManager& wm, const Pose& head) {
     return WindowManager::PlaceInFront(head, menuDist, 0.f, menuHeight, 0.f);
 }
 
-Pose ComputeDockPose(WindowManager& wm, const Pose& head, float monitorFrontHint = 10.f) {
-    float dockDist = kDockDistM;
-    const float nearestMonitorFront = std::min(monitorFrontHint, NearestVisibleMonitorFront(wm, head));
-    if (nearestMonitorFront < 9.f) {
-        dockDist = PanelDistanceInFrontOfMonitor(dockDist, nearestMonitorFront, 0.20f);
+Window* PrimaryDesktopMonitor(WindowManager& windows) {
+    Window* monitor = nullptr;
+    for (const auto& up : windows.All()) {
+        Window* w = up.get();
+        if (!w || w->removed || w->kind != WindowKind::Video || w->id.rfind("monitor-", 0) != 0) continue;
+        if (!monitor) monitor = w;
     }
-    return WindowManager::PlaceInFront(head, dockDist, 0.f, kDockHeightM, 0.f);
+    return monitor;
 }
 
 // Picks a non-overlapping horizontal yaw slot around the user's forward gaze for secondary UI
@@ -1206,24 +1209,148 @@ float ChoosePanelYawDeg(WindowManager& wm, const Pose& head, const Window& targe
 }  // namespace
 
 Pose App::PlaceKeyboard() {
-    // The dock is what the keyboard has to stay under: without this the two covered each
-    // other whenever either was resized, and the keyboard had to be dragged out of the way
-    // before it could be typed on.
-    const Window* dock = m_windows.Find("dock");
-    if (!dock || !dock->visible) return m_keyboard.PlaceInFront(m_head);
-    return m_keyboard.PlaceInFront(m_head, &dock->pose, dock->HeightM(), 0.05f);
+    // The desktop window is what the keyboard sits under, now that the taskbar is gone.
+    const Window* monitor = PrimaryDesktopMonitor(m_windows);
+    if (!monitor || !monitor->visible) return m_keyboard.PlaceInFront(m_head);
+    return m_keyboard.PlaceInFront(m_head, &monitor->pose, monitor->HeightM(), 0.05f);
+}
+
+const Window* KeyboardAnchor(WindowManager& windows) {
+    if (Window* monitor = PrimaryDesktopMonitor(windows); monitor && monitor->visible) return monitor;
+    return windows.Find("home");
+}
+
+void App::SaveKeyboardPose() {
+    Window* kb = m_windows.Find("keyboard");
+    const Window* anchor = KeyboardAnchor(m_windows);
+    if (!kb || !anchor) return;
+    const Pose local = anchor->pose.Inverse() * kb->pose;
+    if (!std::isfinite(local.position.x) || !std::isfinite(local.position.y) || !std::isfinite(local.position.z)) return;
+    const float localLen = Length(local.position);
+    if (!(localLen <= 8.f)) return;
+    const Quat q = Normalize(local.orientation);
+    m_settings.keyboardPoseSaved = true;
+    m_settings.keyboardPoseMonitorAnchored = true;
+    m_settings.keyboardLocalX = local.position.x;
+    m_settings.keyboardLocalY = local.position.y;
+    m_settings.keyboardLocalZ = local.position.z;
+    m_settings.keyboardLocalQx = q.x;
+    m_settings.keyboardLocalQy = q.y;
+    m_settings.keyboardLocalQz = q.z;
+    m_settings.keyboardLocalQw = q.w;
+    m_settings.keyboardRoll = std::isfinite(kb->roll) ? kb->roll : 0.f;
+    SaveSettings();
+    RC_LOGI("Keyboard pose saved");
+}
+
+void App::ClearKeyboardPose() {
+    if (!m_settings.keyboardPoseSaved) return;
+    m_settings.keyboardPoseSaved = false;
+    SaveSettings();
+}
+
+void App::PlaceOrRestoreKeyboard(Window* keyboard) {
+    if (!keyboard) return;
+    const Window* anchor = KeyboardAnchor(m_windows);
+    if (m_settings.keyboardPoseSaved && anchor) {
+        Pose local;
+        local.position = {m_settings.keyboardLocalX, m_settings.keyboardLocalY, m_settings.keyboardLocalZ};
+        local.orientation = Normalize(Quat{m_settings.keyboardLocalQx, m_settings.keyboardLocalQy,
+                                           m_settings.keyboardLocalQz, m_settings.keyboardLocalQw});
+        if (!m_settings.keyboardPoseMonitorAnchored && anchor->id.rfind("monitor-", 0) == 0) {
+            // Older saves were relative to the taskbar under the desktop. Move that pose onto the
+            // desktop window so the keyboard stays where the user left it.
+            constexpr float kOldDockHeightM = 0.84f * 112.f / 1000.f;
+            const float y = -(anchor->HeightM() * 0.5f + 0.03f + kOldDockHeightM * 0.5f);
+            Pose dockPose = anchor->pose;
+            dockPose.position = anchor->pose.Transform({0.f, y, 0.015f});
+            keyboard->pose = dockPose * local;
+            keyboard->roll = m_settings.keyboardRoll;
+            m_settings.keyboardPoseMonitorAnchored = true;
+            SaveKeyboardPose();
+            return;
+        }
+        keyboard->pose = anchor->pose * local;
+        keyboard->roll = m_settings.keyboardRoll;
+        return;
+    }
+    keyboard->roll = 0;
+    keyboard->pose = PlaceKeyboard();
+}
+
+void App::RememberDesktopDragPoses() {
+    m_dockDragLink.rest.clear();
+    m_dockDragLink.active = false;
+    m_dockDragLink.followers.clear();
+    m_dockDragLink.anchorId.clear();
+}
+
+void App::BeginDesktopDragLink(const Window* anchor) {
+    // Without the taskbar, each desktop window moves by itself.
+    (void)anchor;
+    m_dockDragLink.active = false;
+    m_dockDragLink.followers.clear();
+    m_dockDragLink.anchorId.clear();
+}
+
+void App::ApplyDesktopDragLink(const Window* anchor) {
+    if (!m_dockDragLink.active || !anchor || anchor->id != m_dockDragLink.anchorId) return;
+    for (const auto& rel : m_dockDragLink.followers) {
+        Window* w = m_windows.Find(rel.id);
+        if (!w) continue;
+        w->pose.position = anchor->pose.position + anchor->pose.orientation.Rotate(rel.localPos);
+        w->pose.orientation = anchor->pose.orientation * rel.localRot;
+    }
+}
+
+void App::SaveDesktopLayout(const Window* monitor) {
+    if (!monitor) return;
+    const Vec3 delta = monitor->pose.position - m_head.position;
+    m_settings.screenDistance = std::clamp(Length(delta), 0.5f, 15.f);
+    m_settings.screenWidthM = std::clamp(monitor->widthM, 0.4f, 6.f);
+    m_settings.screenHeightM = std::clamp(delta.y, -0.8f, 0.8f);
+    SaveSettings();
+    RC_LOGI("Desktop layout saved: %s dist %.2f m width %.2f m height %.2f m",
+            monitor->id.c_str(), m_settings.screenDistance, m_settings.screenWidthM, m_settings.screenHeightM);
 }
 
 void App::Recenter() {
-    LayoutMonitors(true);
-    LayoutHome(true);
-    if (Window* dock = m_windows.Find("dock"); dock && dock->visible && m_desktopStreams.empty()) {
-        dock->pose = ComputeDockPose(m_windows, m_head);
-        m_placed.insert("dock");
+    // Keep the desktop the user already sized and placed. Re-laying monitors out here
+    // put every screen back on the default arc and default width.
+    Window* anchor = nullptr;
+    for (auto& [id, d] : m_desktopStreams) {
+        Window* w = m_windows.Find("monitor-" + std::to_string(id));
+        if (!w || !w->visible) continue;
+        if (!anchor || d.primary) anchor = w;
+        if (d.primary) break;
     }
+    if (anchor) {
+        const Pose anchorPose = anchor->pose;
+        const Vec3 fromHead = anchorPose.position - m_head.position;
+        const float dist = std::max(0.35f, Length(fromHead));
+        const float height = anchorPose.position.y - m_head.position.y;
+        const Pose desired = WindowManager::PlaceInFront(m_head, dist, 0.f, height, 0.f);
+        const Quat rot = desired.orientation * anchorPose.orientation.Conjugate();
+        auto follow = [&](Window* w) {
+            if (!w) return;
+            w->pose.position = desired.position + rot.Rotate(w->pose.position - anchorPose.position);
+            w->pose.orientation = rot * w->pose.orientation;
+        };
+        for (auto& [id, d] : m_desktopStreams) follow(m_windows.Find("monitor-" + std::to_string(id)));
+        follow(m_windows.Find("keyboard"));
+        RC_LOGI("Desktop recenter: kept arrangement, anchor %s dist %.2f m width %.2f m",
+                anchor->id.c_str(), dist, anchor->widthM);
+    } else {
+        LayoutMonitors(true);
+    }
+    LayoutHome(true);
     if (Window* kb = m_windows.Find("keyboard"); kb && kb->visible) {
-        kb->roll = 0;
-        kb->pose = PlaceKeyboard();
+        // A keyboard the user already placed stays with the desktop arrangement.
+        if (m_settings.keyboardPoseSaved) PlaceOrRestoreKeyboard(kb);
+        else {
+            kb->roll = 0;
+            kb->pose = PlaceKeyboard();
+        }
         m_placed.insert("keyboard");
     }
     if (Window* stats = m_windows.Find("stats"); stats && stats->visible) {
@@ -1275,8 +1402,28 @@ void App::UpdateScreenShape(float previousDistance) {
             const Vec3 from = w->pose.position - m_head.position;
             w->pose.position = m_head.position + from * (distance / std::max(0.2f, previousDistance));
             w->widthM *= distance / std::max(0.2f, previousDistance);
+            if (m_settings.screenWidthM > 0.05f)
+                m_settings.screenWidthM = std::clamp(m_settings.screenWidthM * distance / std::max(0.2f, previousDistance), 0.4f, 6.f);
         }
     }
+    PullPanelsInFrontOfMonitors();
+}
+
+void App::PullPanelsInFrontOfMonitors() {
+    if (m_mode != Mode::Desktop) return;
+    const float front = NearestVisibleMonitorFront(m_windows, m_head);
+    if (!(front < 9.f)) return;
+    auto pull = [&](const char* id, float clearance) {
+        Window* w = m_windows.Find(id);
+        if (!w || !w->visible) return;
+        const float dist = Length(w->pose.position - m_head.position);
+        if (dist + 0.02f < front) return;
+        const float want = PanelDistanceInFrontOfMonitor(dist, front, clearance);
+        const Vec3 dir = dist > 1e-3f ? (w->pose.position - m_head.position) * (1.f / dist) : m_head.Forward() * -1.f;
+        w->pose.position = m_head.position + dir * want;
+    };
+    pull("home", 0.25f);
+    pull("keyboard", 0.20f);
 }
 
 void App::RetryConnection() {
@@ -1400,7 +1547,7 @@ bool App::IsVisible(const std::string& id) {
 void App::ToggleWindow(const std::string& id) {
     Window* w = m_windows.Find(id);
     if (!w) return;
-    if (w->visible && (id == "dock" || id == "home" || id == "keyboard")) {
+    if (w->visible && (id == "home" || id == "keyboard")) {
         const Vec3 toWin = Normalize(w->pose.position - m_head.position);
         if (Dot(toWin, m_head.Forward()) < 0.55f) {
             w->visible = false;
@@ -1417,24 +1564,13 @@ void App::ToggleWindow(const std::string& id, bool show) {
     if (show && !w->visible) {
         // Re-open in front of the user if it's far behind them.
         const Vec3 toWin = Normalize(w->pose.position - m_head.position);
-        // Transient panels (including the dock) always open directly in the user's current view
+        // Transient panels always open directly in the user's current view
         // so summoning them while reclining or lying down always puts them in front of the eyes.
-        const bool transient = id == "home" || id == "dock" || id == "keyboard" || id == "vr-overlay" ||
+        const bool transient = id == "home" || id == "keyboard" || id == "vr-overlay" ||
                                id == "notices" || id == "launch";
         if (transient || !m_placed.count(id) || Dot(toWin, m_head.Forward()) < 0.3f) {
             if (id == "keyboard") {
-                // Under the dock wherever the dock is now - summoning the keyboard must not
-                // drag the dock out of where the user put it.
-                w->roll = 0;
-                w->pose = PlaceKeyboard();
-            }
-            else if (id == "dock") {
-                w->pose = ComputeDockPose(m_windows, m_head);
-                // The keyboard hangs under the dock, so it follows it.
-                if (Window* kb = m_windows.Find("keyboard"); kb && kb->visible) {
-                    kb->roll = 0;
-                    kb->pose = PlaceKeyboard();
-                }
+                PlaceOrRestoreKeyboard(w);
             }
             else if (id == "stats")
                 w->pose = WindowManager::PlaceInFront(m_head, kStatsDistM, kStatsYawDeg, kStatsHeightM, 0);
@@ -1465,6 +1601,7 @@ void App::ToggleWindow(const std::string& id, bool show) {
     const bool wasVisible = w->visible;
     w->visible = show;
     if (show && !wasVisible) w->needsRedraw = true;
+    if (id == "keyboard" && wasVisible && !show) SaveKeyboardPose();
     // In VR the controllers go to RinCast instead of the game while it's open, however it closes.
     if (id == "vr-overlay") {
         m_vrOverlay = show && m_mode == Mode::Vr;
@@ -1481,6 +1618,13 @@ void App::ShowMonitors(bool show) {
 // ---------------------------------------------------------------------------
 // Modes
 // ---------------------------------------------------------------------------
+
+void App::SetDecoderWatchdogSuspended(bool suspended) {
+    std::lock_guard lock(m_decoderMutex);
+    for (const auto& [id, dec] : m_decoders) {
+        if (dec) dec->SetWatchdogSuspended(suspended);
+    }
+}
 
 void App::EnterMode(Mode m) {
     if (m == m_mode) return;
@@ -1502,20 +1646,10 @@ void App::EnterMode(Mode m) {
             ToggleWindow("home", true);
             break;
         case Mode::Desktop:
+            SetDecoderWatchdogSuspended(true);
             ToggleWindow("home", false);
             ToggleWindow("launch", false);
             ToggleWindow("vr-overlay", false);
-            // Returning from VR must keep the desktop arrangement the user already placed.
-            // ToggleWindow("dock") treats the bar as a fresh summon and snaps it (and the
-            // rest of the view) to the current head, so every pose looked reset.
-            if ((prev == Mode::Vr || prev == Mode::LaunchingVr) && m_placed.count("dock")) {
-                if (Window* dock = m_windows.Find("dock")) {
-                    dock->visible = true;
-                    dock->needsRedraw = true;
-                }
-            } else {
-                ToggleWindow("dock", true);
-            }
             if (m_settings.showStats) {
                 // Re-anchor stats in front of the user when returning from VR/LaunchingVr so a head turn
                 // during the game doesn't leave the panel behind the user on Desktop.
@@ -1597,6 +1731,7 @@ void App::EnterMode(Mode m) {
             ToggleWindow("launch", true);
             break;
         case Mode::Vr:
+            SetDecoderWatchdogSuspended(false);
             m_vrOverlay = false;
             m_vrIdleTracker.Reset();
             for (auto& w : m_windows.All()) w->visible = false;
@@ -1662,7 +1797,7 @@ void App::PollDebugProperties() {
     if (value[0] && m_debugUi != value) {
         m_debugUi = value;
         const std::string list = "," + m_debugUi + ",";
-        for (const char* id : {"home", "dock", "keyboard", "stats", "vr-overlay"})
+        for (const char* id : {"home", "keyboard", "stats", "vr-overlay"})
             ToggleWindow(id, list.find(std::string(",") + id + ",") != std::string::npos);
         RC_LOGI("debug.rincast.ui = %s", m_debugUi.c_str());
     }
@@ -1772,7 +1907,6 @@ void App::UpdateMode(float dt) {
         if (m_vrHasFrame && m_vrState != "error") {
             if (m_vrState != "running") {
                 RC_LOGW("VR: entering Mode::Vr on decoded frame while vrState=%s", m_vrState.c_str());
-                m_vrState = "running";
             }
             EnterMode(Mode::Vr);
         }
@@ -1802,7 +1936,8 @@ void App::UpdateMode(float dt) {
         m_warpSpeed = m_arrival < 0.35f ? 1.f + m_arrival * 8.f : Damp(m_warpSpeed, 0.f, 4.f, dt);
         m_warp = 1.f - SmoothStep(0.25f, 1.f, m_arrival);
         // The game closed: back to the desktop after a short grace period.
-        if (m_vrIdleTracker.Update(true, m_xr.Running(), m_vrState == "running", m_modeTime, dt)) {
+        const bool pictureLive = m_vrHasFrame && m_vrState != "error" && m_vrState != "idle";
+        if (m_vrIdleTracker.Update(true, m_xr.Running(), m_vrState == "running" || pictureLive, m_modeTime, dt)) {
             ExitVr();
         }
     } else {
@@ -2329,6 +2464,15 @@ void App::ConfigureDesktopStreams(const json& streams) {
         d.height = std::max(1, JsonInt(s, "height", 1080));
         d.codec = rc::VideoCodec(JsonInt(s, "codec", 1));
         d.fps = JsonFloat(s, "fps", 60.f);
+        d.primary = JsonBool(s, "primary", false);
+        if (!d.primary) {
+            for (const auto& mon : m_monitors) {
+                if (mon.id == d.monitorId) {
+                    d.primary = mon.primary;
+                    break;
+                }
+            }
+        }
         next[d.streamId] = d;
     }
     // A new stream counts its frames from the start and can't continue the old one's picture,
@@ -2359,6 +2503,9 @@ void App::ConfigureDesktopStreams(const json& streams) {
         w->minWidthM = 0.4f;
         w->maxWidthM = 6.f;
         w->videoReady = false;
+        // The white grab bar and corner marks were only there to resize the screen.
+        // Grip the picture and push the stick sideways to change its size.
+        w->showChrome = false;
     }
     for (auto& [id, d] : m_desktopStreams) {
         if (!next.count(id)) {
@@ -2372,12 +2519,15 @@ void App::ConfigureDesktopStreams(const json& streams) {
                     m_decoders.erase(it);
                 }
                 m_refChainBroken.erase(id);
+                m_decoderRetryNs.erase(id);
+                m_decoderFailStreak.erase(id);
             }
             oldDec.reset();
+            m_monitorFresh.erase(id);
             if (m_monitorLayers.count(id)) {
-                m_monitorFresh[id] = false;
                 if (m_xr.DestroySwapchain(m_monitorLayers[id])) m_monitorLayers.erase(id);
             }
+            m_client.DropStream(id);
         }
     }
     std::map<uint8_t, MonitorLayoutDesc> prevLayout;
@@ -2593,9 +2743,9 @@ void App::LayoutMonitors(bool force) {
     std::vector<uint8_t> order;
     for (auto& [id, d] : m_desktopStreams) order.push_back(id);
     const float distance = m_settings.screenDistance;
-    const float width = 1.24f * distance / 1.35f;
+    const float width = m_settings.screenWidthM > 0.05f ? m_settings.screenWidthM : 1.24f * distance / 1.35f;
     const float gapM = 0.10f;
-    const float monitorHeightOffset = 0.04f * distance;
+    const float monitorHeightOffset = m_settings.screenHeightM >= -0.8f ? m_settings.screenHeightM : 0.04f * distance;
     // A portrait monitor is a landscape one turned on its side: as tall as the others are
     // wide, not as wide (that made a 16:10 one 2.3 m tall).
     std::vector<float> widths(order.size(), width);
@@ -2603,7 +2753,14 @@ void App::LayoutMonitors(bool force) {
         if (Window* w = m_windows.Find("monitor-" + std::to_string(order[i])); w && w->aspect > 1.f)
             widths[i] = width / w->aspect;
     }
-    const std::vector<float> yaws = ComputeMonitorArcYawDeg(widths, distance, gapM);
+    int primaryIndex = -1;
+    for (size_t i = 0; i < order.size(); ++i) {
+        if (m_desktopStreams[order[i]].primary) {
+            primaryIndex = int(i);
+            break;
+        }
+    }
+    const std::vector<float> yaws = ComputeMonitorArcYawDeg(widths, distance, gapM, true, primaryIndex);
     for (size_t i = 0; i < order.size(); i++) {
         Window* w = m_windows.Find("monitor-" + std::to_string(order[i]));
         if (!w) continue;
@@ -2616,15 +2773,9 @@ void App::LayoutMonitors(bool force) {
 #endif
         w->pose = WindowManager::PlaceInFront(m_head, distance, yaws[i], monitorHeightOffset);
     }
-    if (Window* dock = m_windows.Find("dock")) {
-        dock->pose = ComputeDockPose(m_windows, m_head, distance);
-        m_placed.insert("dock");
-        // The keyboard hangs under the dock, so it follows it.
-        if (Window* kb = m_windows.Find("keyboard"); kb && kb->visible) {
-            kb->roll = 0;
-            kb->pose = PlaceKeyboard();
-        }
-    }
+    if (Window* kb = m_windows.Find("keyboard"); kb && kb->visible) PlaceOrRestoreKeyboard(kb);
+    RC_LOGI("Desktop layout: dist %.2f m width %.2f m height %.2f m curve %.2f",
+            distance, width, monitorHeightOffset, m_settings.curvature);
 }
 
 // ---------------------------------------------------------------------------
@@ -3295,10 +3446,9 @@ void App::UpdateInput(const FrameState& frame, float dt) {
         r.push = uiStick.y;
         r.resize = uiStick.x;
 
-        // Left menu: in VR mode, long-press (0.6 s) opens RinCast's overlay so short/double
-        // presses pass cleanly to SteamVR without hijacking SteamVR's menu button.
-        // In Desktop mode, long-press (0.5 s) recenters all screens/dock/keyboard into the
-        // current view (including reclining/lying down), while short-press toggles the dock.
+        // Left menu: in VR mode, a long press opens the overlay with the microphone switch.
+        // Short presses stay with SteamVR. In Desktop mode a short press opens the menu,
+        // where quality and the old taskbar actions live.
         if (m_mode == Mode::Vr) {
             if (in.menu) {
                 m_handState[h].menuHeld += dt;
@@ -3313,24 +3463,8 @@ void App::UpdateInput(const FrameState& frame, float dt) {
         } else if (m_mode == Mode::Desktop) {
             if (in.menu) {
                 m_handState[h].menuHeld += dt;
-                if (!m_handState[h].menuLongFired && m_handState[h].menuHeld >= 0.5f) {
-                    m_handState[h].menuLongFired = true;
-                    Recenter();
-                    if (m_settings.haptics) m_input.Vibrate(h, 0.35f, 0.04f);
-                }
             } else {
-                if (m_handState[h].menu && !m_handState[h].menuLongFired) {
-                    int64_t now = rc::NowNs();
-                    const bool twice = now - m_lastMenuPressNs < 450'000'000LL;
-                    if (twice && VrRunning()) {
-                        ToggleWindow("dock");  // undo the first press
-                        ToggleWindow("vr-overlay", !IsVisible("vr-overlay"));
-                        now = 0;  // a third press starts over
-                    } else {
-                        ToggleWindow("dock");
-                    }
-                    m_lastMenuPressNs = now;
-                }
+                if (m_handState[h].menu) ToggleWindow("home");
                 m_handState[h].menuHeld = 0;
                 m_handState[h].menuLongFired = false;
             }
@@ -3397,7 +3531,7 @@ void App::UpdateInput(const FrameState& frame, float dt) {
             if (m_mode == Mode::Vr) {
                 ToggleWindow("vr-overlay", !m_vrOverlay);
             } else if (m_mode == Mode::Desktop) {
-                ToggleWindow("dock");
+                ToggleWindow("home");
             } else {
                 screens::ToggleMenu(*this);
             }
@@ -3451,37 +3585,15 @@ void App::UpdateInput(const FrameState& frame, float dt) {
     }
 
     const Window* prevDragged = m_windows.DraggedWindow();
-    const Window* dockBefore = m_windows.Find("dock");
-    const Pose prevDockPose = dockBefore ? dockBefore->pose : Pose{};
+    if (!prevDragged) RememberDesktopDragPoses();
     m_windows.Update(m_rays, m_head, dt, m_time, m_hits);
     const Window* nowDragged = m_windows.DraggedWindow();
-    if (m_mode == Mode::Desktop && nowDragged && nowDragged->id == "dock") {
-        if (!m_dockDragLink.active) {
-            m_dockDragLink.active = true;
-            m_dockDragLink.dockStartPose = prevDockPose;
-            m_dockDragLink.monitors.clear();
-            const Quat invStart = prevDockPose.orientation.Conjugate();
-            for (const auto& [id, d] : m_desktopStreams) {
-                Window* mw = m_windows.Find("monitor-" + std::to_string(id));
-                if (!mw || !mw->visible) continue;
-                DockDragLink::MonitorRel rel;
-                rel.id = mw->id;
-                rel.localPos = invStart.Rotate(mw->pose.position - prevDockPose.position);
-                rel.localRot = invStart * mw->pose.orientation;
-                m_dockDragLink.monitors.push_back(std::move(rel));
-            }
-        }
-        const Pose& curDockPose = nowDragged->pose;
-        for (const auto& rel : m_dockDragLink.monitors) {
-            if (Window* mw = m_windows.Find(rel.id); mw && mw->visible) {
-                mw->pose.position = curDockPose.position + curDockPose.orientation.Rotate(rel.localPos);
-                mw->pose.orientation = curDockPose.orientation * rel.localRot;
-            }
-        }
-    } else if (m_dockDragLink.active) {
-        m_dockDragLink.active = false;
-        m_dockDragLink.monitors.clear();
-    }
+    // Taskbar visible: the bar and the desktop windows are one piece. Drag either one and
+    // the other follows, including the head-tilt facing used while dragging.
+    // Taskbar hidden: the desktop window moves by itself.
+    if (!prevDragged && nowDragged) BeginDesktopDragLink(nowDragged);
+    if (nowDragged) ApplyDesktopDragLink(nowDragged);
+    if (prevDragged && !nowDragged) m_dockDragLink.active = false;
     if (prevDragged && !m_windows.Dragging() && m_mode == Mode::Desktop &&
         prevDragged->id.rfind("monitor-", 0) == 0 && m_desktopStreams.size() >= 2 &&
         std::fabs(m_head.Forward().y) <= 0.25f) {
@@ -3529,6 +3641,12 @@ void App::UpdateInput(const FrameState& frame, float dt) {
             }
         }
     }
+    if (prevDragged && !m_windows.Dragging() && m_mode == Mode::Desktop &&
+        prevDragged->id.rfind("monitor-", 0) == 0) {
+        PullPanelsInFrontOfMonitors();
+        SaveDesktopLayout(prevDragged);
+    }
+    if (prevDragged && !m_windows.Dragging() && prevDragged->id == "keyboard") SaveKeyboardPose();
     if (m_settings.haptics && m_windows.ConsumeHaptic()) m_input.Vibrate(m_windows.HapticHand(), 0.15f, 0.015f);
     if (m_windows.UiContext().ConsumeHoverChange() && m_settings.haptics) m_input.Vibrate(m_windows.HapticHand(), 0.06f, 0.008f);
     if (const std::string speech = m_windows.UiContext().ConsumeSpeech(); m_settings.readAloud && !speech.empty()) Platform::Speak(speech);

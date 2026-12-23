@@ -246,6 +246,8 @@ class StreamClient {
     bool HasClockOffset();
     void RequestKeyframe(uint8_t streamId);
     void ResetStream(uint8_t streamId);
+    // Drops a stream that will not come back, including its pending keyframe request.
+    void DropStream(uint8_t streamId);
 
    private:
     void DisconnectLocked();

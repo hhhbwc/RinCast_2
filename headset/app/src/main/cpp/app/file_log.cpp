@@ -9,11 +9,12 @@
 #include <string>
 
 #include "rc/platform.h"
+#include "util/file_log_rotation.h"
 
 namespace rv {
 namespace {
 
-// Two files of this size at most: rincast-hmd.log and rincast-hmd.log.old.
+// At most kMaxFileLogBackups + 1 files of this size: current plus .old/.old2/.old3.
 constexpr size_t kRotateBytes = 8 * 1024 * 1024;
 
 std::mutex g_mutex;
@@ -66,9 +67,7 @@ void WriteHeaderLocked() {
 void RotateLocked() {
     std::fclose(g_file);
     g_file = nullptr;
-    const std::string old = g_path + ".old";
-    std::remove(old.c_str());
-    std::rename(g_path.c_str(), old.c_str());
+    RotateFileLogSlots(g_path);
     g_file = std::fopen(g_path.c_str(), "a");
     g_written = 0;
     g_generation.fetch_add(1, std::memory_order_release);
@@ -96,8 +95,7 @@ void StartFileLog(const std::string& dir) {
     if (g_file) return;
     g_path = dir + "/rincast-hmd.log";
     g_prevPath = g_path + ".old";
-    std::remove(g_prevPath.c_str());
-    std::rename(g_path.c_str(), g_prevPath.c_str());  // fine when there is no previous log
+    RotateFileLogSlots(g_path);  // fine when there is no previous log
     const time_t now = std::time(nullptr);
     tm local{};
     localtime_r(&now, &local);

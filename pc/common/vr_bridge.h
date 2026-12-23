@@ -266,19 +266,25 @@ enum class KeyedAcquire : uint32_t {
     TimedOut = 1,   // we do not own it
     DeviceLost = 2, // we do not own it; the device is removed/hung/reset
     Error = 3,      // we do not own it; unexpected code, logged by the caller
+    Abandoned = 4,  // we own it, but the shared surface is inconsistent and must be recreated
 };
 
+inline bool KeyedAcquireOwns(KeyedAcquire state) {
+    return state == KeyedAcquire::Acquired || state == KeyedAcquire::Abandoned;
+}
+
 // Classifies an AcquireSync result and reports the raw HRESULT back through outHr.
-// Note: there is no DXGI_ERROR_ABANDONED. The abandoned-inheritance codes are the win32
-// wait codes; every one of them means ownership was handed to us from a dead process, so
-// all of them are treated as Acquired and released normally.
+// Note: there is no DXGI_ERROR_ABANDONED. WAIT_ABANDONED grants the mutex, and
+// IDXGIKeyedMutex documents that the shared surface is then inconsistent: release
+// the mutex and recreate the surface. Treating that result as a normal acquire
+// copies or presents a frame whose contents are no longer defined.
 inline KeyedAcquire ClassifyAcquire(HRESULT hr, HRESULT* outHr = nullptr) {
     if (outHr) *outHr = hr;
     // 0x80 = WAIT_ABANDONED; newer SDKs also define WAIT_ABANDONED_WRITE (0x82) and
     // WAIT_ABANDONED_EXECUTE (0x83) for the same inheritance. Named by value because
     // only WAIT_ABANDONED exists in every SDK this builds against.
     if (hr == S_OK) return KeyedAcquire::Acquired;
-    if (static_cast<DWORD>(hr) >= 0x80u && static_cast<DWORD>(hr) <= 0x83u) return KeyedAcquire::Acquired;
+    if (static_cast<DWORD>(hr) >= 0x80u && static_cast<DWORD>(hr) <= 0x83u) return KeyedAcquire::Abandoned;
     switch (static_cast<DWORD>(hr)) {
         case WAIT_TIMEOUT:                                    // 0x00000102
         case static_cast<DWORD>(DXGI_ERROR_WAIT_TIMEOUT):     // 0x887A0027
@@ -329,7 +335,20 @@ inline KeyedAcquire AcquireKeyedResult(KeyedMutex* mutex, DWORD timeoutMs, HRESU
 
 template <typename KeyedMutex>
 inline bool AcquireKeyed(KeyedMutex* mutex, DWORD timeoutMs) {
-    return AcquireKeyedResult(mutex, timeoutMs, nullptr) == KeyedAcquire::Acquired;
+    const KeyedAcquire got = AcquireKeyedResult(mutex, timeoutMs, nullptr);
+    if (got == KeyedAcquire::Abandoned) {
+        // The bool API cannot ask the caller to recreate the surface. Give the mutex
+        // back so the texture is not left locked, and report failure.
+        if (mutex) mutex->ReleaseSync(0);
+        return false;
+    }
+    return got == KeyedAcquire::Acquired;
+}
+
+// The reader finished with a slot. Only clear it if this reader still owns it:
+// a texture rebuild or a newer producer may already have moved the slot on.
+inline void ReleaseReadingSlot(volatile LONG* state) {
+    if (state) InterlockedCompareExchange(state, kSlotFree, kSlotReading);
 }
 
 // Host side of the slot-leak contract (P1-2). A producer that dies mid-frame - or that is racing

@@ -700,6 +700,11 @@ void TestHeadsetSettings() {
     CHECK(loaded.codec == "hevc");
     CHECK(loaded.usePcKeyboard == false);
     CHECK(loaded.usePcKeyboardV22Migrated == true);
+    CHECK(std::fabs(loaded.screenDistance - 1.51f) < 1e-4f);
+    CHECK(loaded.screenDistanceVdMigrated);
+    CHECK(std::fabs(loaded.curvature - 0.50f) < 1e-4f);
+    CHECK(std::fabs(loaded.screenWidthM - 1.53f) < 1e-4f);
+    CHECK(std::fabs(loaded.screenHeightM - 0.15f) < 1e-4f);
     CHECK(loaded.leftStickDeadzone == 0.f && loaded.rightStickDeadzone == 0.f && loaded.linkStickDeadzone);
 
     // Post-migration explicit opt-in to Windows touch keyboard must stick across Load()
@@ -715,6 +720,35 @@ void TestHeadsetSettings() {
         CHECK(reloaded.usePcKeyboard == true);
         CHECK(reloaded.codec == "av1");
     }
+
+    {
+        rv::HeadsetSettings fresh;
+        CHECK(fresh.screenDistanceVdMigrated);
+        CHECK(fresh.Save(path));
+        const rv::HeadsetSettings round = rv::HeadsetSettings::Load(path);
+        CHECK(round.screenDistanceVdMigrated);
+        CHECK(std::fabs(round.screenDistance - 1.51f) < 1e-4f);
+        CHECK(round.ToJson()["screenDistanceVdMigrated"] == fresh.ToJson()["screenDistanceVdMigrated"]);
+    }
+    {
+        std::ofstream f(path);
+        f << R"({"screenDistance":2.4})";
+    }
+    const rv::HeadsetSettings migratedLayout = rv::HeadsetSettings::Load(path);
+    CHECK(migratedLayout.screenDistanceVdMigrated);
+    CHECK(std::fabs(migratedLayout.screenDistance - 1.51f) < 1e-4f);
+    CHECK(std::fabs(migratedLayout.screenWidthM - 1.53f) < 1e-4f);
+    CHECK(std::fabs(migratedLayout.screenHeightM - 0.15f) < 1e-4f);
+    {
+        std::ofstream f(path);
+        f << R"({"screenDistance":2.4,"screenDistanceVdMigrated":true,"screenWidthM":1.53,"screenHeightM":0.15})";
+    }
+    const rv::HeadsetSettings keptDistance = rv::HeadsetSettings::Load(path);
+    CHECK(keptDistance.screenDistanceVdMigrated);
+    CHECK(std::fabs(keptDistance.screenDistance - 2.4f) < 1e-4f);
+    rv::HeadsetSettings partial = keptDistance;
+    partial.FromJson(nlohmann::json{{"codec", "hevc"}});
+    CHECK(std::fabs(partial.screenDistance - 2.4f) < 1e-4f);
 
     // Step quantization + clamp bounds.
     rv::HeadsetSettings s;
@@ -748,6 +782,31 @@ void TestHeadsetSettings() {
     CHECK(std::fabs(rt.leftStickDeadzone - 0.12f) < 1e-6f);
     CHECK(std::fabs(rt.rightStickDeadzone - 0.23f) < 1e-6f);
     CHECK(!rt.linkStickDeadzone && rt.StickDeadzone(0) == rt.leftStickDeadzone && rt.StickDeadzone(1) == rt.rightStickDeadzone);
+
+    {
+        rv::HeadsetSettings placed = rt;
+        placed.keyboardPoseSaved = true;
+        placed.keyboardLocalX = 0.12f;
+        placed.keyboardLocalY = -0.34f;
+        placed.keyboardLocalZ = 0.05f;
+        placed.keyboardLocalQx = 0.f;
+        placed.keyboardLocalQy = 0.f;
+        placed.keyboardLocalQz = 0.f;
+        placed.keyboardLocalQw = 1.f;
+        placed.keyboardRoll = 0.2f;
+        CHECK(placed.Save(path));
+        const rv::HeadsetSettings kept = rv::HeadsetSettings::Load(path);
+        CHECK(kept.keyboardPoseSaved);
+        CHECK(std::fabs(kept.keyboardLocalX - 0.12f) < 1e-4f);
+        CHECK(std::fabs(kept.keyboardLocalY + 0.34f) < 1e-4f);
+        CHECK(std::fabs(kept.keyboardRoll - 0.2f) < 1e-4f);
+    }
+    {
+        std::ofstream f(path);
+        f << R"({"keyboardPoseSaved":true,"keyboardLocalX":40,"keyboardLocalY":0,"keyboardLocalZ":0,"keyboardLocalQw":1})";
+    }
+    const rv::HeadsetSettings dropped = rv::HeadsetSettings::Load(path);
+    CHECK(!dropped.keyboardPoseSaved);
 
     {
         std::ofstream f(path);
@@ -2307,6 +2366,13 @@ void TestMonitorLayoutNonOverlap() {
     CHECK(rv::PanelDistanceInFrontOfMonitor(1.50f, 0.80f, 0.25f) < 0.80f);
     CHECK(std::fabs(rv::PanelDistanceInFrontOfMonitor(1.50f, 0.80f, 0.25f) - 0.55f) < 1e-4f);
     CHECK(rv::PanelDistanceInFrontOfMonitor(1.50f, 10.f, 0.25f) == 1.50f);
+    // Drag clamp allows 0.35 m. The panel must stay in front of that monitor.
+    CHECK(rv::PanelDistanceInFrontOfMonitor(1.38f, 0.35f, 0.20f) < 0.35f);
+    {
+        const std::vector<float> widths = {1.2f, 1.2f, 1.2f};
+        const auto yaws = rv::ComputeMonitorArcYawDeg(widths, 1.35f, 0.10f, true, 0);
+        CHECK(std::fabs(yaws[0]) < 1e-3f);
+    }
 
     // 2. Angular spacing guarantees zero geometric overlap for flat AND curved monitors across distances.
     constexpr float kDegToRad = 0.017453292519943295f;
@@ -3477,7 +3543,14 @@ void TestDecoderStallWatchdogDecision() {
         CHECK(v.stall == DecoderStall::NotReadable);
         CHECK(v.elapsedNs == 9 * SEC);  // elapsed = since configure, for the log line
         s.readable = 1;                 // hand-over works after all
+        s.lastReadableNs = s.nowNs;
         CHECK(DecideDecoderStall(s).stall == DecoderStall::None);
+        s.lastReadableNs = 6 * SEC;     // reader stopped 4 s ago while frames still arrive
+        CHECK(DecideDecoderStall(s).stall == DecoderStall::NotReadable);
+        // Mode 2 -> 3 / onPause regression: modeTime must not leak into elapsedMs once resumed.
+        s.configuredNs = 9 * SEC;       // resume anchor resets clock
+        CHECK(DecideDecoderStall(s).stall == DecoderStall::None);
+        s.configuredNs = 1 * SEC;
         s.readable = 0;
         s.polled = 0;  // nobody draws -> never kill the stream for it
         CHECK(DecideDecoderStall(s).stall == DecoderStall::None);

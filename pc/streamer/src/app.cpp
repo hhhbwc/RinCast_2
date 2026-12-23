@@ -4,6 +4,7 @@
 
 #include <shellapi.h>
 #include <timeapi.h>
+#include <winsvc.h>
 
 #include <algorithm>
 #include <atomic>
@@ -38,7 +39,15 @@ void OpenStreamerLogLocked(bool rotate) {
     if (g_logPath.empty()) return;
     std::error_code ec;
     std::filesystem::create_directories(g_logPath.parent_path(), ec);
-    if (rotate) std::filesystem::rename(g_logPath, g_logPath.parent_path() / L"streamer.previous.log", ec);
+    if (rotate) {
+        // Keep three previous runs. Two restarts used to erase the freeze that the
+        // next live test needed, because streamer.previous.log was overwritten.
+        const auto dir = g_logPath.parent_path();
+        std::filesystem::remove(dir / L"streamer.previous3.log", ec);
+        std::filesystem::rename(dir / L"streamer.previous2.log", dir / L"streamer.previous3.log", ec);
+        std::filesystem::rename(dir / L"streamer.previous.log", dir / L"streamer.previous2.log", ec);
+        std::filesystem::rename(g_logPath, dir / L"streamer.previous.log", ec);
+    }
     g_logFile.open(g_logPath, std::ios::out | (rotate ? std::ios::trunc : std::ios::app));
 }
 
@@ -104,6 +113,27 @@ json FirewallStatusToJson(const firewall::Status& fw) {
             {"usbOpen", fw.usbOpen}};
 }
 
+bool IsRinCastServiceAutoStart() {
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm) return false;
+    SC_HANDLE svc = OpenServiceW(scm, L"RinCastService", SERVICE_QUERY_CONFIG);
+    bool autoStart = false;
+    if (svc) {
+        DWORD needed = 0;
+        QueryServiceConfigW(svc, nullptr, 0, &needed);
+        if (needed >= sizeof(QUERY_SERVICE_CONFIGW)) {
+            std::vector<BYTE> buf(needed);
+            auto* cfg = reinterpret_cast<QUERY_SERVICE_CONFIGW*>(buf.data());
+            if (QueryServiceConfigW(svc, cfg, needed, &needed)) {
+                autoStart = (cfg->dwStartType == SERVICE_AUTO_START);
+            }
+        }
+        CloseServiceHandle(svc);
+    }
+    CloseServiceHandle(scm);
+    return autoStart;
+}
+
 bool SetStartWithWindows(bool enable) {
     const wchar_t* key = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
     if (enable) {
@@ -145,8 +175,9 @@ bool App::Init() {
             }()));
     RC_LOGI("PC settings loaded: %s", PcSettingsForLog(settings).dump().c_str());
     if (!settings.recordLogs) RC_LOGI("Diagnostic log recording is disabled in settings");
-    if (m_supervised) {
-        // The service owns autostart; keep the per-user Run key from racing it.
+    if (m_supervised || IsRinCastServiceAutoStart()) {
+        // RinCastService owns autostart (reading startWithWindows from settings.json);
+        // keep the per-user Run key cleared so it never races the service or bypasses false.
         SetStartWithWindows(false);
     } else {
         SetStartWithWindows(settings.startWithWindows);
@@ -608,15 +639,20 @@ void App::Tick() {
 
 std::string App::ApplySettingSideEffects(const json& changed) {
     std::string error;
-    if (!m_supervised && changed.contains("startWithWindows") && changed["startWithWindows"].is_boolean()) {
-        const bool requested = changed["startWithWindows"].get<bool>();
-        if (!SetStartWithWindows(requested)) {
-            error = "Windows didn't accept this change.";
-            if (!SettingsStore::Get().Update([requested](Settings& s) {
-                    if (s.startWithWindows == requested) s.startWithWindows = !requested;
-                })) {
-                RC_LOGW("Failed to roll back startWithWindows setting");
-                return "Windows didn't accept this change, and the setting could not be restored.";
+    if (changed.contains("startWithWindows") && changed["startWithWindows"].is_boolean()) {
+        if (m_supervised || IsRinCastServiceAutoStart()) {
+            // Persisted settings.json governs RinCastService; keep HKCU\Run absent.
+            SetStartWithWindows(false);
+        } else {
+            const bool requested = changed["startWithWindows"].get<bool>();
+            if (!SetStartWithWindows(requested)) {
+                error = "Windows didn't accept this change.";
+                if (!SettingsStore::Get().Update([requested](Settings& s) {
+                        if (s.startWithWindows == requested) s.startWithWindows = !requested;
+                    })) {
+                    RC_LOGW("Failed to roll back startWithWindows setting");
+                    return "Windows didn't accept this change, and the setting could not be restored.";
+                }
             }
         }
     }

@@ -19,6 +19,7 @@ inline bool TryLockVrDeviceGate(std::timed_mutex& gate, DWORD budgetMs) {
 struct VrKeyedGateAcquire {
     bool gateHeld = false;
     bool acquired = false;
+    bool abandoned = false;
 };
 
 // Capture holds the VR device gate only for the keyed-mutex acquire. The gate wait
@@ -37,8 +38,44 @@ inline VrKeyedGateAcquire AcquireKeyedWithGate(std::timed_mutex& gate, KeyedMute
     if (!out.gateHeld) return out;
     const int64_t leftNs = int64_t(budgetMs) * 1'000'000LL - (rcvr::QpcNowNs() - start);
     if (leftNs <= 0) return out;
-    out.acquired = rcvr::AcquireKeyed(mutex, DWORD(leftNs / 1'000'000LL));
+    const rcvr::KeyedAcquire got = rcvr::AcquireKeyedResult(mutex, DWORD(leftNs / 1'000'000LL), nullptr);
+    if (got == rcvr::KeyedAcquire::Abandoned) {
+        // Own the mutex long enough to hand it back, then tell the caller the
+        // surface must be recreated. The gate stays held so the caller can unlock.
+        mutex->ReleaseSync(0);
+        out.abandoned = true;
+        return out;
+    }
+    out.acquired = got == rcvr::KeyedAcquire::Acquired;
     return out;
+}
+
+inline constexpr int64_t kVrEncoderStallSelfHealNs = 3'000'000'000LL;
+inline constexpr int64_t kVrEncoderSelfHealCooldownNs = 10'000'000'000LL;
+
+// Tracks consecutive capture-side timeouts caused by the encoder holding DeviceGate
+// for >100 ms. Requests an encoder self-heal once blocked continuously for 3 s,
+// with a 10 s cooldown to prevent restart storms.
+inline bool NoteVrEncoderGateTimeout(
+    int64_t nowNs,
+    int64_t& firstBlockedNs,
+    int64_t& lastTriggerNs,
+    uint32_t& consecutiveBlocked,
+    int64_t* blockedMsOut = nullptr) {
+    if (firstBlockedNs == 0) firstBlockedNs = nowNs;
+    ++consecutiveBlocked;
+    const int64_t blockedNs = nowNs >= firstBlockedNs ? nowNs - firstBlockedNs : 0;
+    if (blockedMsOut) *blockedMsOut = blockedNs / 1'000'000LL;
+    if (blockedNs < kVrEncoderStallSelfHealNs) return false;
+    if (lastTriggerNs > 0 && nowNs - lastTriggerNs < kVrEncoderSelfHealCooldownNs) return false;
+    lastTriggerNs = nowNs;
+    firstBlockedNs = nowNs;
+    return true;
+}
+
+inline void ResetVrEncoderGateTimeout(int64_t& firstBlockedNs, uint32_t& consecutiveBlocked) {
+    firstBlockedNs = 0;
+    consecutiveBlocked = 0;
 }
 
 }  // namespace rcs

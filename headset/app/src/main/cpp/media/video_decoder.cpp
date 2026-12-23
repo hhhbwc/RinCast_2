@@ -1,4 +1,5 @@
 #include "video_decoder.h"
+#include "decoder_watchdog_resume.h"
 
 #include <GLES2/gl2ext.h>
 #include <android/hardware_buffer.h>
@@ -749,6 +750,11 @@ void VideoDecoder::OutputLoop() {
     }
 }
 
+void VideoDecoder::SetWatchdogSuspended(bool suspended) {
+    const bool was = m_watchdogSuspended.exchange(suspended, std::memory_order_acq_rel);
+    if (was && !suspended) m_watchdogResumedNs.store(rc::NowNs(), std::memory_order_release);
+}
+
 // The counters, the pure verdict (media/decoder_watchdog.h) and Fail(). Bounded deadlines only; no
 // wall-clock read or lock when nothing is wrong beyond the one this loop already took.
 void VideoDecoder::CheckDecoderStall(int64_t nowNs) {
@@ -764,7 +770,9 @@ void VideoDecoder::CheckDecoderStall(int64_t nowNs) {
     s.firstPictureNs = m_firstPictureNs.load(std::memory_order_relaxed);
     s.lastReadableNs = m_lastReadableNs.load(std::memory_order_relaxed);
     s.firstFedNs = m_firstFedNs.load(std::memory_order_relaxed);
-    const DecoderStallVerdict v = DecideDecoderStall(s);
+    const DecoderStallVerdict v = DecideDecoderStallWithResume(
+        s, m_watchdogSuspended.load(std::memory_order_acquire),
+        m_watchdogResumedNs.load(std::memory_order_acquire));
     if (v.stall == DecoderStall::None) return;
     // m_failed is what App::RecoverFailedDecoders() waits for: codec/bitrate/10-bit downgrade,
     // decoder rebuild and a keyframe request. Without this the first-frame case had no path out.

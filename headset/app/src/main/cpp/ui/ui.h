@@ -106,6 +106,8 @@ class Ui {
 
     void Begin(const std::string& scope, const PointerState& p, float dt, float time);
     void End();
+    // Drops hover, press, animation and scroll state kept for a window that was removed.
+    void DropScope(const std::string& scope);
     UiRenderer& R() { return m_r; }
     float Time() const { return m_time; }
     float Dt() const { return m_dt; }
@@ -188,8 +190,10 @@ class Ui {
         uint64_t hot = 0;     // widget hovered last frame
     };
     std::unordered_map<std::string, WindowState> m_windowState;
-    std::unordered_map<uint64_t, float> m_anim;
-    std::unordered_map<uint64_t, float> m_scroll;
+    std::unordered_map<std::string, std::unordered_map<uint64_t, float>> m_anim;
+    std::unordered_map<std::string, std::unordered_map<uint64_t, float>> m_scroll;
+    std::unordered_map<uint64_t, float>& AnimMap() { return m_anim[m_scope]; }
+    std::unordered_map<uint64_t, float>& ScrollMap() { return m_scroll[m_scope]; }
     std::vector<Rect> m_clipStack;
     std::vector<float> m_scrollOffset;
     struct ScrollBar {

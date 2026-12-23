@@ -797,10 +797,10 @@ class FrameLockGuard {
 // inversion here invisible in the field. Present() runs on SteamVR's single submit thread, so
 // the counters need no lock (same assumption as the graphics caches below).
 void LogAcquireFailure(const char* who, rcvr::KeyedAcquire state, HRESULT hr) {
-    static int64_t lastNs[4] = {};
-    static uint32_t counts[4] = {};
+    static int64_t lastNs[5] = {};
+    static uint32_t counts[5] = {};
     const int i = static_cast<int>(state);
-    if (i < 0 || i > 3) return;
+    if (i < 0 || i > 4) return;
     counts[i]++;
     const int64_t now = rcvr::QpcNowNs();
     if (lastNs[i] && now - lastNs[i] < 5'000'000'000LL) return;
@@ -809,6 +809,7 @@ void LogAcquireFailure(const char* who, rcvr::KeyedAcquire state, HRESULT hr) {
     lastNs[i] = now;
     const char* what = state == rcvr::KeyedAcquire::TimedOut      ? "timed out"
                        : state == rcvr::KeyedAcquire::DeviceLost ? "hit a removed device"
+                       : state == rcvr::KeyedAcquire::Abandoned  ? "was abandoned"
                                                                  : "failed";
     Log("Frame dropped: %s keyed mutex %s (hr 0x%08lX, %u times in this window)", who, what,
         static_cast<unsigned long>(hr), window);
@@ -1191,8 +1192,8 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
             HRESULT hr = S_OK;
             const rcvr::KeyedAcquire got = rcvr::AcquireKeyedResult(syncMutex.Get(), 100, &hr);
             if (got != rcvr::KeyedAcquire::Acquired) {
-                // Not ours, so nothing to release; the guard still returns the slot. An
-                // abandoned inherit *is* ownership and lands in the Acquired branch.
+                // Abandoned owns the mutex, but the sync surface is inconsistent.
+                if (got == rcvr::KeyedAcquire::Abandoned) syncMutex->ReleaseSync(0);
                 if (got == rcvr::KeyedAcquire::DeviceLost) NoteDeviceLost(hr);
                 LogAcquireFailure("SteamVR's sync texture", got, hr);
                 return;
@@ -1205,6 +1206,7 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
             HRESULT hr = S_OK;
             const rcvr::KeyedAcquire got = rcvr::AcquireKeyedResult(dstMutex.Get(), 20, &hr);
             if (got != rcvr::KeyedAcquire::Acquired) {
+                if (got == rcvr::KeyedAcquire::Abandoned) dstMutex->ReleaseSync(0);
                 if (got == rcvr::KeyedAcquire::DeviceLost) NoteDeviceLost(hr);
                 LogAcquireFailure("RinCast Streamer's frame texture", got, hr);
                 return;  // the guard releases SteamVR's sync mutex; dst was never ours

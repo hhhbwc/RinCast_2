@@ -1,6 +1,7 @@
 #include "color_convert.h"
 
 #include <atomic>
+#include <utility>
 
 #include "../gpu.h"
 #include "rc/platform.h"
@@ -148,10 +149,60 @@ float2 psUV(V i) : SV_Target {
 }
 )";
 
+namespace {
+
+void DropSrvCache(ID3D11Texture2D* yuv, const GUID& guid) {
+    if (!yuv) return;
+    yuv->SetPrivateDataInterface(guid, nullptr);
+}
+
+}  // namespace
+
+ColorConverter::~ColorConverter() {
+    // The SRV cache lives on the YUV texture and holds views of the last inputs.
+    // Releasing those views only from the texture destructor leaves the NVIDIA
+    // driver threads that Convert started alive after the D3D device is gone.
+    ResetInputCache();
+    DropSrvCache(m_yuv.Get(), kColorConvertSrvCacheGuid);
+}
+
+ColorConverter& ColorConverter::operator=(ColorConverter&& other) {
+    if (this == &other) return *this;
+    // Device-lost recovery replaces the converter by assignment, which releases
+    // the old YUV texture without running this object's destructor.
+    ResetInputCache();
+    DropSrvCache(m_yuv.Get(), kColorConvertSrvCacheGuid);
+    m_device = std::move(other.m_device);
+    m_yuv = std::move(other.m_yuv);
+    m_rtvY = std::move(other.m_rtvY);
+    m_rtvUV = std::move(other.m_rtvUV);
+    m_vs = std::move(other.m_vs);
+    m_psY = std::move(other.m_psY);
+    m_psUV = std::move(other.m_psUV);
+    m_sampler = std::move(other.m_sampler);
+    m_raster = std::move(other.m_raster);
+    m_params = std::move(other.m_params);
+    m_paramsHdr = std::move(other.m_paramsHdr);
+    m_lastInput = other.m_lastInput;
+    m_inputSrv = std::move(other.m_inputSrv);
+    m_inputIsHdrFloat = other.m_inputIsHdrFloat;
+    m_width = other.m_width;
+    m_height = other.m_height;
+    m_tenBit = other.m_tenBit;
+    other.m_lastInput = nullptr;
+    other.m_inputIsHdrFloat = false;
+    other.m_width = 0;
+    other.m_height = 0;
+    other.m_tenBit = false;
+    return *this;
+}
+
 bool ColorConverter::Init(ID3D11Device* device, UINT width, UINT height, bool tenBit, bool isStereo) {
     // Reset all resources up front and on any failure path so Init() is atomic
     // and never leaks partially-created GPU objects.
     auto resetAll = [this]() {
+        ResetInputCache();
+        DropSrvCache(m_yuv.Get(), kColorConvertSrvCacheGuid);
         m_device = nullptr;
         m_width = 0;
         m_height = 0;
@@ -342,10 +393,8 @@ bool ColorConverter::Convert(ID3D11DeviceContext* ctx, ID3D11Texture2D* rgb) {
     }
     const HRESULT removedReason = m_device->GetDeviceRemovedReason();
     if (FAILED(removedReason)) {
-        m_inputSrv.Reset();
-        m_lastInput = nullptr;
-        m_inputIsHdrFloat = false;
-        if (m_yuv) m_yuv->SetPrivateDataInterface(kColorConvertSrvCacheGuid, nullptr);
+        ResetInputCache();
+        DropSrvCache(m_yuv.Get(), kColorConvertSrvCacheGuid);
         RC_LOGE("Colour conversion: D3D11 device lost (%s)", HResultString(removedReason).c_str());
         return false;
     }

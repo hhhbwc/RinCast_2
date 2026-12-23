@@ -11,6 +11,13 @@ namespace rcs {
 
 class ColorConverter {
    public:
+    ColorConverter() = default;
+    ~ColorConverter();
+    ColorConverter(const ColorConverter&) = delete;
+    ColorConverter& operator=(const ColorConverter&) = delete;
+    ColorConverter(ColorConverter&&) = default;
+    ColorConverter& operator=(ColorConverter&& other);
+
     // Creates the YUV target (NV12 or P010) of the given size.
     bool Init(ID3D11Device* device, UINT width, UINT height, bool tenBit, bool isStereo = false);
     // Converts `rgb` (any size; scaled to fit) into the YUV target.

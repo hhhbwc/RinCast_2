@@ -30,14 +30,19 @@ inline bool ShouldRelayoutMonitors(bool alreadyLaidOut,
 // 0.85 m floor could park the taskbar menu behind a close screen (distance 0.80 m),
 // so after recenter the menu opened inside the desktop window and was covered.
 inline float PanelDistanceInFrontOfMonitor(float preferredDist, float nearestMonitorFront,
-                                           float clearanceM, float minDistM = 0.40f) {
+                                           float clearanceM, float minDistM = 0.30f) {
     const float preferred = (std::isfinite(preferredDist) && preferredDist > 0.f) ? preferredDist : minDistM;
     if (!std::isfinite(nearestMonitorFront) || nearestMonitorFront >= 9.f) return preferred;
     const float clearance = (std::isfinite(clearanceM) && clearanceM > 0.f) ? clearanceM : 0.05f;
-    const float minDist = (std::isfinite(minDistM) && minDistM > 0.f) ? minDistM : 0.40f;
+    const float minDist = (std::isfinite(minDistM) && minDistM > 0.f) ? minDistM : 0.30f;
     float dist = std::min(preferred, nearestMonitorFront - clearance);
     if (dist >= nearestMonitorFront - 0.02f) dist = nearestMonitorFront - clearance;
-    return std::max(minDist, dist);
+    // A dragged monitor can sit at 0.35 m. The old 0.40 m floor then placed the
+    // panel behind the monitor. Stay in front even when that means going under
+    // the comfort floor, but never closer than 0.20 m.
+    if (dist >= nearestMonitorFront - 0.02f) dist = nearestMonitorFront - std::max(0.05f, clearance);
+    const float floor = std::min(minDist, std::max(0.20f, nearestMonitorFront - 0.05f));
+    return std::max(floor, dist);
 }
 
 // Computes yaw angles (in degrees, left-to-right) for monitors arranged around the user

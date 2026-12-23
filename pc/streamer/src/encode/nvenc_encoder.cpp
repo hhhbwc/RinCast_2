@@ -41,9 +41,14 @@ bool CadenceFillExperiment() {
 }
 
 const char* LastErrorString(const NV_ENCODE_API_FUNCTION_LIST& api, void* encoder) {
+    // The driver owns the returned pointer and may reuse that storage. Copy it
+    // before the next NVENC call or log line can observe a torn string.
+    thread_local std::string copy;
     if (!api.nvEncGetLastErrorString || !encoder) return "unknown";
     const char* err = api.nvEncGetLastErrorString(encoder);
-    return err ? err : "unknown";
+    if (!err || !err[0]) return "unknown";
+    copy = err;
+    return copy.c_str();
 }
 
 struct ScopedUnmap {

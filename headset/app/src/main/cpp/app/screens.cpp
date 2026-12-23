@@ -1,4 +1,4 @@
-// The headset's windows: the main panel (computers, games, settings), dock, keyboard,
+// The headset's windows: the main panel (computers, games, settings), keyboard,
 // statistics, notices, the VR launch panel and the in-VR overlay.
 #include <algorithm>
 #include <cctype>
@@ -351,12 +351,6 @@ void ArmBar(Ui& ui, const Rect& btn, float armedAt, float window = 4.f) {
 void Dot(Ui& ui, float cx, float cy, float r, const Color& c) { ui.R().Circle(cx, cy, r, c); }
 
 // A pair of lines: a small label over its value, bounded to maxW to prevent adjacent overlaps.
-void Stat(Ui& ui, float x, float y, const std::string& label, const std::string& value, Align align = Align::Left, bool poor = false, float maxW = 168.f) {
-    const float left = align == Align::Right ? x - maxW : align == Align::Center ? x - maxW * 0.5f : x;
-    ui.R().TextIn(label, {left, y, maxW, 24}, 20, kMuted, Face::Medium, align);
-    ui.R().TextIn(value, {left, y + 26, maxW, 26}, 21, poor ? kWarn : kText, Face::SemiBold, align);
-}
-
 // The same line the PC draws (threshold unchanged); A22: judged on the panel's EMA
 // (LatencyDisplayMs), not the raw 1 s window average the diagnostics keep.
 bool PoorLatency(double latencyMs) { return std::isfinite(latencyMs) && latencyMs >= 80; }
@@ -575,10 +569,22 @@ void PageComputers(Ui& ui, const Rect& body) {
         }
         if (armed) ArmBar(ui, disBtn, g_disconnectArmedPage);
         ButtonRow b{body.x, hero.Bottom() + 16};
-        if (b.Add(ui, "pc-games", Tr("btn.chooseGame"), ButtonStyle::Primary, true, "sports_esports")) ShowPage(app, kGames);
-        if (b.Add(ui, "pc-steamvr", app.VrRunning() ? Tr("btn.backToVr") : Tr("btn.startSteamvr"), ButtonStyle::Secondary, true,
+        if (b.Add(ui, "pc-steamvr", app.VrRunning() ? Tr("btn.backToVr") : Tr("btn.startSteamvr"), ButtonStyle::Primary, true,
                   app.VrRunning() ? "view_in_ar" : "rocket_launch"))
             app.LaunchSteamVr();
+        if (app.VrRunning() && app.CurrentMode() == Mode::Desktop) {
+            const bool stopArmed = ui.Time() - g_stopSteamVrArmed < 4.f;
+            if (b.Add(ui, "pc-stop-steamvr", stopArmed ? Tr("btn.pressAgain") : Tr("dock.stopSteamvr"),
+                      stopArmed ? ButtonStyle::Danger : ButtonStyle::Secondary, true, "power_settings_new")) {
+                if (stopArmed) {
+                    g_stopSteamVrArmed = -100.f;
+                    app.StopSteamVr();
+                } else {
+                    g_stopSteamVrArmed = ui.Time();
+                }
+            }
+            if (stopArmed) ArmBar(ui, b.last, g_stopSteamVrArmed);
+        }
         // Three headline numbers: the link's round trip, decode time and the picture itself.
         const auto st = app.CurrentStats();
         struct Kpi {
@@ -998,16 +1004,20 @@ void PageGames(Ui& ui, const Rect& body) {
         if (b.Add(ui, "refresh", Tr("btn.lookAgain"), ButtonStyle::Primary, true, "refresh")) app.RequestGames();
         return;
     }
-    const int cols = 5;
+    const float refreshW = std::max(120.f, ButtonWidth(ui, Tr("btn.lookAgain")) + 36.f);
+    if (ui.Button("games-refresh", {body.Right() - refreshW, body.y, refreshW, 44.f}, Tr("btn.lookAgain"), "refresh"))
+        app.RequestGames();
+    const Rect grid{body.x, body.y + 56.f, body.w, std::max(80.f, body.h - 56.f)};
+    const int cols = 4;
     const float gap = 16;
-    const float cardW = (body.w - gap * (cols - 1)) / cols;
-    const float cardH = cardW * 1.5f + 66;
+    const float cardW = (grid.w - gap * (cols - 1)) / cols;
+    const float cardH = cardW * 1.5f + 72;
     const int rows = int((games.size() + cols - 1) / cols);
-    const float scroll = ui.BeginScroll("games", ScrollViewport(body), rows * (cardH + gap));
+    const float scroll = ui.BeginScroll("games", ScrollViewport(grid), rows * (cardH + gap));
     for (size_t i = 0; i < games.size(); i++) {
         GameInfo& g = games[i];
-        const Rect card{body.x + (i % cols) * (cardW + gap), body.y + (i / cols) * (cardH + gap) - scroll, cardW, cardH};
-        if (card.Bottom() < body.y || card.y > body.Bottom()) continue;
+        const Rect card{grid.x + (i % cols) * (cardW + gap), grid.y + (i / cols) * (cardH + gap) - scroll, cardW, cardH};
+        if (card.Bottom() < grid.y || card.y > grid.Bottom()) continue;
         app.RequestGameImage(g);
         const std::string id = "game-" + g.id;
         const Rect art{card.x, card.y, cardW, cardW * 1.5f};
@@ -1039,7 +1049,7 @@ void PageGames(Ui& ui, const Rect& body) {
             R.Circle(tag.x + 16, tag.y + 17, 4.5f, kGood);
             R.TextIn(runningText, {tag.x + 26, tag.y, std::max(20.f, tag.w - 30), tag.h}, 20, kText, Face::SemiBold);
         }
-        TwoLines(ui, g.name, {card.x, art.Bottom() + 8, cardW, 54}, 20, 25);
+        TwoLines(ui, g.name, {card.x, art.Bottom() + 8, cardW, 60}, 20, 26);
     }
     ui.EndScroll();
 }
@@ -1412,11 +1422,11 @@ bool PageDesktop(Ui& ui, const Rect& body) {
         g_desktopSaveDirty = true;
     }
     l.y += 8;
-    float dist = std::clamp(s.screenDistance, 0.8f, 3.f);
+    float dist = std::clamp(s.screenDistance, 0.5f, 15.f);
     char hint[32];
     snprintf(hint, sizeof(hint), "%.2f m", dist);
-    if (BarRow(ui, l, "distance", Tr("desktop.distance"), dist, 0.8f, 3.f, 0.05f, hint)) {
-        s.screenDistance = std::clamp(dist, 0.8f, 3.f);
+    if (BarRow(ui, l, "distance", Tr("desktop.distance"), dist, 0.5f, 15.f, 0.05f, hint)) {
+        s.screenDistance = std::clamp(dist, 0.5f, 15.f);
         shapeChanged = true;
         g_desktopSaveDirty = true;
     }
@@ -2174,7 +2184,7 @@ void BuildMain(Ui& ui, const Rect& r) {
         R.RectFill({r.x + 2.f, statusY, r.w - 4.f, statusH - 2.f}, kSidebar, kPanelRadius - 2.f);
         R.RectFill({r.x + 2.f, statusY, r.w - 4.f, kPanelRadius - 2.f}, kSidebar);
         R.RectFill({r.x + 2.5f, statusY, r.w - 5.f, 1.5f}, kLine);
-        // Three telemetry capsules on the right, one glance on any page.
+        // Same card language as the computers page: three numbers across the strip.
         const auto st = app.CurrentStats();
         const double latencyEma = app.LatencyDisplayMs();  // A22: the panels show the smoothed value
         const bool latPoor = PoorLatency(latencyEma);
@@ -2183,29 +2193,32 @@ void BuildMain(Ui& ui, const Rect& r) {
             fpsText = FormatMs(st.fps) + "→" + FormatMs(st.fps + st.generatedFps) + " fps";
         }
         const bool fpsPoor = app.CurrentMode() == Mode::Vr && PoorFrameRate(st, app.Settings().refreshRate);
-        const float capW = 164.f, capH = 56.f, capGap = 12.f;
-        const float capY = statusY + (statusH - capH) * 0.5f;
-        float capX = r.Right() - 24.f - capW * 3.f - capGap * 2.f;
+        const float capGap = 16.f;
+        const float capY = statusY + 10.f;
+        const float capH = statusH - 22.f;
+        const float stripX = r.x + navW + 16.f;
+        const float stripW = r.w - navW - 32.f;
+        const float capW = (stripW - capGap * 2.f) / 3.f;
+        float capX = stripX;
         struct Cap {
+            const char* icon;
             std::string label, value;
             bool poor;
         };
-        const Cap caps[3] = {{Tr("stat.latency"), latencyEma >= 0 ? FormatMs(latencyEma) + " ms" : "–", latPoor},
-                             {Tr("stat.fps"), fpsText, fpsPoor},
-                             {Tr("stat.bitrate"), st.mbps > 0 ? FormatMs(st.mbps) + " Mbps" : "–", false}};
+        const Cap caps[3] = {{"speed", Tr("stat.latency"), latencyEma >= 0 ? FormatMs(latencyEma) + " ms" : "–", latPoor},
+                             {"high_quality", Tr("stat.fps"), fpsText, fpsPoor},
+                             {"network_check", Tr("stat.bitrate"), st.mbps > 0 ? FormatMs(st.mbps) + " Mbps" : "–", false}};
         for (const Cap& cap : caps) {
             const Rect box{capX, capY, capW, capH};
-            CardShadow(ui, box, 10.f, 8.f);
-            R.RectBorder(box, kSurface, 10.f, cap.poor ? kWarn : kBorderSubtle, 1.5f);
-            Stat(ui, box.x + 14.f, box.y + 3.f, cap.label, cap.value, Align::Left, cap.poor, capW - 28.f);
+            const Color tick = cap.poor ? kWarn : kAccent;
+            CardShadow(ui, box, 12.f, 8.f);
+            R.RectBorder(box, kSurface, 12.f, cap.poor ? kWarn.WithAlpha(0.55f) : kBorderSubtle, 1.5f);
+            R.RectFill({box.x + 14.f, box.y + 1.5f, 36.f, 3.f}, tick, 1.5f);
+            R.Icon(cap.icon, box.x + 22.f, box.y + box.h * 0.5f, 22.f, tick);
+            R.TextIn(cap.label, {box.x + 40.f, box.y + 8.f, std::max(40.f, box.w - 54.f), 24.f}, 18, kMuted, Face::Medium);
+            R.TextIn(cap.value, {box.x + 40.f, box.y + 32.f, std::max(40.f, box.w - 54.f), 28.f}, 22,
+                     cap.poor ? kWarn : kText, Face::SemiBold);
             capX += capW + capGap;
-        }
-        if (g_page != kComputers) {
-            const float nameX = r.x + 32.f;
-            const float nameMaxW = std::max(160.f, (r.Right() - 24.f - capW * 3.f - capGap * 2.f) - 24.f - nameX);
-            Dot(ui, nameX, statusY + 47.f, 5.f, slowLink ? kWarn : kGood);
-            R.TextIn(Tr("stat.connectedTo"), {nameX + 14.f, statusY + 12.f, nameMaxW - 14.f, 22.f}, 18, kMuted, Face::Medium);
-            R.TextIn(app.Client().ServerName(), {nameX + 14.f, statusY + 32.f, nameMaxW - 14.f, 30.f}, 22, kText, Face::SemiBold);
         }
     } else {
         const bool reconn = app.Reconnecting();
@@ -2280,183 +2293,6 @@ void BuildMain(Ui& ui, const Rect& r) {
     }
     if (changed) app.ApplyStreamSettings();
 }
-
-// ---- Dock ---------------------------------------------------------------------
-
-void BuildDock(Ui& ui, const Rect& r) {
-    if (!g_app) return;
-    App& app = *g_app;
-    UiRenderer& R = ui.R();
-    FlushPendingSaves(app);
-    Background(ui, r);
-    // Connection summary: state dot, PC name and the link's latency (or route) in a capsule.
-    const double latencyEma = app.LatencyDisplayMs();  // A22: the panels show the smoothed value
-    const bool slow = PoorLatency(latencyEma);         // the same line the PC draws
-    const Rect conn{r.x + 14.f, r.y + 14.f, 190.f, r.h - 28.f};
-    CardShadow(ui, conn, kCardRadius, 10.f);
-    R.RectBorder(conn, kSurface, kCardRadius, slow ? kWarn.WithAlpha(0.45f) : kBorderSubtle, 1.5f);
-    Dot(ui, conn.x + 20.f, conn.y + 27.f, 5.f, slow ? kWarn : kGood);
-    R.TextIn(app.Client().ServerName(), {conn.x + 32.f, conn.y + 10.f, conn.w - 44.f, 34.f}, 21, kText, Face::SemiBold);
-    const std::string sub = latencyEma >= 0 ? Trf("dock.latency", {{"ms", FormatMs(latencyEma)}}) + (slow ? Tr("net.slowSuffix") : "") : app.Client().IsVpn() ? Tr("pcDetail.vpn") : app.Client().IsRemote() ? Tr("net.overInternet") : Tr("net.connected");
-    R.TextIn(sub, {conn.x + 14.f, conn.y + 46.f, conn.w - 28.f, 28.f}, 19, slow ? kWarn : kMuted);
-    R.RectFill({r.x + 212.f, r.y + 18.f, 1.5f, r.h - 36.f}, kLine);
-
-    struct Btn {
-        const char* id;
-        const char* icon;
-        const char* label;
-        bool separator = false;  // a divider drawn before this button
-    };
-    // The labels are i18n keys; "SteamVR" isn't one and Tr passes it through.
-    constexpr size_t kMaxDockBtns = 8;
-    Btn btns[kMaxDockBtns] = {{"monitors", "desktop_windows", "nav.desktop"}, {"games", "sports_esports", "nav.games"},
-                              {"keyboard", "keyboard", "dock.keyboard"}, {"menu", "apps", "dock.menu"},
-                              {"steamvr", "rocket_launch", app.VrRunning() ? "btn.backToVr" : "dock.steamvr", true},
-                              {"recenter", "center_focus_strong", "btn.recenter"},
-                              {"disconnect", "logout", "btn.disconnect", true}};
-    size_t btnCount = 7;
-    // Closing SteamVR only makes sense once it is running with the desktop up: starting it is one
-    // press from here, but until now nothing in the dock could take it back down again.
-    if (app.VrRunning() && app.CurrentMode() == Mode::Desktop) {
-        btns[7] = btns[6];
-        btns[6] = btns[5];
-        btns[5] = Btn{"stopSteamvr", "power_settings_new", "dock.stopSteamvr", false};
-        btnCount = 8;
-    }
-    // Size each dock button to fit its localized label so longer labels (e.g. "关闭 SteamVR")
-    // are never clipped when 8 buttons share the bar. The two arming buttons reserve room for
-    // the longer "press again" label up front, so arming never reflows the row.
-    const float gap = 4, sepW = 14;
-    const float availW = r.Right() - 24.f - (r.x + 224.f);
-    int seps = 0;
-    for (size_t i = 0; i < btnCount; i++) if (btns[i].separator) seps++;
-    const float usableW = std::max(1.f, availW - float(seps) * sepW - gap * float(btnCount - 1));
-    float btnWidths[kMaxDockBtns];
-    float totalMinW = 0.f;
-    const float pressAgainW = R.GetFont().Measure(Tr("btn.pressAgain"), 18.f, Face::SemiBold);
-    for (size_t i = 0; i < btnCount; i++) {
-        const bool isDisconnect = std::strcmp(btns[i].id, "disconnect") == 0;
-        const bool isStopSteamVr = std::strcmp(btns[i].id, "stopSteamvr") == 0;
-        float measured = R.GetFont().Measure(Tr(btns[i].label), 18.f, Face::SemiBold);
-        if (isDisconnect || isStopSteamVr) measured = std::max(measured, pressAgainW);
-        btnWidths[i] = std::max(72.f, std::ceil(measured) + 14.f);
-        totalMinW += btnWidths[i];
-    }
-    if (totalMinW > usableW) {
-        // Long localized labels give up width first; buttons keep a 64 px floor unless even
-        // that does not fit.
-        const float kMinBtn = 64.f;
-        float orig[kMaxDockBtns];
-        for (size_t i = 0; i < btnCount; i++) orig[i] = btnWidths[i];
-        float budget = usableW;
-        bool pinned[kMaxDockBtns] = {};
-        for (size_t pass = 0; pass <= btnCount; pass++) {
-            float freeSum = 0.f;
-            int freeN = 0;
-            for (size_t i = 0; i < btnCount; i++)
-                if (!pinned[i]) {
-                    freeSum += orig[i];
-                    freeN++;
-                }
-            if (freeN == 0 || freeSum <= 0.f) {
-                const float s = usableW / std::max(1.f, kMinBtn * float(btnCount));
-                for (size_t i = 0; i < btnCount; i++) btnWidths[i] = kMinBtn * s;
-                break;
-            }
-            const float scale = budget / freeSum;
-            bool anyPinned = false;
-            for (size_t i = 0; i < btnCount; i++) {
-                if (!pinned[i] && orig[i] * scale < kMinBtn) {
-                    pinned[i] = true;
-                    budget -= kMinBtn;
-                    anyPinned = true;
-                }
-            }
-            if (anyPinned) continue;
-            for (size_t i = 0; i < btnCount; i++) btnWidths[i] = pinned[i] ? kMinBtn : orig[i] * scale;
-            break;
-        }
-    } else if (totalMinW < usableW) {
-        const float extraEach = (usableW - totalMinW) / float(btnCount);
-        for (size_t i = 0; i < btnCount; i++) btnWidths[i] = std::max(btnWidths[i], std::min(104.f, btnWidths[i] + extraEach));
-    }
-    float x = r.x + 224;
-    for (size_t i = 0; i < btnCount; i++) {
-        const auto& b = btns[i];
-        const float bw = btnWidths[i];
-        // Toggles, then one-shot actions, then the way out.
-        if (b.separator) {
-            R.RectFill({x + 5.f, r.y + 18.f, 1.5f, r.h - 36.f}, kLine);
-            x += sepW;
-        }
-        const Rect br{x, r.y + 8, bw, r.h - 16};
-        const char* id = b.id;
-        const auto is = [id](const char* s) { return std::strcmp(id, s) == 0; };
-        const bool panel = app.IsVisible("home");
-        bool active = false;
-        if (is("monitors")) active = app.MonitorsVisible();
-        if (is("games")) active = panel && g_page == kGames;
-        if (is("keyboard")) active = app.IsVisible("keyboard");
-        if (is("menu")) active = panel;
-        // Disconnecting takes a second press within a few seconds: it ends what you're doing.
-        const bool armed = (is("disconnect") && ui.Time() - g_disconnectArmedDock < 4.f) ||
-                           (is("stopSteamvr") && ui.Time() - g_stopSteamVrArmed < 4.f);
-        if (ui.IconButton(b.id, br, armed ? "warning" : b.icon, active, armed ? Tr("btn.pressAgain") : Tr(b.label), true, armed)) {
-            if (is("monitors")) app.ShowMonitors(!app.MonitorsVisible());
-            if (is("games")) {
-                if (panel && g_page == kGames) {
-                    app.ToggleWindow("home", false);
-                    FlushPendingSaves(app);
-                } else {
-                    ShowPage(app, kGames);
-                    app.ToggleWindow("home", true);
-                }
-            }
-            if (is("steamvr")) app.LaunchSteamVr();
-            if (is("stopSteamvr")) {
-                if (armed) {
-                    g_stopSteamVrArmed = -100.f;
-                    app.StopSteamVr();
-                } else {
-                    g_stopSteamVrArmed = ui.Time();
-                }
-            }
-            if (is("keyboard")) {
-                if (app.Settings().usePcKeyboard && app.Client().GetState() == StreamClient::State::Connected) app.TogglePcKeyboard();
-                else app.ToggleWindow("keyboard");
-            }
-            if (is("recenter")) app.Recenter();
-            // Back to wherever you were.
-            if (is("menu")) {
-                if (!panel && g_page == kGames) app.RequestGames();
-                app.ToggleWindow("home", !panel);
-                if (panel) FlushPendingSaves(app);
-            }
-            if (is("disconnect")) {
-                if (armed) {
-                    g_disconnectArmedDock = -100.f;
-                    app.Disconnect();
-                } else {
-                    g_disconnectArmedDock = ui.Time();
-                }
-            }
-        }
-        if (armed) {
-            // The 4 s press-again countdown, inset 6 px along the bottom of the button.
-            const float armedAt = is("disconnect") ? g_disconnectArmedDock : g_stopSteamVrArmed;
-            if (armedAt > -50.f) {
-                ui.RequestRedraw();
-                const float elapsed = std::max(0.f, ui.Time() - armedAt);
-                const float rem = std::clamp(1.f - elapsed / 4.f, 0.f, 1.f);
-                const float bx = br.x + 6.f, by = br.Bottom() - 10.f, bwid = br.w - 12.f;
-                R.RectFill({bx, by, bwid, 4.f}, kOnDanger.WithAlpha(0.28f), 2.f);
-                R.RectFill({bx, by, bwid * rem, 4.f}, kOnDanger.WithAlpha(0.92f), 2.f);
-            }
-        }
-        x += bw + gap;
-    }
-}
-
 
 // ---- Stats ---------------------------------------------------------------------------
 
@@ -2915,7 +2751,6 @@ void Build(App& app, WindowManager& wm) {
         return win;
     };
     if (Window* home = make("home", 1240, 860, 1.34f, true, BuildMain)) home->visible = true;
-    if (Window* dock = make("dock", 1000, 112, 0.84f, false, BuildDock)) dock->showChrome = true;
     // The keyboard (keyboard/keyboard.h) sizes, draws and points for itself: both hands at once,
     // its own handles, and the clear space around it lets the ray through.
     if (Window* kb = make("keyboard", 1600, 700, 0.6f, true, nullptr)) {

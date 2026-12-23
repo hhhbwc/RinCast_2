@@ -16,6 +16,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <tlhelp32.h>
 #include <d3d11.h>
 #include <d3dcompiler.h>
 #include <dxgi1_4.h>
@@ -1045,6 +1046,52 @@ void TestRealGpuFoveatorAndColorConverter() {
         const auto [snappedMixed, snappedMismatch] = measureInterior(snappedStarts, true, shiftX, shiftY);
         CHECK(snappedMixed == 0 && snappedMismatch == 0);
     }
+    // Convert caches an input SRV on the YUV texture. Destroying the converter
+    // without releasing that cache leaves NVIDIA driver threads behind, and a
+    // desktop stream creates a fresh converter on every start.
+    auto processThreads = []() -> int {
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        THREADENTRY32 te{};
+        te.dwSize = sizeof(te);
+        int n = 0;
+        if (Thread32First(snap, &te)) {
+            do {
+                if (te.th32OwnerProcessID == GetCurrentProcessId()) ++n;
+            } while (Thread32Next(snap, &te));
+        }
+        if (snap != INVALID_HANDLE_VALUE) CloseHandle(snap);
+        return n;
+    };
+    {
+        rcs::ColorConverter warm;
+        CHECK(warm.Init(dev.Get(), fovEyeW * 2, fovEyeH, false));
+        CHECK(warm.Convert(ctx.Get(), fov.Output()));
+    }
+    const int threadsBefore = processThreads();
+    for (int i = 0; i < 3; ++i) {
+        rcs::ColorConverter conv;
+        CHECK(conv.Init(dev.Get(), fovEyeW * 2, fovEyeH, true));
+        CHECK(conv.Convert(ctx.Get(), fov.Output()));
+    }
+    Sleep(150);
+    const int threadsAfter = processThreads();
+    CHECK(threadsAfter - threadsBefore < 20);
+    std::printf("streamer ColorConverter teardown threads before=%d after=%d\n", threadsBefore, threadsAfter);
+    {
+        rcs::Foveator warm;
+        CHECK(warm.Init(dev.Get(), eyeW, eyeH, fovEyeW, fovEyeH, 0.45f, true));
+        CHECK(warm.Squeeze(ctx.Get(), srcTex.Get(), starts));
+    }
+    const int fovThreadsBefore = processThreads();
+    for (int i = 0; i < 3; ++i) {
+        rcs::Foveator cycle;
+        CHECK(cycle.Init(dev.Get(), eyeW, eyeH, fovEyeW, fovEyeH, 0.45f, true));
+        CHECK(cycle.Squeeze(ctx.Get(), srcTex.Get(), starts));
+    }
+    Sleep(150);
+    const int fovThreadsAfter = processThreads();
+    CHECK(fovThreadsAfter - fovThreadsBefore < 20);
+    std::printf("streamer Foveator teardown threads before=%d after=%d\n", fovThreadsBefore, fovThreadsAfter);
     std::printf("streamer D3D11 Foveator + ColorConverter (NV12 & P010) + 1px fovea grid: ok\n");
 }
 
@@ -1092,6 +1139,37 @@ void TestRealGpuSharedTypelessVrTexture() {
     CHECK(conv.Init(dev.Get(), width, height, true, true));
     CHECK(conv.Convert(ctx.Get(), fov.Output()));
     if (mutex) CHECK(SUCCEEDED(mutex->ReleaseSync(0)));
+}
+
+void TestClassifyAcquireAbandoned() {
+    HRESULT hr = S_OK;
+    CHECK(rcvr::ClassifyAcquire(S_OK, &hr) == rcvr::KeyedAcquire::Acquired);
+    CHECK(rcvr::ClassifyAcquire(HRESULT(0x80), &hr) == rcvr::KeyedAcquire::Abandoned);
+    CHECK(rcvr::ClassifyAcquire(HRESULT(0x81), &hr) == rcvr::KeyedAcquire::Abandoned);
+    CHECK(rcvr::ClassifyAcquire(HRESULT(0x82), &hr) == rcvr::KeyedAcquire::Abandoned);
+    CHECK(rcvr::ClassifyAcquire(HRESULT(0x83), &hr) == rcvr::KeyedAcquire::Abandoned);
+    CHECK(rcvr::KeyedAcquireOwns(rcvr::KeyedAcquire::Abandoned));
+    CHECK(!rcvr::KeyedAcquireOwns(rcvr::KeyedAcquire::TimedOut));
+    volatile LONG state = rcvr::kSlotReading;
+    rcvr::ReleaseReadingSlot(&state);
+    CHECK(state == rcvr::kSlotFree);
+    state = rcvr::kSlotReady;
+    rcvr::ReleaseReadingSlot(&state);
+    CHECK(state == rcvr::kSlotReady);
+    // Encoder gate stall self-heal threshold (3 s) + cooldown (10 s) + reset on acquire.
+    constexpr int64_t kSec = 1'000'000'000LL;
+    int64_t firstBlocked = 0, lastTrigger = 0, blockedMs = 0;
+    uint32_t drops = 0;
+    CHECK(!rcs::NoteVrEncoderGateTimeout(10 * kSec, firstBlocked, lastTrigger, drops, &blockedMs));
+    CHECK(!rcs::NoteVrEncoderGateTimeout(12 * kSec, firstBlocked, lastTrigger, drops, &blockedMs));
+    CHECK(rcs::NoteVrEncoderGateTimeout(13 * kSec, firstBlocked, lastTrigger, drops, &blockedMs));
+    CHECK(blockedMs == 3000 && drops == 3);
+    CHECK(!rcs::NoteVrEncoderGateTimeout(16 * kSec, firstBlocked, lastTrigger, drops, &blockedMs));
+    rcs::ResetVrEncoderGateTimeout(firstBlocked, drops);
+    CHECK(firstBlocked == 0 && drops == 0);
+    CHECK(!rcs::NoteVrEncoderGateTimeout(24 * kSec, firstBlocked, lastTrigger, drops, &blockedMs));
+    CHECK(rcs::NoteVrEncoderGateTimeout(27 * kSec, firstBlocked, lastTrigger, drops, &blockedMs));
+    std::printf("keyed mutex abandoned classification, reading-slot release, and gate self-heal: ok\n");
 }
 
 void TestAcquireKeyedDeadline() {
@@ -5726,6 +5804,7 @@ int main() {
     TestVrBridgeHostHapticsRaceAndBurst();
     TestRealGpuFoveatorAndColorConverter();
     TestRealGpuSharedTypelessVrTexture();
+    TestClassifyAcquireAbandoned();
     TestAcquireKeyedDeadline();
     TestVrDeviceGateBudget();
     TestRealGpuFoveatorHalfTexel();

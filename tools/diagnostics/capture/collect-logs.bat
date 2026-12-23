@@ -24,6 +24,35 @@ if exist "%LOCALAPPDATA%\RinCast\logs\streamer.previous.log" (
   copy /y "%LOCALAPPDATA%\RinCast\logs\streamer.previous.log" "%OUT%\pc-streamer-previous.log" >nul
   echo    OK pc-streamer-previous.log
 )
+if exist "%LOCALAPPDATA%\RinCast\logs\streamer.previous2.log" (
+  copy /y "%LOCALAPPDATA%\RinCast\logs\streamer.previous2.log" "%OUT%\pc-streamer-previous2.log" >nul
+  echo    OK pc-streamer-previous2.log
+)
+if exist "%LOCALAPPDATA%\RinCast\logs\streamer.previous3.log" (
+  copy /y "%LOCALAPPDATA%\RinCast\logs\streamer.previous3.log" "%OUT%\pc-streamer-previous3.log" >nul
+  echo    OK pc-streamer-previous3.log
+)
+for %%F in ("%LOCALAPPDATA%\RinCast\logs\hmd-*.log") do (
+  if exist "%%~fF" (
+    copy /y "%%~fF" "%OUT%\%%~nxF" >nul
+    echo    OK %%~nxF
+  )
+)
+set "STEAM_DIR="
+for /f "tokens=2,*" %%A in ('reg query "HKCU\Software\Valve\Steam" /v SteamPath 2^>nul') do set "STEAM_DIR=%%B"
+if not defined STEAM_DIR (
+  for /f "tokens=2,*" %%A in ('reg query "HKLM\SOFTWARE\WOW6432Node\Valve\Steam" /v InstallPath 2^>nul') do set "STEAM_DIR=%%B"
+)
+if not defined STEAM_DIR set "STEAM_DIR=%ProgramFiles(x86)%\Steam"
+set "STEAM_DIR=%STEAM_DIR:/=\%"
+if exist "%STEAM_DIR%\logs\vrserver.txt" (
+  copy /y "%STEAM_DIR%\logs\vrserver.txt" "%OUT%\vrserver.txt" >nul
+  echo    OK vrserver.txt
+)
+if exist "%STEAM_DIR%\logs\vrserver.previous.txt" (
+  copy /y "%STEAM_DIR%\logs\vrserver.previous.txt" "%OUT%\vrserver.previous.txt" >nul
+  echo    OK vrserver.previous.txt
+)
 
 echo.
 echo [2/4] Looking for adb device...

@@ -60,6 +60,19 @@ json HeadsetSettings::ToJson() const {
             {"handsInGames", handsInGames},
             {"fingersWithControllers", fingersWithControllers},
             {"screenDistance", screenDistance},
+            {"screenWidthM", screenWidthM},
+            {"screenHeightM", screenHeightM},
+            {"screenDistanceVdMigrated", screenDistanceVdMigrated},
+            {"keyboardPoseSaved", keyboardPoseSaved},
+            {"keyboardPoseMonitorAnchored", keyboardPoseMonitorAnchored},
+            {"keyboardLocalX", keyboardLocalX},
+            {"keyboardLocalY", keyboardLocalY},
+            {"keyboardLocalZ", keyboardLocalZ},
+            {"keyboardLocalQx", keyboardLocalQx},
+            {"keyboardLocalQy", keyboardLocalQy},
+            {"keyboardLocalQz", keyboardLocalQz},
+            {"keyboardLocalQw", keyboardLocalQw},
+            {"keyboardRoll", keyboardRoll},
             {"streamAudio", streamAudio},
             {"micPassthrough", micPassthrough},
             {"micNoiseSuppression", micNoiseSuppression},
@@ -167,7 +180,38 @@ void HeadsetSettings::FromJson(const json& j) {
     get("handsInGames", handsInGames);
     get("fingersWithControllers", fingersWithControllers);
     get("screenDistance", screenDistance);
-    screenDistance = std::clamp(screenDistance, 0.8f, 3.f);
+    get("screenWidthM", screenWidthM);
+    get("screenHeightM", screenHeightM);
+    get("screenDistanceVdMigrated", screenDistanceVdMigrated);
+    screenDistance = std::clamp(screenDistance, 0.5f, 15.f);
+    if (!(screenWidthM > 0.05f) || !std::isfinite(screenWidthM)) screenWidthM = 0.f;
+    else screenWidthM = std::clamp(screenWidthM, 0.4f, 6.f);
+    if (!std::isfinite(screenHeightM) || screenHeightM < -0.8f || screenHeightM > 0.8f) screenHeightM = -1.f;
+    get("keyboardPoseSaved", keyboardPoseSaved);
+    get("keyboardPoseMonitorAnchored", keyboardPoseMonitorAnchored);
+    get("keyboardLocalX", keyboardLocalX);
+    get("keyboardLocalY", keyboardLocalY);
+    get("keyboardLocalZ", keyboardLocalZ);
+    get("keyboardLocalQx", keyboardLocalQx);
+    get("keyboardLocalQy", keyboardLocalQy);
+    get("keyboardLocalQz", keyboardLocalQz);
+    get("keyboardLocalQw", keyboardLocalQw);
+    get("keyboardRoll", keyboardRoll);
+    const float keyboardLocalLen = std::sqrt(keyboardLocalX * keyboardLocalX + keyboardLocalY * keyboardLocalY +
+                                             keyboardLocalZ * keyboardLocalZ);
+    const float keyboardQuatLen = std::sqrt(keyboardLocalQx * keyboardLocalQx + keyboardLocalQy * keyboardLocalQy +
+                                            keyboardLocalQz * keyboardLocalQz + keyboardLocalQw * keyboardLocalQw);
+    if (!keyboardPoseSaved || !std::isfinite(keyboardLocalLen) || keyboardLocalLen > 8.f ||
+        !std::isfinite(keyboardQuatLen) || keyboardQuatLen < 0.5f) {
+        keyboardPoseSaved = false;
+    } else {
+        keyboardLocalQx /= keyboardQuatLen;
+        keyboardLocalQy /= keyboardQuatLen;
+        keyboardLocalQz /= keyboardQuatLen;
+        keyboardLocalQw /= keyboardQuatLen;
+        if (!std::isfinite(keyboardRoll)) keyboardRoll = 0.f;
+        keyboardRoll = std::clamp(keyboardRoll, -3.14159265f, 3.14159265f);
+    }
     get("streamAudio", streamAudio);
     get("micPassthrough", micPassthrough);
     const bool hasStrength = j.contains("micNoiseStrength") && j["micNoiseStrength"].is_number();
@@ -273,6 +317,9 @@ HeadsetSettings HeadsetSettings::Load(const std::string& path) {
                               raw["usePcKeyboardV22Migrated"].is_boolean() &&
                               raw["usePcKeyboardV22Migrated"].get<bool>();
         const bool needsMigrate = raw.is_object() && !migrated;
+        const bool distanceMigrated = raw.is_object() && raw.contains("screenDistanceVdMigrated") &&
+                                      raw["screenDistanceVdMigrated"].is_boolean() &&
+                                      raw["screenDistanceVdMigrated"].get<bool>();
         HeadsetSettings parsed;
         // Saved before 1.2.0: of the runtime's recommended size; App::Init converts it.
         if (raw.is_object() && !raw.contains("vrScaleOfPanel")) parsed.vrScaleOfPanel = false;
@@ -284,8 +331,19 @@ HeadsetSettings HeadsetSettings::Load(const std::string& path) {
             parsed.usePcKeyboard = false;
             parsed.usePcKeyboardV22Migrated = true;
         }
+        if (!distanceMigrated) {
+            // The previous default was 2.4 m. A saved 2.4 m from before this headset layout is that
+            // old default, so it moves to the 1.51 m layout chosen on 2026-12-24. Keep this in Load()
+            // so a later partial FromJson cannot rewrite a user-chosen 2.4 m.
+            if (std::fabs(parsed.screenDistance - 2.4f) < 0.001f) {
+                parsed.screenDistance = 1.51f;
+                parsed.screenWidthM = 1.53f;
+                parsed.screenHeightM = 0.15f;
+            }
+            parsed.screenDistanceVdMigrated = true;
+        }
         s = std::move(parsed);
-        if (needsMigrate) s.Save(path);
+        if (needsMigrate || !distanceMigrated) s.Save(path);
     } catch (...) {
         RC_LOGW("settings.json unreadable, using defaults");
     }

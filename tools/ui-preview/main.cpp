@@ -112,7 +112,7 @@ void Live(App& a) {
     // A VR frame's way through the pipeline, adding up to the 38 ms above.
     const double stages[kStageCount] = {1.7, 11.4, 0.6, 4.1, -1, 5.3, 4.2, 2.9, 7.8};
     std::copy(std::begin(stages), std::end(stages), a.stats.stageMs);
-    a.open = {"dock", "home"};
+    a.open = {"home"};
     a.serverInfo.update({{"pcName", "Studio PC"}, {"gpu", "NVIDIA GeForce RTX 5070 Ti"}, {"version", "1.0.0"}, {"os", "Windows 11"}});
 }
 void Controllers(App& a) {
@@ -208,8 +208,7 @@ const std::vector<Scene>& Scenes() {
         {"help", "home", 8, [](App& a) { Live(a); }},
         {"computers-take-over", "home", 0, [](App& a) { a.lan.pcs = {{"b", "Living room", "", true}}; }},
         {"high-contrast", "home", 2, [](App& a) { theme::SetHighContrast(true); a.settings.highContrast = true; }},
-        {"dock", "dock", 0, Live},
-        {"dock-hover", "dock", 0, Live, 500, 56},
+        {"menu-desktop", "home", 0, Live},
         // The keyboard: BetterFrame Keyboard's layouts (compare with its own pictures)
         {"keyboard", "keyboard", 0, Live},
         {"keyboard-standard", "keyboard", 0, [](App& a) { a.kb.Conf().layout = "full"; }},
