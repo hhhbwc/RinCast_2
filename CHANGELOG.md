@@ -2,66 +2,91 @@
 
 Notable changes to RinCast. Versions follow [Semantic Versioning](https://semver.org).
 
-## Unreleased
+## 2.3.0 - 2026-12-24
 
-### Added
+本次更新基于 v2.2.0，重点改了桌面操作、VR 稳定性、麦克风、安装器和界面。
 
-- The streamer's one-second VR diagnostics now separate encoder hold, texture lock,
-  conversion, motion-field readback and sender-handoff waits, and report frame-slot
-  replacements and per-second pacing overruns alongside the existing totals.
-- The headset can run a guarded no-waiting-picture timing experiment with
-  `debug.rincast.nowait=1` alongside `debug.rincast.slip=1`, and logs the queue
-  policy's inputs. Both switches remain off by default.
-- NVENC can run a default-off cadence-budget experiment with
-  `RINCAST_CADENCE_FILL=1`. In Quality VR capped-VBR streams it uses the slow
-  encoder cadence to raise the hardware average/max budget without changing the
-  nominal frame-rate denominator, sender ceiling or VBV bucket. It replaces the
-  older rung-follow branch while active and still needs a real-device A/B.
-- Frame-generation motion readback can run as a default-off non-blocking experiment with
-  `RINCAST_ASYNC_MOTION=1`. Two staging textures keep GPU copies away from the frame's
-  critical path; a field that is not ready sends explicit zero motion instead of stalling.
-  Delayed fields carry their own previous-frame timestamp, and only true discontinuities
-  reset the estimate; deliberate half-rate gaps keep their real interval. The one-second
-  diagnostics append `motionPending`. The synchronous path and wire format are unchanged;
-  a real-device A/B is still required.
+### 新功能
 
-### Changed
+- 去掉桌面任务栏，桌面改为短按左侧菜单键打开菜单，VR 中长按左侧菜单键打开快捷栏。
+- VR 快捷栏增加麦克风开关、扬声器音量和麦克风音量。
+- 键盘可显示并切换电脑当前输入法，并新增 Win+V 和 Ctrl+Alt+Del。
+- 键盘会记住相对桌面主屏的位置，关掉再打开仍回到原处。
+- 麦克风默认使用 RNNoise 降噪，强度改为 0–100% 滑条。
+- 新增麦克风回放，可在头显里听到处理后的麦。
+- 电脑音频页可调麦克风音量、降噪强度，并显示实时音量。
+- 头显退到后台约 5 秒暂停 VR，约 20 秒自动断开。
+- 桌面 HDR 画面会按 Windows 的 SDR 白点转成可串流的 SDR。
+- 首页会提示后台采集服务未连接，以及管理员窗口或锁屏暂时不能操作。
+- 安装器和电脑界面支持英、简中、繁中、德、西、法、日七种语言。
+- 新增一键导出脱敏诊断包。
 
-- Setup now elevates on install/uninstall, defaults to `%ProgramFiles%\RinCast`, migrates
-  legacy `%LOCALAPPDATA%\Programs\RinCast` installs (preserving `%LOCALAPPDATA%\RinCast`
-  settings), and enforces admin-only directory/parent-chain ACLs before registering the
-  `RinCastService` background service.
-- Added dual-process service supervision (`RinCast Service.exe` + headless `LocalSystem`
-  `RinCast Capture.exe` over an authenticated random-named pipe + user-token `asInvoker`
-  `RinCast Streamer.exe`), removing the manual "Restart as administrator" toggle.
-- Headset built-in 3D keyboard (`BetterFrame`) is now the default (`usePcKeyboard = false`).
-  In Desktop `DirectVk` mode, tapping `Shift` (`中/EN`) toggles Windows IME CN/EN instead of
-  latching sticky Shift; two-hand hold+tap types uppercase/symbols, double-tap toggles Caps
-  Lock, and `DirectVk` stays scoped to Desktop mode to avoid injecting VKs into VR games.
-- Setup now installs for the current user under `%LOCALAPPDATA%\Programs\RinCast` without requesting
-  administrator rights. System-wide firewall, OpenXR and audio-driver steps are skipped in
-  per-user mode and remain available when the installer is explicitly run as administrator.
-- Expanding the Streaming page's Advanced section no longer changes the main content width
-  or wraps adjacent option labels when the scrollbar appears.
+### 头显与桌面
 
-### Fixed
+- 游戏页改为四列大封面，并增加刷新。
+- 菜单底部改为延迟、帧率、码率三张状态卡。
+- 帮助改为抓握键拖动、左右摇杆改大小、左手柄 X 键开关键盘。
+- 居中说明改为长按右手主页键，或长按右摇杆。
+- 桌面默认距离改为约 1.51 米、宽度约 1.53 米，并记住用户拖过的位置和大小。
+- 重新居中会保留已经摆好的屏幕，不再回到默认弧线。
+- 桌面屏幕去掉白边框，各屏可以单独拖动。
+- 菜单和键盘在屏幕拉近后会移到画面前方，避免被挡住。
+- 桌面距离滑条范围扩大到 0.5–15 米。
+- 扬声器音量上限提到 150%，麦克风音量上限提到 300%。
+- 头显、电脑和安装器改为浅色纸面风格，高对比模式仍用深色。
+- 启动图标补齐各分辨率。
+- 中日文长句改为按字换行。
 
-- Firewall rule lookup no longer combines mutually exclusive `Get-NetFirewallRule` parameter
-  sets, and the read-back check no longer loses the expected rule name to nested `$_` scope.
-- Static and near-static scenes no longer use symmetric block-matching noise as generated
-  motion. Frame generation now requires a nonzero whole-grid median with majority support,
-  so noisy local vectors repeat the last frame instead of shearing it; coherent whole-picture
-  pans keep generating. The headset's diagnostics append `coherent` and `global` counts.
-- Automatic picture adjustments use only recent frames and headset feedback. Waiting,
-  paused or disconnected streams no longer mistake frozen statistics for a healthy link,
-  and an evidence gap starts a fresh adjustment episode.
-- Picture-tier changes update the sender's queue brake and the encoder's quality floor
-  and buffer together without restarting VR. Encoder restarts keep the live tier, and
-  old headsets' retired picture-tier setting no longer changes it or rebuilds video.
+### VR 与串流
 
-- A rendered VR frame keeps its own predicted display time even after newer headset
-  tracking arrives. Predictions made without a measured headset/PC clock offset are no
-  longer labelled exact, avoiding stale-frame decisions based on a time estimate.
+- 修复 SteamVR 启动后进入待机、画面一直黑屏的问题。
+- 修复看向 SteamVR 覆盖层时，游戏画面被覆盖层姿态拧歪的问题。
+- 修复手动断开后电脑卡住、头显再也搜不到这台电脑的问题。
+- 修复桌面串流遇到显卡设备丢失后长时间卡住的问题。
+- 解码卡住、黑屏或首帧迟迟不出时，会重建解码器并必要时降低画质。
+- 丢包后会更快请求关键帧，减少画面长时间停住。
+- 无线串流的默认网络优先级改为视频队列，避免把 Wi-Fi 语音队列打满。
+- 前向纠错和发送节奏默认打开，空闲时也会保留最低纠错。
+- 自适应码率在找到可用上限后改为更慢回升，减少反复顶满。
+- 头显或显卡不支持 10-bit 时，优先留在 8-bit HEVC/AV1，而不是直接掉到 H.264。
+- VR 编码不再默认开四分之一分辨率二次编码，把余量留给游戏渲染。
+- 注视点开启时不再为已经固定的编码比例反复重建串流。
+- 自动缩放只重建 VR 流，桌面流保持不动。
+- HDR 注视点转 SDR 时，亮部不再被压得过暗。
+- 10-bit VR 遇到线性图层时先转回 sRGB，避免画面发灰。
+- 从暂停的 VR 再启动游戏时，会恢复已经暂停的 VR 画面。
+- 重启 SteamVR 会先停串流再重新拉起。
+- 真手柄优先于手部追踪，双手同时出现时继续用手柄。
+- 左手柄补上系统键、扳机、抓握和骨骼映射。
+- PaperTracker 抬头低头方向已纠正，断线后会自动重连。
+- 关闭远程访问时会停止端口映射，并重置云端重试。
+
+### 音频、输入与兼容
+
+- 断开串流后不再把 Windows 默认播放和录音设备留在虚拟线缆上。
+- 虚拟麦克风支持 24-bit 设备，峰值过高时做软限幅，避免硬削波。
+- 超过约 0.5 秒的过期点击和按键会被丢掉，抬起动作仍会送达。
+- 锁屏和 UAC 界面上的密码输入改为真实按键，普通桌面仍走文字输入；管理员窗口的键鼠操作改走后台采集服务。
+- 过期太久的 Ctrl+Alt+Del 不会在稍后突然弹出安全桌面。
+- PICO Neo 2 串流时保持亮屏，单手手柄和缺轴摇杆也能正常使用。
+- 手柄和空手切换增加防抖，减少指针来回跳。
+
+### 安装器与电脑界面
+
+- 安装器改为浅色卡片界面，并显示品牌图标。
+- 安装脚本卡住时不再无限等待，超时后会给出说明。
+- 安装包不完整时不再写出损坏文件。
+- 升级时文件被占用会先改名再覆盖。
+- 更新过程中服务被强制结束后，会恢复原来的启动方式。
+- 安装完成后，即使服务已在运行也会打开 Streamer。
+- 卸载前会先关闭 SteamVR，并尽量清掉旧驱动登记。
+- 提权卸载若保留了本机设置，完成页会明确说明。
+- 电脑界面换成浅色纸面布局，中文改用更合适的字体。
+- 窄窗口下双列改为上下排列，音量表标签不再被截断。
+- 延迟条按最慢阶段显示，方便看出卡在哪一环。
+- 禁用选项和占位文字的对比度已提高。
+- 繁中和法语界面用语已统一。
+- 抓日志时会额外带上更早的 Streamer 日志、头显日志和 SteamVR 的 vrserver.txt。
 
 ## 1.2.1 - 2026-11-14
 

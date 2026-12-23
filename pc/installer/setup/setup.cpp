@@ -539,7 +539,7 @@ const UiStrings& StringsFor(Lang lang) {
         L"%LOCALAPPDATA%\\RinCast（settings.json と PC ID）も削除しました。",
         L"閉じる",
         L"RinCast Streamer を開く",
-        L"RinCast は問題付きでインストールされました",
+        L"RinCast はインストールされましたが、問題があります",
         L"RinCast をインストールできませんでした",
         L"RinCast を削除できませんでした",
         L"エラーが発生しました。",
