@@ -84,6 +84,10 @@ class AmfEncoder final : public VideoEncoder {
         m_config = sanitized;
         m_cappedVbr = m_config.cappedVbr;
         m_bitrateKbps.store(m_config.bitrateKbps, std::memory_order_release);
+        m_ltr = false;
+        m_lastSlot = -1;
+        m_recoverFrom = -1;
+        std::fill(std::begin(m_ltrKept), std::end(m_ltrKept), kLtrNone);
         auto& lib = AmfLib::Get();
         if (!lib.factory) return false;
         if (lib.factory->CreateContext(&m_context) != AMF_OK || !m_context) return false;
@@ -210,6 +214,14 @@ class AmfEncoder final : public VideoEncoder {
                         m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_PROFILE, AMF_VIDEO_ENCODER_HEVC_PROFILE_MAIN_10);
                         m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_COLOR_BIT_DEPTH, AMF_COLOR_BIT_DEPTH_10);
                     }
+                    // Loss recovery (InvalidateAfter): every frame is kept as a long-term
+                    // reference, so a lost frame repairs from the newest intact one instead
+                    // of an IDR. VR only: a desktop session has no feedback path that needs it.
+                    m_ltr = !m_config.desktop &&
+                            m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_MAX_LTR_FRAMES, int64_t(kLtrFrames)) == AMF_OK &&
+                            m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_LTR_MODE,
+                                                   int64_t(AMF_VIDEO_ENCODER_HEVC_LTR_MODE_RESET_UNUSED)) == AMF_OK;
+                    if (!m_ltr) RC_LOGW("AMF: HEVC LTR loss recovery not supported by this driver; falling back to IDR");
                     m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_OUTPUT_COLOR_PRIMARIES, AMF_COLOR_PRIMARIES_BT709);
                     m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_OUTPUT_TRANSFER_CHARACTERISTIC,
                                            AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709);
@@ -337,6 +349,23 @@ class AmfEncoder final : public VideoEncoder {
             }
         }
         const uint64_t ts = m_frames;
+        // LTR slot bookkeeping: round and round, but never into the slot this very frame
+        // refers to. Every submitted frame is marked as a long-term reference; a recovery
+        // frame additionally forces the reference to the newest intact slot.
+        bool keyframe = requestedKeyframe;
+        int ltrSlot = -1;
+        auto applyLtr = [&](amf::AMFSurfacePtr& s) {
+            if (!m_ltr || !s) return;
+            if (!keyframe && m_recoverFrom >= 0)
+                s->SetProperty(AMF_VIDEO_ENCODER_HEVC_FORCE_LTR_REFERENCE_BITFIELD, int64_t(1) << m_recoverFrom);
+            // Every frame: with some left unmarked, the encoder went on referring to lost ones.
+            s->SetProperty(AMF_VIDEO_ENCODER_HEVC_MARK_CURRENT_WITH_LTR_INDEX, int64_t(ltrSlot));
+        };
+        if (m_ltr) {
+            ltrSlot = (m_lastSlot + 1) % kLtrFrames;
+            if (ltrSlot == m_recoverFrom) ltrSlot = (ltrSlot + 1) % kLtrFrames;
+            applyLtr(surface);
+        }
         AMF_RESULT res = m_encoder->SubmitInput(surface);
         if (attachedRoi && res != AMF_OK && res != AMF_NEED_MORE_INPUT && res != AMF_INPUT_FULL) {
             // Older Radeon drivers often accept SetProperty on the host surface and only fail
@@ -348,6 +377,7 @@ class AmfEncoder final : public VideoEncoder {
             if (m_context->CreateSurfaceFromDX11Native(input, &surface, nullptr) != AMF_OK || !surface)
                 return false;
             if (requestedKeyframe) ApplyKeyframeProperties(surface);
+            applyLtr(surface);
             res = m_encoder->SubmitInput(surface);
         }
         if (res == AMF_INPUT_FULL) {
@@ -358,8 +388,10 @@ class AmfEncoder final : public VideoEncoder {
             DrainPendingOutputs();
             if (!requestedKeyframe) {
                 requestedKeyframe = true;
+                keyframe = true;
                 ApplyKeyframeProperties(surface);
             }
+            applyLtr(surface);
             res = m_encoder->SubmitInput(surface);
         }
         if (res != AMF_OK && res != AMF_NEED_MORE_INPUT) {
@@ -370,6 +402,13 @@ class AmfEncoder final : public VideoEncoder {
             return false;
         }
         m_frames++;
+        if (m_ltr) {
+            // Only after a confirmed submit: a failed frame owns no long-term slot.
+            if (keyframe) std::fill(std::begin(m_ltrKept), std::end(m_ltrKept), kLtrNone);
+            m_ltrKept[ltrSlot] = ts;
+            m_lastSlot = ltrSlot;
+            m_recoverFrom = -1;
+        }
         m_pendingTs.push_back(ts);
         if (res == AMF_NEED_MORE_INPUT) {
             // Startup-only priming (ts == 0): VrStream::RunEncoder maps the ~0ULL sentinel
@@ -730,11 +769,38 @@ class AmfEncoder final : public VideoEncoder {
     int m_dynBitrateTier = -1;
     uint64_t m_frames = 0;
     std::deque<uint64_t> m_pendingTs;
+    // Loss recovery: the newest long-term slot at or before `timestamp` stays, the rest are
+    // freed (RESET_UNUSED), and the next submitted frame references that slot instead of the
+    // broken short-term reference chain. Returns false when LTR is unavailable (the caller
+    // then falls back to an IDR), matching the NVENC backend's InvalidateAfter.
+    bool InvalidateAfter(uint64_t timestamp) override {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (!m_ltr || !m_encoder) return false;
+        int best = -1;
+        for (int i = 0; i < kLtrFrames; i++)
+            if (m_ltrKept[i] != kLtrNone && m_ltrKept[i] <= timestamp &&
+                (best < 0 || m_ltrKept[i] > m_ltrKept[best]))
+                best = i;
+        if (best < 0) return false;
+        for (int i = 0; i < kLtrFrames; i++)
+            if (i != best) m_ltrKept[i] = kLtrNone;
+        m_recoverFrom = best;
+        return true;
+    }
+
     bool LastEncodeNeededMoreInput() const override {
         return m_lastNeedMoreInput.load(std::memory_order_relaxed);
     }
 
     bool m_forceNextKeyframe = false;
+    // AMF HEVC long-term reference loss recovery (VR only; H264, AV1 and desktop keep the
+    // IDR fallback through the InvalidateAfter default).
+    static constexpr int kLtrFrames = 4;
+    static constexpr uint64_t kLtrNone = ~0ULL;
+    bool m_ltr = false;
+    uint64_t m_ltrKept[kLtrFrames] = {kLtrNone, kLtrNone, kLtrNone, kLtrNone};
+    int m_lastSlot = -1;
+    int m_recoverFrom = -1;
     std::atomic<bool> m_lastNeedMoreInput{false};
 };
 

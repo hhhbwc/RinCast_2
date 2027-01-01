@@ -1493,7 +1493,7 @@ def check_amf_round10(amf_src: str) -> bool:
     return (
         "#include <thread>" not in amf_src
         and "if(attachedRoi&&res!=AMF_OK&&res!=AMF_NEED_MORE_INPUT&&res!=AMF_INPUT_FULL){" in encode_fn
-        and 'if(res==AMF_INPUT_FULL){RC_LOGW("AMF:SubmitInputinputqueuefull;drainingpendingoutputandretryingasIDR");DrainPendingOutputs();if(!requestedKeyframe){requestedKeyframe=true;ApplyKeyframeProperties(surface);}res=m_encoder->SubmitInput(surface);}' in encode_fn
+        and 'if(res==AMF_INPUT_FULL){RC_LOGW("AMF:SubmitInputinputqueuefull;drainingpendingoutputandretryingasIDR");DrainPendingOutputs();if(!requestedKeyframe){requestedKeyframe=true;keyframe=true;ApplyKeyframeProperties(surface);}applyLtr(surface);res=m_encoder->SubmitInput(surface);}' in encode_fn
         and 'if(res!=AMF_OK&&res!=AMF_NEED_MORE_INPUT){RC_LOGW("AMF:SubmitInputfailed(%d)",int(res));m_encoder->Flush();DrainAfterFlush();m_forceNextKeyframe=true;returnfalse;}' in encode_fn
         and "constint64_tstartNs=rc::NowNs();constint64_tdeadline=startNs+int64_t(kQueryTimeoutMs)*1'000'000;while(rc::NowNs()<deadline){" in encode_fn
         and "if(rc::NowNs()-startNs<kFastYieldNs)SwitchToThread();elserc::SleepMs(1);" in encode_fn
@@ -1512,6 +1512,16 @@ def check_amf_round10(amf_src: str) -> bool:
         and "staticconstexprint64_tkFlushDrainTimeoutNs=200'000'000LL;" in code
         and "staticconstexprint64_tkFastYieldNs=1'500'000LL;" in code
         and "staticconstexprsize_tkRoiPoolSize=3;" in code
+        # AMF HEVC LTR loss recovery (ported from upstream): VR-only enable, every frame
+        # marked into a rotating long-term slot, InvalidateAfter pins the newest intact
+        # slot and frees the rest, and a confirmed submit refreshes the slot bookkeeping.
+        and "m_ltr=!m_config.desktop&&m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_MAX_LTR_FRAMES,int64_t(kLtrFrames))==AMF_OK&&m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_LTR_MODE,int64_t(AMF_VIDEO_ENCODER_HEVC_LTR_MODE_RESET_UNUSED))==AMF_OK;" in code
+        and "boolInvalidateAfter(uint64_ttimestamp)override{" in code
+        and "if(m_ltrKept[i]!=kLtrNone&&m_ltrKept[i]<=timestamp&&(best<0||m_ltrKept[i]>m_ltrKept[best]))best=i;" in code
+        and "if(!keyframe&&m_recoverFrom>=0)s->SetProperty(AMF_VIDEO_ENCODER_HEVC_FORCE_LTR_REFERENCE_BITFIELD,int64_t(1)<<m_recoverFrom);" in encode_fn
+        and "s->SetProperty(AMF_VIDEO_ENCODER_HEVC_MARK_CURRENT_WITH_LTR_INDEX,int64_t(ltrSlot));" in encode_fn
+        and "if(keyframe)std::fill(std::begin(m_ltrKept),std::end(m_ltrKept),kLtrNone);" in encode_fn
+        and "m_recoverFrom=-1;" in encode_fn
     )
 
 
@@ -3025,7 +3035,7 @@ def main() -> int:
          amf_src.replace("            DrainPendingOutputs();\n", "", 1),
          amf_src, check_amf_round10),
         ("amf:input_full_not_idr",
-         amf_src.replace("            if (!requestedKeyframe) {\n                requestedKeyframe = true;\n                ApplyKeyframeProperties(surface);\n            }\n", "", 1),
+         amf_src.replace("            if (!requestedKeyframe) {\n                requestedKeyframe = true;\n                keyframe = true;\n                ApplyKeyframeProperties(surface);\n            }\n            applyLtr(surface);\n", "", 1),
          amf_src, check_amf_round10),
         ("amf:fast_yield_removed",
          amf_src.replace("            if (rc::NowNs() - startNs < kFastYieldNs)\n                SwitchToThread();\n            else\n                rc::SleepMs(1);",
