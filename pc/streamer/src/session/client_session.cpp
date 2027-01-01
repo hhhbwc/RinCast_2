@@ -3424,7 +3424,7 @@ void ClientSession::UpdateAudio() {
     }
     if (mic) {
         mp = std::make_shared<MicPlayer>();
-        mp->Start(route.micFeed, route.mic);
+        mp->Start(route.micFeed, route.mic, route.micSet);
     }
     // R32 P0-2: an audio update that finishes after Close is refused, and the pair is retired instead
     // of being booked into slots nobody will ever empty a second time.

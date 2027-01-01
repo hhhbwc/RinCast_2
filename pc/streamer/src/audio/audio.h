@@ -87,7 +87,7 @@ class MicPlayer {
     ~MicPlayer() { Stop(); }
     // feedName: render endpoint of the virtual microphone to write into; micName: its
     // capture endpoint (apps record from it), whose sample rate the feed must match.
-    bool Start(const wchar_t* feedName, const wchar_t* micName);
+    bool Start(const wchar_t* feedName, const wchar_t* micName, const std::string& micSet = std::string("rincast"));
     void Stop();
     void PushPacket(const uint8_t* payload, size_t size);  // AudioPacketHeader + opus
     // Caches a MicToPcRedundancy copy so a lost original can be decoded, not concealed.
@@ -97,6 +97,7 @@ class MicPlayer {
    private:
     void Run();
     std::wstring m_feedName, m_micName;
+    std::string m_micSet = "rincast";  // "rincast" | "steam": decides Windows endpoint volume handling
     std::mutex m_pushMutex;  // serializes PushPacket/PushRedundancy against Start/Stop
     rc::AudioDecoder m_decoder;
     rc::JitterBuffer m_jitter;

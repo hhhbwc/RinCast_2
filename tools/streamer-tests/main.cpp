@@ -17,6 +17,7 @@
 #endif
 #include <windows.h>
 #include <tlhelp32.h>
+#include "audio/mic_volume_policy.h"
 #include <d3d11.h>
 #include <d3dcompiler.h>
 #include <dxgi1_4.h>
@@ -6488,9 +6489,81 @@ void TestPlayspaceOffsetMathAndHotkeyState() {
     std::printf("playspace_offset_math_hotkey: ok\n");
 }
 
+
+static void TestMicVolumePolicy() {
+    // Route policy: Steam's driver applies Windows' recording volume itself, so the streamer must
+    // not multiply by it a second time; RinCast's own driver never applies it, so we still do.
+    CHECK(!rc::ShouldApplyManualEndpointVolume("steam"));
+    CHECK(rc::ShouldApplyManualEndpointVolume("rincast"));
+    CHECK(!rc::ShouldApplyManualEndpointVolume(""));
+
+    // Regression math from the field report ("mic needs 300%"): Windows at 31% (-8.33 dB) used to
+    // be multiplied twice -> 0.147x. With the Steam route policy it is not applied by us at all.
+    const double manualAtMinus8 = rc::ManualEndpointVolumeGain(-8.33, false, true);
+    CHECK(std::fabs(manualAtMinus8 - 0.3834) < 0.001);
+    CHECK(manualAtMinus8 * manualAtMinus8 < 0.16);  // what the old double application produced
+    const double newSteam = rc::ManualEndpointVolumeGain(-8.33, false,
+        rc::ShouldApplyManualEndpointVolume("steam"));
+    CHECK(newSteam == 1.0);
+
+    // Never amplifies above unity, honors mute, and ignores the level when disabled.
+    CHECK(rc::ManualEndpointVolumeGain(0.0, false, true) == 1.0);
+    CHECK(rc::ManualEndpointVolumeGain(10.25, false, true) == 1.0);   // +10.25 dB on some capture node
+    CHECK(rc::ManualEndpointVolumeGain(30.0, false, true) == 1.0);    // non-linear scale 100% position
+    CHECK(rc::ManualEndpointVolumeGain(-8.33, true, true) == 0.0);    // mute stays mute
+    CHECK(rc::ManualEndpointVolumeGain(std::numeric_limits<double>::quiet_NaN(), false, true) == 1.0);
+
+
+    // Bisection against the measured scalar->dB curve of Steam Streaming Microphone
+    // ([-96..+30] dB, 0 dB at scalar ~0.537, not at 1.0).
+    struct Point { double s; double db; };
+    static const Point kCurve[] = {
+        {0.00, -96.0}, {0.05, -35.82}, {0.10, -25.43}, {0.15, -19.31}, {0.20, -14.96},
+        {0.25, -11.59}, {0.30, -8.82}, {0.35, -6.49}, {0.40, -4.46}, {0.45, -2.68},
+        {0.50, -1.08}, {0.55, 0.38}, {0.60, 1.90}, {0.65, 3.59}, {0.70, 5.49},
+        {0.75, 7.67}, {0.80, 10.21}, {0.85, 13.26}, {0.90, 17.09}, {0.95, 22.21}, {1.00, 30.0}
+    };
+    auto dbAt = [](double s) {
+        const size_t n = sizeof(kCurve) / sizeof(kCurve[0]);
+        if (s <= kCurve[0].s) return kCurve[0].db;
+        for (size_t i = 1; i < n; ++i) {
+            if (s <= kCurve[i].s) {
+                const double t = (s - kCurve[i - 1].s) / (kCurve[i].s - kCurve[i - 1].s);
+                return kCurve[i - 1].db + (kCurve[i].db - kCurve[i - 1].db) * t;
+            }
+        }
+        return kCurve[n - 1].db;
+    };
+    // Converges to unity from several starting positions, in few steps, never picking 1.0 (=+30 dB).
+    {
+        rc::UnityScalarSearch search;
+        double s = search.NextScalar();
+        for (int i = 0; i < 40; ++i) {
+            if (!search.Observe(s, dbAt(s))) break;
+            s = search.NextScalar();
+        }
+        const double best = search.BestScalar(1.0);
+        CHECK(std::fabs(dbAt(best)) <= rc::kUnityVolumeToleranceDb);
+        CHECK(best > 0.50 && best < 0.58);
+        CHECK(search.Iterations() <= 18);
+    }
+    // Already-unity levels are left untouched; non-finite measurements never destroy the setting.
+    CHECK(rc::IsUnityLevelWithinTolerance(0.0));
+    CHECK(rc::IsUnityLevelWithinTolerance(0.2));
+    CHECK(!rc::IsUnityLevelWithinTolerance(1.5));
+    CHECK(!rc::IsUnityLevelWithinTolerance(std::numeric_limits<double>::quiet_NaN()));
+    {
+        rc::UnityScalarSearch search;
+        CHECK(!search.Observe(std::numeric_limits<double>::quiet_NaN(), -5.0));
+        CHECK(std::fabs(search.BestScalar(0.31) - 0.31) < 1e-9);  // nothing measured -> original
+    }
+    std::printf("mic_volume_policy: ok\n");
+}
+
 int main() {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     InitIsolatedDataDir();
+    TestMicVolumePolicy();
     TestPcSettingsAndPersistence();
     TestPcSettingsMalformedAndIsolated();
     TestHmdLogTextHelpers();

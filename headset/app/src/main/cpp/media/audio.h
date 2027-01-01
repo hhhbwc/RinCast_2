@@ -421,7 +421,7 @@ class MicCapture {
     AudioRestartBackoff m_recovery{1'000'000'000LL, 5'000'000'000LL};
     std::atomic<bool> m_muted{false};
     std::atomic<float> m_gain{1.f};
-    std::atomic<bool> m_autoGain{true};
+    std::atomic<bool> m_autoGain{false};
     rc::MicAgcState m_agc{};  // touched only by OnSamples (the capture thread)
     std::atomic<int> m_noiseSuppression{1};
     std::atomic<float> m_noiseStrength{rc::bounds::kMicNoiseStrengthDefault};

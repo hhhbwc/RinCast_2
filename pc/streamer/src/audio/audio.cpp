@@ -2,6 +2,7 @@
 
 #include "rc/audio_resampler.h"
 #include "rc/mic_denoise.h"
+#include "mic_volume_policy.h"
 
 #include <audioclient.h>
 #include <avrt.h>
@@ -231,6 +232,49 @@ class EndpointVolume {
     int64_t m_nextRead = 0;
     float m_target = 1.f, m_gain = 1.f;
 };
+
+bool EnvFlagOr(const char* name, bool fallback) {
+    char buf[8] = {};
+    const DWORD n = GetEnvironmentVariableA(name, buf, sizeof(buf));
+    if (n == 1 && (buf[0] == '0' || buf[0] == '1') && n >= 1) return buf[0] == '1';
+    return fallback;
+}
+
+// Brings the virtual microphone's recording volume to 0 dB (unity) once when the mic link opens.
+// Measured on Steam Streaming Microphone: the capture path applies this volume itself (loopback
+// gain tracked 10^(dB/20)), and its scale is non-linear (-96..+30 dB: scalar 1.0 = +30 dB, scalar
+// ~0.537 = 0 dB). Leaving it at 31% made every recording 0.383x quieter before the streamer's own
+// gain even ran, and pushing it to 100% boosts by tens of times. With unity here, the headset's
+// microphone slider (100% = 1x) is the single volume control. RINCAST_MIC_UNITY_VOLUME=0 disables.
+void NormalizeCaptureVolumeToZeroDb(IMMDevice* device) {
+    if (!device || !EnvFlagOr("RINCAST_MIC_UNITY_VOLUME", true)) return;
+    ComPtr<IAudioEndpointVolume> v;
+    if (FAILED(device->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, &v)) || !v) return;
+    float origScalar = 1.f, origDb = 0.f;
+    if (FAILED(v->GetMasterVolumeLevelScalar(&origScalar)) || FAILED(v->GetMasterVolumeLevel(&origDb))) return;
+    if (rc::IsUnityLevelWithinTolerance(origDb)) return;
+    rc::UnityScalarSearch search;
+    for (;;) {
+        const double s = search.NextScalar();
+        if (FAILED(v->SetMasterVolumeLevelScalar(static_cast<float>(s), nullptr))) break;
+        float db = 0.f;
+        if (FAILED(v->GetMasterVolumeLevel(&db))) break;
+        if (!search.Observe(s, static_cast<double>(db))) break;
+    }
+    const double best = search.BestScalar(origScalar);
+    if (FAILED(v->SetMasterVolumeLevelScalar(static_cast<float>(best), nullptr))) return;
+    float finalDb = 0.f, finalScalar = static_cast<float>(best);
+    v->GetMasterVolumeLevelScalar(&finalScalar);
+    v->GetMasterVolumeLevel(&finalDb);
+    if (rc::IsUnityLevelWithinTolerance(finalDb)) {
+        RC_LOGI("MicPlayer: virtual microphone Windows recording volume was %.2f dB, set to unity (%.2f dB, scalar %.3f); "
+                "headset mic slider 100%% now means 1x", origDb, finalDb, finalScalar);
+    } else {
+        v->SetMasterVolumeLevelScalar(origScalar, nullptr);
+        RC_LOGW("MicPlayer: could not set virtual microphone volume to 0 dB (was %.2f dB, got %.2f dB); restored previous setting",
+                origDb, finalDb);
+    }
+}
 
 // The Windows defaults RinCast replaced, per direction and role, and the device it put in
 // their place. They're also kept in a file: when the streamer is killed (by the installer
@@ -1047,11 +1091,12 @@ void AudioStreamer::Run() {
 // Headset mic -> RinCast Microphone
 // ---------------------------------------------------------------------------
 
-bool MicPlayer::Start(const wchar_t* feedName, const wchar_t* micName) {
+bool MicPlayer::Start(const wchar_t* feedName, const wchar_t* micName, const std::string& micSet) {
     Stop();
     if (!feedName) return false;
     m_feedName = feedName;
     m_micName = micName ? micName : L"";
+    m_micSet = micSet;
     {
         std::lock_guard lock(m_pushMutex);
         if (!m_decoder.Init(rc::kAudioSampleRate, 1)) return false;
@@ -1212,10 +1257,21 @@ void MicPlayer::Run() {
                 feedFriendly.c_str(), micFriendly.c_str(), rate, channels, unsigned(fmt.bits),
                 fmt.isFloat ? "f" : "", int(m_driftSmoothEnabled));
         m_available = true;
-        // The microphone's recording level in Windows: turning it down did nothing on
-        // "RinCast Microphone", and testers found the same on Steam Streaming Microphone.
+        // The microphone's recording level in Windows: RinCast's own driver reports the
+        // control as hardware and never applies it, so on that route only we apply it here.
+        // Steam's driver does apply it (measured on its capture path), and applying it a second
+        // time gave 0.383 x 0.383 = 0.147 at the common 31% Windows setting - users had to push
+        // the headset mic slider to its 300% ceiling to reach roughly half loudness.
         EndpointVolume level;
-        if (micDevice) level.Open(micDevice.Get());
+        const bool manualVolume = rc::ShouldApplyManualEndpointVolume(m_micSet) &&
+                                  EnvFlagOr("RINCAST_MIC_ENDPOINT_VOLUME", true);
+        level.Open(manualVolume && micDevice ? micDevice.Get() : nullptr);
+        // Put the Windows recording volume of the virtual microphone on 0 dB once so it neither
+        // attenuates nor (on non-linear capture scales) amplifies behind our back. Later changes
+        // by the user still work normally on both routes.
+        NormalizeCaptureVolumeToZeroDb(micDevice.Get());
+        RC_LOGI("MicPlayer: Windows endpoint volume manual gain %s (micSet=%s)",
+                manualVolume ? "on (driver leaves it to us)" : "off (driver/system applies it)", m_micSet.c_str());
         // Source samples are pulled from the jitter buffer in 10 ms blocks and
         // linearly resampled to the device rate; leftovers carry over.
         std::vector<int16_t> block(480);
