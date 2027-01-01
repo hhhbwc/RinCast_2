@@ -622,6 +622,27 @@ bool IsAllowedAdminSid(PSID sid, bool allowCreatorOwner) {
     return ok;
 }
 
+// Owner + DACL judgment for one object: owner must be an allowed admin SID, the DACL must be
+// non-empty, and every non-allowed principal must hold no write/delete/ACL-mutation bit.
+// Shared by the path-based walk (IsAdminOnlyPathAcl) and the handle-based check (IsAdminOnlyHandleAcl).
+bool IsAdminOnlyDacl(PSID owner, PACL dacl, DWORD writeMask) {
+    if (!IsAllowedAdminSid(owner, false) || !dacl) return false;
+    ACL_SIZE_INFORMATION asi{};
+    if (!GetAclInformation(dacl, &asi, sizeof(asi), AclSizeInformation)) return false;
+    for (DWORD i = 0; i < asi.AceCount; ++i) {
+        LPVOID rawAce = nullptr;
+        if (!GetAce(dacl, i, &rawAce) || !rawAce) return false;
+        const auto* hdr = static_cast<const ACE_HEADER*>(rawAce);
+        if (hdr->AceType != ACCESS_ALLOWED_ACE_TYPE) continue;
+        if (hdr->AceFlags & INHERIT_ONLY_ACE) continue;
+        const auto* ace = static_cast<const ACCESS_ALLOWED_ACE*>(rawAce);
+        PSID sid = reinterpret_cast<PSID>(const_cast<DWORD*>(&ace->SidStart));
+        if (IsAllowedAdminSid(sid, true)) continue;
+        if (ace->Mask & writeMask) return false;
+    }
+    return true;
+}
+
 bool IsAdminOnlyPathAcl(const fs::path& path) {
     const std::wstring raw = path.wstring();
     if (raw.empty() || raw.rfind(L"\\\\", 0) == 0) return false;
@@ -646,27 +667,9 @@ bool IsAdminOnlyPathAcl(const fs::path& path) {
                                   nullptr, &sd) != ERROR_SUCCESS) {
             return false;
         }
-        bool ok = IsAllowedAdminSid(owner, false) && dacl != nullptr;
-        if (ok) {
-            const bool isRoot = (_wcsicmp(cur.c_str(), root.c_str()) == 0);
-            const DWORD writeMask = isRoot ? 0x500D0042u : 0x500D0156u;
-            ACL_SIZE_INFORMATION asi{};
-            if (GetAclInformation(dacl, &asi, sizeof(asi), AclSizeInformation)) {
-                for (DWORD i = 0; i < asi.AceCount && ok; ++i) {
-                    LPVOID rawAce = nullptr;
-                    if (!GetAce(dacl, i, &rawAce) || !rawAce) { ok = false; break; }
-                    const auto* hdr = static_cast<const ACE_HEADER*>(rawAce);
-                    if (hdr->AceType != ACCESS_ALLOWED_ACE_TYPE) continue;
-                    if (hdr->AceFlags & INHERIT_ONLY_ACE) continue;
-                    const auto* ace = static_cast<const ACCESS_ALLOWED_ACE*>(rawAce);
-                    PSID sid = reinterpret_cast<PSID>(const_cast<DWORD*>(&ace->SidStart));
-                    if (IsAllowedAdminSid(sid, true)) continue;
-                    if (ace->Mask & writeMask) ok = false;
-                }
-            } else {
-                ok = false;
-            }
-        }
+        const bool isRoot = (_wcsicmp(cur.c_str(), root.c_str()) == 0);
+        const DWORD writeMask = isRoot ? 0x500D0042u : 0x500D0156u;
+        const bool ok = IsAdminOnlyDacl(owner, dacl, writeMask);
         if (sd) LocalFree(sd);
         if (!ok) return false;
         if (_wcsicmp(cur.c_str(), root.c_str()) == 0) break;
@@ -675,6 +678,23 @@ bool IsAdminOnlyPathAcl(const fs::path& path) {
         cur = parent;
     }
     return true;
+}
+
+// Single-node check on an already-opened, verified non-reparse handle (no parent walk): used where
+// the object sits under a standard folder that itself grants Users write bits (e.g. ProgramData),
+// so a path-based walk to the drive root would false-negative on the inherited parent ACEs.
+bool IsAdminOnlyHandleAcl(HANDLE h) {
+    if (h == INVALID_HANDLE_VALUE) return false;
+    PSID owner = nullptr;
+    PACL dacl = nullptr;
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (GetSecurityInfo(h, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                         &owner, nullptr, &dacl, nullptr, &sd) != ERROR_SUCCESS) {
+        return false;
+    }
+    const bool ok = IsAdminOnlyDacl(owner, dacl, 0x500D0156u);
+    if (sd) LocalFree(sd);
+    return ok;
 }
 
 bool ProcessRunning(const wchar_t* exe) {
@@ -796,34 +816,75 @@ bool Extract(const fs::path& to) {
     f.read(reinterpret_cast<char*>(&start), 8);
     f.read(reinterpret_cast<char*>(&count), 4);
     f.read(magic, 8);
-    if (!f || !std::equal(magic, magic + 8, kMagic) || count > 4096 || start > uint64_t(totalSize - 20)) return false;
+    const uint64_t payloadEnd = uint64_t(totalSize - 20);
+    if (!f || !std::equal(magic, magic + 8, kMagic) || count > 4096 || start > payloadEnd) return false;
+
+    struct EntryMeta {
+        std::string rel;
+        uint64_t offset = 0;
+        uint64_t size = 0;
+    };
+    std::vector<EntryMeta> entries;
+    entries.reserve(count);
+
     f.seekg(std::streamoff(start));
-    std::vector<char> buf(1 << 20);
-    std::error_code ec;
+    uint64_t cursor = start;
     for (uint32_t i = 0; i < count; i++) {
         uint32_t len = 0;
         uint64_t size = 0;
         f.read(reinterpret_cast<char*>(&len), 4);
-        if (!f || len > 4096) return false;
+        if (!f || len == 0 || len > 4096 || cursor + 4 > payloadEnd) return false;
+        cursor += 4;
+        if (uint64_t(len) > payloadEnd - cursor) return false;
         std::string rel(len, '\0');
         f.read(rel.data(), len);
+        cursor += uint64_t(len);
+        if (!f || cursor + 8 > payloadEnd) return false;
         f.read(reinterpret_cast<char*>(&size), 8);
+        cursor += 8;
         if (!f || !IsSafeRelativePayloadPath(rel)) return false;
-        const fs::path path = to / fs::path(Widen(rel));
+        if (size > payloadEnd - cursor) return false;
+        entries.push_back(EntryMeta{std::move(rel), cursor, size});
+        cursor += size;
+        f.seekg(std::streamoff(cursor));
+        if (!f) return false;
+    }
+
+    std::vector<char> buf(1 << 20);
+    std::error_code ec;
+    auto cleanupPartial = [&]() {
+        std::error_code cec;
+        fs::remove_all(to, cec);
+    };
+
+    for (const auto& entry : entries) {
+        f.clear();
+        f.seekg(std::streamoff(entry.offset));
+        if (!f) { cleanupPartial(); return false; }
+        const fs::path path = to / fs::path(Widen(entry.rel));
         fs::create_directories(path.parent_path(), ec);
-        if (ec) return false;
+        if (ec) { cleanupPartial(); return false; }
         std::ofstream o(path, std::ios::binary | std::ios::trunc);
-        for (uint64_t left = size; left > 0;) {
+        if (!o) { cleanupPartial(); return false; }
+        for (uint64_t left = entry.size; left > 0;) {
             const size_t n = size_t(std::min<uint64_t>(left, buf.size()));
             f.read(buf.data(), std::streamsize(n));
-            if (!f || f.gcount() != std::streamsize(n)) return false;  // truncated payload
+            if (!f || f.gcount() != std::streamsize(n)) {
+                o.close();
+                cleanupPartial();
+                return false;  // truncated payload
+            }
             o.write(buf.data(), std::streamsize(n));
-            if (!o) return false;
+            if (!o) {
+                o.close();
+                cleanupPartial();
+                return false;
+            }
             left -= n;
         }
         o.flush();
         o.close();
-        if (o.fail()) return false;
+        if (o.fail()) { cleanupPartial(); return false; }
     }
     return true;
 }
@@ -842,23 +903,119 @@ std::wstring QuoteArg(const std::wstring& s);
 // A 20-minute TerminateProcess skips install.ps1's trap, so the service can stay
 // stopped and disabled. The script writes ProgramData\RinCast\install-service-state.txt
 // before it stops the service; restore that state here.
+bool RunSystemSc(const wchar_t* systemDir, const std::wstring& args, DWORD& exitCode) {
+    exitCode = 1;
+    const std::wstring scPath = std::wstring(systemDir) + L"\\sc.exe";
+    const DWORD attrs = GetFileAttributesW(scPath.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) return false;
+    std::wstring cmd = QuoteArg(scPath) + L" " + args;
+    STARTUPINFOW si{sizeof(si)};
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(scPath.c_str(), cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, systemDir, &si, &pi)) {
+        return false;
+    }
+    // R7 B-03: a hung sc.exe must not surface STILL_ACTIVE (259) as its exit code.
+    if (WaitForSingleObject(pi.hProcess, 30000) == WAIT_TIMEOUT) {
+        TerminateProcess(pi.hProcess, 1);
+        WaitForSingleObject(pi.hProcess, 5000);
+    }
+    GetExitCodeProcess(pi.hProcess, &exitCode);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    return true;
+}
+
+// Opens an existing directory or file without following a reparse point, and verifies by handle
+// that the target is neither a reparse point nor the wrong object type. The handle is closed on
+// every failure path; on success the caller owns it and must close it.
+static HANDLE OpenNonReparseTarget(const fs::path& path, bool wantDir, DWORD access) {
+    const DWORD shareMode = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    const DWORD flags = FILE_FLAG_OPEN_REPARSE_POINT | (wantDir ? FILE_FLAG_BACKUP_SEMANTICS : 0);
+    HANDLE h = CreateFileW(path.c_str(), access, shareMode, nullptr, OPEN_EXISTING, flags, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return INVALID_HANDLE_VALUE;
+    BY_HANDLE_FILE_INFORMATION bhfi{};
+    if (!GetFileInformationByHandle(h, &bhfi) || (bhfi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        CloseHandle(h);
+        return INVALID_HANDLE_VALUE;
+    }
+    const bool isDir = (bhfi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    if (isDir != wantDir) {
+        CloseHandle(h);
+        return INVALID_HANDLE_VALUE;
+    }
+    return h;
+}
+
 void RestoreServiceAfterKilledInstall() {
     wchar_t programData[MAX_PATH]{};
     if (!GetEnvironmentVariableW(L"ProgramData", programData, MAX_PATH)) return;
-    const fs::path state = fs::path(programData) / L"RinCast" / L"install-service-state.txt";
-    std::ifstream in(state);
-    if (!in) return;
+    const fs::path stateDir = fs::path(programData) / L"RinCast";
+    const fs::path state = stateDir / L"install-service-state.txt";
+    // Verify the directory by handle first: a swapped junction/symlink between the check and the
+    // restore must not redirect the cleanup into another folder.
+    HANDLE dirHandle = OpenNonReparseTarget(stateDir, true, FILE_READ_ATTRIBUTES);
+    if (dirHandle == INVALID_HANDLE_VALUE) return;
+    if (!IsAdminOnlyHandleAcl(dirHandle)) {
+        CloseHandle(dirHandle);
+        return;
+    }
+    CloseHandle(dirHandle);
+    // The state file is checked and read through the same handle, so nothing can be swapped in
+    // between the ACL check and the read.
+    HANDLE fileHandle = OpenNonReparseTarget(state, false, GENERIC_READ);
+    if (fileHandle == INVALID_HANDLE_VALUE) return;
+    if (!IsAdminOnlyHandleAcl(fileHandle)) {
+        CloseHandle(fileHandle);
+        return;
+    }
+    std::string body;
+    char chunk[1024]{};
+    DWORD got = 0;
+    while (ReadFile(fileHandle, chunk, sizeof(chunk), &got, nullptr) && got > 0) body.append(chunk, got);
+    CloseHandle(fileHandle);
+    std::string serviceName = "RinCastService";
     std::string start, running, line;
-    while (std::getline(in, line)) {
+    size_t pos = 0;
+    while (pos < body.size()) {
+        const size_t nl = body.find('\n', pos);
+        line = (nl == std::string::npos) ? body.substr(pos) : body.substr(pos, nl - pos);
         if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.rfind("service=", 0) == 0) serviceName = line.substr(8);
         if (line.rfind("start=", 0) == 0) start = line.substr(6);
         if (line.rfind("running=", 0) == 0) running = line.substr(8);
+        if (nl == std::string::npos) break;
+        pos = nl + 1;
     }
-    if (start == "auto" || start == "delayed-auto" || start == "demand" || start == "disabled") {
-        std::wstring cmd = L"sc.exe config RinCastService start= " + std::wstring(start.begin(), start.end());
-        _wsystem(cmd.c_str());
+    const bool validService = (serviceName == "RinCastService");
+    const bool validStart = (start == "auto" || start == "delayed-auto" || start == "demand" || start == "disabled");
+    wchar_t systemDir[MAX_PATH]{};
+    bool restoreOk = true;
+    if (!GetSystemDirectoryW(systemDir, MAX_PATH)) {
+        // R11 B9-01: without the system directory sc.exe cannot be run at all, so the
+        // restore did not happen; keep the state file for the next attempt.
+        restoreOk = false;
+    } else if (validService) {
+        DWORD scCode = 1;
+        if (validStart) {
+            const std::wstring wStart(start.begin(), start.end());
+            if (!RunSystemSc(systemDir, L"config RinCastService start= " + wStart, scCode) || scCode != 0)
+                restoreOk = false;
+        }
+        if (running == "1") {
+            // 1056 = an instance of the service is already running: the desired end state
+            // is met, so do not treat it as a restore failure.
+            if (!RunSystemSc(systemDir, L"start RinCastService", scCode) || (scCode != 0 && scCode != 1056))
+                restoreOk = false;
+        }
     }
-    if (running == "1") _wsystem(L"sc.exe start RinCastService");
+    // R8 B8-04: keep the state file when a restore command failed so the next install
+    // attempt can retry; delete it once the service state is restored (or nothing to do).
+    if (restoreOk) {
+        std::error_code ec;
+        fs::remove(state, ec);
+    }
 }
 
 int RunScript(const fs::path& script, const std::wstring& args, const Progress& p, std::wstring& error, std::wstring& log) {
@@ -874,6 +1031,23 @@ int RunScript(const fs::path& script, const std::wstring& args, const Progress& 
         return -1;
     }
     SetHandleInformation(readPipe, HANDLE_FLAG_INHERIT, 0);
+    HANDLE job = CreateJobObjectW(nullptr, nullptr);
+    if (job) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli{};
+        jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli))) {
+            CloseHandle(job);
+            job = nullptr;
+        }
+    }
+    // R7 B-07: fail closed like the service launchers (pc/service/main.cpp) — without a
+    // KILL_ON_JOB_CLOSE job the 20-minute watchdog cannot reach the script's children.
+    if (!job) {
+        CloseHandle(readPipe);
+        CloseHandle(writePipe);
+        error = S().msgPsFail;
+        return -1;
+    }
     STARTUPINFOW si{sizeof(si)};
     si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
     si.wShowWindow = SW_HIDE;
@@ -881,12 +1055,28 @@ int RunScript(const fs::path& script, const std::wstring& args, const Progress& 
     si.hStdError = writePipe;
     si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
     PROCESS_INFORMATION pi{};
-    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, system, &si, &pi)) {
+    // CREATE_SUSPENDED: bind the job before the script can spawn children, otherwise the
+    // 20-minute watchdog cannot kill grandchildren (same discipline as pc/service/main.cpp).
+    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr,
+                        system, &si, &pi)) {
+        if (job) CloseHandle(job);
         CloseHandle(readPipe);
         CloseHandle(writePipe);
         error = S().msgPsFail;
         return -1;
     }
+    if (!AssignProcessToJobObject(job, pi.hProcess)) {
+        // R7 B-07: the script would run outside job containment; stop it and fail closed.
+        TerminateProcess(pi.hProcess, 1);
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+        CloseHandle(job);
+        CloseHandle(readPipe);
+        CloseHandle(writePipe);
+        error = S().msgPsFail;
+        return -1;
+    }
+    ResumeThread(pi.hThread);
     CloseHandle(writePipe);
     std::string pending;
     char chunk[4096];
@@ -925,6 +1115,7 @@ int RunScript(const fs::path& script, const std::wstring& args, const Progress& 
             continue;
         }
         if (GetTickCount64() >= deadline) {
+            if (job) TerminateJobObject(job, 124);
             TerminateProcess(pi.hProcess, 124);
             timedOut = true;
             break;
@@ -937,6 +1128,7 @@ int RunScript(const fs::path& script, const std::wstring& args, const Progress& 
     GetExitCodeProcess(pi.hProcess, &code);
     CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);
+    if (job) CloseHandle(job);
     CloseHandle(readPipe);
     if (timedOut) {
         if (error.empty()) error = S().msgTimeout;
@@ -1061,6 +1253,8 @@ int Install(const Options& o, const Progress& p, std::wstring& error, std::wstri
         error = ui.msgInvalidDir;
         return 1;
     }
+    // Recover a service left stopped/disabled by a previously killed setup, before any install step.
+    RestoreServiceAfterKilledInstall();
     fs::path work;
     if (!CreateAdminStagingDir(L"RinCast-Setup-", work)) {
         error = ui.msgStagingFailed;
@@ -1972,6 +2166,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
                     }
                 }
             }
+            if (!copyDir.empty()) fs::remove_all(copyDir, ec);
+            if (!quiet) {
+                MessageBoxW(nullptr,
+                            L"Failed to launch the uninstaller from a temporary folder. "
+                            L"Close RinCast and try uninstalling again.",
+                            L"RinCast Uninstall", MB_OK | MB_ICONERROR);
+            }
+            return 1;
         } else {
             MoveFileExW(self.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);  // the copy goes on the next restart
             MoveFileExW(self.parent_path().c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);

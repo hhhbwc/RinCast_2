@@ -64,7 +64,8 @@ struct StreamProfileParams {
 // Clamp for the user-facing encode-scale setting (ROUND18 L2). Kept here so the
 // offline core tests exercise the exact same rule the streamer applies.
 constexpr float ClampEncodeScale(float scale) {
-    return scale < 0.5f ? 0.5f : (scale > 1.0f ? 1.0f : scale);
+    // NaN is treated as "not given": unscaled (1.0), never propagated as NaN.
+    return scale < 0.5f ? 0.5f : (scale > 1.0f ? 1.0f : (scale != scale ? 1.0f : scale));
 }
 
 // ROUND18 L2-FIX2: one rule for the encoded frame size, shared by the streamer
@@ -74,7 +75,10 @@ constexpr float ClampEncodeScale(float scale) {
 // (a mismatch warps the picture: the headset undoes foveation with the wrong density).
 // base is a full-frame dimension (two eyes wide, one eye high); returns >= 2.
 inline uint32_t ScaledEncodeSize(uint32_t base, float scale) {
-    const uint32_t v = uint32_t(base * ClampEncodeScale(scale)) & ~1u;
+    // Double precision: float(base) rounds values near UINT32_MAX up to 2^32, which
+    // is out of range for uint32_t (UB) and would wrap the result.
+    const double scaled = double(base) * double(ClampEncodeScale(scale));
+    const uint32_t v = uint32_t(scaled < double(0xFFFFFFFFu) ? scaled : double(0xFFFFFFFFu)) & ~1u;
     return v < 2 ? 2 : v;
 }
 

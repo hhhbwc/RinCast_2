@@ -6,18 +6,23 @@
 #include <cmath>
 #include <chrono>
 #include <cstdio>  // TASK-A80 M1: snprintf for the full-precision geometry readings
+#include <cstdlib>
 #include <cstring>
 
 #include "../app.h"
 #include "../audio/audio.h"
 #include "../encode/encoder.h"
+#include "../encode/encode_time_budget.h"
+#include "../encode/preset_cache.h"
 #include "../input/input_injector.h"
 #include "../json_field.h"
 #include "../settings.h"
 #include "../stream/desktop_stream.h"
 #include "../stream/foveator.h"
 #include "../stream/stream_config.h"  // the settings -> config builders (TASK-COMBO-SWEEP-2026-11-21)
+#include "../stream/eye_gaze_source.h"
 #include "../stream/vr_stream.h"
+#include "../util_log_filter.h"  // the three log-detail tiers behind Settings::logLevel
 #include "../vr/steamvr.h"
 #include "../vr/vr_bridge_host.h"
 #include "rc/link_policy.h"
@@ -25,6 +30,7 @@
 #include "rc/platform.h"
 #include "rc/settings_bounds.h"
 #include "rc/stream_profile.h"
+#include "rc/stream_governor.h"
 
 namespace rcs {
 
@@ -51,10 +57,11 @@ constexpr int kStartRungForLog = 1;
 // invalid value is ignored rather than clamped into a different picture.
 int ForcedRung() {
     static const int rung = [] {
-        const char* text = std::getenv("RINCAST_FORCE_RUNG");
-        if (!text || !*text) return -1;
+        char* text = nullptr;
+        if (_dupenv_s(&text, nullptr, "RINCAST_FORCE_RUNG") != 0 || !text || !*text) { free(text); return -1; }
         char* end = nullptr;
         const long value = std::strtol(text, &end, 10);
+        free(text);
         return (end && *end == '\0' && value >= 0 && value <= 2) ? int(value) : -1;
     }();
     return rung;
@@ -163,10 +170,36 @@ static void LogVrShapeReadings() {
     const bool haveRendered = bridge.SteamVrEyeSize(rw, rh);
     const double rendered = haveRendered ? double(rw) / double(rh) : 0.0;
     const std::string renderedText = haveRendered ? std::to_string(rw) + "x" + std::to_string(rh) : "none yet";
-    RC_LOGI("A80-M1 shape 1s: announced %ux%u aspect %.9g | fov e0 [%s] | rendered %s aspect %.9g"
-            " | renderEye %ux%u (0x0 = following the headset's size, not SteamVR's)",
-            dc.eyeWidth, dc.eyeHeight, announced, A80FovShape(dc.fovTan[0]).c_str(), renderedText.c_str(), rendered,
-            dc.renderEyeWidth, dc.renderEyeHeight);
+    struct ShapeLogState {
+        bool valid = false;
+        int64_t lastLogNs = 0;
+        uint32_t eyeW = 0, eyeH = 0, rw = 0, rh = 0, renW = 0, renH = 0;
+        bool haveRendered = false;
+        float fovTan0[4] = {};
+    };
+    static thread_local ShapeLogState s_prevShape;
+    const int64_t nowShapeNs = rc::NowNs();
+    const bool shapeChanged = !s_prevShape.valid || s_prevShape.eyeW != dc.eyeWidth || s_prevShape.eyeH != dc.eyeHeight ||
+                              s_prevShape.rw != rw || s_prevShape.rh != rh ||
+                              s_prevShape.haveRendered != haveRendered || s_prevShape.renW != dc.renderEyeWidth ||
+                              s_prevShape.renH != dc.renderEyeHeight ||
+                              std::memcmp(s_prevShape.fovTan0, dc.fovTan[0], sizeof(s_prevShape.fovTan0)) != 0;
+    if (shapeChanged || (nowShapeNs - s_prevShape.lastLogNs) >= 60'000'000'000LL) {
+        s_prevShape.valid = true;
+        s_prevShape.lastLogNs = nowShapeNs;
+        s_prevShape.eyeW = dc.eyeWidth;
+        s_prevShape.eyeH = dc.eyeHeight;
+        s_prevShape.rw = rw;
+        s_prevShape.rh = rh;
+        s_prevShape.haveRendered = haveRendered;
+        s_prevShape.renW = dc.renderEyeWidth;
+        s_prevShape.renH = dc.renderEyeHeight;
+        std::memcpy(s_prevShape.fovTan0, dc.fovTan[0], sizeof(s_prevShape.fovTan0));
+        RC_LOGI("A80-M1 shape 1s: announced %ux%u aspect %.9g | fov e0 [%s] | rendered %s aspect %.9g"
+                " | renderEye %ux%u (0x0 = following the headset's size, not SteamVR's)",
+                dc.eyeWidth, dc.eyeHeight, announced, A80FovShape(dc.fovTan[0]).c_str(), renderedText.c_str(), rendered,
+                dc.renderEyeWidth, dc.renderEyeHeight);
+    }
     // The two 2 % tests the card names. They gate THIS WARNING and nothing else - no
     // value here feeds back into dc, the encoder, or the driver.
     const bool fovOff = tan > 0 && std::fabs(announced - tan) / tan > 0.02;
@@ -293,6 +326,8 @@ ClientSession::ClientSession(std::unique_ptr<rc::Connection> connection, const H
         ApplyClientInfo(initialInfo);
     }
     m_inputAllowed = SettingsStore::Get().Snapshot().desktopInput;
+    m_externalEyeAllowed.store(SettingsStore::Get().Snapshot().externalEyeTracking,
+                               std::memory_order_relaxed);
 }
 
 void ClientSession::LoadPersistedPcOwnership() {
@@ -345,8 +380,12 @@ bool ClientSession::EnableAutoFoveationLocked() {
 // nothing isn't a mystery.
 void ClientSession::ApplyInputSetting(bool announce) {
     const bool allowed = SettingsStore::Get().Snapshot().desktopInput;
-    const bool was = m_inputAllowed.exchange(allowed);
-    if (!allowed && was) input::ReleaseAll();  // nothing stays held down
+    bool was = false;
+    {
+        std::lock_guard inputLock(m_inputMutex);
+        was = m_inputAllowed.exchange(allowed);
+        if (!allowed && was) input::ReleaseAll();  // nothing stays held down
+    }
     // The headset's keyboard shows the input method only while it can type.
     if (allowed) StartImeWatch();
     else StopImeWatch();
@@ -451,11 +490,13 @@ void ClientSession::Close(const std::string& reason) {
     // ApplyInputSetting(true) cannot restart the watcher after Close stopped it.
     StopImeWatch();
     if (!firstClose) {
-        // R32 P1-9: a repeat close is what the bounded waits above leave behind - the reaper still
-        // joining a wedged worker, the UI's disconnect button, ~ClientSession. It has to be visible in
-        // the log as such: the reasons differ, and a second full teardown here would be a bug.
-        RC_LOGW("Session already closing (%s asked again, first close %s)", reason.c_str(),
-                closeAlreadyDone ? "finished" : "still running");
+        if (closeAlreadyDone && reason == "destroyed") {
+            RC_LOGD("Session already closed before destruction");
+        } else {
+            // R32 P1-9: surface unexpected repeat closes (e.g. wedged worker or concurrent UI disconnect).
+            RC_LOGW("Session already closing (%s asked again, first close %s)", reason.c_str(),
+                    closeAlreadyDone ? "finished" : "still running");
+        }
     }
     if (closedFromWorker)
         // R32 P1-9: no message handler closes its own session today, so this line should never appear.
@@ -477,6 +518,13 @@ void ClientSession::Close(const std::string& reason) {
     if (firstClose) {
         RC_LOGI("Session with %s closed (%s)", m_hello.deviceName.c_str(), reason.c_str());
         m_connection->SendDisconnect();
+        if (!m_replaced.load(std::memory_order_relaxed) && reason != "server_shutdown" && reason != "destroyed") {
+            // Pump the 40 ms retry window briefly so a busy queue cannot swallow all 3 initial disconnect packets.
+            for (int i = 0; i < 2; ++i) {
+                rc::SleepMs(45);
+                m_connection->Tick(rc::NowNs());
+            }
+        }
         {
             std::lock_guard lock(m_queueMutex);
             m_queue.clear();
@@ -572,6 +620,10 @@ void ClientSession::Close(const std::string& reason) {
         audio::RestoreDefaults();
     }
     CloseHmdLogs();
+    {
+        std::lock_guard lock(m_hmdLogsMutex);
+        m_hmdLogs.clear();
+    }
 
     if (closedFromWorker) {
         // The detached worker still reads `this` until it leaves WorkerLoop; hold a reference
@@ -811,7 +863,8 @@ void ClientSession::EnqueueLocked(json message) {
     if (m_closed) return;
     const auto coalesces = [](const std::string& type) {
         return type == rc::msg::kUpdateSettings || type == "_profile" || type == "_serverInfo" ||
-               type == "_pushUi" || type == "_audio" || type == "_tick" || type == "_monitors";
+               type == "_pushUi" || type == "_audio" || type == "_tick" || type == "_monitors" ||
+               type == "_logControl";
     };
     // A92: Enqueue is also reached from the receive thread. Every message in
     // this queue has its type validated before it gets here, but reading it
@@ -927,6 +980,13 @@ void ClientSession::OnPacket(rc::PacketType type, const uint8_t* payload, size_t
             if (size < sizeof(rc::TrackingPayload)) return;
             rc::TrackingPayload t;
             std::memcpy(&t, payload, sizeof(t));
+            // UDP preserves neither ordering nor freshness. Reject a late older sample before it
+            // can overwrite newer poses/buttons. Zero means an older headset without timestamps;
+            // each reconnect creates a new ClientSession and therefore starts this gate at zero.
+            if (t.sampleTimeNs != 0) {
+                if (m_lastTrackingSampleNs != 0 && t.sampleTimeNs <= m_lastTrackingSampleNs) return;
+                m_lastTrackingSampleNs = t.sampleTimeNs;
+            }
             rcvr::TrackingSnapshot s{};
             static std::atomic<uint64_t> seq{0};
             s.sequence = ++seq;
@@ -957,16 +1017,19 @@ void ClientSession::OnPacket(rc::PacketType type, const uint8_t* payload, size_t
             }
             App::Get().Bridge().PublishTracking(s, clockValid);
             MeasurePoseWait(s.receivedPcNs);
-            // Where the eyes look comes after the poses, from headsets doing foveated encoding.
+            // Where the eyes look comes after the poses: feed builtin gaze into the live
+            // arbiter (BuiltinOpenXR > ExternalOsc > FallbackCenter) instead of the old
+            // externalFresh <500 ms gate that dropped builtin gaze whenever OSC ran.
             if (size >= sizeof(t) + sizeof(rc::GazePayload)) {
-                const bool externalFresh =
-                    (s.receivedPcNs - m_lastExternalGazeNs.load(std::memory_order_relaxed)) < 500'000'000LL;
-                if (!externalFresh) {
-                    rc::GazePayload g;
-                    std::memcpy(&g, payload + sizeof(t), sizeof(g));
-                    std::lock_guard lock(m_mutex);
-                    if (m_vr) m_vr->SetGaze(g);
+                rc::GazePayload builtinG{};
+                std::memcpy(&builtinG, payload + sizeof(t), sizeof(builtinG));
+                const int64_t nowNs = rc::NowNs();
+                if (builtinG.flags != 0 && IsFiniteGaze(builtinG)) {
+                    std::lock_guard eyeLock(m_eyeGazeMutex);
+                    m_builtinGaze = builtinG;
+                    m_lastBuiltinGazeNs.store(nowNs, std::memory_order_relaxed);
                 }
+                ReevaluateEyeGaze(nowNs);
             }
             break;
         }
@@ -1156,6 +1219,76 @@ void ClientSession::HandleMessage(const json& m) {
         if (launchTimedOut) {
             NotifyVrState("error", "steamvr", "", "SteamVR did not start. Check SteamVR on your PC.", "notice.steamVrDidNotStart");
         }
+        // SteamVR compositor watchdog: a long GPU stall can make SteamVR's own AcquireSync
+        // watchdog abort vrcompositor.exe while vrserver/vrmonitor stay alive. IsRunning()
+        // then still returns true and the bridge keeps naming SteamVR as producer, so
+        // LaunchSteamVr() neither launches nor restarts and the 90 s launch timer ends in a
+        // permanent "SteamVR did not start". Once the compositor has been missing for a grace
+        // period (a launch in progress gets that long for vrcompositor.exe to come up),
+        // restart SteamVR ourselves; bounded so a broken install cannot restart forever.
+        {
+            const int64_t nowNs = rc::NowNs();
+            std::shared_ptr<VrStream> vr;
+            std::string vrState, vrProducer;
+            int64_t launchNs = 0;
+            {
+                std::lock_guard lock(m_mutex);
+                vr = m_vr;
+                vrState = m_vrState;
+                vrProducer = m_vrProducer;
+                launchNs = m_steamVrLaunchNs;
+            }
+            const bool wantsVr = vr && !vr->Paused() &&
+                                 (launchNs != 0 || vrState == "launching" || vrState == "running" ||
+                                  (vrState == "waiting" && vrProducer == "steamvr"));
+            const bool compositorGone = steamvr::IsRunning() && !steamvr::IsCompositorRunning();
+            constexpr int64_t kCompositorGraceNs = 15'000'000'000LL;
+            constexpr int kMaxAutoRestarts = 2;
+            constexpr int64_t kAutoRestartWindowNs = 10 * 60 * 1'000'000'000LL;
+            if (!wantsVr || !compositorGone) {
+                m_vrCompositorMissingSinceNs = 0;
+            } else {
+                if (!m_vrCompositorMissingSinceNs) m_vrCompositorMissingSinceNs = nowNs;
+                const int64_t missingNs = nowNs - m_vrCompositorMissingSinceNs;
+                const bool launchStillStarting = launchNs != 0 && nowNs - launchNs < kCompositorGraceNs;
+                if (!launchStillStarting && missingNs >= kCompositorGraceNs) {
+                    if (!m_vrAutoRestartWindowNs || nowNs - m_vrAutoRestartWindowNs > kAutoRestartWindowNs) {
+                        m_vrAutoRestartWindowNs = nowNs;
+                        m_vrAutoRestartCount = 0;
+                    }
+                    m_vrCompositorMissingSinceNs = 0;
+                    if (m_vrAutoRestartCount < kMaxAutoRestarts) {
+                        m_vrAutoRestartCount++;
+                        RC_LOGI("SteamVR watchdog: vrcompositor has been gone for %.1f s while SteamVR is still running "
+                                "(state=%s); restarting SteamVR (%d/%d)",
+                                double(missingNs) / 1e9, vrState.c_str(), m_vrAutoRestartCount, kMaxAutoRestarts);
+                        StopVr();
+                        if (!RetirePool::Global().WaitIdle(kRetireWaitMs))
+                            RC_LOGW("SteamVR watchdog: a stream thread is still running after %d ms, the runtime is restarted anyway",
+                                    kRetireWaitMs);
+                        steamvr::Restart();
+                        if (m_closed.load(std::memory_order_acquire)) return;
+                        StartVr();
+                        if (m_closed.load(std::memory_order_acquire)) return;
+                        // StartVr already reported its own display-setup failure.
+                        if (!VrOf()) return;
+                        {
+                            std::lock_guard lock(m_mutex);
+                            m_steamVrLaunchNs = rc::NowNs();
+                        }
+                        NotifyVrState("launching", "steamvr", "");
+                        return;
+                    }
+                    {
+                        std::lock_guard lock(m_mutex);
+                        m_steamVrLaunchNs = 0;
+                    }
+                    NotifyVrState("error", "steamvr", "", "SteamVR did not start. Check SteamVR on your PC.",
+                                  "notice.steamVrDidNotStart");
+                    return;
+                }
+            }
+        }
         FollowSteamVrResolution();
         // A80-M1: the announced / fov-tan / rendered aspects on this same 1 s tick.
         // Purely a reading; it decides nothing and changes nothing.
@@ -1193,6 +1326,11 @@ void ClientSession::HandleMessage(const json& m) {
             }
             stats["desktop"] = desk;
         }
+        // 1 Hz silent-source gaze timeout check (Tick() enqueues _tick every 1 s). The store
+        // snapshot runs outside m_mutex; arbitration itself never restarts the stream.
+        m_externalEyeAllowed.store(SettingsStore::Get().Snapshot().externalEyeTracking,
+                                   std::memory_order_relaxed);
+        ReevaluateEyeGaze(rc::NowNs());
         stats["rttMs"] = m_connection->Stats().rttMs;
         SendControl(stats);
         return;
@@ -1204,6 +1342,10 @@ void ClientSession::HandleMessage(const json& m) {
     // A VR-only restart: the decode-scale ladder never touches desktop streams.
     if (type == "_vrRebuild") return ScheduleVideoRestart(true, false);
     if (type == "_serverInfo") return SendServerInfo();
+    // SES-1 (r32): the recordLogs/logLevel change travels as its own coalescing queue
+    // entry so a rapid burst of log settings edits does not re-send the whole
+    // _serverInfo snapshot (the greeting that used to carry it).
+    if (type == "_logControl") return SendLogControl();
     if (type == "_pushUi") {
         App::Get().PushUi(App::Get().StateJson());
         return;
@@ -1370,7 +1512,13 @@ void ClientSession::HandleMessage(const json& m) {
     }
     if (type == "vr.restartSteamVR") {
         StopVr();
+        // S1-01: StopVr retires the VR threads asynchronously; wait for them before restarting
+        // the SteamVR driver so no thread is still touching the bridge shared memory or keyed mutex.
+        if (!RetirePool::Global().WaitIdle(kRetireWaitMs))
+            RC_LOGW("SteamVR restart: a stream thread is still running after %d ms, the runtime is restarted anyway",
+                    kRetireWaitMs);
         steamvr::Restart();
+        if (m_closed.load(std::memory_order_acquire)) return;
         StartVr();
         if (m_closed.load(std::memory_order_acquire)) return;
         // StartVr already reported a display-setup failure. Replacing that with
@@ -1508,21 +1656,24 @@ void ClientSession::CloseHmdLogs() {
             sink.file.close();
         }
     }
-    m_hmdLogs.clear();
 }
 
 // Receives chunks of a headset run's log (rc::msg::kHmdLog) and appends them to
 // logs/hmd-<pk>-<run>.log next to streamer.log - evidence without adb. The control
 // channel is reliable and ordered, so chunks are appended in send order.
 void ClientSession::HandleHmdLog(const json& m) {
-    if (!SettingsStore::Get().Snapshot().recordLogs) {
+    // One snapshot for both halves of the gate: the recording switch and the verbosity
+    // tier have to agree, or a chunk could be filtered for a tier the file was not
+    // opened under (the user can flip either while a relay is in flight).
+    const Settings pc = SettingsStore::Get().Snapshot();
+    if (!pc.recordLogs) {
         CloseHmdLogs();
         return;
     }
     std::string run = StrField(m, "run");
     // The run id becomes part of a file name; keep it to a safe alphabet.
     if (!rc::SanitizeHmdLogRunId(run)) return;
-    constexpr size_t kMaxHmdLogBytes = 16u * 1024u * 1024u;
+    constexpr size_t kMaxHmdLogBytes = 64u * 1024u * 1024u;
     constexpr size_t kMaxHmdLogRuns = 8u;
     std::lock_guard lock(m_hmdLogsMutex);
     if (m_hmdLogs.find(run) == m_hmdLogs.end() && m_hmdLogs.size() >= kMaxHmdLogRuns) {
@@ -1532,7 +1683,7 @@ void ClientSession::HandleHmdLog(const json& m) {
     HmdLogSink& sink = m_hmdLogs[run];
     if (sink.done) return;
     const std::string text = StrField(m, "text");
-    if (text.size() > kMaxHmdLogBytes || sink.bytes > kMaxHmdLogBytes - text.size()) {
+    if (text.size() > kMaxHmdLogBytes) {
         if (!sink.warned) {
             sink.warned = true;
             sink.done = true;
@@ -1546,20 +1697,51 @@ void ClientSession::HandleHmdLog(const json& m) {
         "hmd-" + m_clientPk.substr(0, std::min<size_t>(8, m_clientPk.size())) + "-" + run + ".log";
     if (!sink.file.is_open()) {
         std::error_code ec;
-        std::filesystem::create_directories(DataDir() / L"logs", ec);
-        sink.file.open(DataDir() / L"logs" / name, std::ios::out | std::ios::app | std::ios::binary);
+        const std::filesystem::path logPath = DataDir() / L"logs" / name;
+        std::filesystem::create_directories(logPath.parent_path(), ec);
+        // Seed the counter from the existing size before checking the per-run cap so
+        // a recordLogs off/on cycle cannot exceed kMaxHmdLogBytes on the first chunk (LOG-1).
+        const auto existingBytes = std::filesystem::file_size(logPath, ec);
+        sink.bytes = ec ? 0 : static_cast<size_t>(existingBytes);
+        if (sink.bytes >= kMaxHmdLogBytes) {
+            if (!sink.warned) {
+                sink.warned = true;
+                sink.done = true;
+                RC_LOGW("Headset log run %s exceeded %zu MB; ignoring the rest", run.c_str(),
+                        kMaxHmdLogBytes / (1024 * 1024));
+            }
+            return;
+        }
+        sink.file.open(logPath, std::ios::out | std::ios::app | std::ios::binary);
         if (!sink.file.is_open()) {
             RC_LOGW("Could not open %s for the headset log", name.c_str());
             sink.done = true;
             return;
         }
     }
-    if (!text.empty()) {
-        sink.file << text;
-        sink.bytes += text.size();
+    // The tier applies to the headset's own lines as well (util_log_filter.h): a
+    // "minimal" that still wrote the wearer's per-second telemetry into
+    // logs/hmd-*.log would only have moved the flood to the other file. The run
+    // banner, the pump's truncation banner and the closing "final" marker survive
+    // every tier - they are the evidence that a run is whole, not log content.
+    const bool last = BoolField(m, "final", false);
+    const std::string kept = logfilter::FilterHmdLogChunk(text, pc.logLevel, sink.carry, last);
+    if (kept.size() > kMaxHmdLogBytes || sink.bytes > kMaxHmdLogBytes - kept.size()) {
+        if (!sink.warned) {
+            sink.warned = true;
+            sink.done = true;
+            if (sink.file.is_open()) sink.file.close();
+            RC_LOGW("Headset log run %s exceeded %zu MB; ignoring the rest", run.c_str(),
+                    kMaxHmdLogBytes / (1024 * 1024));
+        }
+        return;
+    }
+    if (!kept.empty()) {
+        sink.file << kept;
+        sink.bytes += kept.size();
         sink.file.flush();  // keep live tailing & crash evidence on disk (pumped every ~5 s)
     }
-    if (BoolField(m, "final", false)) {
+    if (last) {
         sink.done = true;
         sink.file.flush();
         if (sink.file.is_open()) sink.file.close();
@@ -1586,6 +1768,10 @@ bool ClientSession::ApplyClientInfo(const json& m) {
         if (rc::PlausibleEyeSize(eyeW)) caps.recommendedEyeWidth = eyeW;
         const uint32_t eyeH = UIntField(d, "eyeHeight", caps.recommendedEyeHeight);
         if (rc::PlausibleEyeSize(eyeH)) caps.recommendedEyeHeight = eyeH;
+        const uint32_t panelW = UIntField(d, "panelWidth", caps.panelWidth);
+        if (rc::PlausibleEyeSize(panelW)) caps.panelWidth = panelW;
+        const uint32_t panelH = UIntField(d, "panelHeight", caps.panelHeight);
+        if (rc::PlausibleEyeSize(panelH)) caps.panelHeight = panelH;
         const float ipd = FloatField(d, "ipd", caps.ipd);
         if (rc::PlausibleIpd(ipd)) caps.ipd = ipd;
         if (const auto rates = d.find("refreshRates"); rates != d.end() && rates->is_array()) {
@@ -1627,6 +1813,25 @@ bool ClientSession::ApplyClientInfo(const json& m) {
         // ROUND18 L3: optional fps ceiling. 0/missing = old headset, no warning.
         // Reject malformed values via the shared validator (also unit-tested).
         caps.maxFpsAtMaxRes = rc::ValidateDecodeFpsHint(UIntField(d, "maxFpsAtMaxRes", 0u));
+        const int rawSdk = IntField(d, "androidSdk", 0);
+        caps.androidSdk = (rawSdk >= 1 && rawSdk <= 100) ? int32_t(rawSdk) : 0;
+        caps.decoderStack = rc::ParseDecoderStack(StrField(d, "decoderStack"));
+        // Phase 2 Track A (P0-1 + P1-1): apply Layer 3 safety veto on production caps and
+        // backfill LegacyOmx for known OMX models on old APKs that omit decoderStack/androidSdk.
+        const rc::CapabilityProfile prof = rc::ResolveCapabilityProfile(
+            {m_hello.model, caps.hevc10, caps.av1, caps.maxFpsAtMaxRes,
+             caps.panelWidth, caps.panelHeight, caps.androidSdk, caps.decoderStack});
+        if (prof.denyAv1) {
+            caps.av1 = false;
+            caps.av110 = false;
+        }
+        if (prof.denyHevc10) {
+            caps.hevc10 = false;
+        }
+        if (caps.decoderStack == rc::DecoderStack::Unknown &&
+            prof.decoderStack == rc::DecoderStack::LegacyOmx) {
+            caps.decoderStack = rc::DecoderStack::LegacyOmx;
+        }
     }
     uint64_t settingsUpdateRevision = 0;
     bool hasSettingsUpdateRevision = false;
@@ -1666,6 +1871,9 @@ bool ClientSession::ApplyClientInfo(const json& m) {
         settings.matchSteamVr = BoolField(s, "matchSteamVr", settings.matchSteamVr);
         settings.gazeFoveation = BoolField(s, "gazeFoveation", settings.gazeFoveation);
         const float hFovea = FloatField(s, "foveaSize", settings.foveaSize);
+        // Auto-floor convention (R7 A-01, pinned by test-setting-sync "Auto floor"):
+        // values <= 0.01 mean auto (0); anything above clamps into [Min, Max]. Same rule
+        // in settings.cpp FromJson and the headset's ApplyPcSettings.
         settings.foveaSize = hFovea > 0.01f
                                  ? std::clamp(hFovea, rc::bounds::kFoveaSizeMin, rc::bounds::kFoveaSizeMax)
                                  : 0.0f;
@@ -1721,6 +1929,7 @@ bool ClientSession::ApplyClientInfo(const json& m) {
             if (sameVal) continue;
             owned.erase(it);
             if (std::string(key) == "micNoiseStrength") owned.erase("micNoiseSuppression");
+            if (std::string(key) == "micNoiseSuppression") owned.erase("micNoiseStrength");
             // A19 audit #5: an ownership move used to be silent on both ends - say
             // so on the existing notice channel instead. The same key stays quiet
             // for 10 s: one settings batch can move several keys, and repeated
@@ -1854,6 +2063,26 @@ void ClientSession::SendServerInfo() {
     // and old headsets ignore keys they don't know. Absent when nothing is wrong.
     if (const std::string diagnosis = DiagnosisCode(); !diagnosis.empty()) info["diagnosis"] = diagnosis;
     SendControl(info);
+    // The log gate still travels with the greet (once per session), so a fresh connection
+    // starts with the current tier. SES-1 (r32) moved the per-settings-change refresh to
+    // its own coalescing "_logControl" queue entry (HandleMessage -> SendLogControl), so a
+    // recordLogs/logLevel edit no longer re-sends this whole snapshot.
+    SendLogControl();
+}
+
+// The diagnostic-log gate and its verbosity tier, as one control message. Both halves
+// come from a single settings snapshot so the pair can never disagree with itself, and
+// the level is clamped on the way out: a hand-edited settings.json must not put a
+// number on the wire that the headset would have to guess at. The shape is fixed -
+// {"type":"log.control","record":<bool>,"level":<int 0..2>} - and a headset that does
+// not know the type ignores it, which is why HandleHmdLog filters the relayed lines
+// again on this side. The clamp is belt-and-braces: Settings::FromJson already bounds
+// the key to 0..2, but SettingsStore::Update hands any caller the raw field.
+void ClientSession::SendLogControl() {
+    const Settings s = SettingsStore::Get().Snapshot();
+    SendControl({{"type", rc::msg::kLogControl},
+                 {"record", s.recordLogs},
+                 {"level", std::clamp(s.logLevel, 0, 2)}});
 }
 
 // The synced settings the PC still owns, as a json object for server.info.
@@ -1948,21 +2177,69 @@ void ClientSession::OnSettingsChanged(const json& changed) {
         if (changed.contains("foveatedEncoding")) m_autoTune.MarkManual(rc::AutoDim::Fovea);
     }
     if (changed.contains("recordLogs") && !SettingsStore::Get().Snapshot().recordLogs) CloseHmdLogs();
+    // SES-1 (r32): a recordLogs / logLevel change now travels through its own coalescing
+    // "_logControl" queue entry instead of re-sending the full _serverInfo snapshot.
+    // Deliberately NOT sent inline from here: tools/test-setting-sync.py compiles this body
+    // verbatim into a CPU harness whose `namespace rc::msg` stub has no kLogControl - the
+    // message name may only appear in bodies the harness replaces with its own
+    // (SendServerInfo, SendLogControl, HandleHmdLog). Queueing the bare type is safe: the
+    // dispatch calls SendLogControl(), and the enqueue helper only compares type strings.
+    if (changed.contains("recordLogs") || changed.contains("logLevel"))
+        Enqueue(json{{"type", "_logControl"}});
     if (changed.contains("desktopInput")) ApplyInputSetting(true);
+    if (changed.contains("externalEyeTracking")) {
+        // Mirror the permission outside m_mutex; the next gaze packet / 1 Hz _tick applies it.
+        const bool allowExt = SettingsStore::Get().Snapshot().externalEyeTracking;
+        m_externalEyeAllowed.store(allowExt, std::memory_order_relaxed);
+        if (!allowExt) m_lastExternalGazeNs.store(0, std::memory_order_relaxed);
+    }
     if (changed.contains("streamAudio") || changed.contains("micPassthrough") ||
         changed.contains("audioDevices") || changed.contains("playOnPcToo") || changed.contains("switchDefaultAudio"))
         Enqueue(json{{"type", "_audio"}});
-    Enqueue(json{{"type", "_serverInfo"}});
+    bool onlyLogKeys = changed.is_object() && !changed.empty();
+    if (onlyLogKeys) {
+        for (auto it = changed.begin(); it != changed.end(); ++it) {
+            if (it.key() != "recordLogs" && it.key() != "logLevel") {
+                onlyLogKeys = false;
+                break;
+            }
+        }
+    }
+    if (!onlyLogKeys) Enqueue(json{{"type", "_serverInfo"}});
 }
 
 void ClientSession::OnStreamProfileChanged() {
     Enqueue(json{{"type", "_profile"}});
 }
 
-void ClientSession::OnExternalGaze(const rc::GazePayload& gaze) {
-    m_lastExternalGazeNs.store(rc::NowNs(), std::memory_order_relaxed);
+void ClientSession::ReevaluateEyeGaze(int64_t nowNs) {
+    EyeGazeChoice choice;
+    {
+        // Leaf m_eyeGazeMutex: copy cached payloads + timestamps out and release before m_mutex.
+        std::lock_guard eyeLock(m_eyeGazeMutex);
+        EyeGazeCandidates in;
+        in.builtin = m_builtinGaze;
+        in.lastBuiltinNs = m_lastBuiltinGazeNs.load(std::memory_order_relaxed);
+        in.external = m_externalGaze;
+        in.lastExternalNs = m_lastExternalGazeNs.load(std::memory_order_relaxed);
+        in.externalAllowed = m_externalEyeAllowed.load(std::memory_order_relaxed);
+        choice = SelectEyeGaze(in, nowNs);
+    }
     std::lock_guard lock(m_mutex);
-    if (m_vr) m_vr->SetGaze(gaze);
+    if (m_vr) m_vr->SetGaze(choice.gaze);  // SetGaze only takes leaf VrStream::m_gazeMutex
+}
+
+void ClientSession::OnExternalGaze(const rc::GazePayload& gaze) {
+    const int64_t nowNs = rc::NowNs();
+    // Pitfall #1: flags == 0 (or NaN/inf coordinates) is not a gaze sample and must never
+    // refresh m_lastExternalGazeNs or overwrite the last valid external gaze payload.
+    const bool valid = (gaze.flags != 0) && IsFiniteGaze(gaze);
+    if (valid) {
+        std::lock_guard eyeLock(m_eyeGazeMutex);
+        m_externalGaze = gaze;
+        m_lastExternalGazeNs.store(nowNs, std::memory_order_relaxed);
+    }
+    ReevaluateEyeGaze(nowNs);
 }
 
 void ClientSession::ResetAutoscale() {
@@ -2076,6 +2353,8 @@ void ClientSession::RunAutoTune(std::unique_lock<std::mutex>& lock, const Settin
     sig.decodeMs = vs.clientDecodeMs;
     const double nominalFps = m_vr ? double(m_vr->Config().fps) : 0.0;
     sig.decodeBudgetMs = rc::EffectiveDecodeBudgetMs(m_caps.maxFpsAtMaxRes, nominalFps);  // the ladder's own budget formula
+    sig.encodeMs = m_vr ? vs.encodeMs : -1.0;
+    sig.encodeBudgetMs = nominalFps > 0.0 ? (1000.0 / nominalFps) : 0.0;
     sig.droppedFps = m_vr ? double(vs.droppedFps) : -1.0;
     sig.gameFps = double(vs.gameFps);
     sig.nominalFps = double(nominal);
@@ -2091,11 +2370,80 @@ void ClientSession::RunAutoTune(std::unique_lock<std::mutex>& lock, const Settin
 
     Settings eff = pc;
     eff.streamProfile = EffectiveProfileLocked();
-    rc::AutoTuneInput in = BuildAutoTuneInput(eff, st, m_vr ? m_vr->Config() : VrStreamConfig{});
-    in.dipAtMs = ProfileDipAtMs(eff.streamProfile);
+    // m_lastExternalGazeNs is refreshed only by valid external gaze (flags != 0 and finite),
+    // so freshness here means a real external gaze sample arrived within the last 1500 ms.
     const int64_t now = rc::NowNs();
+    const int64_t lastExternalNs = m_lastExternalGazeNs.load(std::memory_order_relaxed);
+    const bool externalLive =
+        m_externalEyeAllowed.load(std::memory_order_relaxed) &&
+        lastExternalNs > 0 && now >= lastExternalNs && (now - lastExternalNs) <= 1'500'000'000LL;
+    rc::AutoTuneInput in =
+        BuildAutoTuneInput(eff, st, m_vr ? m_vr->Config() : VrStreamConfig{}, externalLive);
+    if (m_governorAppliedQueueMs > 0.0) {
+        const rc::StreamProfileParams curP = rc::ProfileParams(rc::ProfileFromId(eff.streamProfile));
+        const double floorMs = vs.queueFloorMs > 0.0 ? vs.queueFloorMs : 0.0;
+        in.dipAtMs = std::max(m_governorAppliedQueueMs + curP.bandMs, floorMs + curP.floorExtraMs);
+    } else {
+        in.dipAtMs = ProfileDipAtMs(eff.streamProfile);
+    }
 
     const auto r = m_autoTune.UpdateWithEvidence(sig, in, now);
+    // AUTO dynamic governor (rc/stream_governor.h): QP floor, fill-ladder rate gate and
+    // the queue brake line follow the live telemetry instead of the profile constants.
+    // Pure logic lives in the header (core_tests); overrides reach the live stream
+    // through VrStream's atomics - no rebuild, no black frame.
+    if (m_vr) {
+        rc::StreamGovernorInput gi;
+        gi.wireMbps = vs.mbps > 0.0 ? vs.mbps : -1.0;
+        gi.ceilingKbps = double(vs.bitrateKbps);
+        gi.qp = vs.qp >= 0.0f ? double(vs.qp) : -1.0;
+        if (gi.qp >= 0.0 && sig.av1Qp) gi.qp /= 4.0;  // AV1 0..255 -> H.264/HEVC scale
+        gi.queueMs = vs.queueMs;
+        gi.loss = vs.lossAvg;
+        gi.decodeMs = vs.clientDecodeMs;
+        // The servo judges decode at the rate the stream DELIVERS, not always the nominal
+        // one (the classifier's budget above keeps its nominal shape).
+        gi.decodeBudgetMs = rc::EffectiveDecodeBudgetAtFps(m_caps.maxFpsAtMaxRes, nominalFps, vs.fps);
+        gi.encodeMs = vs.encodeMs;
+        // Encode time is logged, not weighed: min-QP does not change it, and on a PC whose
+        // encoder is over this budget at every preset it can only ratchet (r14 -> r15).
+        gi.encodeBudgetMs = rcs::PresetLatencyThresholdMs(nominalFps);
+        gi.fps = vs.fps;
+        gi.nominalFps = nominalFps;
+        gi.queueBaselineMs = vs.queueFloorMs;
+        gi.streamActive = sig.streamActive && rc::HasFreshSignals(sig, now);
+        gi.rungId = eff.streamProfile;
+        gi.fillModeEnabled = pc.fillMode;
+        // Device tune (rc/device_tune.h): a model / SoC row may bound how low the servo goes.
+        gi.floorMin = rc::ResolveDeviceTune({m_hello.model, m_caps.hevc10, m_caps.av1, m_caps.maxFpsAtMaxRes,
+                                             m_caps.panelWidth, m_caps.panelHeight, m_caps.androidSdk,
+                                             m_caps.decoderStack})
+                          .qpFloorMin;
+        const rc::StreamGovernorOutput go = m_governor.Update(gi, now);
+        if (go.qpFloor != m_governorAppliedQpFloor) {
+            m_vr->SetQpFloorOverride(go.qpFloor);
+            m_governorAppliedQpFloor = go.qpFloor;
+        }
+        if (go.rateGateOpen != m_governorAppliedRateGate) {
+            m_vr->SetRateGate(go.rateGateOpen);
+            m_governorAppliedRateGate = go.rateGateOpen;
+        }
+        const double wantQueueMs = go.targetQueueMs > 0.0 ? go.targetQueueMs : 0.0;
+        if (std::fabs(wantQueueMs - m_governorAppliedQueueMs) > 1e-6) {
+            m_vr->SetQueueTargetOverrideMs(wantQueueMs);
+            m_governorAppliedQueueMs = wantQueueMs;
+        }
+        if (go.qpFloorChanged) {
+            RC_LOGI("AUTO: qp floor %u -> %u (fill %.2f, qp %.1f, queue %.0f ms, dec %.1f/%.1f ms, enc %.1f ms) %s",
+                    go.qpFloorPrev, go.qpFloorNow, go.fill, gi.qp, gi.queueMs, gi.decodeMs, gi.decodeBudgetMs,
+                    gi.encodeMs, go.reason);
+        }
+        if (go.rateGateChanged) {
+            RC_LOGI("AUTO: rate gate %s (fill %.2f, queue %.0f ms, fps %.0f, enc %.1f ms, dec %.1f ms, loss %.1f%%) %s",
+                    go.rateGateOpen ? "open" : "closed", go.fill, gi.queueMs, gi.fps, gi.encodeMs, gi.decodeMs,
+                    gi.loss * 100.0, go.gateReason);
+        }
+    }
     if (!sig.streamActive || !rc::HasFreshSignals(sig, now)) return;
 
     // P1: the 30 s signals line (DECISION-TABLE §4) - autoTune only, so an
@@ -2129,9 +2477,11 @@ void ClientSession::RunAutoTune(std::unique_lock<std::mutex>& lock, const Settin
     // to L7, so when L7 is off (or before cutting resolution) a session that climbed to
     // Quality (QP floor 12) can stay decode-bound indefinitely. Step back down in place
     // (2 -> 1, QP 12 -> 16) after 8 s of sustained decode-over-budget and hold climbs for 120 s.
-    const bool decodeOverBudget =
-        r.cls == rc::Bottleneck::DecodeBound && sig.decodeMs > 0 && sig.decodeBudgetMs > 0 &&
-        sig.decodeMs > sig.decodeBudgetMs;
+    // "Over budget" is read at the DELIVERED frame rate (DecodeBoundAtDeliveredRate): with
+    // the rate gate open a heavy scene's frames carry more bits and decode takes longer
+    // per frame, but at 24 fps the decoder still keeps up - that is not starvation.
+    const bool decodeOverBudget = r.cls == rc::Bottleneck::DecodeBound &&
+                                  rc::DecodeBoundAtDeliveredRate(sig.decodeMs, sig.decodeBudgetMs, vs.fps, nominalFps);
     if (decodeOverBudget && eff.streamProfile > 1 && ForcedRung() < 0) {
         if (!m_decodeBoundSinceNs) m_decodeBoundSinceNs = now;
         if (now - m_decodeBoundSinceNs >= 8'000'000'000LL) {
@@ -2142,7 +2492,14 @@ void ClientSession::RunAutoTune(std::unique_lock<std::mutex>& lock, const Settin
             m_decodeProfileHoldUntilNs = now + 120'000'000'000LL;
             m_autoTune.NoteLadderStep(now);
             const bool hasVr = bool(m_vr);
-            if (hasVr) m_vr->ApplyProfileRung(m_autoProfileEff);
+            if (hasVr) {
+                m_vr->ApplyProfileRung(m_autoProfileEff);
+                // The rung moved under the governor: its override was earned against the
+                // old rung's floor. Drop it now, or the encoder thread pins the new rung
+                // with the old number for the tick the governor needs to re-seed.
+                m_vr->SetQpFloorOverride(0);
+                m_governorAppliedQpFloor = 0;
+            }
             const rc::StreamProfileParams np = rc::ProfileParams(rc::ProfileFromId(m_autoProfileEff));
             RC_LOGI("AUTO: decode-bound profile %d -> %d down (decode %.1f/%.1f ms held %.0f s, "
                     "vr=%d, qpFloor %u, brake %.0f ms, climb held 120 s)",
@@ -2231,7 +2588,13 @@ void ClientSession::RunAutoTune(std::unique_lock<std::mutex>& lock, const Settin
             // persistent live rung feeds the sender brake, encoder QP/VBV and any
             // later internal encoder rebuild.
             const bool hasVr = bool(m_vr);
-            if (hasVr) m_vr->ApplyProfileRung(m_autoProfileEff);
+            if (hasVr) {
+                m_vr->ApplyProfileRung(m_autoProfileEff);
+                // Same as the decode-bound step above: the governor's floor override
+                // belonged to the old rung; do not let it land on the new one for a tick.
+                m_vr->SetQpFloorOverride(0);
+                m_governorAppliedQpFloor = 0;
+            }
             // The handoff is synchronous, the encoder ACK is not: NVENC (or the
             // refusal warning) reports on its own thread. Keep the anchored prefix
             // and append the requested profile's full rate-control shape.
@@ -2483,7 +2846,10 @@ void ClientSession::StopDesktop() {
     // Said, so the log shows whether a monitor's encoder was still running next to VR's.
     if (!old.empty()) {
         RC_LOGI("Desktop: stopped %zu monitor stream(s)", old.size());
-        input::ReleaseAll();
+        {
+            std::lock_guard inputLock(m_inputMutex);
+            input::ReleaseAll();
+        }
         RetireDesktopStreams(std::move(old));
     }
 }
@@ -2496,23 +2862,40 @@ void ClientSession::StartVr() {
         {
             std::lock_guard lock(m_mutex);
             m_decodeBoundSinceNs = 0;
+            m_governor.Reset();
+            m_governorAppliedQpFloor = 0;
+            m_governorAppliedRateGate = false;
+            m_governorAppliedQueueMs = 0.0;
             curState = m_vrState;
             curProducer = m_vrProducer;
             curApp = m_vrApp;
         }
+        // S1-02: VrOf() only pins the stream object; Close() can latch m_closed concurrently.
+        if (m_closed.load(std::memory_order_acquire)) return;
+        // The reused VrStream may still carry dynamic governor overrides from the paused session;
+        // clear them explicitly so RunAutoTune's applied==desired check cannot leave them stuck.
+        vr->SetQpFloorOverride(0);
+        vr->SetRateGate(false);
+        vr->SetQueueTargetOverrideMs(0.0);
         vr->SetPaused(false);
         vr->RequestKeyframe();
         App::Get().Bridge().SetHeadsetConnected(true);
+        if (m_closed.load(std::memory_order_acquire)) {
+            if (!m_replaced.load(std::memory_order_relaxed)) App::Get().Bridge().SetHeadsetConnected(false);
+            return;
+        }
         if (vr->Running()) {
-            {
-                std::lock_guard lock(m_mutex);
-                m_vrState = "running";
-                m_steamVrLaunchNs = 0;
+            if (!m_closed.load(std::memory_order_acquire)) {
+                {
+                    std::lock_guard lock(m_mutex);
+                    m_vrState = "running";
+                    m_steamVrLaunchNs = 0;
+                }
+                RC_LOGI("VR state resync on StartVr: state=running (was=%s, producer=%s)",
+                        curState.c_str(), curProducer.c_str());
+                SendControl({{"type", rc::msg::kVrState}, {"state", "running"}, {"producer", curProducer}, {"app", curApp}});
+                App::Get().OnVrStateChanged("running", curProducer, curApp);
             }
-            RC_LOGI("VR state resync on StartVr: state=running (was=%s, producer=%s)",
-                    curState.c_str(), curProducer.c_str());
-            SendControl({{"type", rc::msg::kVrState}, {"state", "running"}, {"producer", curProducer}, {"app", curApp}});
-            App::Get().OnVrStateChanged("running", curProducer, curApp);
         }
         return;
     }
@@ -2529,6 +2912,10 @@ void ClientSession::StartVr() {
         std::lock_guard lock(m_mutex);
         m_decodeBoundSinceNs = 0;
         m_decodeProfileHoldUntilNs = 0;
+        m_governor.Reset();
+        m_governorAppliedQpFloor = 0;
+        m_governorAppliedRateGate = false;
+        m_governorAppliedQueueMs = 0.0;
         caps = m_caps;
         st = m_settings;
         codec = ChooseCodec(true, pc);
@@ -2545,8 +2932,8 @@ void ClientSession::StartVr() {
     const bool match = st.matchSteamVr && !m_slowPath;
     uint32_t renderW = 0, renderH = 0, seenW = 0, seenH = 0;
     if (match) {
-        renderW = Align(caps.recommendedEyeWidth, 32);
-        renderH = Align(caps.recommendedEyeHeight, 32);
+        renderW = Align(caps.recommendedEyeWidth, 16);
+        renderH = Align(caps.recommendedEyeHeight, 16);
         if (bridge.SteamVrEyeSize(seenW, seenH)) {
             eyeW = seenW;
             eyeH = seenH;
@@ -2571,10 +2958,10 @@ void ClientSession::StartVr() {
         eyeH *= limit;
     }
     rcvr::DisplayConfig dc{};
-    dc.eyeWidth = Align(uint32_t(eyeW), 32);
-    dc.eyeHeight = Align(uint32_t(eyeH), 32);
-    if (dc.eyeWidth * 2 > maxTotalW && dc.eyeWidth > 32) dc.eyeWidth -= 32;
-    if (dc.eyeHeight > maxH && dc.eyeHeight > 32) dc.eyeHeight -= 32;
+    dc.eyeWidth = Align(uint32_t(eyeW), 16);
+    dc.eyeHeight = Align(uint32_t(eyeH), 16);
+    if (dc.eyeWidth * 2 > maxTotalW && dc.eyeWidth > 16) dc.eyeWidth -= 16;
+    if (dc.eyeHeight > maxH && dc.eyeHeight > 16) dc.eyeHeight -= 16;
     const float rate = ResolveVrRefreshRate(st.refreshRate, caps.refreshRates);
     // A82-M2: this fallback was silent - "why is this session encoding at 120 Hz" was
     // undiagnosable from the log (TASK-A82 §1: on a Quest 2 list [60/72/80/90/120] a
@@ -2586,23 +2973,6 @@ void ClientSession::StartVr() {
                 "builds at %.0f Hz (the top entry)",
                 st.refreshRate, A82RateList(caps.refreshRates).c_str(), rate);
     dc.refreshRate = rate;
-    // ROUND18 L3: warn when the requested rate is above the headset's measured
-    // decode ceiling at large sizes. Informational only - we deliberately do NOT
-    // change the rate or the render size here (that needs a real-device A/B and the
-    // user's call). The hint surfaces in this one warning at stream start (and is
-    // kept in the caps snapshot for later rebuilds); it is NOT part of the 1 s
-    // telemetry - the "rc diag 1s" line carries rate-control stats only.
-    if (caps.maxFpsAtMaxRes && rate > float(caps.maxFpsAtMaxRes)) {
-        RC_LOGW("Headset decode hint: this device managed about %u fps at large sizes, "
-                "stream requests %.0f fps - consider a lower resolution or frame rate",
-                caps.maxFpsAtMaxRes, rate);
-    }
-    // VD-OFFLINE (TASK 2026-11-20 §2.4): an advice line next to the hint - what
-    // the ladder would suggest as an encode rate for this device. Advice only:
-    // nothing here changes the rate (same deliberate no-op as the warning above).
-    if (const float suggest = rc::SuggestStartFps(rate, int(caps.maxFpsAtMaxRes)))
-        RC_LOGI("Link policy: device reports about %u fps at large sizes - suggest encoding at %.0f fps instead of %.0f (advice only, not applied this build)",
-                caps.maxFpsAtMaxRes, suggest, rate);
     dc.ipd = caps.ipd;
     const float fovOverscan = FovOverscanScale();
     const float fovOverscanH = std::clamp(fovOverscan * FovOverscanHScale(), 1.0f, 1.35f);
@@ -2648,18 +3018,77 @@ void ClientSession::StartVr() {
         autoscalePct = m_autoscale.Pct();
     }
     const Settings eff = EffectiveSettings(pc);
+    const bool externalEyesActive = App::Get().OscEyeActive();
+    // Resolution-budget wiring: the device's measured decode budget (safeEncodePxPerSec) feeds
+    // the resolution-aware Auto periphery solver, so the 80% tier stops double-shrinking and
+    // large renders stay inside E_cap(f) when the periphery is on Auto. Unmeasured devices
+    // keep 0 (legacy AutoPeriphery). Same device identity as ApplyClientInfo's Layer-3 veto.
+    const rc::CapabilityProfile devProfile = rc::ResolveCapabilityProfile(
+        {m_hello.model, caps.hevc10, caps.av1, caps.maxFpsAtMaxRes,
+         caps.panelWidth, caps.panelHeight, caps.androidSdk, caps.decoderStack});
+    RC_LOGI("VR stream: decode budget %s (%llu Mpx/s, confidence %u)", devProfile.name,
+            static_cast<unsigned long long>(devProfile.safeEncodePxPerSec / 1'000'000ULL),
+            unsigned(devProfile.confidence));
     const VrStreamBuild vrBuild = BuildVrStreamConfigGuarded(eff, st, codec, m_slowPath, match, autoscalePct,
-                                                            dc.eyeWidth, dc.eyeHeight, rate, App::Get().Caps(), caps);
+                                                            dc.eyeWidth, dc.eyeHeight, rate, App::Get().Caps(), caps,
+                                                            externalEyesActive, devProfile.safeEncodePxPerSec);
     VrStreamConfig cfg = vrBuild.cfg;
+    // Device tune (rc/device_tune.h): exact model -> SoC family -> caps -> generic. A
+    // matched row may bound what one frame may carry so this headset's decode stays inside
+    // its per-frame budget; generic resolves to all-zero, i.e. no change. The cap only
+    // tightens the encoder's per-frame budget once the frame-rate rung drops - the user's
+    // ceiling, the wire accounting and the queue guard all keep reading the user's number.
+    // RINCAST_DEVICE_FRAME_CAP=0 forces the generic row (A/B without a rebuild).
+    char frameCapSwitch[8] = {0};
+    const bool frameCapOn = !(GetEnvironmentVariableA("RINCAST_DEVICE_FRAME_CAP", frameCapSwitch,
+                                                      DWORD(sizeof(frameCapSwitch))) == 1 &&
+                              frameCapSwitch[0] == '0');
+    const rc::DeviceTune tune =
+        frameCapOn ? rc::ResolveDeviceTune({m_hello.model, caps.hevc10, caps.av1, caps.maxFpsAtMaxRes,
+                                            caps.panelWidth, caps.panelHeight, caps.androidSdk, caps.decoderStack})
+                   : rc::DeviceTune{};
+    cfg.maxFrameKb = tune.maxFrameKb;
+    RC_LOGI("VR stream: device tune %s (%s, frame cap from %s): maxFrameKb %u, qpFloorMin %u", tune.name,
+            tune.level == rc::DeviceTuneLevel::Model ? "model" : tune.level == rc::DeviceTuneLevel::Caps ? "caps" : "generic",
+            tune.frameCapFrom, tune.maxFrameKb, tune.qpFloorMin);
     const ResolvedCodec vrSafe = ResolveCodecForCaps(cfg.codec, cfg.tenBit, App::Get().Caps(), caps.hevc, caps.av1);
     if (vrSafe.downgraded) {
         RC_LOGW("VR stream: %s%s unsupported by GPU/headset; falling back to %s%s", CodecName(cfg.codec),
                 cfg.tenBit ? " 10-bit" : "", CodecName(vrSafe.codec), vrSafe.tenBit ? " 10-bit" : "");
         cfg.codec = vrSafe.codec;
         cfg.tenBit = vrSafe.tenBit;
+        // The secondary codec fallback changes RPI eligibility (the probe reports per-codec
+        // GUIDs): recompute rpiActive and the slice count against the downgraded codec, the
+        // same way BuildVrStreamConfigGuarded recomputes after its H264 -> HEVC rebuild.
+        const EncoderCaps& encNow = App::Get().Caps();
+        const bool rpiNow = ResolveRpiActive(encNow, caps, cfg.codec);
+        const bool allowMultiSlice = caps.decoderStack != rc::DecoderStack::LegacyOmx &&
+                                     !(caps.androidSdk > 0 && caps.androidSdk <= 29);
+        cfg.sliceCount = ResolveEffectiveSlices(eff.vrSlicedEncoding, rpiNow, allowMultiSlice,
+                                                caps.maxFpsAtMaxRes, cfg.bitrateKbps, cfg.codec);
+    } else if (st.tenBit && !cfg.tenBit) {
+        RC_LOGW("VR stream: 10-bit requested but %s stream downgraded to 8-bit", CodecName(cfg.codec));
     }
     RC_LOGI("VR stream: encoder backend=%s codec=%s%s", App::Get().Caps().backend.c_str(), CodecName(cfg.codec),
             cfg.tenBit ? " 10-bit" : "");
+    // Key the preset cache on the codec/bit-depth actually encoded, so a codec downgrade
+    // cannot write an H.264 preset under an HEVC key (or read one back on a later HEVC session).
+    cfg.presetCacheKey = rcs::MakeNvencPresetCacheKey(App::Get().Gpu().luid, vrBuild.codedEyeWidth * 2,
+                                                      vrBuild.codedEyeHeight, cfg.fps, cfg.tenBit, cfg.codec);
+    cfg.initialPreset = rcs::LoadCachedNvencPreset(DataDir() / L"nvenc_preset_cache.json", cfg.presetCacheKey);
+    if (cfg.initialPreset > 0) {
+        RC_LOGI("VR stream: using cached NVENC preset P%d (%s)", cfg.initialPreset, cfg.presetCacheKey.c_str());
+    }
+    // ROUND18 L3: log after BuildVrStreamConfigGuarded so the actual coded size is visible.
+    if (caps.maxFpsAtMaxRes && rate > float(caps.maxFpsAtMaxRes)) {
+        RC_LOGW("Headset decode hint: this device managed about %u fps at large sizes (encoding %ux%u), "
+                "stream requests %.0f fps - consider a lower resolution or frame rate",
+                caps.maxFpsAtMaxRes, vrBuild.codedEyeWidth * 2, vrBuild.codedEyeHeight, rate);
+    }
+    // VD-OFFLINE (TASK 2026-11-20 §2.4): advice only (not applied this build).
+    if (const float suggest = rc::SuggestStartFps(rate, int(caps.maxFpsAtMaxRes)))
+        RC_LOGI("Link policy: device reports about %u fps at large sizes - suggest encoding at %.0f fps instead of %.0f (advice only, not applied this build)",
+                caps.maxFpsAtMaxRes, suggest, rate);
 
     if (m_closed.load(std::memory_order_acquire)) return;
     bool needsRestart = false;
@@ -2691,22 +3120,29 @@ void ClientSession::StartVr() {
     }
     const uint32_t codedEyeW = vrBuild.codedEyeWidth;
     const uint32_t codedEyeH = vrBuild.codedEyeHeight;
-    const bool externalEyes = pc.externalEyeTracking;
+    const bool externalEyes = pc.externalEyeTracking && externalEyesActive;
     // Task 4.2 fix: the foveation switches master the feature; external eye tracking
     // only supplies gaze coordinates (see stream_config.h).
-    const bool effectiveFoveate = st.gazeFoveation || pc.foveatedEncoding;
+    const bool effectiveFoveate = cfg.foveated || cfg.foveatedEyeWidth > 0;
     if (effectiveFoveate) {
         const char* gazeSource = externalEyes       ? "where the eyes look (external OSC)"
                                  : st.eyesTracked ? "where the eyes look"
                                                   : "at the lens centre";
-        // Task 4.2b: the periphery is whatever the config actually built with (already
-        // decode-budget capped); the requested value shows what the budget trimmed.
-        // (There is no "scaled frame pauses foveation" state anymore: the scale is
-        // pinned to 1.0 whenever foveation is on, so this is the only foveated log.)
-        RC_LOGI("VR stream: foveated %s, encoding %ux%u per eye (scaled from %ux%u, fovea %.2f, periphery %.2f, requested %.2f)",
-                gazeSource,
-                codedEyeW, codedEyeH, cfg.foveatedEyeWidth, cfg.foveatedEyeHeight, cfg.foveaSize,
-                cfg.foveaPeriphery, cfg.foveaPeripheryRequested);
+        if (cfg.foveatedEyeWidth > 0) {
+            // Task 4.2b: the periphery is whatever the config actually built with (already
+            // decode-budget capped); the requested value shows what the budget trimmed.
+            // (There is no "scaled frame pauses foveation" state anymore: the scale is
+            // pinned to 1.0 whenever foveation is on, so this is the only foveated log.)
+            RC_LOGI("VR stream: foveated %s, encoding %ux%u per eye (scaled from %ux%u, fovea %.2f, periphery %.2f, requested %.2f)",
+                    gazeSource,
+                    codedEyeW, codedEyeH, cfg.eyeWidth, cfg.eyeHeight, cfg.foveaSize,
+                    cfg.foveaPeriphery, cfg.foveaPeripheryRequested);
+        } else {
+            RC_LOGI("VR stream: foveated QP-only %s, encoding %ux%u per eye (fovea %.2f, periphery %.2f, requested %.2f)",
+                    gazeSource,
+                    codedEyeW, codedEyeH, cfg.foveaSize,
+                    cfg.foveaPeriphery, cfg.foveaPeripheryRequested);
+        }
     }
     const char* profileName = cfg.profile == rc::StreamProfile::LowLatency ? "latency-first"
                               : cfg.profile == rc::StreamProfile::Quality  ? "quality-first"
@@ -2765,6 +3201,9 @@ void ClientSession::StartVr() {
         if (!m_replaced.load(std::memory_order_relaxed)) bridge.SetHeadsetConnected(false);
         return;
     }
+    // Seed the newly adopted stream with the current live gaze winner. The start-time
+    // externalEyes snapshot above never latches which source SetGaze may receive later.
+    ReevaluateEyeGaze(rc::NowNs());
     if (needsRestart) {
         SendControl({{"type", rc::msg::kNotice},
                      {"level", "warning"},
@@ -2839,6 +3278,11 @@ void ClientSession::StopVr() {
         m_decodeBoundSinceNs = 0;
         m_decodeProfileHoldUntilNs = 0;
         m_lastFramesLostSent = 0;
+        // AUTO dynamic governor (rc/stream_governor.h): the next stream starts from the
+        // rung defaults; re-publish the overrides on its first stats tick.
+        m_governorAppliedQpFloor = 0;
+        m_governorAppliedRateGate = false;
+        m_governorAppliedQueueMs = 0.0;
     }
     if (!old) return;
     // R32 P0-3: Quiet is synchronous (flags + wake-ups only), the joins move to the retire pool.
@@ -2879,21 +3323,38 @@ void ClientSession::LaunchSteamVr() {
         }
     }
     bool arm = true;
+    int64_t prevLaunchNs = 0;
     {
         std::lock_guard lock(m_mutex);
         // Re-check the live stream state under m_mutex: a stale m_vrState == "running"
         // (StopVr does not reset it) must not skip arming the launch timeout.
         if (m_vr && m_vr->Running()) arm = false;
-        else m_steamVrLaunchNs = rc::NowNs();
+        else {
+            prevLaunchNs = m_steamVrLaunchNs;
+            m_steamVrLaunchNs = rc::NowNs();
+        }
     }
     if (arm) NotifyVrState("launching", "steamvr", "");
     if (auto stream = VrOf()) stream->RequestKeyframe();
+    // A compositor that has not appeared yet during a launch still inside its grace period is
+    // not evidence of a dead SteamVR; one missing outside it is (see the compositor watchdog in
+    // _tick): SteamVR is up with no vrcompositor, so restart instead of waiting out the 90 s.
+    const bool compositorStillStarting = prevLaunchNs != 0 && rc::NowNs() - prevLaunchNs < 15'000'000'000LL;
     if (!steamvr::IsRunning()) {
         steamvr::Launch();
-    } else if (App::Get().Bridge().ActiveProducer() != rcvr::ProducerKind::SteamVR) {
-        // SteamVR is running without our HMD (started before the headset connected
-        // or with another driver): restart so it picks up RinCast.
+    } else if (App::Get().Bridge().ActiveProducer() != rcvr::ProducerKind::SteamVR ||
+               (arm && !steamvr::IsCompositorRunning() && !compositorStillStarting)) {
+        // SteamVR is running without our HMD (started before the headset connected or with
+        // another driver), or with its compositor gone after a stall: retire VR threads before
+        // restarting so none touch the bridge shared memory or keyed mutex during SteamVR
+        // teardown (S1-01).
+        StopVr();
+        if (!RetirePool::Global().WaitIdle(kRetireWaitMs))
+            RC_LOGW("SteamVR restart: a stream thread is still running after %d ms, the runtime is restarted anyway",
+                    kRetireWaitMs);
         steamvr::Restart();
+        if (m_closed.load(std::memory_order_acquire)) return;
+        StartVr();
     }
 }
 
@@ -2946,6 +3407,7 @@ void ClientSession::UpdateAudio() {
     // queue (input included) waits with it.
     Retire(std::move(oldAudio));
     Retire(std::move(oldMic));
+    if (m_closed.load(std::memory_order_acquire) || m_replaced.load(std::memory_order_relaxed)) return;
     audio::RestoreDefaults();
 
     // "Also play on this PC" keeps the user's speakers: capture the default device instead.

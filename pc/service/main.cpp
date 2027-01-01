@@ -21,6 +21,7 @@
 
 #include "autostart_policy.h"
 #include "pipe_reconnect_policy.h"
+#include "service_protocol.h"
 
 namespace {
 
@@ -101,12 +102,27 @@ DWORD WINAPI ServiceCtrlHandler(DWORD control, DWORD eventType, LPVOID /*eventDa
     }
 }
 
-HANDLE CreateChildJobObject() {
+// outErr carries the real failure reason back to the caller: this function logs and closes handles
+// before returning, and both clobber the thread's last-error, so ServiceMain cannot read it there.
+HANDLE CreateChildJobObject(DWORD* outErr = nullptr) {
+    if (outErr) *outErr = NO_ERROR;
     HANDLE job = CreateJobObjectW(nullptr, nullptr);
-    if (!job) return nullptr;
+    if (!job) {
+        const DWORD err = GetLastError();
+        if (outErr) *outErr = err;
+        wchar_t msg[160]{};
+        swprintf_s(msg, L"[ERROR] RinCastService: CreateJobObjectW failed (err=%lu)\n", err);
+        OutputDebugStringW(msg);
+        return nullptr;
+    }
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION info{};
     info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &info, sizeof(info))) {
+        const DWORD err = GetLastError();
+        if (outErr) *outErr = err;
+        wchar_t msg[160]{};
+        swprintf_s(msg, L"[ERROR] RinCastService: SetInformationJobObject(KILL_ON_JOB_CLOSE) failed (err=%lu)\n", err);
+        OutputDebugStringW(msg);
         CloseHandle(job);
         return nullptr;
     }
@@ -148,10 +164,16 @@ bool QueryConsoleUserInfo(DWORD sessionId, std::wstring& outSid, std::filesystem
     return !outSid.empty() && !outPipeInfoPath.empty();
 }
 
-// Creates Global\RinCast.Streamer.Stop with explicit SDDL granting SYNCHRONIZE | EVENT_MODIFY_STATE
-// (0x00100002) to the specific logged-in user SID so medium-IL RinCast Streamer can open and wait on it.
+// Creates Global\RinCast.Streamer.Stop with explicit SDDL granting SYNCHRONIZE (0x00100000) only
+// to the specific logged-in user SID so medium-IL RinCast Streamer can wait on it without being
+// able to signal it from an unrelated unprivileged process.
+//
+// D:P (protected) matters as much as the ACEs: without it the DACL also inherits the ACEs on
+// \BaseNamedObjects, which grant LocalService and NetworkService GENERIC_WRITE - i.e.
+// EVENT_MODIFY_STATE. Any NetworkService process could then signal a shutdown and the Streamer
+// would exit on kCmdServiceStop.
 HANDLE CreateUserStreamerStopEvent(const std::wstring& userSid) {
-    const std::wstring sddl = L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100002;;;" + userSid + L")";
+    const std::wstring sddl = L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100000;;;" + userSid + L")";
     PSECURITY_DESCRIPTOR sd = nullptr;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sd, nullptr)) {
         return nullptr;
@@ -160,6 +182,35 @@ HANDLE CreateUserStreamerStopEvent(const std::wstring& userSid) {
     HANDLE ev = CreateEventW(&sa, TRUE, FALSE, kStreamerStopEventName);
     if (ev && GetLastError() == ERROR_ALREADY_EXISTS) {
         OutputDebugStringW(L"[WARN] RinCastService: Streamer stop event already existed; refreshing per-user DACL\n");
+        BOOL daclPresent = FALSE, daclDefaulted = FALSE;
+        PACL dacl = nullptr;
+        if (GetSecurityDescriptorDacl(sd, &daclPresent, &dacl, &daclDefaulted) && daclPresent && dacl) {
+            SetSecurityInfo(ev, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, dacl, nullptr);
+        }
+    }
+    if (ev) ResetEvent(ev);
+    LocalFree(sd);
+    return ev;
+}
+
+// Global\RinCast.Capture.Stop is only ever waited on by SYSTEM - this service and RinCast Capture,
+// which opens it with SYNCHRONIZE - so it needs no ACE for anybody else and GA already covers
+// SYSTEM. It used to be created with lpEventAttributes == nullptr, which hands it the creator's
+// default SD plus the ACEs inherited from \BaseNamedObjects, including GENERIC_WRITE for
+// LocalService and NetworkService. D:P stops the inheritance.
+HANDLE CreateCaptureStopEvent() {
+    const wchar_t* sddl = L"D:P(A;;GA;;;SY)(A;;GA;;;BA)";
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sd, nullptr)) {
+        OutputDebugStringW(L"[WARN] RinCastService: could not build the capture stop event DACL\n");
+        return nullptr;
+    }
+    SECURITY_ATTRIBUTES sa{sizeof(sa), sd, FALSE};
+    HANDLE ev = CreateEventW(&sa, TRUE, FALSE, kCaptureStopEventName);
+    if (ev && GetLastError() == ERROR_ALREADY_EXISTS) {
+        // An event left over from an older build still carries the inherited DACL; SYSTEM has GA and
+        // therefore WRITE_DAC, so refreshing it here is what makes the tightening take effect.
+        OutputDebugStringW(L"[WARN] RinCastService: capture stop event already existed; refreshing DACL\n");
         BOOL daclPresent = FALSE, daclDefaulted = FALSE;
         PACL dacl = nullptr;
         if (GetSecurityDescriptorDacl(sd, &daclPresent, &dacl, &daclDefaulted) && daclPresent && dacl) {
@@ -185,9 +236,25 @@ bool HasReparsePointInPath(const std::filesystem::path& target) {
 
 // Writes %LOCALAPPDATA%\RinCast\capture-pipe.json with ACL restricted to SYSTEM, Admins, and the user SID
 // so pipe name + nonce never appear in process command lines (PEB/WMI).
-bool WritePipeInfoFile(const std::filesystem::path& path, const std::wstring& userSid, const std::wstring& pipeName,
-                       const std::wstring& nonceHex, DWORD capturePid) {
-    if (path.empty() || userSid.empty()) return false;
+// Impersonates the target user token around filesystem operations so reparse-point/TOCTOU races inside
+// user-writable %LOCALAPPDATA% can never execute a MoveFileExW under LocalSystem privileges.
+bool WritePipeInfoFile(DWORD sessionId, const std::filesystem::path& path, const std::wstring& userSid,
+                       const std::wstring& pipeName, const std::wstring& nonceHex, DWORD capturePid) {
+    if (path.empty() || userSid.empty() || sessionId == 0xFFFFFFFF) return false;
+    HANDLE userToken = nullptr;
+    if (!WTSQueryUserToken(sessionId, &userToken) || !userToken) return false;
+    if (!ImpersonateLoggedOnUser(userToken)) {
+        CloseHandle(userToken);
+        return false;
+    }
+    struct RevertGuard {
+        HANDLE token;
+        ~RevertGuard() {
+            RevertToSelf();
+            CloseHandle(token);
+        }
+    } revert{userToken};
+
     if (HasReparsePointInPath(path.parent_path()) || HasReparsePointInPath(path)) return false;
     std::error_code ec;
     std::filesystem::create_directories(path.parent_path(), ec);
@@ -245,8 +312,31 @@ bool WritePipeInfoFile(const std::filesystem::path& path, const std::wstring& us
     return true;
 }
 
-void DeletePipeInfoFile(const std::filesystem::path& path) {
+// Mirrors WritePipeInfoFile's impersonation: capture-pipe.json lives in a user-writable directory,
+// so a check-then-act performed with LocalSystem privileges can be raced by the owner of that
+// directory. When the session is already gone there is no token to impersonate - and no logged-in
+// user left to race us either - so the delete falls back to SYSTEM with the same reparse checks
+// rather than leaving the pipe name and nonce on disk.
+void DeletePipeInfoFile(DWORD sessionId, const std::filesystem::path& path) {
     if (path.empty()) return;
+    HANDLE userToken = nullptr;
+    bool impersonating = false;
+    if (sessionId != 0xFFFFFFFF && WTSQueryUserToken(sessionId, &userToken) && userToken) {
+        impersonating = ImpersonateLoggedOnUser(userToken) != FALSE;
+        if (!impersonating) {
+            CloseHandle(userToken);
+            userToken = nullptr;
+        }
+    }
+    struct RevertGuard {
+        HANDLE token;
+        ~RevertGuard() {
+            if (!token) return;
+            RevertToSelf();
+            CloseHandle(token);
+        }
+    } revert{impersonating ? userToken : nullptr};
+
     if (HasReparsePointInPath(path.parent_path()) || HasReparsePointInPath(path)) return;
     DeleteFileW(path.c_str());
 }
@@ -264,7 +354,12 @@ bool ReadUserStartWithWindows(const std::filesystem::path& settingsPath, bool fa
                         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
         if (f != INVALID_HANDLE_VALUE) break;
         const DWORD err = GetLastError();
-        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return true;
+        // "We could not read the user's choice" must not be reported as "the user chose yes", which
+        // is what this branch used to do: after a user turned autostart off, a settings.json that
+        // went missing (profile reset, cleanup tool, a failed write) re-enabled it and the service
+        // relaunched the Streamer against their last explicit choice. Same answer as the size and
+        // parse failures below - respect the last value we did manage to read.
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return fallbackValue;
         if (err != ERROR_SHARING_VIOLATION && err != ERROR_ACCESS_DENIED) return fallbackValue;
         Sleep(10);
     }
@@ -281,7 +376,7 @@ bool ReadUserStartWithWindows(const std::filesystem::path& settingsPath, bool fa
     const ULONGLONG fileSize = (ULONGLONG(bhfi.nFileSizeHigh) << 32) | bhfi.nFileSizeLow;
     if (fileSize == 0 || fileSize > kMaxSettingsBytes) {
         CloseHandle(f);
-        return true;
+        return fallbackValue;
     }
 
     std::string content(size_t(fileSize), '\0');
@@ -323,6 +418,7 @@ bool LaunchCaptureHostInSession(DWORD sessionId, HANDLE jobObject, const std::ws
                                 DWORD& outPid) {
     outProcess = nullptr;
     outPid = 0;
+    if (!jobObject) return false;
     const std::filesystem::path dir = ExeDir();
     const std::filesystem::path exe = dir / L"RinCast Capture.exe";
     if (!std::filesystem::exists(exe)) return false;
@@ -365,7 +461,17 @@ bool LaunchCaptureHostInSession(DWORD sessionId, HANDLE jobObject, const std::ws
     CloseHandle(childToken);
     if (!ok) return false;
 
-    if (jobObject) AssignProcessToJobObject(jobObject, pi.hProcess);
+    if (jobObject && !AssignProcessToJobObject(jobObject, pi.hProcess)) {
+        const DWORD err = GetLastError();
+        wchar_t msg[160]{};
+        swprintf_s(msg, L"[ERROR] RinCastService: AssignProcessToJobObject failed for RinCast Capture (err=%lu)\n",
+                   err);
+        OutputDebugStringW(msg);
+        TerminateProcess(pi.hProcess, 1);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        return false;
+    }
     ResumeThread(pi.hThread);
     CloseHandle(pi.hThread);
     outProcess = pi.hProcess;
@@ -375,6 +481,7 @@ bool LaunchCaptureHostInSession(DWORD sessionId, HANDLE jobObject, const std::ws
 
 bool LaunchUserStreamerInSession(DWORD sessionId, HANDLE jobObject, HANDLE& outProcess) {
     outProcess = nullptr;
+    if (!jobObject) return false;
     const std::filesystem::path dir = ExeDir();
     const std::filesystem::path exe = dir / L"RinCast Streamer.exe";
     if (!std::filesystem::exists(exe)) return false;
@@ -408,7 +515,17 @@ bool LaunchUserStreamerInSession(DWORD sessionId, HANDLE jobObject, HANDLE& outP
     CloseHandle(primaryToken);
     if (!ok) return false;
 
-    if (jobObject) AssignProcessToJobObject(jobObject, pi.hProcess);
+    if (jobObject && !AssignProcessToJobObject(jobObject, pi.hProcess)) {
+        const DWORD err = GetLastError();
+        wchar_t msg[160]{};
+        swprintf_s(msg, L"[ERROR] RinCastService: AssignProcessToJobObject failed for RinCast Streamer (err=%lu)\n",
+                   err);
+        OutputDebugStringW(msg);
+        TerminateProcess(pi.hProcess, 1);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        return false;
+    }
     ResumeThread(pi.hThread);
     CloseHandle(pi.hThread);
     outProcess = pi.hProcess;
@@ -417,11 +534,27 @@ bool LaunchUserStreamerInSession(DWORD sessionId, HANDLE jobObject, HANDLE& outP
 
 void StopChildrenParallel(HANDLE& userProcess, HANDLE streamerStopEvent, HANDLE& captureProcess,
                           HANDLE captureStopEvent) {
-    if (userProcess && streamerStopEvent) SetEvent(streamerStopEvent);
+    // Share one budget across both children, and keep the force-kill waits inside it. SCM's grace
+    // is 30s and ServiceCtrlHandler reports a 28s waitHint; the force-kill waits used to sit after
+    // the 18s deadline, giving a 22s worst case with only ~6s of margin at exactly the moment
+    // (shutdown, logoff) when the disk and CPU are most contended.
+    const ULONGLONG startMs = GetTickCount64();
+    const ULONGLONG deadline = startMs + 16000;      // cooperative exit
+    const ULONGLONG killDeadline = startMs + 20000;  // plus two TerminateProcess waits of <=2s
+
+    // Ask Streamer to exit first so it can flush ReleaseAll() through CaptureHost before CaptureHost stops.
+    if (userProcess && streamerStopEvent) {
+        SetEvent(streamerStopEvent);
+        const ULONGLONG drainDeadline = std::min<ULONGLONG>(deadline, GetTickCount64() + 4000);
+        const ULONGLONG now = GetTickCount64();
+        const DWORD waitMs = now < drainDeadline ? DWORD(drainDeadline - now) : 0;
+        if (waitMs > 0 && WaitForSingleObject(userProcess, waitMs) == WAIT_OBJECT_0) {
+            CloseHandle(userProcess);
+            userProcess = nullptr;
+        }
+    }
     if (captureProcess && captureStopEvent) SetEvent(captureStopEvent);
 
-    // Share a single 18s budget across both children so total service stop stays well under SCM's 30s grace.
-    const ULONGLONG deadline = GetTickCount64() + 18000;
     while (userProcess || captureProcess) {
         HANDLE waits[2]{};
         DWORD count = 0;
@@ -442,13 +575,16 @@ void StopChildrenParallel(HANDLE& userProcess, HANDLE streamerStopEvent, HANDLE&
         }
     }
 
-    auto forceKill = [](HANDLE& proc, const wchar_t* name) {
+    auto forceKill = [&killDeadline](HANDLE& proc, const wchar_t* name) {
         if (!proc) return;
         wchar_t msg[160]{};
-        swprintf_s(msg, L"[WARN] RinCastService: %ls did not exit in 18s; calling TerminateProcess\n", name);
+        swprintf_s(msg, L"[WARN] RinCastService: %ls did not exit in 16s; calling TerminateProcess\n", name);
         OutputDebugStringW(msg);
         TerminateProcess(proc, 0);
-        WaitForSingleObject(proc, 2000);
+        const ULONGLONG nowMs = GetTickCount64();
+        if (nowMs < killDeadline) {
+            WaitForSingleObject(proc, DWORD(std::min<ULONGLONG>(2000, killDeadline - nowMs)));
+        }
         CloseHandle(proc);
         proc = nullptr;
     };
@@ -466,12 +602,23 @@ void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
     ReportStatus(SERVICE_START_PENDING, NO_ERROR, 3000);
 
     g_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    const DWORD stopEventErr = g_stopEvent ? NO_ERROR : GetLastError();
     g_sessionEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    HANDLE captureStopEvent = CreateEventW(nullptr, TRUE, FALSE, kCaptureStopEventName);
+    const DWORD sessionEventErr = g_sessionEvent ? NO_ERROR : GetLastError();
+    HANDLE captureStopEvent = CreateCaptureStopEvent();
     HANDLE streamerStopEvent = nullptr;  // Created per-user SID with explicit SDDL.
-    HANDLE jobObject = CreateChildJobObject();
-    if (!g_stopEvent || !g_sessionEvent) {
-        const DWORD err = GetLastError();
+    DWORD jobErr = NO_ERROR;
+    HANDLE jobObject = CreateChildJobObject(&jobErr);
+    if (!jobObject) {
+        OutputDebugStringW(L"[ERROR] RinCastService: child Job Object unavailable; stopping so SCM can recover\n");
+    }
+    if (!g_stopEvent || !g_sessionEvent || !jobObject) {
+        // Every error was captured where it happened. Reading GetLastError() here instead reported
+        // whatever CreateChildJobObject's logging and the OutputDebugStringW above left behind -
+        // usually ERROR_SUCCESS, which the old ternary then turned into a meaningless
+        // ERROR_GEN_FAILURE in the event log and in the SCM's view of why the service stopped.
+        DWORD err = !g_stopEvent ? stopEventErr : (!g_sessionEvent ? sessionEventErr : jobErr);
+        if (!err) err = ERROR_GEN_FAILURE;
         if (g_stopEvent) {
             CloseHandle(g_stopEvent);
             g_stopEvent = nullptr;
@@ -508,6 +655,11 @@ void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
     std::filesystem::path activePipeInfoPath;
     bool pipeInfoDirty = false;
     bool lastStartWithWindows = true;
+    bool userQuitStreamer = false;
+    // Not redeclared here on purpose: rc_ipc::kExitUserQuit in pc/common/service_protocol.h is the
+    // single source of truth shared with the Streamer's `return` in RunStreamer(). Two copies of
+    // the constant would let the service read a deliberate tray Quit as a crash and relaunch the
+    // Streamer against the user's wishes, with nothing in the log to explain it.
 
     auto rotatePipeSecrets = [&] {
         pipeName = L"RinCast.Capture." + RandomHex16();
@@ -526,7 +678,7 @@ void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
             captureProcess || userProcess || streamerStopEvent || !activePipeInfoPath.empty());
         if (action == rc_ipc::ServiceSessionAction::Teardown) {
             StopChildrenParallel(userProcess, streamerStopEvent, captureProcess, captureStopEvent);
-            DeletePipeInfoFile(activePipeInfoPath);
+            DeletePipeInfoFile(activeSessionId, activePipeInfoPath);
             if (streamerStopEvent) {
                 CloseHandle(streamerStopEvent);
                 streamerStopEvent = nullptr;
@@ -537,13 +689,16 @@ void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
             activePipeInfoPath.clear();
             pipeInfoDirty = false;
             lastStartWithWindows = true;
+            userQuitStreamer = false;
             pipeName.clear();
             nonceHex.clear();
             captureBackoffMs = userBackoffMs = 1000;
             nextCaptureAttemptMs = nextUserAttemptMs = 0;
         } else if (action == rc_ipc::ServiceSessionAction::SwitchSession) {
             StopChildrenParallel(userProcess, streamerStopEvent, captureProcess, captureStopEvent);
-            DeletePipeInfoFile(activePipeInfoPath);
+            // activeSessionId is still the outgoing session here, which is the one that owns
+            // activePipeInfoPath - the token we need to impersonate for the delete.
+            DeletePipeInfoFile(activeSessionId, activePipeInfoPath);
             if (streamerStopEvent) {
                 CloseHandle(streamerStopEvent);
                 streamerStopEvent = nullptr;
@@ -553,11 +708,12 @@ void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
             activeUserSid = userSid;
             activePipeInfoPath = pipeInfoPath;
             lastStartWithWindows = true;
+            userQuitStreamer = false;
             streamerStopEvent = CreateUserStreamerStopEvent(activeUserSid);
             rotatePipeSecrets();
             // Write pipe secrets before launching Streamer so it configures CaptureHost
             // even if Capture's first launch attempt fails and retries later.
-            pipeInfoDirty = !WritePipeInfoFile(activePipeInfoPath, activeUserSid, pipeName, nonceHex, 0);
+            pipeInfoDirty = !WritePipeInfoFile(activeSession, activePipeInfoPath, activeUserSid, pipeName, nonceHex, 0);
             if (pipeInfoDirty) {
                 OutputDebugStringW(L"[WARN] RinCastService: initial WritePipeInfoFile failed\n");
             }
@@ -570,10 +726,12 @@ void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
             if (LaunchCaptureHostInSession(activeSession, jobObject, pipeName, nonceHex, activeUserSid,
                                            captureProcess, capturePid)) {
                 captureStartMs = nowMs;
-                bool wrotePipeInfo = WritePipeInfoFile(activePipeInfoPath, activeUserSid, pipeName, nonceHex, capturePid);
+                bool wrotePipeInfo =
+                    WritePipeInfoFile(activeSession, activePipeInfoPath, activeUserSid, pipeName, nonceHex, capturePid);
                 if (!wrotePipeInfo) {
                     Sleep(50);
-                    wrotePipeInfo = WritePipeInfoFile(activePipeInfoPath, activeUserSid, pipeName, nonceHex, capturePid);
+                    wrotePipeInfo = WritePipeInfoFile(activeSession, activePipeInfoPath, activeUserSid, pipeName,
+                                                      nonceHex, capturePid);
                 }
                 pipeInfoDirty = !wrotePipeInfo;
             } else {
@@ -583,7 +741,7 @@ void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
         }
 
         if (pipeInfoDirty && userLoggedIn && !pipeName.empty()) {
-            if (WritePipeInfoFile(activePipeInfoPath, activeUserSid, pipeName, nonceHex, capturePid)) {
+            if (WritePipeInfoFile(activeSession, activePipeInfoPath, activeUserSid, pipeName, nonceHex, capturePid)) {
                 pipeInfoDirty = false;
             }
         }
@@ -595,7 +753,7 @@ void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
         if (userLoggedIn) lastStartWithWindows = startWithWindows;
 
         if (!userProcess && userLoggedIn) {
-            if (!startWithWindows) {
+            if (!startWithWindows || userQuitStreamer) {
                 userBackoffMs = 1000;
                 nextUserAttemptMs = 0;
             } else if (nowMs >= nextUserAttemptMs) {
@@ -649,16 +807,33 @@ void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
             nextCaptureAttemptMs = GetTickCount64() + captureBackoffMs;
             captureBackoffMs = std::min<DWORD>(captureBackoffMs * 2, 15000);
         } else if (usrIdx != 0xFFFFFFFF && res == WAIT_OBJECT_0 + usrIdx) {
+            DWORD exitCode = 0;
+            const bool gotExit = GetExitCodeProcess(userProcess, &exitCode) != FALSE;
             CloseHandle(userProcess);
             userProcess = nullptr;
-            if (GetTickCount64() - userStartMs > 30000) userBackoffMs = 1000;
-            nextUserAttemptMs = GetTickCount64() + userBackoffMs;
-            userBackoffMs = std::min<DWORD>(userBackoffMs * 2, 15000);
+            if (gotExit && exitCode == rc_ipc::kExitUserQuit) {
+                userQuitStreamer = true;
+                userBackoffMs = 1000;
+                nextUserAttemptMs = 0;
+                OutputDebugStringW(L"[INFO] RinCastService: user exited RinCast Streamer via tray Quit; suppressing auto-relaunch for this session\n");
+            } else {
+                // The exit code is the only evidence of why the Streamer went away, and 42 can also
+                // come out of a crash, so record both this and the "we could not read it" case.
+                wchar_t msg[160]{};
+                swprintf_s(msg,
+                           L"[WARN] RinCastService: RinCast Streamer exited (exitCode=%lu gotExit=%d); "
+                           L"relaunching with backoff\n",
+                           exitCode, int(gotExit));
+                OutputDebugStringW(msg);
+                if (GetTickCount64() - userStartMs > 30000) userBackoffMs = 1000;
+                nextUserAttemptMs = GetTickCount64() + userBackoffMs;
+                userBackoffMs = std::min<DWORD>(userBackoffMs * 2, 15000);
+            }
         }
     }
 
     StopChildrenParallel(userProcess, streamerStopEvent, captureProcess, captureStopEvent);
-    DeletePipeInfoFile(activePipeInfoPath);
+    DeletePipeInfoFile(activeSessionId, activePipeInfoPath);
     if (jobObject) CloseHandle(jobObject);
     if (streamerStopEvent) CloseHandle(streamerStopEvent);
     if (captureStopEvent) CloseHandle(captureStopEvent);
@@ -684,40 +859,59 @@ int InstallService() {
 
     SC_HANDLE svc = OpenServiceW(scm, kServiceName, SERVICE_CHANGE_CONFIG | SERVICE_START);
     if (svc) {
-        ChangeServiceConfigW(svc, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
-                             binPath.c_str(), nullptr, nullptr, nullptr, nullptr, nullptr, kDisplayName);
-    } else {
+        if (!ChangeServiceConfigW(svc, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
+                                  binPath.c_str(), nullptr, nullptr, nullptr, nullptr, nullptr, kDisplayName)) {
+            CloseServiceHandle(svc);
+            CloseServiceHandle(scm);
+            return 1;
+        }
+    } else if (GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST) {
         svc = CreateServiceW(scm, kServiceName, kDisplayName, SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS,
                              SERVICE_AUTO_START, SERVICE_ERROR_NORMAL, binPath.c_str(), nullptr, nullptr, nullptr,
                              nullptr, nullptr);
+    } else {
+        CloseServiceHandle(scm);
+        return 1;
     }
     if (!svc) {
         CloseServiceHandle(scm);
         return 1;
     }
 
+    bool ok = true;
+
     SERVICE_DESCRIPTIONW desc{};
     desc.lpDescription = const_cast<LPWSTR>(kDescription);
-    ChangeServiceConfig2W(svc, SERVICE_CONFIG_DESCRIPTION, &desc);
+    ok = (ChangeServiceConfig2W(svc, SERVICE_CONFIG_DESCRIPTION, &desc) != FALSE) && ok;
 
+    // Autostart must be ready right after logon. With SCM delayed-autostart the service (and the
+    // user Streamer it supervises) only came up 2-3 minutes into the session, which users
+    // experienced as "start with Windows is broken". The service idles cheaply until a user
+    // session appears, so register as plain AUTO_START - and set the flag explicitly to FALSE so
+    // upgrading an older install that registered TRUE flips it back.
     SERVICE_DELAYED_AUTO_START_INFO delayed{};
-    delayed.fDelayedAutostart = TRUE;
-    ChangeServiceConfig2W(svc, SERVICE_CONFIG_DELAYED_AUTO_START_INFO, &delayed);
+    delayed.fDelayedAutostart = FALSE;
+    ok = (ChangeServiceConfig2W(svc, SERVICE_CONFIG_DELAYED_AUTO_START_INFO, &delayed) != FALSE) && ok;
 
+    // SCM repeats the last action once cActions is exhausted, so a 10s third entry really meant
+    // "restart every 10 seconds for the next 24 hours". The failure that lands here most often is
+    // CreateChildJobObject returning nothing, i.e. handle or memory exhaustion - and retrying that
+    // six times a minute makes the pressure worse instead of better. The third restart now waits 60s
+    // and the counter resets after an hour, so a genuinely transient failure still recovers quickly.
     SC_ACTION actions[3] = {
         {SC_ACTION_RESTART, 3000},
-        {SC_ACTION_RESTART, 5000},
-        {SC_ACTION_RESTART, 10000},
+        {SC_ACTION_RESTART, 15000},
+        {SC_ACTION_RESTART, 60000},
     };
     SERVICE_FAILURE_ACTIONSW failure{};
-    failure.dwResetPeriod = 86400;
+    failure.dwResetPeriod = 3600;
     failure.cActions = 3;
     failure.lpsaActions = actions;
-    ChangeServiceConfig2W(svc, SERVICE_CONFIG_FAILURE_ACTIONS, &failure);
+    ok = (ChangeServiceConfig2W(svc, SERVICE_CONFIG_FAILURE_ACTIONS, &failure) != FALSE) && ok;
 
     CloseServiceHandle(svc);
     CloseServiceHandle(scm);
-    return 0;
+    return ok ? 0 : 1;
 }
 
 int ControlExistingService(bool start) {
@@ -762,6 +956,8 @@ int UninstallService() {
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
+    // r34 RI-08: restrict DLL search to app dir + System32 before any further load.
+    SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (argc >= 2) {
         if (_wcsicmp(argv[1], L"--install") == 0) return InstallService();
         if (_wcsicmp(argv[1], L"--uninstall") == 0) return UninstallService();

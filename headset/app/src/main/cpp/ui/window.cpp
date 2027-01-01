@@ -51,6 +51,22 @@ bool& SharedPlaceSteep() {
     return steep;
 }
 
+// The same, for the head's roll: a user lying on their side looks level, so `steep` alone left
+// every panel placed against the world's up and its text lying across their view. Kept beside
+// SharedPlaceSteep() rather than inside it so the two deadbands stay independent - a gaze can be
+// steep with the head upright, and the head can be rolled with the gaze level.
+ReclinedState& SharedPlaceReclined() {
+    static ReclinedState reclined;
+    return reclined;
+}
+
+bool UpdateSharedPlaceReclined(float headUpDotWorldUp) {
+    SharedPlaceReclined() = UpdateReclinedHysteresis(headUpDotWorldUp, SharedPlaceReclined());
+    return SharedPlaceReclined().reclined;
+}
+
+bool PlaceUsesHeadFrame() { return PlaceInHeadFrame(SharedPlaceSteep(), SharedPlaceReclined().reclined); }
+
 Pose Window::ChromePose() const {
     // The handle bar sits under the content; for curved windows it follows the
     // chord at the bottom centre.
@@ -64,6 +80,7 @@ bool WindowManager::Init(UiRenderer* ui, SceneRenderer* scene) {
     m_ui = std::make_unique<Ui>(*ui);
     g_chromeCache.clear();
     SharedPlaceSteep() = false;
+    SharedPlaceReclined() = {};
     g_faceSteep = false;
     return true;
 }
@@ -117,13 +134,24 @@ void WindowManager::PurgeRemoved() {
 Quat WindowManager::FaceTowards(const Vec3& position, const Vec3& target, const Quat* headOrientation) {
     // Window +Z faces the target, upright while that leaves it readable. A window above or below
     // the head (e.g. a user reclining or lying down) aligns its up vector with the head so text
-    // reads naturally without snapping edge-on.
+    // reads naturally without snapping edge-on. The head's own roll counts too: a user lying on
+    // their side has a level gaze, so the pitch test alone is false, and a world-up window would
+    // face them with its text turned 90 degrees across their view.
     const Vec3 delta = position - target;
     const Vec3 f = Length(delta) > 1e-5f
                        ? Normalize(delta)
                        : (headOrientation ? headOrientation->Rotate({0, 0, -1}) : Vec3{0, 0, -1});
     Vec3 up{0, 1, 0};
-    if (UpdateSteepHysteresis(std::fabs(f.y), g_faceSteep))
+    const bool steep = UpdateSteepHysteresis(std::fabs(f.y), g_faceSteep);
+    // Do not advance the shared reclined state here: FaceTowards runs once per placed panel, and
+    // feeding it a sample from this pose polluted the global the real per-frame feed owns. Read
+    // the shared state as the starting point and advance a local copy instead, so a non-reclined
+    // caller's pose is unchanged and the global keeps the frame's own decision.
+    const bool reclined = headOrientation
+                              ? UpdateReclinedHysteresis(HeadUpDotWorldUp(*headOrientation),
+                                                         SharedPlaceReclined()).reclined
+                              : SharedPlaceReclined().reclined;
+    if (PlaceInHeadFrame(steep, reclined))
         up = headOrientation ? headOrientation->Rotate({0, 1, 0}) : Vec3{0, 0, -1};
     if (std::fabs(Dot(f, up)) > 0.99f) {
         up = headOrientation ? headOrientation->Rotate({0, 0, -1}) : Vec3{0, 0, -1};
@@ -138,9 +166,14 @@ Pose WindowManager::PlaceInFront(const Pose& head, float distance, float yawOffs
     // lie down looking up/down (hysteresis 0.25f exit / 0.40f enter), so windows land directly in their current view.
     Vec3 fwd = head.Forward();
     const bool steep = UpdateSteepHysteresis(std::fabs(fwd.y), SharedPlaceSteep());
-    if (!steep) fwd.y = 0;
+    // Reclined is the other half of that: a head rolled far from upright - lying on a side - with
+    // a level gaze, which the pitch test cannot see. Either one places in the head's own frame, so
+    // the window lands square to the face (and its text reads the right way up) instead of square
+    // to the room. Both hystereses are shared, so the panels cannot disagree about which it is.
+    const bool headFrame = PlaceInHeadFrame(steep, UpdateSharedPlaceReclined(HeadUpDotWorldUp(head.orientation)));
+    if (!headFrame) fwd.y = 0;
     fwd = Normalize(fwd);
-    const Vec3 up = steep ? head.orientation.Rotate({0, 1, 0}) : Vec3{0, 1, 0};
+    const Vec3 up = headFrame ? head.orientation.Rotate({0, 1, 0}) : Vec3{0, 1, 0};
     const Quat yaw = Quat::AxisAngle(up, -yawOffsetDeg * kPi / 180.f);
     const Vec3 dir = yaw.Rotate(fwd);
     const float pitch = pitchDeg * kPi / 180.f;
@@ -222,10 +255,16 @@ WindowHit WindowManager::Raycast(const Vec3& origin, const Vec3& dir) {
 
 void WindowManager::Update(const HandRay hands[2], const Pose& head, float dt, float time, WindowHit hits[2]) {
     PurgeRemoved();
+    // Keep the shared posture state current for anything that places or turns a window this frame
+    // without being handed a head pose to feed it. Idempotent, so the placements that do have the
+    // head advance it themselves and cannot disagree with this.
+    UpdateSharedPlaceReclined(HeadUpDotWorldUp(head.orientation));
     for (int h = 0; h < 2; h++) hits[h] = hands[h].valid ? Raycast(hands[h].origin, hands[h].dir) : WindowHit{};
 
-    // Appear / disappear animations.
-    for (auto& w : m_windows) w->appear = Damp(w->appear, w->visible ? 1.f : 0.f, 14.f, dt);
+    // Visibility is immediate: hiding a menu over the streamed desktop used to fade and shrink it
+    // while switching from its sharp compositor layer to a translucent eye-buffer panel, which
+    // showed as a ghostly fade-out over the desktop. Menu/keyboard show/hide should snap cleanly.
+    for (auto& w : m_windows) w->appear = w->visible ? 1.f : 0.f;
 
     // ---- dragging (move / resize) ----
     if (m_drag.window) {
@@ -237,10 +276,21 @@ void WindowManager::Update(const HandRay hands[2], const Pose& head, float dt, f
             const float absPush = std::fabs(r.push);
             const float absResize = std::fabs(r.resize);
             if (absPush >= absResize && absPush > 0.15f) {
-                m_drag.distance = std::clamp(m_drag.distance + r.push * dt * 1.6f, 0.35f, 8.f);
+                m_drag.distance = std::clamp(m_drag.distance + r.push * dt * 1.6f, kDesktopLayoutDistMinM, kDesktopLayoutDistMaxM);
             } else if (w.resizable && absResize > absPush && absResize > 0.20f) {
                 const float factor = std::exp(r.resize * dt * 1.1f);
                 w.widthM = std::clamp(w.widthM * factor, w.minWidthM, w.maxWidthM);
+            }
+            // Pushing a window away and resizing it are both continuous, which leaves the hands
+            // nothing to feel. Crossing a grid line pulses the controller once, so the drag has
+            // steps in it while still landing anywhere between them (ui/window_detent_logic.h).
+            // Two calls, not one `||`: each has to advance its own carried index even when the
+            // other one is what pulsed.
+            const bool distanceDetent = DetentCrossed(m_drag.distance, kDetentDistanceStepM, m_drag.detentDistance);
+            const bool widthDetent = DetentCrossed(w.widthM, kDetentWidthStepM, m_drag.detentWidth);
+            if (distanceDetent || widthDetent) {
+                m_hapticPending = true;
+                m_hapticHand = m_drag.hand;
             }
             const Vec3 grab = r.origin + r.dir * m_drag.distance;
             // Windows always turn to face the head while dragged; only the keyboard's tilt
@@ -287,6 +337,12 @@ void WindowManager::Update(const HandRay hands[2], const Pose& head, float dt, f
                     const float oldH = w.HeightM();
                     w.widthM = Damp(w.widthM, width, 25.f, dt);
                     w.pose.position = w.pose.position + w.pose.orientation.Rotate({0, (oldH - w.HeightM()) / 2, 0});
+                    // The same grid the handle's stick resize pulses on, so dragging an edge and
+                    // pushing the stick feel alike.
+                    if (DetentCrossed(w.widthM, kDetentWidthStepM, m_drag.detentWidth)) {
+                        m_hapticPending = true;
+                        m_hapticHand = m_drag.hand;
+                    }
                 }
             }
         }
@@ -317,6 +373,10 @@ void WindowManager::Update(const HandRay hands[2], const Pose& head, float dt, f
                 const Vec3 level = Quat::AxisAngle({0, 0, 1}, w.roll).Rotate(local);
                 m_drag.angle0 = std::atan2(level.y, level.x);
                 m_drag.roll0 = w.roll;
+                // Seed both detent grids from where the drag starts, so the grab below is the only
+                // pulse until a grid line is actually crossed.
+                m_drag.detentDistance = DetentIndex(hit.distance, kDetentDistanceStepM);
+                m_drag.detentWidth = DetentIndex(w.widthM, kDetentWidthStepM);
                 m_hapticPending = true;
                 m_hapticHand = h;
                 break;
@@ -364,6 +424,10 @@ void WindowManager::Update(const HandRay hands[2], const Pose& head, float dt, f
         for (auto& w : m_windows)
             if (w->id == m_pressWindowId) pressWin = w.get();
         if (!pressWin || pressWin->removed || pressWin->kind != WindowKind::Ui || pressWin->twoHands || !pressWin->visible) {
+            // The press already belonged to a UI window that closed or hid before the trigger came
+            // up (e.g. a panel that closes on press). Keep m_pressHand until the release so that
+            // press cannot fall through and click a monitor or another window; only the window id
+            // is dropped, and the release / tracking-loss cleanup below clears m_pressHand.
             m_pressWindowId.clear();
             pressWin = nullptr;
         }
@@ -419,24 +483,32 @@ void WindowManager::Update(const HandRay hands[2], const Pose& head, float dt, f
                 }
         }
     }
-    // The press ends with its release event, so the very next press may land on another window.
-    if (m_pressHand >= 0 && hands[m_pressHand].triggerReleased) {
+    // The press ends with its release event (or tracking loss), so the next press may land elsewhere.
+    if (m_pressHand >= 0 && (hands[m_pressHand].triggerReleased || !hands[m_pressHand].valid)) {
         m_pressHand = -1;
         m_pressWindowId.clear();
     }
     // Windows that point for themselves get both hands, wherever they point: a press is theirs
-    // until it's let go.
+    // until it's let go. "Takes a press" means the press must have STARTED on this window, not
+    // merely that a trigger is down somewhere: a visible keyboard used to mark both hands as
+    // down whenever their triggers were held, and IsHandCapturedByUi() then told desktop mouse
+    // routing the keyboard owned the hand, so clicking a streamed desktop window stopped working
+    // for as long as the keyboard was on screen.
     for (auto& w : m_windows) {
         if (!w->twoHands) continue;
         for (int h = 0; h < 2; h++) {
             PointerState& p = w->hands[h];
             const bool over = !m_drag.window && hits[h].window == w.get() && hits[h].zone == HitZone::Content;
+            const bool valid = hands[h].valid;
             p.hovering = over;
             if (over) p.pos = {hits[h].uv.x * w->canvasW, hits[h].uv.y * w->canvasH};
             const bool wasDown = p.down;
-            p.down = hands[h].valid && hands[h].triggerDown;
-            p.pressed = over && hands[h].triggerPressed;
-            p.released = hands[h].triggerReleased || (wasDown && !p.down);  // (or the hand went away)
+            p.pressed = over && valid && hands[h].triggerPressed;
+            // Press is owned from a press that started over this canvas, and stays owned while the
+            // trigger is held even if the ray slides off it; a press started elsewhere (a desktop
+            // monitor) never becomes the keyboard's just because the ray crosses it on the way.
+            p.down = p.pressed || (wasDown && valid && hands[h].triggerDown);
+            p.released = valid ? ((wasDown || p.pressed) && hands[h].triggerReleased) : wasDown;
             p.scroll = 0;
         }
     }
@@ -463,6 +535,19 @@ void WindowManager::Update(const HandRay hands[2], const Pose& head, float dt, f
         }
     }
     (void)time;
+}
+
+bool WindowManager::IsHandCapturedByUi(int h) const {
+    if (h < 0 || h >= 2) return false;
+    if (m_pressHand == h) return true;
+    for (const auto& w : m_windows) {
+        // No visible check: the keyboard runs its twoHands loop even while hidden, so `down` is
+        // true only while a press that started on it is still held. A keyboard key that hides the
+        // keyboard on press (the close button) must not turn the rest of that same trigger press
+        // into a desktop click behind it; the release clears `down` and the capture ends.
+        if (w && !w->removed && w->twoHands && w->hands[h].down) return true;
+    }
+    return false;
 }
 
 void WindowManager::RenderChrome(Window& w, HitZone hover, bool dragging) {
@@ -635,10 +720,10 @@ void WindowManager::SortForDrawing(const Vec3& head) {
     // Keep last frame's visible order in place (PurgeRemoved already removes deleted pointers),
     // then append newly visible windows without per-frame heap allocations.
     m_order.erase(std::remove_if(m_order.begin(), m_order.end(),
-                                 [](Window* w) { return !w || w->removed || w->appear <= 0.01f; }),
+                                 [](Window* w) { return !w || w->removed || !w->visible || w->appear <= 0.01f; }),
                   m_order.end());
     for (auto& w : m_windows)
-        if (!w->removed && w->appear > 0.01f && std::find(m_order.begin(), m_order.end(), w.get()) == m_order.end())
+        if (!w->removed && w->visible && w->appear > 0.01f && std::find(m_order.begin(), m_order.end(), w.get()) == m_order.end())
             m_order.push_back(w.get());
     const size_t count = m_order.size();
     constexpr size_t kStackDistCap = 32;
@@ -668,11 +753,10 @@ void WindowManager::SortForDrawing(const Vec3& head) {
 void WindowManager::Draw(SceneRenderer& scene) {
     for (Window* w : m_order) {
         if (w->canvasLayer) continue;
-        const float s = 0.94f + 0.06f * w->appear;
         PanelDraw p;
         p.pose = w->pose;
-        p.width = w->widthM * s;
-        p.height = w->HeightM() * s;
+        p.width = w->widthM;
+        p.height = w->HeightM();
         p.radiusM = w->curveRadius;
         p.opacity = w->appear;
         if (w->kind == WindowKind::Ui) {
@@ -704,8 +788,8 @@ void WindowManager::Draw(SceneRenderer& scene) {
         if (w->showChrome && w->chromeRt.fbo && (w->movable || w->resizable)) {
             PanelDraw c;
             c.pose = w->ChromePose();
-            c.width = w->widthM * s;
-            c.height = w->ChromeHeightM() * s;
+            c.width = w->widthM;
+            c.height = w->ChromeHeightM();
             c.texture = w->chromeRt.color.id;
             c.opacity = w->appear;
             scene.Panel(c);

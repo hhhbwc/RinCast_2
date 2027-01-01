@@ -26,6 +26,10 @@ namespace rv {
 
 namespace {
 
+// The USB discovery loop drains at most this many announces per wake: an unbounded loop would
+// hold m_usbMutex, starve the LAN probe/recv path and block SetUsbNetwork/Stop.
+constexpr int kUsbDiscoveryBurst = 64;
+
 const char* SessionPath(const rc::NetAddress& address, bool usb, bool vpn, bool remote) {
     if (usb) return "usb";
     if (!address.valid()) return remote ? "remote" : vpn ? "vpn" : "unknown";
@@ -196,6 +200,10 @@ void Discovery::Run() {
     size_t sweepAt = 0;
     int64_t lastSweep = 0, lastBatch = 0;
     while (m_running) {
+        if (m_paused.load(std::memory_order_relaxed)) {
+            rc::SleepMs(150);
+            continue;
+        }
         const int64_t now = rc::NowNs();
         if (m_probeNow.exchange(false) || now - lastProbe > 2'000'000'000LL) {
             lastProbe = now;
@@ -226,7 +234,10 @@ void Discovery::Run() {
         {
             std::lock_guard lock(m_usbMutex);
             int n;
-            while (m_usbSocket.IsOpen() && (n = m_usbSocket.RecvFrom(buf, sizeof(buf), from, 0)) > 0) {
+            int burst = 0;
+            while (m_usbSocket.IsOpen() && burst < kUsbDiscoveryBurst &&
+                   (n = m_usbSocket.RecvFrom(buf, sizeof(buf), from, 0)) > 0) {
+                ++burst;
                 rc::DiscoveryAnnounce a;
                 if (!rc::ParseAnnounce(buf, size_t(n), a) || !from.IsLinkLocalV6()) continue;
                 DiscoveredPc pc;
@@ -242,6 +253,28 @@ void Discovery::Run() {
                 pc.lastSeenNs = rc::NowNs();
                 pc.viaUsb = true;
                 std::lock_guard pcs(m_mutex);
+                // Same 64-entry bound and 12 s expiry prune as the network branch: a forged/looping
+                // USB announce cannot grow the known-PC map without limit. Known entries refresh in place.
+                for (auto it = m_pcs.begin(); it != m_pcs.end();) {
+                    if (now - it->second.lastSeenNs > 12'000'000'000LL) it = m_pcs.erase(it);
+                    else ++it;
+                }
+                const auto knownUsb = m_pcs.find(pc.serverId);
+                if (knownUsb == m_pcs.end() && m_pcs.size() >= 64) {
+                    // Full: make room by evicting the oldest non-USB entry (expired ones were pruned
+                    // above). Fresh USB entries are never displaced by a competing USB probe.
+                    auto evict = m_pcs.end();
+                    int64_t oldestSeen = INT64_MAX;
+                    for (auto it = m_pcs.begin(); it != m_pcs.end(); ++it) {
+                        if (it->second.viaUsb) continue;
+                        if (it->second.lastSeenNs < oldestSeen) {
+                            oldestSeen = it->second.lastSeenNs;
+                            evict = it;
+                        }
+                    }
+                    if (evict == m_pcs.end()) continue;
+                    m_pcs.erase(evict);
+                }
                 m_pcs[pc.serverId] = pc;  // the cable wins over any network
             }
         }
@@ -327,7 +360,22 @@ void StreamClient::Connect(const ConnectTarget& target, const json& hello) {
     m_remote = !target.cloudSession.empty();
     m_vpn = !m_remote && target.viaVpn;
     m_usb = !m_remote && target.usbNetwork != 0;
-    m_thread = std::thread([this, target, hello] { Run(target, hello); });
+    m_thread = std::thread([this, target = ConnectTarget(target), hello = json(hello)]() mutable {
+        struct TargetWipeGuard {
+            ConnectTarget& t;
+            ~TargetWipeGuard() {
+                if (!t.connectSecret.empty()) {
+                    rc::crypto::Wipe(t.connectSecret.data(), t.connectSecret.size());
+                    t.connectSecret.clear();
+                }
+                if (!t.sessionToken.empty()) {
+                    rc::crypto::Wipe(t.sessionToken.data(), t.sessionToken.size());
+                    t.sessionToken.clear();
+                }
+            }
+        } capturedTargetGuard{target};
+        Run(target, std::move(hello));
+    });
 }
 
 void StreamClient::Disconnect() {
@@ -815,7 +863,9 @@ void StreamClient::SendFeedback() {
         const double decodeAvgMs = rxDiagDecodeSamples ? (rxDiagDecodeMs / rxDiagDecodeSamples) : 0.0;
         const double networkAvgMs = rxDiagNetworkSamples ? (rxDiagNetworkMs / rxDiagNetworkSamples) : 0.0;
         const double latencyAvgMs = rxDiagLatencySamples ? (rxDiagLatencyMs / rxDiagLatencySamples) : 0.0;
-        RC_LOGI("rc vr rx 1s: %.1f Mbps in, loss %.1f%% (%u frags lost of %u, FEC recovered %u), "
+        // 1 Hz volume: Debug under the PC log policy ("log.control"); it still reaches
+        // the file at the default full level. Format string untouched (contract-pinned).
+        RC_LOGD("rc vr rx 1s: %.1f Mbps in, loss %.1f%% (%u frags lost of %u, FEC recovered %u), "
                 "%u frames lost/s, queue %.1f ms, decode %.1f ms, net spread %.1f ms, total latency %.1f ms, "
                 "delayBase %s ms",
                 double(rxDiagBytes) * 8.0 / rxDiagSecs / 1e6, lossPct,
@@ -894,10 +944,30 @@ void SendWithPortGuesses(rc::UdpSocket& s, const rc::NetAddress& a, const std::v
     }
 }
 
+void WipeString(std::string& s) {
+    if (!s.empty()) {
+        rc::crypto::Wipe(s.data(), s.size());
+        s.clear();
+    }
+}
+
+template <class Fn>
+struct ScopeGuard {
+    Fn fn;
+    ~ScopeGuard() { fn(); }
+};
+template <class Fn>
+ScopeGuard(Fn) -> ScopeGuard<Fn>;
+
 }  // namespace
 
 void StreamClient::Run(ConnectTarget target, json hello) {
     ActiveClientThreadGuard threadGuard(this);
+    auto wipeTargetSecrets = [&target] {
+        WipeString(target.connectSecret);
+        WipeString(target.sessionToken);
+    };
+    ScopeGuard targetSecretsGuard{wipeTargetSecrets};
 #ifdef __ANDROID__
     setpriority(PRIO_PROCESS, gettid(), -10);  // best effort
 #endif
@@ -909,7 +979,7 @@ void StreamClient::Run(ConnectTarget target, json hello) {
         return;
     }
     m_socket.SetBuffers(4 << 20, 16 << 20);
-    m_socket.SetTos(0xB8);
+    m_socket.SetTos(0x88);
     // Over the cable, through its network: the default one (Wi-Fi) can't reach a link-local address.
 #ifdef __ANDROID__
     if (m_usb && !m_socket.BindToNetwork(target.usbNetwork)) RC_LOGW("USB network: couldn't bind the stream to it");
@@ -920,10 +990,12 @@ void StreamClient::Run(ConnectTarget target, json hello) {
         m_rvRegistered = false;
     }
 
-    const auto keys = rc::crypto::KeyPair::Generate();
+    auto keys = rc::crypto::KeyPair::Generate();
+    ScopeGuard secretKeyGuard{[&keys] { rc::crypto::Wipe(keys.secretKey.data(), keys.secretKey.size()); }};
     uint8_t nonceBytes[16];
     rc::RandomBytes(nonceBytes, sizeof(nonceBytes));
     const std::string nonce = rc::HexEncode(nonceBytes, sizeof(nonceBytes));
+    rc::crypto::Wipe(nonceBytes, sizeof(nonceBytes));
     hello["nonce"] = nonce;
     if (m_hasIdentity) {
         const auto id = rc::crypto::IdentityPublicKey(m_identity);
@@ -940,6 +1012,7 @@ void StreamClient::Run(ConnectTarget target, json hello) {
     hp.publicKey = keys.publicKey;
     hp.json = hello.dump(-1, ' ', false, json::error_handler_t::replace);
     const auto helloBytes = rc::BuildHandshake(hp);
+    std::string expectedWelcomeProof;
     // Remote sessions: tell the rendezvous where we can be reached; it passes that to the
     // PC (which punches toward us) and gives us the PC's addresses. Nothing is relayed.
     std::string registerMsg;
@@ -953,6 +1026,12 @@ void StreamClient::Run(ConnectTarget target, json hello) {
                                     {"candidates", ownCandidates}}
                                    .dump(-1, ' ', false, json::error_handler_t::replace);
     }
+    auto wipeHandshakeSecrets = [&] {
+        rc::crypto::Wipe(keys.secretKey.data(), keys.secretKey.size());
+        WipeString(registerMsg);
+        wipeTargetSecrets();
+    };
+    ScopeGuard handshakeSecretsGuard{wipeHandshakeSecrets};
     const char* pathLabel = HandshakePathLabel(m_usb, m_vpn, m_remote);
     RC_LOGI("Handshake start: path=%s target='%s' direct=%s rendezvous=%zu localPort=%u dualStack=%d", pathLabel,
             target.name.c_str(), target.direct.valid() ? target.direct.ToString().c_str() : "none",
@@ -1097,16 +1176,30 @@ void StreamClient::Run(ConnectTarget target, json hello) {
             RC_LOGW("Welcome proof mismatch from %s", from.ToString().c_str());
             continue;
         }
-        const auto sk = rc::crypto::DeriveSessionKeys(
-            keys.secretKey, reply.publicKey, keys.publicKey, reply.publicKey,
-            rc::SessionContext(nonce, JsonStrField(w, "nonce"), m_remote ? target.connectSecret : ""));
+        const std::string serverNonce = JsonStrField(w, "nonce");
+        // SessionContext() joins the nonces with '|'; a nonce carrying the separator (or
+        // control bytes) would make the KDF context ambiguous. Check before deriving.
+        if (!rc::SessionNonceSafe(nonce) || !rc::SessionNonceSafe(serverNonce)) {
+            RC_LOGW("Rejecting Welcome with malformed nonce from %s", from.ToString().c_str());
+            continue;
+        }
+        std::string context = rc::SessionContext(nonce, serverNonce, m_remote ? target.connectSecret : "");
+        auto sk = rc::crypto::DeriveSessionKeys(
+            keys.secretKey, reply.publicKey, keys.publicKey, reply.publicKey, context);
+        rc::crypto::Wipe(context.data(), context.size());
+        ScopeGuard skGuard{[&sk] {
+            rc::crypto::Wipe(sk.clientToServer.data(), sk.clientToServer.size());
+            rc::crypto::Wipe(sk.serverToClient.data(), sk.serverToClient.size());
+        }};
         if (!sk.valid) {
             RC_LOGW("Rejecting Welcome with low-order X25519 public key from %s", from.ToString().c_str());
             continue;
         }
         serverPublicKey = reply.publicKey;
+        if (m_remote) expectedWelcomeProof = rc::WelcomeProof(target.connectSecret, reply.publicKey, keys.publicKey);
         auto conn = std::make_unique<rc::Connection>(&m_socket, from, reply.sessionId, sk, false,
                                                      m_remote || m_vpn ? rc::kMaxDatagramWan : rc::kMaxDatagramLan);
+        rc::crypto::Wipe(keys.secretKey.data(), keys.secretKey.size());
         conn->SetControlHandler([this](const std::string& text) {
             try {
                 const json m = json::parse(text);
@@ -1130,6 +1223,7 @@ void StreamClient::Run(ConnectTarget target, json hello) {
                 connectedName.c_str(), from.ToString().c_str(), pathLabel, SessionPath(from, m_usb, m_vpn, m_remote),
                 sessionId, mtu, double(rc::NowNs() - start) / 1e6);
     }
+    wipeHandshakeSecrets();
 
 
     // ---- session ----
@@ -1185,8 +1279,8 @@ void StreamClient::Run(ConnectTarget target, json hello) {
                     if (m_remote) {
                         try {
                             const json wLate = json::parse(late.json);
-                            proofOk = JsonStrField(wLate, "proof") ==
-                                      rc::WelcomeProof(target.connectSecret, late.publicKey, keys.publicKey);
+                            proofOk = !expectedWelcomeProof.empty() &&
+                                      JsonStrField(wLate, "proof") == expectedWelcomeProof;
                         } catch (...) {
                             proofOk = false;
                         }

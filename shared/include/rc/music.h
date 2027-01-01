@@ -2,7 +2,9 @@
 // would be ~55 MB), and a mixer that fades tracks in, out and into each other.
 #pragma once
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -18,11 +20,15 @@ using TrackData = std::shared_ptr<const std::vector<uint8_t>>;
 // One Ogg Opus file in memory, decoded to 48 kHz stereo int16. Single stream, no CRC check.
 class OggOpusReader {
    public:
+    OggOpusReader() = default;
+    OggOpusReader(const OggOpusReader&) = delete;
+    OggOpusReader& operator=(const OggOpusReader&) = delete;
     bool Open(TrackData data);
     // Fills up to `frames` stereo frames; fewer only at the end of the track.
     int Read(int16_t* out, int frames);
     int64_t TotalFrames() const { return m_total; }
-    int64_t RemainingFrames() const { return m_eof ? 0 : m_total - m_emitted; }
+    // Never negative, even if a malformed final page left m_emitted past m_total.
+    int64_t RemainingFrames() const { return m_eof ? 0 : std::max<int64_t>(0, m_total - m_emitted); }
 
    private:
     bool NextPacket(std::vector<uint8_t>& packet);
@@ -52,7 +58,7 @@ class MusicMixer {
     void SetTracks(std::vector<TrackData> tracks, uint32_t seed);
     // Playing, or fading out to silence. Back on after that always starts another track.
     void SetActive(bool active) { m_active = active; }
-    void SetGain(float gain) { m_gain = gain; }
+    void SetGain(float gain) { m_gain = std::isfinite(gain) ? std::max(0.f, gain) : 1.f; }
     // Nothing playing and nothing wanted: the output can be closed.
     bool Idle() const { return m_idle; }
     int TrackCount();

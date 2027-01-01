@@ -130,7 +130,8 @@ inline constexpr uint8_t kMotionHeaderFailureMask = kMotionHeaderZeroWidth | kMo
 
 struct MotionDecodeResult {
     bool decoded = false;
-    uint8_t failureStage = 0;  // 0: ok/disabled, 1: short-header, 2: invalid-header, 3: invalid-runs
+    bool omitted = false;      // PC legally sent 0-byte motion payload (metadata.size() == at)
+    uint8_t failureStage = 0;  // 0: ok/disabled/omitted, 1: short-header, 2: invalid-header, 3: invalid-runs
     uint8_t headerFailure = 0;
     bool uploadMotion = false;
     MotionHeader header{};
@@ -147,6 +148,10 @@ inline MotionDecodeResult DecodeVrMotionMetadata(bool enabled, bool foveated, ui
     MotionDecodeResult res;
     if (!enabled) return res;
     const size_t at = sizeof(VrFrameMetadata) + (foveated ? sizeof(VrFoveationMetadata) : 0);
+    if (metadata.size() == at) {
+        res.omitted = true;
+        return res;
+    }
     if (metadata.size() < at + sizeof(MotionHeader)) {
         res.failureStage = 1;
         return res;
@@ -156,7 +161,8 @@ inline MotionDecodeResult DecodeVrMotionMetadata(bool enabled, bool foveated, ui
     if (!res.header.gridWidth) res.headerFailure |= kMotionHeaderZeroWidth;
     if (!res.header.gridHeight) res.headerFailure |= kMotionHeaderZeroHeight;
     if (!res.header.blockSize) res.headerFailure |= kMotionHeaderZeroBlock;
-    if (trackingTimestampNs <= res.header.previousTimestampNs)
+    if (trackingTimestampNs <= res.header.previousTimestampNs ||
+        trackingTimestampNs - res.header.previousTimestampNs > uint64_t(INT64_MAX))
         res.headerFailure |= kMotionHeaderNonAdvancingTimestamp;
     if (res.headerFailure) {
         res.failureStage = 2;
@@ -264,7 +270,8 @@ struct FrameGenerationStats {
     void Attempt() { ++attempts; }
     void Generated() { ++generated; }
     void Rejected(GenerationRejectReason reason) {
-        if (reason != GenerationRejectReason::None) rejected[size_t(reason)]++;
+        if (reason != GenerationRejectReason::None && size_t(reason) < rejected.size())
+            rejected[size_t(reason)]++;
     }
     void Record(const GenerationDecision& decision, bool drawSucceeded = true) {
         if (decision.quotaBlocked) ++quotaBlocked;

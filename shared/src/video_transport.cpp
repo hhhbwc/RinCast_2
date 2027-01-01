@@ -179,8 +179,17 @@ size_t VideoPacketizer::SendFrame(uint8_t streamId, VideoCodec codec, uint8_t fr
         return 0;
     }
     const size_t total = headerPrefix + bitstreamSize;
-    const size_t count = (total + fragPayload - 1) / fragPayload;
-    if (count > kMaxFragmentsPerFrame) {
+    // P0-2: never form total + fragPayload - 1 (wraps for total near SIZE_MAX, yielding
+    // count == 0 and skipping the fragment-limit check); also reject frameSize values that
+    // do not fit the uint32_t on the wire before computing the count.
+    if (total == 0 || total > std::numeric_limits<uint32_t>::max()) {
+        RC_LOGE("Video frame too large (%zu bytes > max %u)", total, unsigned(kMaxFragmentsPerFrame));
+        if (outWireBytes) *outWireBytes = 0;
+        m_lastBilledWireBytes = 0;
+        return 0;
+    }
+    const size_t count = VideoFragmentCountFor(fragPayload, total);
+    if (count == 0 || count > kMaxFragmentsPerFrame) {
         RC_LOGE("Video frame too large (%zu bytes, %zu fragments > max %u)", total, count,
                 unsigned(kMaxFragmentsPerFrame));
         if (outWireBytes) *outWireBytes = 0;
@@ -211,7 +220,9 @@ size_t VideoPacketizer::SendFrame(uint8_t streamId, VideoCodec codec, uint8_t fr
     h.fragmentCount = uint16_t(count);
     h.frameSize = uint32_t(total);
 
-    if (group && m_parity.size() != fragPayload) m_parity.resize(fragPayload);
+    if (group && (m_groupParity.size() != nParity || (nParity && m_groupParity[0].size() != fragPayload))) {
+        m_groupParity.assign(nParity, std::vector<uint8_t>(fragPayload));
+    }
     size_t sent = 0;
     // A datagram the socket refuses (send buffer full, SO_SNDTIMEO expired) never reaches
     // the path at all: the headset counts it as loss, while the sender's stats and the
@@ -273,6 +284,10 @@ size_t VideoPacketizer::SendFrame(uint8_t streamId, VideoCodec codec, uint8_t fr
                                    std::memory_order_relaxed);
         if (m_nextSendNs > NowNs() && !WaitDue(m_nextSendNs, false)) {
             RC_LOGD("Video pacing: stopping before frame %u (token-bucket wait)", frameIndex);
+            // P2-2: the frame never put a datagram on the wire; do not leave the frame's
+            // billing in the observability counters.
+            if (outWireBytes) *outWireBytes = 0;
+            m_lastBilledWireBytes = 0;
             return 0;
         }
         frameStartNs = NowNs();
@@ -323,17 +338,81 @@ size_t VideoPacketizer::SendFrame(uint8_t streamId, VideoCodec codec, uint8_t fr
     m_lastBurstSpreadNs = burstSpreadNs;  // test observability; 0 outside burst mode
     const size_t totalDatagrams = count + nParity;
 
-    for (size_t i = 0; i < count; i++) {
+    // Which data fragment the k-th data datagram of the frame carries. One FEC group per
+    // parity packet (VideoParityFragmentCount). With several of them and interleaving on,
+    // the frame is dealt row by row across the groups - the first member of every group,
+    // then the second of every group, and so on - and the parity packets follow them all.
+    // Wi-Fi loses datagrams in runs, and one XOR parity repairs exactly one missing member
+    // of its group. Sent in index order, a run of two takes both from the same group and
+    // nothing is repaired: measured 2027-01-01 on a PICO 4 over 70 min, 1190 fragments lost
+    // in runs of 2..186, 53 frames lost, 7 fragments repaired. Dealt across the groups, a
+    // run as long as the group count takes one member from each, and every one comes back.
+    // The receiver places fragments by index, so the order is the sender's alone, and a
+    // receiver of any version gets what it always got.
+    const bool interleave = nParity >= 2 && m_fecInterleave.load(std::memory_order_relaxed);
+    // The groups dealt across are nParity of them - full ones of `group` members and a last
+    // one of 2..group-1 - and then, when count % group == 1, a single fragment behind them.
+    // That one is no group (VideoParityFragmentCount grants it no parity) and goes last.
+    const size_t cols = interleave ? nParity : 1;
+    const size_t behind = interleave && count % group == 1 ? 1 : 0;
+    const size_t lastCols =
+        interleave ? std::min(count - (nParity - 1) * group - behind, size_t(group)) : size_t(group);
+    const size_t dealt = count - behind;
+    auto dataIndex = [&](size_t k) -> size_t {
+        if (!interleave) return k;
+        if (k >= dealt) return count - 1;
+        if (k < lastCols * cols) return (k / cols) + (k % cols) * group;  // a row every group has a member in
+        const size_t past = k - lastCols * cols;                           // a row the last group has no member for
+        const size_t span = cols - 1;
+        return lastCols + past / span + (past % span) * group;
+    };
+    // A frame cut short, by a stop or a refused datagram: unsent, as far as the caller knows.
+    auto abortFrame = [&]() -> size_t {
+        if (outWireBytes) *outWireBytes = 0;
+        m_lastBilledWireBytes = 0;
+        m_lastPartialSend = sent > 0;
+        return 0;
+    };
+    // Group g's parity packet. It costs the same wire time as a data datagram and goes out
+    // at the same pace. False: the frame was cut short.
+    auto sendParity = [&](size_t g) -> bool {
+        VideoParityHeader ph{};
+        ph.streamId = streamId;
+        ph.fecGroupSize = group;
+        ph.groupIndex = uint16_t(g);
+        ph.frameIndex = frameIndex;
+        ph.fragmentCount = uint16_t(count);
+        ph.lastFragmentSize = uint16_t(lastSize);
+        ph.frameSize = uint32_t(total);
+        if (paced && !burstTokens) {
+            if (!WaitDue(m_nextSendNs, false)) {
+                RC_LOGD("Video pacing: stopping mid-frame (%zu of %zu datagrams sent)", sent, count);
+                return false;
+            }
+            const int64_t now = NowNs();
+            if (m_nextSendNs < now - kPaceMaxDebtNs) m_nextSendNs = now - kPaceMaxDebtNs;
+        } else if (burstSpreadNs > 0 && sent > 0 && (sent % 24) == 0 && totalDatagrams > 0) {
+            const int64_t batchDueNs =
+                frameStartNs +
+                (burstSpreadNs * int64_t(std::min(sent, totalDatagrams))) / int64_t(totalDatagrams);
+            if (!WaitDue(batchDueNs, true)) {
+                return false;
+            }
+        }
+        if (send(PacketType::VideoParity, &ph, sizeof(ph), m_groupParity[g].data(), fragPayload)) sent++;
+        if (paced && !burstTokens) m_nextSendNs += int64_t(double(sizeof(ph) + fragPayload) * nsPerByte);
+        return true;
+    };
+
+    for (size_t k = 0; k < count; k++) {
+        const size_t i = dataIndex(k);
         const size_t offset = i * fragPayload;
         const size_t len = std::min(fragPayload, total - offset);
         h.fragmentIndex = uint16_t(i);
         if (paced && !burstTokens) {
             if (!WaitDue(m_nextSendNs, false)) {
                 RC_LOGD("Video pacing: stopping mid-frame (%zu of %zu datagrams sent)", sent, count);
-                if (outWireBytes) *outWireBytes = 0;
-                m_lastBilledWireBytes = 0;
-                m_lastPartialSend = sent > 0;
-                return 0;
+                return abortFrame();
             }
             // A big lag drops the extra debt (no burst after a stall); a small lag keeps it, so
             // the pacing rate is not eaten by the wake error.
@@ -345,69 +424,43 @@ size_t VideoPacketizer::SendFrame(uint8_t streamId, VideoCodec codec, uint8_t fr
             const int64_t batchDueNs =
                 frameStartNs + (burstSpreadNs * int64_t(std::min(sent, totalDatagrams))) / int64_t(totalDatagrams);
             if (!WaitDue(batchDueNs, true)) {
-                if (outWireBytes) *outWireBytes = 0;
-                m_lastBilledWireBytes = 0;
-                m_lastPartialSend = sent > 0;
-                return 0;
+                return abortFrame();
             }
         }
         if (!send(PacketType::Video, &h, sizeof(h), m_frame.data() + offset, len)) {
             // A refused data datagram means the headset cannot reassemble this frame.
             // Stop immediately so later fragments do not each wait out SO_SNDTIMEO, and
             // report the frame as unsent so VideoSender does not commit the index.
-            if (outWireBytes) *outWireBytes = 0;
-            m_lastBilledWireBytes = 0;
-            m_lastPartialSend = sent > 0;
+            abortFrame();
+            // P2-2: burst mode billed the whole frame to m_nextSendNs before the first
+            // fragment; if nothing left at all, give the debt back.
+            if (sent == 0 && burstTokens) ResetPacingDebtNs(NowNs());
             return 0;
         }
         sent++;
         if (paced && !burstTokens) m_nextSendNs += int64_t(double(sizeof(h) + len) * nsPerByte);
-        if (group) {
-            if ((i % group) == 0) {
-                std::memcpy(m_parity.data(), m_frame.data() + offset, len);
-                if (len < fragPayload) std::memset(m_parity.data() + len, 0, fragPayload - len);
-            } else {
-                XorInto(m_parity.data(), m_frame.data() + offset, len);
-            }
-            const bool groupEnd = ((i + 1) % group == 0) || (i + 1 == count);
-            if (groupEnd) {
-                VideoParityHeader ph{};
-                ph.streamId = streamId;
-                ph.fecGroupSize = group;
-                ph.groupIndex = uint16_t(i / group);
-                ph.frameIndex = frameIndex;
-                ph.fragmentCount = uint16_t(count);
-                ph.lastFragmentSize = uint16_t(lastSize);
-                ph.frameSize = uint32_t(total);
-                // Only send parity when the group has more than one member.
-                const size_t groupMembers = i - size_t(ph.groupIndex) * group + 1;
-                if (groupMembers > 1) {
-                    // Parity packets cost the same wire time as data ones and go out at the same pace.
-                    if (paced && !burstTokens) {
-                        if (!WaitDue(m_nextSendNs, false)) {
-                            RC_LOGD("Video pacing: stopping mid-frame (%zu of %zu datagrams sent)", sent, count);
-                            if (outWireBytes) *outWireBytes = 0;
-                            m_lastBilledWireBytes = 0;
-                            m_lastPartialSend = sent > 0;
-                            return 0;
-                        }
-                        const int64_t now = NowNs();
-                        if (m_nextSendNs < now - kPaceMaxDebtNs) m_nextSendNs = now - kPaceMaxDebtNs;
-                    } else if (burstSpreadNs > 0 && sent > 0 && (sent % 24) == 0 && totalDatagrams > 0) {
-                        const int64_t batchDueNs =
-                            frameStartNs +
-                            (burstSpreadNs * int64_t(std::min(sent, totalDatagrams))) / int64_t(totalDatagrams);
-                        if (!WaitDue(batchDueNs, true)) {
-                            if (outWireBytes) *outWireBytes = 0;
-                            m_lastBilledWireBytes = 0;
-                            m_lastPartialSend = sent > 0;
-                            return 0;
-                        }
-                    }
-                    if (send(PacketType::VideoParity, &ph, sizeof(ph), m_parity.data(), fragPayload)) sent++;
-                    if (paced && !burstTokens) m_nextSendNs += int64_t(double(sizeof(ph) + fragPayload) * nsPerByte);
+        if (nParity) {
+            // A lone fragment behind the groups (i / group == nParity) has no parity to feed.
+            if (size_t g = i / group; g < nParity) {
+                if (i % group == 0) {
+                    std::memcpy(m_groupParity[g].data(), m_frame.data() + offset, len);
+                    if (len < fragPayload) std::memset(m_groupParity[g].data() + len, 0, fragPayload - len);
+                } else {
+                    XorInto(m_groupParity[g].data(), m_frame.data() + offset, len);
+                }
+                // In index order a group's parity goes right behind its last member (and a
+                // group of one has none). Dealt across the groups, they all end in the last
+                // row, and their parity follows them all below.
+                const bool lastOfGroup = ((i + 1) % group == 0) || (i + 1 == count);
+                if (!interleave && lastOfGroup && (i + 1) % group != 1) {
+                    if (!sendParity(g)) return abortFrame();
                 }
             }
+        }
+    }
+    if (interleave) {
+        for (size_t g = 0; g < nParity; g++) {
+            if (!sendParity(g)) return abortFrame();
         }
     }
     if (frameStartNs) {
@@ -428,7 +481,7 @@ size_t VideoPacketizer::SendFrame(uint8_t streamId, VideoCodec codec, uint8_t fr
 void VideoReassembler::Reset() {
     std::lock_guard lock(m_mutex);
     m_pending.clear();
-    m_lastComplete = 0;
+    m_lastComplete.store(0, std::memory_order_release);
     m_hasComplete = false;
     m_lastCountedFrame = 0;
     m_hasCountedFrame = false;
@@ -444,7 +497,7 @@ ReassemblyStats VideoReassembler::TakeStats() {
 }
 
 void VideoReassembler::HandleFragment(const uint8_t* payload, size_t size) {
-    if (size < sizeof(VideoFragmentHeader)) return;
+    if (!payload || size < sizeof(VideoFragmentHeader)) return;  // P2-3: null payload is a no-op
     VideoFragmentHeader h;
     std::memcpy(&h, payload, sizeof(h));
     const uint8_t* data = payload + sizeof(h);
@@ -452,22 +505,50 @@ void VideoReassembler::HandleFragment(const uint8_t* payload, size_t size) {
     if (h.fragmentCount == 0 || h.fragmentIndex >= h.fragmentCount) return;
 
     std::unique_lock lock(m_mutex);
-    if (m_hasComplete && !FrameNewer(h.frameIndex, m_lastComplete)) return;  // stale
+    const uint32_t lastComplete = m_lastComplete.load(std::memory_order_acquire);
+    if (m_hasComplete && !FrameNewer(h.frameIndex, lastComplete)) return;  // stale
     // A45 §1.5: a malformed fragmentCount must not resize() a per-frame vector table
     // into OOM territory; the pending table itself is bounded too.
     if (h.fragmentCount > kMaxFragmentsPerFrame) {
         m_stats.packetsDropped++;
         return;
     }
-    EnsurePendingCapacity(h.frameIndex);
-
-    auto& a = m_pending[h.frameIndex];
+    // P2-1: reject out-of-range stream/codec, empty frame size, and spoofed frameSize/len
+    // exceeding fragmentCount * kMaxVideoFragmentPayloadLan BEFORE contiguous allocation.
+    if (h.streamId >= kMaxStreams || h.codec > uint8_t(VideoCodec::AV1) || h.frameSize == 0 ||
+        uint64_t(h.frameSize) > uint64_t(h.fragmentCount) * uint64_t(kMaxVideoFragmentPayloadLan) ||
+        len > kMaxVideoFragmentPayloadLan) {
+        m_stats.packetsDropped++;
+        return;
+    }
+    // P1-3: a fragment that can never be placed (its body does not fit the frame) must
+    // not create an Assembly: creation would resize the frame buffer (up to ~2.7 MB) and
+    // leave an empty shell that is later evicted as a false lost frame.
+    const bool isLastFragment = (h.fragmentIndex + 1 == h.fragmentCount);
+    if (h.fragmentCount != 1 && (len > h.frameSize || (!isLastFragment && len == 0))) {
+        m_stats.packetsDropped++;
+        return;
+    }
+    bool created = false;
+    auto it = FindOrCreateAssembly(h.frameIndex, &created);
+    auto& a = it->second;
+    // P1-3: a rejected fragment on an assembly that this same fragment created must not
+    // leave the (empty) entry behind; only a real contribution keeps it alive.
+    struct AssemblyRollback {
+        std::map<uint32_t, Assembly>& pending;
+        std::map<uint32_t, Assembly>::iterator& it;
+        bool armed;
+        ~AssemblyRollback() {
+            if (armed) pending.erase(it);
+        }
+    };
+    AssemblyRollback rollback{m_pending, it, created};
     if (a.fragmentCount == 0) {
         a.streamId = h.streamId;
         a.fragmentCount = h.fragmentCount;
         a.fecGroupSize = h.fecGroupSize;
         a.frameSize = h.frameSize;
-        a.fragments.resize(h.fragmentCount);
+        a.buf.resize(h.frameSize);
         a.present.assign(h.fragmentCount, false);
         a.firstNs = NowNs();
     } else if (a.streamId != h.streamId || a.fragmentCount != h.fragmentCount ||
@@ -479,19 +560,96 @@ void VideoReassembler::HandleFragment(const uint8_t* payload, size_t size) {
     // A45 §1.4: duplicate / rejected fragments must not pollute codec/flags or
     // inflate the receive stats - validate BEFORE mutating any of that state.
     if (a.present[h.fragmentIndex]) return;
-    a.codec = VideoCodec(h.codec);
-    a.flags = h.frameFlags;
+    if (a.dataMetaKnown && (a.codec != VideoCodec(h.codec) || a.flags != h.frameFlags)) return;
+
+    const bool isLast = (h.fragmentIndex + 1 == a.fragmentCount);
+    // P0-3: once a tail-scratch placement conflict abandoned the tail, the bytes in
+    // a.buf[tailOffset..frameSize) are zero. Any non-uniform path that would copy them
+    // into fragments[last] (or the nonUniform assembly that later completes from them)
+    // must be refused: the frame can never be trusted again.
+    if (a.tailGeometryAbandoned) {
+        m_stats.packetsDropped++;
+        return;
+    }
+    if (a.nonUniform) {
+        a.fragments[h.fragmentIndex].assign(data, data + len);
+        a.bytesReceived += len;
+    } else if (a.fragmentCount == 1) {
+        if (len > a.frameSize) return;
+        std::memcpy(a.buf.data(), data, len);
+        a.bytesReceived += len;
+        if (a.fragmentPayload == 0) a.fragmentPayload = len;
+    } else if (!isLast) {
+        if (len == 0) return;
+        if (a.fragmentPayload != 0 && len != a.fragmentPayload) {
+            // Rare non-uniform non-last fragments (e.g. synthetic scatter tests): promote
+            // already-received uniform slots once without disturbing the wire fast path.
+            a.nonUniform = true;
+            a.fragments.resize(a.fragmentCount);
+            for (uint16_t i = 0; i < a.fragmentCount; ++i) {
+                if (!a.present[i]) continue;
+                if (i + 1 == a.fragmentCount && !a.tailScratch.empty()) {
+                    a.fragments[i] = std::move(a.tailScratch);
+                } else {
+                    const size_t iOff = size_t(i) * a.fragmentPayload;
+                    const size_t iLen = (i + 1 == a.fragmentCount)
+                                            ? (a.frameSize > iOff ? a.frameSize - iOff : 0)
+                                            : a.fragmentPayload;
+                    if (iOff + iLen <= a.buf.size()) {
+                        a.fragments[i].assign(a.buf.data() + iOff, a.buf.data() + iOff + iLen);
+                    }
+                }
+            }
+            a.buf.clear();
+            a.tailScratch.clear();
+            a.fragments[h.fragmentIndex].assign(data, data + len);
+            a.bytesReceived += len;
+        } else {
+            const size_t offset = size_t(h.fragmentIndex) * len;
+            if (offset > a.frameSize || len > a.frameSize - offset) return;
+            if (a.fragmentPayload == 0) {
+                a.fragmentPayload = len;
+                PlacePendingTail(a);
+            }
+            std::memcpy(a.buf.data() + offset, data, len);
+            a.bytesReceived += len;
+        }
+    } else if (a.fragmentPayload != 0) {
+        const size_t offset = size_t(h.fragmentIndex) * a.fragmentPayload;
+        if (offset > a.frameSize || len > a.frameSize - offset) return;
+        // P0-3: the tail arrived after fragmentPayload was known, and its len disagrees
+        // with the geometry the frame advertised. A shorter tail would leave the end of
+        // the buffer zero while still counting as received (a completed frame with a
+        // zeroed tail); a longer one cannot fit. Drop the geometry for this frame.
+        const size_t tailExpected = a.frameSize - offset;
+        if (len != tailExpected) {
+            a.tailGeometryAbandoned = true;
+            m_stats.packetsDropped++;
+            return;
+        }
+        std::memcpy(a.buf.data() + offset, data, len);
+        a.bytesReceived += len;
+    } else {
+        if (len > a.frameSize) return;
+        a.tailScratch.assign(data, data + len);
+        a.bytesReceived += len;
+    }
+    if (!a.dataMetaKnown) {
+        a.codec = VideoCodec(h.codec);
+        a.flags = h.frameFlags;
+        a.dataMetaKnown = true;
+    }
     m_stats.fragmentsReceived++;
     m_stats.bytesReceived += size;
-    if (h.fragmentIndex == 0 || h.fragmentIndex + 1 < h.fragmentCount) a.fragmentPayload = std::max(a.fragmentPayload, len);
-    a.fragments[h.fragmentIndex].assign(data, data + len);
     a.present[h.fragmentIndex] = true;
     a.received++;
+    rollback.armed = false;  // the fragment is in; the assembly now holds real state
     if (a.fecGroupSize) TryRecover(h.frameIndex, a, uint16_t(h.fragmentIndex / a.fecGroupSize));
-    TryComplete(h.frameIndex, lock);
+    TryComplete(it, lock);
 }
 
 void VideoReassembler::HandleParity(const uint8_t* payload, size_t size) {
+    if (!payload) return;                            // P2-3: null payload is a no-op
     if (size <= sizeof(VideoParityHeader)) return;  // A45 §1.4: need at least 1 parity byte
     VideoParityHeader h;
     std::memcpy(&h, payload, sizeof(h));
@@ -500,23 +658,35 @@ void VideoReassembler::HandleParity(const uint8_t* payload, size_t size) {
     // arbitrary groupIndex grows a.parity without bound.
     if (h.fragmentCount == 0 || h.fecGroupSize < 2) return;
     if (size_t(h.groupIndex) * h.fecGroupSize >= h.fragmentCount) return;
-    if (h.fragmentCount > kMaxFragmentsPerFrame) {
+    // P2-2: a single-member tail group carries no parity on the wire (SendFrame only
+    // emits parity when groupMembers > 1). Reject it here so its short tail-length
+    // body cannot shrink/pollute fragmentPayload or lastFragmentSize.
+    const size_t groupFirst = size_t(h.groupIndex) * h.fecGroupSize;
+    const size_t groupLast = std::min<size_t>(groupFirst + h.fecGroupSize, h.fragmentCount);
+    if (groupLast <= groupFirst + 1) return;
+    const size_t parityPayload = size - sizeof(h);
+    if (h.fragmentCount > kMaxFragmentsPerFrame || h.streamId >= kMaxStreams || h.frameSize == 0 ||
+        h.lastFragmentSize == 0 || h.lastFragmentSize > kMaxVideoFragmentPayloadLan ||
+        parityPayload > kMaxVideoFragmentPayloadLan ||
+        uint64_t(h.frameSize) > uint64_t(h.fragmentCount) * uint64_t(kMaxVideoFragmentPayloadLan) ||
+        uint64_t(h.fragmentCount - 1) * uint64_t(parityPayload) + uint64_t(h.lastFragmentSize) != uint64_t(h.frameSize)) {
         std::lock_guard lock(m_mutex);
         m_stats.packetsDropped++;
         return;
     }
 
     std::unique_lock lock(m_mutex);
-    if (m_hasComplete && !FrameNewer(h.frameIndex, m_lastComplete)) return;
-    EnsurePendingCapacity(h.frameIndex);
-    auto& a = m_pending[h.frameIndex];
+    const uint32_t lastComplete = m_lastComplete.load(std::memory_order_acquire);
+    if (m_hasComplete && !FrameNewer(h.frameIndex, lastComplete)) return;
+    auto it = FindOrCreateAssembly(h.frameIndex);
+    auto& a = it->second;
     if (a.fragmentCount == 0) {
         a.streamId = h.streamId;
         a.fragmentCount = h.fragmentCount;
         a.fecGroupSize = h.fecGroupSize;
         a.frameSize = h.frameSize;
         a.lastFragmentSize = h.lastFragmentSize;
-        a.fragments.resize(h.fragmentCount);
+        a.buf.resize(h.frameSize);
         a.present.assign(h.fragmentCount, false);
         a.firstNs = NowNs();
     } else if (a.streamId != h.streamId || a.fragmentCount != h.fragmentCount ||
@@ -527,16 +697,22 @@ void VideoReassembler::HandleParity(const uint8_t* payload, size_t size) {
         return;
     }
     if (a.lastFragmentSize == 0) a.lastFragmentSize = h.lastFragmentSize;
-    a.fragmentPayload = std::max(a.fragmentPayload, size - sizeof(h));
+    // P2-2: a parity packet must not enlarge fragmentPayload; a mismatched body length is rejected.
+    if (a.fragmentPayload != 0 && parityPayload != a.fragmentPayload) return;
+    if (a.fragmentPayload == 0) {
+        a.fragmentPayload = parityPayload;
+        PlacePendingTail(a);
+    }
     if (a.parity.find(h.groupIndex) != a.parity.end()) return;
     a.parity[h.groupIndex].assign(payload + sizeof(h), payload + size);
     TryRecover(h.frameIndex, a, h.groupIndex);
-    TryComplete(h.frameIndex, lock);
+    TryComplete(it, lock);
 }
 
 void VideoReassembler::TryRecover(uint32_t frameIndex, Assembly& a, uint16_t group) {
+    if (a.nonUniform || a.tailGeometryAbandoned) return;
     auto it = a.parity.find(group);
-    if (it == a.parity.end() || !a.fecGroupSize) return;
+    if (it == a.parity.end() || !a.fecGroupSize || a.fragmentPayload == 0) return;
     const size_t first = size_t(group) * a.fecGroupSize;
     const size_t last = std::min<size_t>(first + a.fecGroupSize, a.fragmentCount);
     // A45 §1.4: a single-member group carries no parity on the wire; a crafted
@@ -554,92 +730,117 @@ void VideoReassembler::TryRecover(uint32_t frameIndex, Assembly& a, uint16_t gro
         return;
     }
     size_t len = a.fragmentPayload;
+    const size_t missOff = size_t(missing) * a.fragmentPayload;
     if (size_t(missing) + 1 == a.fragmentCount) {
         // A45 §1.4: guard the unsigned subtraction (a lying frameSize or an inflated
         // fragmentPayload used to wrap len to ~SIZE_MAX) and cross-check the tail
         // length against lastFragmentSize - sent in every parity header, unused until now.
-        const size_t prefix = (size_t(a.fragmentCount) - 1) * a.fragmentPayload;
-        if (a.frameSize <= prefix) return;
-        len = a.frameSize - prefix;
+        if (a.frameSize <= missOff) return;
+        len = a.frameSize - missOff;
         if (a.lastFragmentSize != 0 && len != size_t(a.lastFragmentSize)) return;
     }
+    if (missOff > a.buf.size() || len > a.buf.size() - missOff) return;
+    // P2-2: a short parity buffer must not silently produce a truncated recovered fragment.
+    if (it->second.size() < len) return;
     std::vector<uint8_t> rec = std::move(it->second);
     a.parity.erase(it);
     for (size_t i = first; i < last; i++) {
         if (int(i) == missing) continue;
-        const auto& f = a.fragments[i];
-        const size_t n = std::min(f.size(), rec.size());
-        XorInto(rec.data(), f.data(), n);
+        if (i + 1 == a.fragmentCount && !a.tailScratch.empty()) {
+            const size_t n = std::min(a.tailScratch.size(), rec.size());
+            XorInto(rec.data(), a.tailScratch.data(), n);
+        } else {
+            const size_t iOff = i * a.fragmentPayload;
+            if (iOff > a.buf.size()) return;
+            const size_t avail = a.buf.size() - iOff;
+            const size_t iLen = (i + 1 == a.fragmentCount) ? avail : std::min(a.fragmentPayload, avail);
+            const size_t n = std::min(iLen, rec.size());
+            XorInto(rec.data(), a.buf.data() + iOff, n);
+        }
     }
-    rec.resize(std::min(len, rec.size()));
-    a.fragments[missing] = std::move(rec);
+    std::memcpy(a.buf.data() + missOff, rec.data(), len);
+    a.bytesReceived += len;
     a.present[missing] = true;
     a.received++;
     m_stats.fragmentsRecovered++;
     (void)frameIndex;
 }
 
-void VideoReassembler::TryComplete(uint32_t frameIndex, std::unique_lock<std::mutex>& lock) {
-    auto it = m_pending.find(frameIndex);
+void VideoReassembler::TryComplete(std::map<uint32_t, Assembly>::iterator it, std::unique_lock<std::mutex>& lock) {
     if (it == m_pending.end()) return;
+    const uint32_t frameIndex = it->first;
     auto& a = it->second;
     if (a.received != a.fragmentCount || a.fragmentCount == 0) return;
     // Codec/flags are only known from data fragments; a frame fully rebuilt from parity
     // alone (single fragment groups never have parity) can't happen, so this is safe.
-
-    size_t totalBytes = 0;
-    for (const auto& f : a.fragments) totalBytes += f.size();
-    if (totalBytes < 2) {
-        MarkLost(frameIndex, a.fragmentCount, a.received);
-        m_pending.erase(it);
-        return;
-    }
-    uint8_t hdrBytes[2]{};
-    size_t hdrGot = 0;
-    for (const auto& f : a.fragments) {
-        for (uint8_t byte : f) {
-            hdrBytes[hdrGot++] = byte;
-            if (hdrGot == 2) break;
-        }
-        if (hdrGot == 2) break;
-    }
-    uint16_t metaSize = 0;
-    std::memcpy(&metaSize, hdrBytes, 2);
-    if (2u + metaSize > totalBytes) {
-        MarkLost(frameIndex, a.fragmentCount, a.received);
-        m_pending.erase(it);
-        return;
-    }
-
     ReceivedFrame out;
     out.streamId = a.streamId;
     out.codec = a.codec;
     out.flags = a.flags;
     out.frameIndex = frameIndex;
-    out.metadata.resize(metaSize);
-    out.bitstream.resize(totalBytes - 2u - metaSize);
-    size_t skip = 2;
-    size_t metaOff = 0;
-    size_t bitOff = 0;
-    for (const auto& f : a.fragments) {
-        size_t pos = 0;
-        const size_t n = f.size();
-        if (skip > 0) {
-            const size_t take = std::min(skip, n);
-            pos += take;
-            skip -= take;
+    if (a.nonUniform) {
+        size_t totalBytes = 0;
+        for (const auto& f : a.fragments) totalBytes += f.size();
+        if (a.geometryInvalid || a.tailGeometryAbandoned || totalBytes < 2 || totalBytes != a.frameSize) {
+            MarkLost(frameIndex, a.fragmentCount, a.received);
+            m_pending.erase(it);
+            return;
         }
-        if (pos < n && metaOff < metaSize) {
-            const size_t take = std::min(n - pos, size_t(metaSize) - metaOff);
-            std::memcpy(out.metadata.data() + metaOff, f.data() + pos, take);
-            metaOff += take;
-            pos += take;
+        uint8_t hdrBytes[2]{};
+        size_t hdrGot = 0;
+        for (const auto& f : a.fragments) {
+            for (uint8_t byte : f) {
+                hdrBytes[hdrGot++] = byte;
+                if (hdrGot == 2) break;
+            }
+            if (hdrGot == 2) break;
         }
-        if (pos < n) {
-            const size_t rem = n - pos;
-            std::memcpy(out.bitstream.data() + bitOff, f.data() + pos, rem);
-            bitOff += rem;
+        uint16_t metaSize = 0;
+        std::memcpy(&metaSize, hdrBytes, 2);
+        if (2u + metaSize > totalBytes) {
+            MarkLost(frameIndex, a.fragmentCount, a.received);
+            m_pending.erase(it);
+            return;
         }
+        out.metadata.resize(metaSize);
+        out.bitstream.resize(totalBytes - 2u - metaSize);
+        size_t skip = 2, metaOff = 0, bitOff = 0;
+        for (const auto& f : a.fragments) {
+            size_t pos = 0;
+            const size_t n = f.size();
+            if (skip > 0) {
+                const size_t take = std::min(skip, n);
+                pos += take;
+                skip -= take;
+            }
+            if (pos < n && metaOff < metaSize) {
+                const size_t take = std::min(n - pos, size_t(metaSize) - metaOff);
+                std::memcpy(out.metadata.data() + metaOff, f.data() + pos, take);
+                metaOff += take;
+                pos += take;
+            }
+            if (pos < n) {
+                const size_t rem = n - pos;
+                std::memcpy(out.bitstream.data() + bitOff, f.data() + pos, rem);
+                bitOff += rem;
+            }
+        }
+    } else {
+        if (a.geometryInvalid || a.tailGeometryAbandoned || a.frameSize < 2 || a.bytesReceived != a.frameSize ||
+            a.buf.size() != a.frameSize) {
+            MarkLost(frameIndex, a.fragmentCount, a.received);
+            m_pending.erase(it);
+            return;
+        }
+        uint16_t metaSize = 0;
+        std::memcpy(&metaSize, a.buf.data(), 2);
+        if (2u + metaSize > a.frameSize) {
+            MarkLost(frameIndex, a.fragmentCount, a.received);
+            m_pending.erase(it);
+            return;
+        }
+        out.metadata.assign(a.buf.data() + 2, a.buf.data() + 2 + metaSize);
+        out.bitstream.assign(a.buf.data() + 2 + metaSize, a.buf.data() + a.frameSize);
     }
     out.firstFragmentNs = a.firstNs;
     out.completeNs = NowNs();
@@ -653,10 +854,11 @@ void VideoReassembler::TryComplete(uint32_t frameIndex, std::unique_lock<std::mu
     bool gapCounted = false;
     uint32_t gapLo = 0;
     uint32_t gapHi = 0;
-    if (m_hasComplete && FrameNewer(frameIndex, m_lastComplete)) {
-        const uint32_t gap = frameIndex - m_lastComplete;
+    const uint32_t prevComplete = m_lastComplete.load(std::memory_order_acquire);
+    if (m_hasComplete && FrameNewer(frameIndex, prevComplete)) {
+        const uint32_t gap = frameIndex - prevComplete;
         if (gap > 1) {
-            uint32_t lo = m_lastComplete + 1;
+            uint32_t lo = prevComplete + 1;
             const uint32_t hi = frameIndex - 1;
             if (m_hasCountedFrame && !FrameNewer(lo, m_lastCountedFrame)) lo = m_lastCountedFrame + 1;
             if (FrameNewer(hi, lo) || hi == lo) {
@@ -699,12 +901,16 @@ void VideoReassembler::TryComplete(uint32_t frameIndex, std::unique_lock<std::mu
         }
     }
     if (stale.size() > 1) {
-        std::sort(stale.begin(), stale.end(),
-                  [](const StalePending& a, const StalePending& b) { return a.index < b.index; });
+        // P0-1: `int32_t(a.index - b.index) < 0` is not a strict weak ordering once the
+        // indices span the 32-bit half-space (std::sort UB). Every stale frame is behind
+        // frameIndex, so sort by wrap-aware distance to the anchor: farthest = oldest first.
+        std::sort(stale.begin(), stale.end(), [frameIndex](const StalePending& a, const StalePending& b) {
+            return uint32_t(frameIndex - a.index) > uint32_t(frameIndex - b.index);
+        });
     }
     for (const auto& s : stale) MarkLost(s.index, s.fragmentCount, s.received);
-    m_pending.erase(frameIndex);
-    m_lastComplete = frameIndex;
+    m_pending.erase(it);
+    m_lastComplete.store(frameIndex, std::memory_order_release);
     m_hasComplete = true;
     m_stats.framesComplete++;
 
@@ -732,21 +938,41 @@ void VideoReassembler::MarkLost(uint32_t frameIndex, uint16_t fragmentCount, uin
     m_hasPendingLoss.store(true, std::memory_order_release);
 }
 
-void VideoReassembler::EnsurePendingCapacity(uint32_t frameIndex) {
-    if (m_pending.find(frameIndex) != m_pending.end()) return;  // existing frame, nothing to evict
-    if (m_pending.size() < kMaxPendingFrames) return;
-    // Evict the oldest pending frame (earliest first fragment) to bound memory.
-    auto oldest = m_pending.end();
-    int64_t bestNs = std::numeric_limits<int64_t>::max();
-    for (auto it = m_pending.begin(); it != m_pending.end(); ++it) {
-        if (it->second.firstNs < bestNs) {
-            bestNs = it->second.firstNs;
-            oldest = it;
+std::map<uint32_t, VideoReassembler::Assembly>::iterator VideoReassembler::FindOrCreateAssembly(uint32_t frameIndex,
+                                                                                                 bool* created) {
+    if (created) *created = false;
+    auto it = m_pending.lower_bound(frameIndex);
+    if (it != m_pending.end() && it->first == frameIndex) return it;
+    if (m_pending.size() >= kMaxPendingFrames) {
+        // Evict the oldest pending frame (smallest frameIndex, wrap-aware via FrameNewer) to bound memory.
+        auto oldest = m_pending.end();
+        for (auto p = m_pending.begin(); p != m_pending.end(); ++p) {
+            if (oldest == m_pending.end() || FrameNewer(oldest->first, p->first)) {
+                oldest = p;
+            }
+        }
+        if (oldest != m_pending.end()) {
+            MarkLost(oldest->first, oldest->second.fragmentCount, oldest->second.received);
+            m_pending.erase(oldest);
+            it = m_pending.lower_bound(frameIndex);
         }
     }
-    if (oldest == m_pending.end()) return;
-    MarkLost(oldest->first, oldest->second.fragmentCount, oldest->second.received);
-    m_pending.erase(oldest);
+    if (created) *created = true;
+    return m_pending.emplace_hint(it, frameIndex, Assembly{});
+}
+
+void VideoReassembler::PlacePendingTail(Assembly& a) {
+    if (a.tailScratch.empty() || a.fragmentPayload == 0) return;
+    const size_t tailOffset = (size_t(a.fragmentCount) - 1) * a.fragmentPayload;
+    if (tailOffset <= a.frameSize && a.tailScratch.size() <= a.frameSize - tailOffset) {
+        std::memcpy(a.buf.data() + tailOffset, a.tailScratch.data(), a.tailScratch.size());
+    } else {
+        a.geometryInvalid = true;
+        // P0-3: the tail will never be placed; remember it so no later non-uniform
+        // promotion can copy the zeroed tail bytes, and the completion check refuses it.
+        a.tailGeometryAbandoned = true;
+    }
+    a.tailScratch.clear();
 }
 
 bool VideoReassembler::Expire(int64_t nowNs, int64_t timeoutNs) {
@@ -766,8 +992,15 @@ bool VideoReassembler::Expire(int64_t nowNs, int64_t timeoutNs) {
         }
     }
     if (expired.size() > 1) {
-        std::sort(expired.begin(), expired.end(),
-                  [](const ExpiredPending& a, const ExpiredPending& b) { return a.index < b.index; });
+        // P0-1: strict weak ordering via wrap-aware distance to a fixed anchor. The
+        // anchor is the newest frame already counted (so every expired frame is at most
+        // half-space behind it), else the complete watermark, else 0.
+        const uint32_t anchor = m_hasCountedFrame
+                                    ? m_lastCountedFrame
+                                    : (m_hasComplete ? m_lastComplete.load(std::memory_order_relaxed) : 0u);
+        std::sort(expired.begin(), expired.end(), [anchor](const ExpiredPending& a, const ExpiredPending& b) {
+            return uint32_t(a.index - anchor) < uint32_t(b.index - anchor);
+        });
     }
     for (const auto& e : expired) MarkLost(e.index, e.fragmentCount, e.received);
     const bool lost = m_lostSinceExpire;

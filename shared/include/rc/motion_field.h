@@ -74,6 +74,19 @@ inline double EffectiveMotionPressureFps(double configFps, double gameFps) {
     return std::clamp(gameFps, std::min(15.0, configFps), configFps);
 }
 
+// Bounded budget (ms) for the post-encode motion readback wait. Zero when the next encode
+// job is already queued so a newer frame never stalls behind the previous frame's readback.
+// Otherwise 45% of the frame interval, tightened by half the measured encode time, in [1, 5] ms.
+inline double MotionReadbackWaitBudgetMs(double fps, double encodeMs, bool jobPending) {
+    if (jobPending) return 0.0;
+    const double safeFps = (std::isfinite(fps) && fps >= 10.0 && fps <= 1000.0) ? fps : 90.0;
+    double budgetMs = 0.45 * (1000.0 / safeFps);
+    if (std::isfinite(encodeMs) && encodeMs > 0.0) {
+        budgetMs = std::min(budgetMs, encodeMs * 0.5);
+    }
+    return std::clamp(budgetMs, 1.0, 5.0);
+}
+
 inline bool ShouldSkipMotionForGpuPressure(int64_t encodeAvgNs, double fps, bool& skipping) {
     if (encodeAvgNs <= 0 || !(fps > 0.0)) {
         skipping = false;
@@ -284,7 +297,10 @@ inline MotionGate JudgeMotionField(std::vector<int8_t>& grid, int w, int h) {
             }
         }
     }
-    if (smoothCount < required) return g;
+    // P0-3: relax g.moving/2 -> g.moving/4 in the local fallback path while preserving
+    // minPatch, splitEyes, and adding a scattered-noise ratio guard against supported blocks.
+    const size_t localRequired = std::max<size_t>({size_t(2), blocks / 100, size_t(g.moving) / 4});
+    if (smoothCount < localRequired) return g;
 
     std::vector<uint8_t> seen(blocks, 0);
     std::vector<uint8_t> kept(blocks, 0);
@@ -324,7 +340,8 @@ inline MotionGate JudgeMotionField(std::vector<int8_t>& grid, int w, int h) {
             for (size_t b : compBlocks) kept[b] = 1;
         }
     }
-    g.worth = supported >= required;
+    const size_t noiseCount = size_t(g.moving) > supported ? (size_t(g.moving) - supported) : 0;
+    g.worth = supported >= localRequired && noiseCount <= supported * 2;
     if (g.worth) {
         for (size_t block = 0; block < blocks; block++) {
             if (!kept[block]) grid[block * 2] = grid[block * 2 + 1] = 0;
@@ -503,10 +520,24 @@ struct MotionReadbackTiming {
     uint64_t frameIndex = 0;
 };
 
+enum class MotionSkipReason : uint8_t {
+    None = 0,
+    Pressure,
+    ResetGap,
+    Idle,
+    Stride,
+    Other,
+};
+
 struct MotionMailboxStats {
     uint64_t produced = 0;
     uint64_t hits = 0;
     uint64_t misses = 0;
+    uint64_t skipped = 0;
+    uint64_t skippedPressure = 0;
+    uint64_t resetGap = 0;
+    uint64_t skippedIdle = 0;
+    uint64_t skippedStride = 0;
     uint64_t expired = 0;
     uint64_t evicted = 0;
     uint64_t cleared = 0;
@@ -520,9 +551,11 @@ struct MotionMailboxStats {
 
 inline bool MotionMailboxHasActivity(const MotionMailboxStats& current, const MotionMailboxStats& previous) {
     return current.pending || current.produced != previous.produced || current.hits != previous.hits ||
-           current.misses != previous.misses || current.expired != previous.expired ||
-           current.evicted != previous.evicted || current.cleared != previous.cleared ||
-           current.invalid != previous.invalid;
+           current.misses != previous.misses || current.skipped != previous.skipped ||
+           current.skippedPressure != previous.skippedPressure || current.resetGap != previous.resetGap ||
+           current.skippedIdle != previous.skippedIdle || current.skippedStride != previous.skippedStride ||
+           current.expired != previous.expired || current.evicted != previous.evicted ||
+           current.cleared != previous.cleared || current.invalid != previous.invalid;
 }
 
 inline bool ShouldLogMotionDiagnostics(bool enabled, bool hasMailboxActivity,
@@ -589,10 +622,37 @@ class MotionFieldMailbox {
         return TakeMatchedLocked(frameIndex, timestampNs, out);
     }
 
+    void MarkSkipped(uint64_t frameIndex, MotionSkipReason reason) {
+        if (!frameIndex) return;
+        std::lock_guard lock(m_mutex);
+        m_skippedReasons[frameIndex] = reason;
+        constexpr size_t kSkipCapacity = kCapacity * 2;
+        while (m_skippedReasons.size() > kSkipCapacity) m_skippedReasons.erase(m_skippedReasons.begin());
+    }
+
+    void RecordSkip(MotionSkipReason reason = MotionSkipReason::Other) {
+        std::lock_guard lock(m_mutex);
+        RecordSkipLocked(reason);
+    }
+
+    void RecordSkipForFrame(uint64_t frameIndex, MotionSkipReason explicitReason = MotionSkipReason::None) {
+        std::lock_guard lock(m_mutex);
+        MotionSkipReason reason = explicitReason;
+        if (frameIndex) {
+            const auto it = m_skippedReasons.find(frameIndex);
+            if (it != m_skippedReasons.end()) {
+                if (reason == MotionSkipReason::None) reason = it->second;
+                m_skippedReasons.erase(it);
+            }
+        }
+        RecordSkipLocked(reason == MotionSkipReason::None ? MotionSkipReason::Other : reason);
+    }
+
     void Clear() {
         std::lock_guard lock(m_mutex);
         m_stats.cleared += m_pending.size();
         m_pending.clear();
+        m_skippedReasons.clear();
     }
 
     bool HasTimestamp(uint64_t frameIndex, uint64_t timestampNs) const {
@@ -624,6 +684,27 @@ class MotionFieldMailbox {
         return true;
     }
 
+    void RecordSkipLocked(MotionSkipReason reason) {
+        ++m_stats.skipped;
+        switch (reason) {
+            case MotionSkipReason::Pressure:
+                ++m_stats.skippedPressure;
+                break;
+            case MotionSkipReason::ResetGap:
+                ++m_stats.resetGap;
+                break;
+            case MotionSkipReason::Idle:
+                ++m_stats.skippedIdle;
+                break;
+            case MotionSkipReason::Stride:
+                ++m_stats.skippedStride;
+                break;
+            case MotionSkipReason::None:
+            case MotionSkipReason::Other:
+                break;
+        }
+    }
+
     struct PendingField {
         uint64_t timestampNs;
         uint64_t enqueuedNs;
@@ -631,6 +712,7 @@ class MotionFieldMailbox {
     };
     mutable std::mutex m_mutex;
     std::map<uint64_t, PendingField> m_pending;
+    std::map<uint64_t, MotionSkipReason> m_skippedReasons;
     MotionMailboxStats m_stats;
 };
 
@@ -653,6 +735,9 @@ inline void EncodeMotionRuns(const int8_t* grid, size_t blocks, std::vector<uint
 
 // False if the data doesn't describe exactly `blocks` blocks.
 inline bool DecodeMotionRuns(const uint8_t* data, size_t size, size_t blocks, std::vector<int8_t>& grid) {
+    // blocks * 2 is used to size and index the grid; reject a block count that would
+    // overflow size_t (32-bit targets) before the first loop consumes any data.
+    if (blocks > (std::numeric_limits<size_t>::max)() / 2) return false;
     size_t i = 0, at = 0;
     while (at < size) {
         if (size - at < 2) return false;
@@ -698,7 +783,7 @@ inline bool PublishMotionField(MotionFieldMailbox& mailbox, bool motionRead, con
                                uint64_t enqueuedNs) {
     if (!motionRead || !timing.frameIndex || !timing.timestampNs || !timing.intervalNs ||
         !gridWidth || !gridHeight || !blockSize || timing.intervalNs > timing.timestampNs ||
-        field.size() != size_t(gridWidth) * size_t(gridHeight) * 2)
+        uint64_t(field.size()) != uint64_t(gridWidth) * uint64_t(gridHeight) * 2ull)
         return false;
     std::vector<uint8_t> packet;
     AppendMotionPacket(gridWidth, gridHeight, blockSize, field, timing.timestampNs, timing.intervalNs, gridPrev, packet);
@@ -708,9 +793,14 @@ inline bool PublishMotionField(MotionFieldMailbox& mailbox, bool motionRead, con
 
 inline bool AttachMotionField(bool motionFieldEnabled, MotionFieldMailbox& mailbox, uint64_t frameIndex,
                               uint64_t headsetTargetNs, std::vector<uint8_t>& frameMeta,
-                              bool* rejectedOversize = nullptr) {
+                              bool* rejectedOversize = nullptr, bool motionQueued = true,
+                              MotionSkipReason skipReason = MotionSkipReason::None) {
     if (rejectedOversize) *rejectedOversize = false;
     if (!motionFieldEnabled) return false;
+    if (!motionQueued) {
+        mailbox.RecordSkipForFrame(frameIndex, skipReason);
+        return false;
+    }
     constexpr size_t wireLimit = std::numeric_limits<uint16_t>::max();
     const size_t baseSize = frameMeta.size();
     if (baseSize > wireLimit) {

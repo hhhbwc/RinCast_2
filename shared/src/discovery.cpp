@@ -1,5 +1,6 @@
 #include "rc/discovery.h"
 
+#include <algorithm>
 #include <cstring>
 #include <utility>
 
@@ -19,7 +20,7 @@ static std::vector<uint8_t> Build(DiscoveryType type, const std::string& body) {
 
 std::vector<uint8_t> BuildProbe(const DiscoveryProbe& probe) {
     json j{{"deviceId", probe.deviceId}, {"deviceName", probe.deviceName}, {"nonce", probe.nonce}};
-    return Build(DiscoveryType::Probe, j.dump());
+    return Build(DiscoveryType::Probe, j.dump(-1, ' ', false, json::error_handler_t::replace));
 }
 
 std::vector<uint8_t> BuildAnnounce(const DiscoveryAnnounce& a) {
@@ -28,7 +29,9 @@ std::vector<uint8_t> BuildAnnounce(const DiscoveryAnnounce& a) {
            {"gpu", a.gpu},             {"port", a.streamPort},
            {"accountLinked", a.accountLinked},  // ROUND20 T1 (B1): the account name no longer leaves the PC
            {"busy", a.busy},           {"nonce", a.nonce}};
-    return Build(DiscoveryType::Announce, j.dump());
+    // replace, not strict: a hostname/GPU name with stray non-UTF-8 bytes must not make dump()
+    // throw and take the whole process down.
+    return Build(DiscoveryType::Announce, j.dump(-1, ' ', false, json::error_handler_t::replace));
 }
 
 // Truncates a LAN discovery string field to <= maxLen bytes on a valid UTF-8 codepoint boundary.
@@ -36,6 +39,11 @@ std::vector<uint8_t> BuildAnnounce(const DiscoveryAnnounce& a) {
 // byte sequences that would cause nlohmann::json::dump() to throw type_error.316.
 // Called by ParseProbe() and ParseAnnounce() in discovery.cpp.
 static void ClampDiscoveryField(std::string& s, size_t maxLen) {
+    // Display fields go to the log and the UI: drop ASCII control characters (newlines, ESC,
+    // NUL) so a LAN packet cannot forge log lines or inject terminal escapes.
+    s.erase(std::remove_if(s.begin(), s.end(),
+                           [](unsigned char c) { return c < 0x20 || c == 0x7F; }),
+            s.end());
     if (s.size() <= maxLen) return;
     size_t len = maxLen;
     size_t pos = len;
@@ -70,13 +78,59 @@ uint8_t ParseDiscoveryType(const uint8_t* data, size_t size) {
 
 static bool Body(const uint8_t* data, size_t size, json& out) {
     if (!data || size < sizeof(DiscoveryHeader)) return false;
+    const size_t len = size - sizeof(DiscoveryHeader);
+    const char* p = reinterpret_cast<const char*>(data) + sizeof(DiscoveryHeader);
+    // Discovery bodies are flat objects. Bound the size and check the nesting depth before
+    // handing a LAN datagram to nlohmann::json::parse(): its recursive descent lets a single
+    // packet full of '[' overflow the stack on any unauthenticated host.
+    static constexpr size_t kMaxBody = 4096;
+    if (len > kMaxBody) return false;
+    int depth = 0;
+    bool inStr = false, esc = false;
+    for (size_t i = 0; i < len; ++i) {
+        const char c = p[i];
+        if (inStr) {
+            if (esc) esc = false;
+            else if (c == '\\') esc = true;
+            else if (c == '"') inStr = false;
+            continue;
+        }
+        if (c == '"') inStr = true;
+        else if (c == '{' || c == '[') {
+            if (++depth > 2) return false;
+        } else if (c == '}' || c == ']') {
+            if (--depth < 0) return false;
+        }
+    }
     try {
-        out = json::parse(reinterpret_cast<const char*>(data) + sizeof(DiscoveryHeader),
-                          reinterpret_cast<const char*>(data) + size);
+        out = json::parse(p, p + len);
         return out.is_object();
     } catch (...) {
         return false;
     }
+}
+
+// Reads an optional unsigned integer member with strict type and range checks. Returns false
+// when the member exists but is not an integer or is out of range (json::value() would
+// silently wrap a 64-bit integer or truncate a double instead).
+static bool JsonUintField(const json& j, const char* key, uint64_t minValue, uint64_t maxValue,
+                          uint64_t fallback, uint64_t& out) {
+    const auto it = j.find(key);
+    if (it == j.end()) {
+        out = fallback;
+        return true;
+    }
+    if (!it->is_number_integer()) return false;  // rejects strings, booleans, null, floats
+    if (it->is_number_unsigned()) {
+        const uint64_t v = it->get<uint64_t>();
+        if (v < minValue || v > maxValue) return false;
+        out = v;
+        return true;
+    }
+    const int64_t v = it->get<int64_t>();
+    if (v < 0 || uint64_t(v) < minValue || uint64_t(v) > maxValue) return false;
+    out = uint64_t(v);
+    return true;
 }
 
 bool ParseProbe(const uint8_t* data, size_t size, DiscoveryProbe& out) {
@@ -90,11 +144,16 @@ bool ParseProbe(const uint8_t* data, size_t size, DiscoveryProbe& out) {
     try {
         parsed.deviceId = j.value("deviceId", std::string{});
         parsed.deviceName = j.value("deviceName", std::string{});
-        parsed.nonce = j.value("nonce", uint32_t{0});
     } catch (...) {
         return false;
     }
-    ClampDiscoveryField(parsed.deviceId, 128);
+    uint64_t number = 0;
+    if (!JsonUintField(j, "nonce", 0, 0xFFFFFFFFull, 0, number)) return false;
+    parsed.nonce = uint32_t(number);
+    if (parsed.deviceId.empty() || parsed.deviceId.size() > 128) return false;
+    for (unsigned char c : parsed.deviceId) {
+        if (c < 0x20 || c == 0x7F) return false;
+    }
     ClampDiscoveryField(parsed.deviceName, 128);
     out = std::move(parsed);
     return true;
@@ -105,21 +164,22 @@ bool ParseAnnounce(const uint8_t* data, size_t size, DiscoveryAnnounce& out) {
     json j;
     if (!Body(data, size, j)) return false;
     DiscoveryAnnounce parsed;
+    uint64_t number = 0;
     try {
         parsed.serverId = j.value("serverId", std::string{});
         parsed.name = j.value("name", std::string{});
         parsed.version = j.value("version", std::string{});
         parsed.os = j.value("os", std::string{});
         parsed.gpu = j.value("gpu", std::string{});
-        // Read the port as int: asking for uint16_t made an out-of-range value throw, and a
-        // rejected announce just meant "PC not found" instead of "PC found with a bad port".
-        const int port = j.value("port", int(kStreamPort));
-        if (port <= 0 || port > 65535) return false;
-        parsed.streamPort = uint16_t(port);
+        // Read the port as an integer in range: an out-of-range value must reject the
+        // announce rather than wrap into a valid-looking port.
+        if (!JsonUintField(j, "port", 1, 65535, kStreamPort, number)) return false;
+        parsed.streamPort = uint16_t(number);
         parsed.accountLinked = j.value("accountLinked", false);
         parsed.accountName = j.value("accountName", std::string{});
         parsed.busy = j.value("busy", false);
-        parsed.nonce = j.value("nonce", uint32_t{0});
+        if (!JsonUintField(j, "nonce", 0, 0xFFFFFFFFull, 0, number)) return false;
+        parsed.nonce = uint32_t(number);
     } catch (...) {
         return false;
     }

@@ -392,11 +392,12 @@ def audit(scene, app, xr, xrh, vr, mailbox, decoder, sky, stream, generation, po
     require("slotIntervalNs=std::max(m_motionIntervalSmoothNs,double(m_motionFrameNs>0?m_motionFrameNs:0));" in latch,
             "LatchVideo: a rate drop must widen the slot budget on the frame it happens, not after the EMA")
     monitor = section(latch, "if(w->layerBacked){", "}else{")
-    require(ordered(monitor, "m_monitorFresh[id]=false;", "w->videoReady=false;") and
+    require("sc.needsRecreate" in monitor and
+            ordered(monitor, "m_monitorFresh.erase(id);", "w->videoReady=false;") and
             ordered(monitor, "w->videoReady=false;", "m_xr.AcquireImage(sc)") and
             ordered(monitor, "m_xr.ReleaseImage(sc)", "m_monitorFresh[id]=true;") and
             ordered(monitor, "m_monitorFresh[id]=true;", "w->videoReady=true;"),
-            "Monitor update: freshness starts false and requires successful release")
+            "Monitor update: rebuild clears freshness and update requires successful release")
     layers = compact(block(app, "void App::BuildLayers("))
     require("m_vrHasFrame&&m_vrSwapchain.handle&&!m_vrSwapchain.imageAcquired" in layers,
             "BuildLayers: never project a swapchain with an outstanding image")
@@ -456,10 +457,10 @@ def audit(scene, app, xr, xrh, vr, mailbox, decoder, sky, stream, generation, po
             "VR diagnostics: reset window counters without clearing last decision")
 
     pc_diag = compact(block(vr, "void VrStream::LogDiagnostics(")) if "void VrStream::LogDiagnostics(" in vr else compact(vr)
-    require('RC_LOGI("rc diag 1s:' in vr and
+    require('RC_LOGD("rc diag 1s:' in vr and 'RC_LOGD("rc diag 1s lost:' in vr and
             '"Framegeneration:%.0f/sgenerated,%.0f/sshownof%.0fHz,stream%.0ffps,%.0f%%skipped"' in compact(app),
             "Diagnostics: preserve existing periodic log prefixes and field order")
-    require('RC_LOGI("rcmotion1s:' in pc_diag and "motionDelta(&rc::MotionMailboxStats::produced)" in pc_diag and
+    require('RC_LOGD("rcmotion1s:' in pc_diag and "motionDelta(&rc::MotionMailboxStats::produced)" in pc_diag and
             "motionDelta(&rc::MotionMailboxStats::hits)" in pc_diag and
             "motionDelta(&rc::MotionMailboxStats::misses)" in pc_diag,
             "PC diagnostics: compare encoded fields, attachments and misses")
@@ -473,7 +474,7 @@ def audit(scene, app, xr, xrh, vr, mailbox, decoder, sky, stream, generation, po
             "motion.oldestTimestampNs" not in pc_diag and "motion.newestTimestampNs" not in pc_diag,
             "PC diagnostics: mailbox age uses the producer clock, never headset endpoints")
     publish = compact(block(mailbox, "bool PublishMotionField("))
-    require("if(!motionRead||!timing.frameIndex||!timing.timestampNs||!timing.intervalNs||!gridWidth||!gridHeight||!blockSize||timing.intervalNs>timing.timestampNs||field.size()!=size_t(gridWidth)*size_t(gridHeight)*2)returnfalse;" in publish and
+    require("if(!motionRead||!timing.frameIndex||!timing.timestampNs||!timing.intervalNs||!gridWidth||!gridHeight||!blockSize||timing.intervalNs>timing.timestampNs||uint64_t(field.size())!=uint64_t(gridWidth)*uint64_t(gridHeight)*2ull)returnfalse;" in publish and
             "mailbox.Put(timing.frameIndex,timing.timestampNs,std::move(packet),enqueuedNs);" in publish,
             "Motion mailbox: publish validates identity, geometry, interval and exact field length before mutating state")
     put = compact(block(mailbox, "void Put("))
@@ -615,7 +616,7 @@ def audit(scene, app, xr, xrh, vr, mailbox, decoder, sky, stream, generation, po
             "m_generatedFramesWindow=0;" in compact(app),
             "VR diagnostics: shown, repeated, generated and displays share the 1 s window")
     attach_motion = compact(block(mailbox, "bool AttachMotionField("))
-    require("rc::AttachMotionField(m_config.motionField,m_motionResults,matched.frameIndex,matched.headsetTargetNs,frameMeta,&motionRejectedOversize);" in compact(vr) and
+    require("rc::AttachMotionField(m_config.motionField,m_motionResults,matched.frameIndex,matched.headsetTargetNs,frameMeta,&motionRejectedOversize,matched.motionQueued);" in compact(vr) and
             "if(!motionFieldEnabled)returnfalse;" in attach_motion and
             ordered(attach_motion, "if(baseSize>wireLimit){", "mailbox.TakeIfFits(frameIndex,headsetTargetNs,wireLimit-baseSize,motion,rejectedOversize)") and
             "mailbox.TakeIfFits(frameIndex,headsetTargetNs,wireLimit-baseSize,motion,rejectedOversize)" in attach_motion,
@@ -681,9 +682,9 @@ def audit(scene, app, xr, xrh, vr, mailbox, decoder, sky, stream, generation, po
             "PC motion: poll pending GPU readbacks during frame wait instead of waiting for next arrival")
     require("pollMotion()" in vr_wait,
             "PC motion: keep draining pending GPU readbacks while pacing WaitForEncoder")
-    require(ordered(vr_encode, "if(m_config.motionField&&matched.motionQueued&&!SkipMotionWait())WaitForMotionField(matched.frameIndex,matched.headsetTargetNs);",
-                    "rc::AttachMotionField(m_config.motionField,m_motionResults,matched.frameIndex,matched.headsetTargetNs,frameMeta,&motionRejectedOversize);") and
-            ordered(vr_encode, "if(job.foveated){", "rc::AttachMotionField(m_config.motionField,m_motionResults,matched.frameIndex,matched.headsetTargetNs,frameMeta,&motionRejectedOversize);"),
+    require(ordered(vr_encode, "if(m_config.motionField&&matched.motionQueued&&!SkipMotionWait())WaitForMotionField(matched.frameIndex,matched.headsetTargetNs,rc::NsToMs(encEnd-encStart));",
+                    "rc::AttachMotionField(m_config.motionField,m_motionResults,matched.frameIndex,matched.headsetTargetNs,frameMeta,&motionRejectedOversize,matched.motionQueued);") and
+            ordered(vr_encode, "if(job.foveated){", "rc::AttachMotionField(m_config.motionField,m_motionResults,matched.frameIndex,matched.headsetTargetNs,frameMeta,&motionRejectedOversize,matched.motionQueued);"),
             "PC motion: sync in-flight readback and append motion after frame/foveation metadata")
     require("rc::ShouldResetMotionPrevious(fs.frameIndex,lastMotionFrameIndex,motionSkipPending)" in vr_run and
             "motion.ResetPrevious();" in vr_gap and "m_motionResults.Clear()" not in vr_gap,
@@ -737,10 +738,10 @@ def audit(scene, app, xr, xrh, vr, mailbox, decoder, sky, stream, generation, po
                       "m_motionDiagStateKnown,m_motionDiagEnabled)){"
     require("constboolhasMailboxActivity=rc::MotionMailboxHasActivity(motion,m_diagMotionPrev);" in motion_log and
             motion_decision in motion_log and "motionRequests" not in motion_decision and
-            ordered(motion_log, motion_decision, 'RC_LOGI("rcmotion1s:') and
-            ordered(motion_log, 'RC_LOGI("rcmotion1s:', "m_motionDiagStateKnown=true;") and
+            ordered(motion_log, motion_decision, 'RC_LOGD("rcmotion1s:') and
+            ordered(motion_log, 'RC_LOGD("rcmotion1s:', "m_motionDiagStateKnown=true;") and
             ordered(motion_log, "m_motionDiagStateKnown=true;", "m_motionDiagEnabled=m_config.motionField;") and
-            motion_log.count('RC_LOGI("rcmotion1s:') == 1,
+            motion_log.count('RC_LOGD("rcmotion1s:') == 1,
             "Motion diagnostics: gate the unchanged log on mailbox activity, never encoded request count")
     require("m_diagMotionRequests.exchange(0,std::memory_order_acq_rel);" in motion_log and
             "m_motionDiagEnabled=m_config.motionField;m_diagMotionPrev=motion;" in motion_log,
@@ -919,6 +920,9 @@ def self_test(scene, app, xr, xrh, vr, mailbox, decoder, sky, stream, generation
         (app, "if (!released) ++m_generationDiag.releaseFailed;", "", "release failure diagnostics"),
         (app, "++m_latchDiag.noImage;", "", "latch failure diagnostics"),
         (app, 'RC_LOGI("Frame generation:', 'RC_LOGI("Generation:', "legacy log prefix"),
+        (vr, 'RC_LOGD("rc diag 1s:', 'RC_LOGI("rc diag 1s:', "diag 1s demoted to the Debug log tier"),
+        (vr, 'RC_LOGD("rc diag 1s lost:', 'RC_LOGI("rc diag 1s lost:', "diag 1s lost demoted to the Debug log tier"),
+        (vr, 'RC_LOGD("rc motion 1s:', 'RC_LOGI("rc motion 1s:', "motion 1s demoted to the Debug log tier"),
         (vr, "motionDelta(&rc::MotionMailboxStats::hits)", "uint64_t(0)", "motion attachment diagnostics"),
         (mailbox, "++m_stats.misses;", "", "mailbox miss accounting"),
         (decoder, "if (!buf || capacity == 0 || p.data.size() > capacity) {", "if (!buf || capacity == 0) {", "oversized input rejection"),
@@ -928,7 +932,7 @@ def self_test(scene, app, xr, xrh, vr, mailbox, decoder, sky, stream, generation
         (xr, 'const std::string key = sc.role + ":" + operation;', 'const std::string key = "swapchain";', "independent swapchain warning limits"),
         (app, "m_generatedFramesWindow++;", "", "generated window accounting"),
         (app, "++m_motionPacketFailures;\n                    ++m_motionFailureCounts[1];", "++m_motionPacketFailures;", "short metadata failure classification"),
-        (vr, "rc::AttachMotionField(m_config.motionField, m_motionResults, matched.frameIndex, matched.headsetTargetNs,\n                              frameMeta, &motionRejectedOversize);", "rc::AttachMotionField(true, m_motionResults, matched.frameIndex, matched.headsetTargetNs,\n                              frameMeta, &motionRejectedOversize);", "disabled motion mailbox lookup"),
+        (vr, "rc::AttachMotionField(m_config.motionField, m_motionResults, matched.frameIndex, matched.headsetTargetNs,\n                              frameMeta, &motionRejectedOversize, matched.motionQueued);", "rc::AttachMotionField(true, m_motionResults, matched.frameIndex, matched.headsetTargetNs,\n                              frameMeta, &motionRejectedOversize, matched.motionQueued);", "disabled motion mailbox lookup"),
         (mailbox, "if (!motionFieldEnabled) return false;", "if (false) return false;", "motion attachment enable gate"),
         (mailbox, "mailbox.TakeIfFits(frameIndex, headsetTargetNs, wireLimit - baseSize, motion, rejectedOversize)", "mailbox.TakeUnboundedForTest(frameIndex, headsetTargetNs, motion)", "oversize preflight before mailbox consume"),
         (mailbox, "if (baseSize > wireLimit)", "if (false)", "base metadata wire limit guard"),
@@ -951,7 +955,7 @@ def self_test(scene, app, xr, xrh, vr, mailbox, decoder, sky, stream, generation
         (generation, "if (in.force) out.cap = std::min(out.cap, 1.5f);", "if (in.force) out.cap = std::min(out.cap, 2.5f);", "forced cap must stay at 1.5f"),
         (app, "++m_generationDiag.acquireFailed;\n        m_vrHasFrame = false;", "++m_generationDiag.acquireFailed;", "failed generation projection invalidation"),
         (app, "if (!drew) {\n        m_vrHasFrame = false;\n        return;\n    }", "if (!drew) return;", "draw or release failure projection invalidation"),
-        (app, "                    m_monitorFresh[id] = false;\n", "", "monitor freshness invalidation"),
+        (app, "                    m_monitorFresh.erase(id);\n", "", "monitor freshness invalidation"),
         (app, "                    w->videoReady = false;\n", "", "monitor readiness invalidation"),
         (app, "                            w->videoReady = true;\n", "", "monitor readiness success accounting"),
         (app, "m_vrHasFrame && m_vrSwapchain.handle && !m_vrSwapchain.imageAcquired", "m_vrHasFrame && m_vrSwapchain.handle", "outstanding projection submission guard"),
@@ -983,13 +987,13 @@ def self_test(scene, app, xr, xrh, vr, mailbox, decoder, sky, stream, generation
         (app, "in.sinceFrameNs = rc::ElapsedSinceLatchedFrameNs(m_xr.ToMonotonicNs(frame.predictedDisplayTime), m_vrLatchedDisplayNs,\n                                                     int64_t(m_vrMeta.trackingTimestampNs));", "in.sinceFrameNs = m_xr.ToMonotonicNs(frame.predictedDisplayTime) - int64_t(m_vrMeta.trackingTimestampNs);", "predicted latency skew in frame age"),
         (app, "m_vrLatchedDisplayNs = displayNs;", "m_vrLatchedDisplayNs = 0;", "latched display slot timestamp recording"),
         (vr, "frameHoldNs = WaitForEncoder(convertAvgNs, pollPendingMotion);", "frameHoldNs = WaitForEncoder(convertAvgNs);", "async motion polling during encoder wait"),
-        (vr, "if (m_config.motionField && matched.motionQueued && !SkipMotionWait())\n            WaitForMotionField(matched.frameIndex, matched.headsetTargetNs);", "if (false)\n            WaitForMotionField(matched.frameIndex, matched.headsetTargetNs);", "encoder motion readback wait"),
+        (vr, "if (m_config.motionField && matched.motionQueued && !SkipMotionWait())\n            WaitForMotionField(matched.frameIndex, matched.headsetTargetNs, rc::NsToMs(encEnd - encStart));", "if (false)\n            WaitForMotionField(matched.frameIndex, matched.headsetTargetNs, rc::NsToMs(encEnd - encStart));", "encoder motion readback wait"),
         (vr, "rc::ShouldResetMotionPrevious(fs.frameIndex, lastMotionFrameIndex, motionSkipPending)", "rc::ShouldResetMotionPrevious(fs.frameIndex, lastMotionFrameIndex, false)", "deliberate half-rate gap signal"),
         (vr, "motion.ResetPrevious();\n            lastMotionFrameIndex = 0;", "motion.Reset();\n            lastMotionFrameIndex = 0;\n            m_motionResults.Clear();", "transient bridge skip preserves mailbox"),
         (mailbox, "if (!previousFrameIndex) return false;", "if (!previousFrameIndex) return true;", "first motion frame reset"),
         (mailbox, "currentFrameIndex - previousFrameIndex != 1 &&", "false &&", "consecutive motion frames"),
         (mailbox, "!(deliberateSkipPending && currentFrameIndex - previousFrameIndex == 2)", "(deliberateSkipPending && currentFrameIndex - previousFrameIndex == 2)", "two-frame gap allowance inversion"),
-        (vr, "rc::AttachMotionField(m_config.motionField, m_motionResults, matched.frameIndex, matched.headsetTargetNs,\n                              frameMeta, &motionRejectedOversize);", "rc::AttachMotionField(m_config.motionField, m_motionResults, matched.headsetTargetNs, matched.headsetTargetNs,\n                              frameMeta, &motionRejectedOversize);", "motion frame identity matching"),
+        (vr, "rc::AttachMotionField(m_config.motionField, m_motionResults, matched.frameIndex, matched.headsetTargetNs,\n                              frameMeta, &motionRejectedOversize, matched.motionQueued);", "rc::AttachMotionField(m_config.motionField, m_motionResults, matched.headsetTargetNs, matched.headsetTargetNs,\n                              frameMeta, &motionRejectedOversize, matched.motionQueued);", "motion frame identity matching"),
         (vr, "motionIntervalNs = rc::ResolveMotionIntervalNs(fs.headsetTargetNs, motionPreviousTimestamp,\n                                                               fs.submitPcNs, motionPrevSubmitNs, motionLastIntervalNs);", "motionIntervalNs = motionPreviousTimestamp && fs.headsetTargetNs > motionPreviousTimestamp ? fs.headsetTargetNs - motionPreviousTimestamp : 0;", "shared headset target fallback interval"),
         (vr, "motionPreviousTimestamp = fs.headsetTargetNs;", "motionPreviousTimestamp = 0;", "motion source timing across conversion failure"),
         (vr, "motionQueued = true;", "motionQueued = false;", "queued motion readback job flag"),
@@ -1057,7 +1061,7 @@ def self_test(scene, app, xr, xrh, vr, mailbox, decoder, sky, stream, generation
         (scene, "Foveate(vec2(vUv.x, 1.0 - vUv.y), step(0.5, vUv.x))", "Foveate(vec2(vUv.x, 1.0 - vUv.y), uv.x < 0.5 ? 0.0 : 1.0)", "blit linear foveation eye source"),
         (scene, "Foveate(vec2(vUv.x, 1.0 - vUv.y), step(0.5, vUv.x))", "Foveate(vec2(vUv.x, 1.0 - vUv.y), uv.x < 0.5 ? 0.0 : 1.0)", "blit gamma foveation eye source", 1),
         (scene, "Foveate(uv, eye)", "Foveate(uv, uv.x < 0.5 ? 0.0 : 1.0)", "moved foveation preserves raster eye"),
-        (mailbox, "!gridWidth || !gridHeight || !blockSize || timing.intervalNs > timing.timestampNs ||\n        field.size() != size_t(gridWidth) * size_t(gridHeight) * 2", "false", "motion publish geometry and interval validation"),
+        (mailbox, "!gridWidth || !gridHeight || !blockSize || timing.intervalNs > timing.timestampNs ||\n        uint64_t(field.size()) != uint64_t(gridWidth) * uint64_t(gridHeight) * 2ull", "false", "motion publish geometry and interval validation"),
         (mailbox, "const bool validLast = lastIntervalNs >= kMinMotionIntervalNs && lastIntervalNs <= kMaxMotionIntervalNs;", "const bool validLast = lastIntervalNs != 0;", "invalid previous motion interval rejection"),
         (mailbox, "return std::clamp(delta, kMinMotionIntervalNs, kMaxMotionIntervalNs);", "return delta;", "advancing motion period clamp"),
         (mailbox, "return std::clamp(uint64_t(currentSubmitNs - previousSubmitNs), kMinMotionIntervalNs, kMaxMotionIntervalNs);", "return std::max<uint64_t>(1'000'000ULL, uint64_t(currentSubmitNs - previousSubmitNs));", "submit gap motion period clamp"),
@@ -1070,8 +1074,8 @@ def self_test(scene, app, xr, xrh, vr, mailbox, decoder, sky, stream, generation
         (decoder, "if (latched.generation != m_batchGeneration) {", "if (false) {", "V4L2 tail re-check of the batch generation"),
         (decoder, "++m_batchGeneration;", "++m_batchGenerationUnused;", "V4L2 fail invalidates in-flight latched copies"),
         (vr, "m_sender.RequestKeyframe();\n            }\n            continue;", "}\n            m_sender.RequestKeyframe();\n            continue;", "VR oversize keyframe request stays inside the throttle window"),
-        (vr, "VisitDiagRing(end, count, uint32_t(kDiagRing), [&](uint32_t idx) {\n            frames.emplace_back(m_diagSeqRing[idx].load(std::memory_order_relaxed),\n                                m_diagEncUs[idx].load(std::memory_order_relaxed) / 1000.0);\n        });",
-             "for (uint32_t i = end - count; i < end; i++)\n            frames.emplace_back(m_diagSeqRing[i % kDiagRing].load(std::memory_order_relaxed),\n                                m_diagEncUs[i % kDiagRing].load(std::memory_order_relaxed) / 1000.0);",
+        (vr, "VisitDiagRing(end, count, uint32_t(kDiagRing), [&](uint32_t idx) {",
+             "for (uint32_t i = end - count; i < end; i++) { const uint32_t idx = i % kDiagRing;",
              "diag encode ring wraparound visit"),
         (vr, "const double newestAgeMs = ElapsedPositiveNs(now, motion.newestEnqueuedNs);",
              "const double newestAgeMs = motion.newestEnqueuedNs ? std::max(0.0, double(now) - double(motion.newestEnqueuedNs)) : 0.0;",

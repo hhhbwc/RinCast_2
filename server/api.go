@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"io"
@@ -9,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/mail"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -26,6 +28,20 @@ const (
 
 	maxPCsPerUser      = 25
 	maxHeadsetsPerUser = 25
+
+	// refreshGraceDefault is how long a rotated refresh token stays redeemable
+	// for an idempotent retry after its response may have been lost (P1-5).
+	refreshGraceDefault = 30 * time.Second
+
+	// heartbeatPersistInterval throttles how often a heartbeat writes LastSeenAt
+	// to disk, so the hot path does not fsync under deviceMu on every beat (P1-7).
+	heartbeatPersistInterval = 5 * time.Minute
+
+	// maxConcurrentRequests bounds in-flight handlers; beyond it the server sheds
+	// load with 503 instead of growing without limit (P2-11). It is set far above
+	// any realistic self-hosted deployment (which parks one long-poll per online
+	// PC), so published clients never reach it in normal operation.
+	maxConcurrentRequests = 8192
 )
 
 type Config struct {
@@ -33,12 +49,15 @@ type Config struct {
 	RendezvousHost string // host the clients use for the UDP rendezvous
 	RendezvousPort int
 	AllowSignups   bool
-	TrustProxy     bool
+	TrustProxy     bool     // deprecated: kept so existing service files start; see TrustProxyCIDRs
+	TrustProxyCIDRs []string // CIDRs of reverse proxies allowed to set X-Forwarded-For (P1-2)
 	MaxUsers       int    // 0 means no cap
 	PrivacyURL     string // shown on the account site when set
 	ImprintURL     string
 	DownloadURL    string // where to get the apps
 	Contact        string // how to reach the operator, for password resets
+	AdminToken     string // when set, /health reports lockout stats to a bearer of it (P1-3)
+	RefreshGrace   time.Duration // grace window for idempotent refresh-token retries (P1-5)
 }
 
 type Server struct {
@@ -52,13 +71,36 @@ type Server struct {
 	pollLimiter    *RateLimiter // headsets polling for approval
 	connectLimiter *RateLimiter
 	pcLimiter      *RateLimiter
+	approveLimiter *RateLimiter // per-account cap on device-code approvals (P1-4)
+	configLimiter  *RateLimiter // bounds the unauthenticated /config and /info (P2-11, P2-14)
 	loginBackoff   *LoginBackoff
+
+	// trustedProxies are the CIDRs whose peers may set X-Forwarded-For. Always
+	// includes loopback; never empty (P1-2).
+	trustedProxies []*net.IPNet
+
+	// concurrency sheds load beyond maxConcurrentRequests in-flight handlers (P2-11).
+	concurrency chan struct{}
+
+	// graceCache holds the tokenResponse minted for a just-rotated refresh hash for
+	// the grace window, so a lost or duplicated refresh returns the SAME token pair
+	// and the device converges instead of signing out (P1-5). In-memory only: no
+	// plaintext refresh token is ever written to disk. Bounded and swept.
+	graceMu    sync.Mutex
+	graceCache map[string]*refreshGraceEntry
+	graceGen   uint64
 
 	// deviceMu serializes short store+hub critical sections for PC/headset
 	// registration, heartbeat, deletion, connect, and long-poll preparation.
 	// Lock order is strictly deviceMu -> Hub.mu; never hold across I/O,
 	// password hashing, or blocking waits.
 	deviceMu sync.Mutex
+
+	// argonSem caps concurrent Argon2id runs (r33 P2-D). argon2id costs ~64 MiB
+	// and a full core per hash; unbounded unauthenticated registration bursts are
+	// an OOM vector. Sized clamp(GOMAXPROCS, 2, 4); when full the handler sheds
+	// with 503 server_busy + Retry-After instead of queueing.
+	argonSem chan struct{}
 
 	forwardedWarning sync.Once
 }
@@ -67,31 +109,281 @@ type ctxKey int
 
 const claimsKey ctxKey = 1
 
+// loopbackCIDRs are trusted to set X-Forwarded-For by default: a reverse proxy on
+// the same host (the shipped Apache+systemd deployment) reaches us over loopback,
+// and a remote attacker can never appear to come from loopback (P1-2).
+var loopbackCIDRs = []string{"127.0.0.0/8", "::1/128"}
+
 func NewServer(cfg Config, store *Store, hub *Hub, signingKey []byte) *Server {
-	return &Server{cfg: cfg, store: store, hub: hub, signer: &TokenSigner{key: signingKey},
+	if cfg.RefreshGrace <= 0 {
+		cfg.RefreshGrace = refreshGraceDefault
+	}
+	argonWorkers := runtime.GOMAXPROCS(0)
+	if argonWorkers < 2 {
+		argonWorkers = 2
+	} else if argonWorkers > 4 {
+		argonWorkers = 4
+	}
+	s := &Server{cfg: cfg, store: store, hub: hub, signer: &TokenSigner{key: signingKey},
 		limiter:        NewRateLimiter(20, time.Minute),
 		linkLimiter:    NewRateLimiter(20, time.Minute),
 		pollLimiter:    NewRateLimiter(120, time.Minute), // 20/min per headset at the normal 3 s interval
 		connectLimiter: NewRateLimiter(30, time.Minute),
 		pcLimiter:      NewRateLimiter(240, time.Minute), // a device makes about 5/min
-		loginBackoff:   NewLoginBackoff()}
+		approveLimiter: NewRateLimiter(10, time.Hour),    // per-account cap on approvals (P1-4)
+		configLimiter:  NewRateLimiter(1200, time.Minute), // generous: /config is O(1) now (P2-14); this only blunts single-IP hammering, never a NAT booting (P2-11)
+		loginBackoff:   NewLoginBackoff(),
+		trustedProxies: parseTrustedProxies(cfg.TrustProxyCIDRs),
+		concurrency:    make(chan struct{}, maxConcurrentRequests),
+		argonSem:       make(chan struct{}, argonWorkers),
+		graceCache:     map[string]*refreshGraceEntry{}}
+	return s
+}
+
+// refreshGraceEntry caches one rotation's response for the grace window (P1-5).
+type refreshGraceEntry struct {
+	resp          *tokenResponse
+	expires       time.Time
+	userID        string
+	sessionID     string
+	deviceID      string
+	successorHash string
+}
+
+// maxGraceCacheEntries bounds the in-memory grace cache; entries also expire on
+// their own and are swept every SweepLimits tick.
+const maxGraceCacheEntries = 10000
+
+// graceGet returns the cached response for a rotated token hash if it is still
+// inside its grace window, so a retry gets the identical token pair (P1-5).
+func (s *Server) graceGet(oldHash string, now time.Time) *tokenResponse {
+	s.graceMu.Lock()
+	defer s.graceMu.Unlock()
+	e := s.graceCache[oldHash]
+	if e == nil {
+		return nil
+	}
+	if !now.Before(e.expires) {
+		delete(s.graceCache, oldHash)
+		return nil
+	}
+	return e.resp
+}
+
+// graceGeneration snapshots the eviction counter so an in-flight refresh
+// cannot re-insert a stale entry after a concurrent revocation (SEC-1).
+func (s *Server) graceGeneration() uint64 {
+	s.graceMu.Lock()
+	defer s.graceMu.Unlock()
+	return s.graceGen
+}
+
+// gracePut caches a rotation's response for the grace window (P1-5).
+// If graceGen moved since the caller sampled it before RotateRefreshToken, a
+// concurrent logout/revocation ran and the entry must not be re-inserted (SEC-1).
+func (s *Server) gracePut(oldHash, successorHash string, tok *RefreshToken, resp *tokenResponse, expires time.Time, gen uint64) {
+	s.graceMu.Lock()
+	defer s.graceMu.Unlock()
+	if s.graceGen != gen {
+		return
+	}
+	if s.graceCache == nil {
+		s.graceCache = map[string]*refreshGraceEntry{}
+	}
+	if len(s.graceCache) >= maxGraceCacheEntries {
+		now := time.Now()
+		for k, e := range s.graceCache {
+			if !now.Before(e.expires) {
+				delete(s.graceCache, k)
+			}
+		}
+		if len(s.graceCache) >= maxGraceCacheEntries {
+			// r33 P2-C: partial eviction instead of a wholesale reset — dropping the
+			// whole table would sign out every device mid-grace during a refresh
+			// storm. Remove the entries closest to expiry until back under the cap.
+			byExpiry := make([]string, 0, len(s.graceCache))
+			for k := range s.graceCache {
+				byExpiry = append(byExpiry, k)
+			}
+			sort.Slice(byExpiry, func(i, j int) bool {
+				return s.graceCache[byExpiry[i]].expires.Before(s.graceCache[byExpiry[j]].expires)
+			})
+			target := len(s.graceCache) - maxGraceCacheEntries + 1
+			if target < 1 {
+				target = 1
+			}
+			for _, k := range byExpiry[:target] {
+				delete(s.graceCache, k)
+			}
+		}
+	}
+	s.graceCache[oldHash] = &refreshGraceEntry{
+		resp:          resp,
+		expires:       expires,
+		userID:        tok.UserID,
+		sessionID:     tok.SessionID,
+		deviceID:      tok.DeviceID,
+		successorHash: successorHash,
+	}
+}
+
+// graceEvictSession drops grace-cache entries for a logged-out token or its session family (SEC-1).
+func (s *Server) graceEvictSession(userID, sessionID, tokenHash string) {
+	s.graceMu.Lock()
+	defer s.graceMu.Unlock()
+	s.graceGen++
+	for k, e := range s.graceCache {
+		if k == tokenHash || (tokenHash != "" && e.successorHash == tokenHash) ||
+			(sessionID != "" && e.userID == userID && e.sessionID == sessionID) {
+			delete(s.graceCache, k)
+		}
+	}
+}
+
+// graceEvictRevoked drops grace-cache entries bound to tokens revoked during a
+// reuse-after-grace theft revocation or a logout (P2-1, r33 P2-B). Entries are
+// evicted when their key or successorHash matches any revoked hash (or the
+// logged-out token itself), or when they belong to one of the revoked session
+// families of the same user. Set lookups keep this O(G + H), not O(G × H).
+// graceGen is bumped only when something was actually revoked or evicted (r33
+// P2-B): a no-op logout must not invalidate every in-flight gracePut.
+func (s *Server) graceEvictRevoked(userID string, sessionIDs, revokedHashes []string, tokenHash string) {
+	s.graceMu.Lock()
+	defer s.graceMu.Unlock()
+	hashSet := make(map[string]struct{}, len(revokedHashes)+1)
+	for _, h := range revokedHashes {
+		if h != "" {
+			hashSet[h] = struct{}{}
+		}
+	}
+	if tokenHash != "" {
+		hashSet[tokenHash] = struct{}{}
+	}
+	sessionSet := make(map[string]struct{}, len(sessionIDs))
+	for _, sid := range sessionIDs {
+		if sid != "" {
+			sessionSet[sid] = struct{}{}
+		}
+	}
+	if len(hashSet) == 0 && len(sessionSet) == 0 {
+		return
+	}
+	evicted := false
+	for k, e := range s.graceCache {
+		_, hit := hashSet[k]
+		if !hit && e.successorHash != "" {
+			_, hit = hashSet[e.successorHash]
+		}
+		if !hit && e.sessionID != "" && e.userID == userID {
+			_, hit = sessionSet[e.sessionID]
+		}
+		if hit {
+			delete(s.graceCache, k)
+			evicted = true
+		}
+	}
+	if evicted || len(revokedHashes) > 0 {
+		s.graceGen++
+	}
+}
+
+// graceEvictUser drops grace-cache entries for a user (optionally keeping one session) (SEC-1).
+func (s *Server) graceEvictUser(userID, keepSessionID string) {
+	s.graceMu.Lock()
+	defer s.graceMu.Unlock()
+	s.graceGen++
+	for k, e := range s.graceCache {
+		if e.userID == userID && (keepSessionID == "" || e.sessionID != keepSessionID) {
+			delete(s.graceCache, k)
+		}
+	}
+}
+
+// graceEvictDevice drops grace-cache entries bound to a deleted PC or headset (SEC-1).
+func (s *Server) graceEvictDevice(userID, deviceID string) {
+	s.graceMu.Lock()
+	defer s.graceMu.Unlock()
+	s.graceGen++
+	for k, e := range s.graceCache {
+		if e.userID == userID && e.deviceID == deviceID {
+			delete(s.graceCache, k)
+		}
+	}
+}
+
+// sweepGrace drops expired grace-cache entries. Called from SweepLimits.
+func (s *Server) sweepGrace() {
+	s.graceMu.Lock()
+	defer s.graceMu.Unlock()
+	now := time.Now()
+	for k, e := range s.graceCache {
+		if !now.Before(e.expires) {
+			delete(s.graceCache, k)
+		}
+	}
+}
+
+// parseTrustedProxies turns the configured CIDRs into networks, always including
+// loopback and dropping anything unparseable. The result is never empty, so a
+// single boolean can no longer make the server trust a forged X-Forwarded-For
+// from the whole internet (P1-2).
+func parseTrustedProxies(cidrs []string) []*net.IPNet {
+	nets := make([]*net.IPNet, 0, len(cidrs)+len(loopbackCIDRs))
+	add := func(s string) {
+		_, n, err := net.ParseCIDR(strings.TrimSpace(s))
+		if err == nil && n != nil {
+			nets = append(nets, n)
+		}
+	}
+	for _, c := range loopbackCIDRs {
+		add(c)
+	}
+	for _, c := range cidrs {
+		for _, part := range strings.Split(c, ",") {
+			if strings.TrimSpace(part) != "" {
+				add(part)
+			}
+		}
+	}
+	return nets
+}
+
+// peerIsTrustedProxy reports whether the direct TCP peer is a reverse proxy we
+// trust to set X-Forwarded-For (P1-2).
+func (s *Server) peerIsTrustedProxy(remoteAddr string) bool {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		host = remoteAddr
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return false
+	}
+	for _, n := range s.trustedProxies {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 // SweepLimits forgets rate limit state that has gone idle. Call periodically.
 func (s *Server) SweepLimits() {
-	for _, l := range []*RateLimiter{s.limiter, s.linkLimiter, s.pollLimiter, s.connectLimiter, s.pcLimiter} {
+	for _, l := range []*RateLimiter{s.limiter, s.linkLimiter, s.pollLimiter, s.connectLimiter, s.pcLimiter, s.approveLimiter, s.configLimiter} {
 		l.Sweep()
 	}
 	s.loginBackoff.Sweep()
+	s.sweepGrace()
 }
 
 func (s *Server) Routes() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /api/v1/health", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, 200, map[string]any{"ok": true, "time": time.Now().UTC()})
-	})
-	mux.HandleFunc("GET /api/v1/config", s.handleConfig)
-	mux.HandleFunc("GET /api/v1/info", s.handleInfo)
+	mux.HandleFunc("GET /api/v1/health", s.handleHealth)
+	// /config and /info are cheap for the server but were entirely unbounded; put
+	// them on a generous limiter so an operator-set -max-users (which makes
+	// signupsOpen read the account count) can't be walked without limit (P2-11, P2-14).
+	mux.HandleFunc("GET /api/v1/config", s.limitedBy(s.configLimiter, s.handleConfig))
+	mux.HandleFunc("GET /api/v1/info", s.limitedBy(s.configLimiter, s.handleInfo))
 	mux.HandleFunc("POST /api/v1/auth/register", s.limited(s.handleRegister))
 	mux.HandleFunc("POST /api/v1/auth/login", s.limited(s.handleLogin))
 	mux.HandleFunc("POST /api/v1/auth/refresh", s.limited(s.handleRefresh))
@@ -103,6 +395,11 @@ func (s *Server) Routes() http.Handler {
 
 	mux.HandleFunc("POST /api/v1/device/code", s.limited(s.handleDeviceCode))
 	mux.HandleFunc("POST /api/v1/device/token", s.limitedBy(s.pollLimiter, s.handleDeviceToken))
+	// device/lookup and device/approve intentionally allow both "web" and "pc"
+	// tokens: a signed-in PC streamer may link a headset to its own account. That
+	// means a compromised PC credential can link a headset (see the P1-4 chain), so
+	// every approval is logged with the token kind that made it (P2-12) and capped
+	// per account by approveLimiter (P1-4).
 	mux.HandleFunc("GET /api/v1/device/lookup", s.limitedBy(s.linkLimiter, s.authed(s.requireKinds(s.handleDeviceLookup, "web", "pc"))))
 	mux.HandleFunc("POST /api/v1/device/approve", s.limitedBy(s.linkLimiter, s.authed(s.requireKinds(s.handleDeviceApprove, "web", "pc"))))
 
@@ -118,7 +415,41 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /api/v1/connect", s.limitedBy(s.connectLimiter, s.authed(s.requireKinds(s.handleConnect, "headset", "web"))))
 
 	mux.Handle("/", webHandler())
-	return s.securityHeaders(mux)
+	return s.limitConcurrency(s.securityHeaders(mux))
+}
+
+// limitConcurrency sheds load with 503 once maxConcurrentRequests handlers are
+// in flight, so a flood (including parked long-polls) cannot grow the process
+// without bound (P2-11). The cap is far above anything a healthy deployment
+// reaches, so normal clients never see it.
+func (s *Server) limitConcurrency(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case s.concurrency <- struct{}{}:
+			defer func() { <-s.concurrency }()
+			next.ServeHTTP(w, r)
+		default:
+			w.Header().Set("Retry-After", "5")
+			writeErr(w, 503, "server_busy", "The server is busy, please try again shortly")
+		}
+	})
+}
+
+// handleHealth is unauthenticated and always answers the same minimal shape the
+// shipped clients and monitors expect. Only a holder of the operator's admin
+// token additionally sees how many accounts are under a distributed-attack lock,
+// which is a count and never an address or email (P1-3).
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	out := map[string]any{"ok": true, "time": time.Now().UTC()}
+	if s.cfg.AdminToken != "" {
+		auth := r.Header.Get("Authorization")
+		// r33 P3: CutPrefix makes "no Bearer scheme" explicit instead of a silent TrimPrefix.
+		if token, ok := strings.CutPrefix(auth, "Bearer "); ok &&
+			subtle.ConstantTimeCompare([]byte(token), []byte(s.cfg.AdminToken)) == 1 {
+			out["lockedEmails"] = s.loginBackoff.LockedEmails()
+		}
+	}
+	writeJSON(w, 200, out)
 }
 
 // --- middleware & helpers ---------------------------------------------------
@@ -131,9 +462,9 @@ const siteCSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-sr
 func (s *Server) securityHeaders(next http.Handler) http.Handler {
 	https := strings.HasPrefix(strings.ToLower(s.cfg.PublicURL), "https://")
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !s.cfg.TrustProxy && r.Header.Get("X-Forwarded-For") != "" {
+		if r.Header.Get("X-Forwarded-For") != "" && !s.peerIsTrustedProxy(r.RemoteAddr) {
 			s.forwardedWarning.Do(func() {
-				log.Printf("warning: requests carry X-Forwarded-For but -trust-proxy is off, so rate limits treat every client behind the proxy as one. Set -trust-proxy if a reverse proxy you control is in front of this server.")
+				log.Printf("warning: a request carried X-Forwarded-For but its peer is not a trusted proxy, so the header was ignored and rate limits key on the peer address. If a reverse proxy you control sits in front of this server, allow its address range with -trust-proxy-cidr.")
 			})
 		}
 		h := w.Header()
@@ -171,6 +502,11 @@ func readJSON(w http.ResponseWriter, r *http.Request, v any) bool {
 		writeErr(w, 400, "bad_request", "Malformed JSON body")
 		return false
 	}
+	// The 64 KB body cap is applied before decoding. Nesting depth is bounded by
+	// encoding/json's own 10 000-level cap, and every decode target here is a
+	// concrete struct with no any/map[string]any field, so a hostile body cannot
+	// build an unbounded structure (P2-22a) — a stdlib guarantee worth keeping in
+	// mind if a future target ever adds an open-ended field.
 	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
 	dec := json.NewDecoder(r.Body)
 	if err := dec.Decode(v); err != nil {
@@ -195,7 +531,7 @@ func readJSON(w http.ResponseWriter, r *http.Request, v any) bool {
 }
 
 func (s *Server) clientIP(r *http.Request) string {
-	if s.cfg.TrustProxy {
+	if s.peerIsTrustedProxy(r.RemoteAddr) {
 		// The proxy in front of us appends the address it saw; earlier entries come
 		// from the client and can be forged, so only the last one is trustworthy.
 		if fwd := r.Header.Values("X-Forwarded-For"); len(fwd) > 0 {
@@ -263,6 +599,30 @@ func (s *Server) authed(h http.HandlerFunc) http.HandlerFunc {
 			writeErr(w, 500, "internal", "Could not check your session")
 			return
 		}
+		if claims.DeviceID != "" {
+			switch claims.DeviceKind {
+			case "pc":
+				pc, err := s.store.PCByID(claims.DeviceID)
+				if errors.Is(err, errNotFound) || (err == nil && pc.UserID != claims.Subject) {
+					writeErr(w, 401, "unauthorized", "Device unlinked, please sign in again")
+					return
+				}
+				if err != nil {
+					writeErr(w, 500, "internal", "Could not verify device")
+					return
+				}
+			case "headset":
+				hs, err := s.store.HeadsetByID(claims.DeviceID)
+				if errors.Is(err, errNotFound) || (err == nil && hs.UserID != claims.Subject) {
+					writeErr(w, 401, "unauthorized", "Device unlinked, please sign in again")
+					return
+				}
+				if err != nil {
+					writeErr(w, 500, "internal", "Could not verify device")
+					return
+				}
+			}
+		}
 		h(w, r.WithContext(context.WithValue(r.Context(), claimsKey, claims)))
 	}
 }
@@ -316,6 +676,47 @@ func validDeviceKind(kind string) string {
 	return "web"
 }
 
+// normalizeDeviceID is the single length/trim measure for client-supplied device
+// identifiers (r33 P3): every entry point clips to 64 runes after trimming.
+func normalizeDeviceID(raw string) string {
+	return strings.TrimSpace(clip(raw, 64))
+}
+
+// deviceIDCharsOK rejects client device ids outside a conservative charset (r33 P3):
+// ids become bbolt keys and appear in logs, so no control characters, quotes,
+// separators or non-ASCII surprises. Empty is allowed (means "no device").
+func deviceIDCharsOK(id string) bool {
+	for _, c := range id {
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9',
+			c == '-', c == '_', c == '.', c == ':':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// acquireArgonSlot takes one of the bounded Argon2id worker slots (r33 P2-D).
+// It never queues: when full the caller sheds with 503 server_busy + Retry-After,
+// because each hash costs ~64 MiB and a full core and registration is unauthenticated.
+func (s *Server) acquireArgonSlot(w http.ResponseWriter) bool {
+	select {
+	case s.argonSem <- struct{}{}:
+		return true
+	default:
+		w.Header().Set("Retry-After", "5")
+		writeErr(w, 503, "server_busy", "The server is busy verifying passwords, please try again in a few seconds")
+		return false
+	}
+}
+
+func (s *Server) releaseArgon() { <-s.argonSem }
+
+// clip trims to n runes. Note it counts runes, not bytes, so an n-rune value can
+// occupy up to 4n bytes of UTF-8; combined with the 64 KB body cap the stored size
+// stays bounded, but the byte cost of a "64-character" name can be ~256 bytes
+// (P2-22b).
 func clip(s string, n int) string {
 	s = strings.TrimSpace(s)
 	if utf8.RuneCountInString(s) <= n {
@@ -371,13 +772,23 @@ func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 
 // validEmail requires a bare address: mail.ParseAddress alone also accepts
 // "Name <a@b>", which would then be stored as the account's email. Expects a
-// normalized email.
+// normalized email. The domain must contain a dot, so a domain-less "a@b" (which
+// mail.ParseAddress accepts) is rejected; the server lowercases the whole address
+// and does no IDNA, so non-ASCII is documented as unsupported rather than silently
+// mangled (P2-13).
 func validEmail(email string) bool {
 	if len(email) > 254 {
 		return false
 	}
 	addr, err := mail.ParseAddress(email)
-	return err == nil && addr.Name == "" && addr.Address == email
+	if err != nil || addr.Name != "" || addr.Address != email {
+		return false
+	}
+	at := strings.LastIndex(email, "@")
+	if at < 0 || !strings.Contains(email[at+1:], ".") {
+		return false
+	}
+	return true
 }
 
 func validPassword(password string) bool { return len(password) >= 8 && len(password) <= 256 }
@@ -387,23 +798,26 @@ const weakPasswordMessage = "Password must be between 8 and 256 characters"
 // checkPassword verifies the signed-in user's password for a sensitive change
 // and writes the error if it fails. A stolen access token shouldn't allow more
 // guesses than the login form does, so failures count toward the same back-off.
-func (s *Server) checkPassword(w http.ResponseWriter, u *User, password string) bool {
-	if s.refuseLogin(w, u.Email) {
+// The back-off is keyed on (email, source) so one address only ever locks itself
+// out (P1-3).
+func (s *Server) checkPassword(w http.ResponseWriter, r *http.Request, u *User, password string) bool {
+	source := s.clientIP(r)
+	if s.refuseLogin(w, u.Email, source) {
 		return false
 	}
 	if !VerifyPassword(u.PasswordHash, password) {
-		s.loginBackoff.Fail(u.Email)
+		s.loginBackoff.Fail(u.Email, source)
 		// 403, not 401: clients take a 401 to mean the session expired.
 		writeErr(w, 403, "invalid_credentials", "That password is incorrect")
 		return false
 	}
-	s.loginBackoff.Reset(u.Email)
+	s.loginBackoff.Reset(u.Email, source)
 	return true
 }
 
-// refuseLogin writes a 429 if this email is backing off.
-func (s *Server) refuseLogin(w http.ResponseWriter, email string) bool {
-	wait := s.loginBackoff.Wait(email)
+// refuseLogin writes a 429 if this email is backing off from this source.
+func (s *Server) refuseLogin(w http.ResponseWriter, email, source string) bool {
+	wait := s.loginBackoff.Wait(email, source)
 	if wait <= 0 {
 		return false
 	}
@@ -443,6 +857,40 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	if name == "" {
 		name = clip(strings.Split(email, "@")[0], 64)
 	}
+	// r33 P2-D: every cheap rejection runs BEFORE any Argon2id work, and the hash
+	// itself is bounded by the argonSem slots. A duplicate email or a full server
+	// must not burn a core × 64 MiB per attacker request.
+	deviceKind := validDeviceKind(c.DeviceKind)
+	deviceID := normalizeDeviceID(c.DeviceID)
+	if !deviceIDCharsOK(deviceID) {
+		writeErr(w, 400, "invalid_device_id", "Device identifier must use letters, digits, '-', '_', '.' or ':' only")
+		return
+	}
+	deviceName := clip(c.DeviceName, 64)
+	if _, err := s.store.UserByEmail(email); err == nil {
+		writeErr(w, 409, "email_taken", "An account with this email already exists")
+		return
+	} else if !errors.Is(err, errNotFound) {
+		writeErr(w, 500, "internal", "Could not check the account")
+		return
+	}
+	if !s.signupsOpen() {
+		writeErr(w, 403, "signups_full", "This server isn't accepting new accounts right now")
+		return
+	}
+	if deviceKind == "pc" && deviceID != "" {
+		if _, err := s.store.PCByID(deviceID); err == nil {
+			writeErr(w, 409, "pc_claimed", "This PC is linked to another account")
+			return
+		} else if !errors.Is(err, errNotFound) {
+			writeErr(w, 500, "internal", "Could not verify PC")
+			return
+		}
+	}
+	if !s.acquireArgonSlot(w) {
+		return
+	}
+	defer s.releaseArgon()
 	hash, err := HashPassword(c.Password)
 	if err != nil {
 		writeErr(w, 500, "internal", "Could not hash password")
@@ -461,13 +909,73 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "internal", "Could not create account")
 		return
 	}
-	resp, err := s.issueTokens(u, validDeviceKind(c.DeviceKind), clip(c.DeviceID, 64), clip(c.DeviceName, 64))
+	ok, claimedID := s.ensurePCForAuth(w, u, deviceKind, deviceID, deviceName)
+	if !ok {
+		// ensurePCForAuth already wrote the error. The account was committed before
+		// this point, and the pre-check above runs outside deviceMu, so a concurrent
+		// registration of the same device id loses here (TOCTOU). Roll the just-created
+		// account back or it becomes a permanent orphan: it consumes a -max-users slot
+		// forever and blocks the email from ever registering again (P1-1). Nothing else
+		// can reference u.ID yet, so DeleteUser is safe.
+		if _, derr := s.store.DeleteUser(u); derr != nil {
+			log.Printf("register: could not roll back orphan account %s: %v", u.ID, derr)
+		}
+		return
+	}
+	resp, err := s.issueTokens(u, deviceKind, claimedID, deviceName)
 	if err != nil {
+		// Same reasoning: don't leave an account that could not get its first token.
+		if _, derr := s.store.DeleteUser(u); derr != nil {
+			log.Printf("register: could not roll back account %s after token failure: %v", u.ID, derr)
+		}
 		writeErr(w, 500, "internal", "Could not issue tokens")
 		return
 	}
 	log.Printf("account created: %s", u.ID)
 	writeJSON(w, 201, resp)
+}
+
+func (s *Server) ensurePCForAuth(w http.ResponseWriter, u *User, deviceKind, rawDeviceID, deviceName string) (bool, string) {
+	deviceID := normalizeDeviceID(rawDeviceID)
+	if deviceKind != "pc" || deviceID == "" {
+		return true, deviceID
+	}
+	s.deviceMu.Lock()
+	existing, err := s.store.PCByID(deviceID)
+	if err == nil {
+		s.deviceMu.Unlock()
+		if existing.UserID != u.ID {
+			writeErr(w, 409, "pc_claimed", "This PC is linked to another account")
+			return false, ""
+		}
+		return true, deviceID
+	}
+	if !errors.Is(err, errNotFound) {
+		s.deviceMu.Unlock()
+		writeErr(w, 500, "internal", "Could not verify PC")
+		return false, ""
+	}
+	now := time.Now().UTC()
+	pc := &PC{ID: deviceID, UserID: u.ID, Name: deviceName, CreatedAt: now, LastSeenAt: now}
+	err = s.store.RegisterPC(pc, maxPCsPerUser)
+	s.deviceMu.Unlock()
+	if err != nil {
+		if errors.Is(err, errExists) {
+			writeErr(w, 409, "pc_claimed", "This PC is linked to another account")
+			return false, ""
+		}
+		if errors.Is(err, errLimit) {
+			writeErr(w, 409, "too_many_pcs", "You've linked the most PCs this server allows. Remove one first.")
+			return false, ""
+		}
+		if errors.Is(err, errNotFound) {
+			writeErr(w, 401, "unauthorized", "Session expired, please sign in again")
+			return false, ""
+		}
+		writeErr(w, 500, "internal", "Could not register PC")
+		return false, ""
+	}
+	return true, deviceID
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
@@ -476,7 +984,8 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	email := normalizeEmail(c.Email)
-	if s.refuseLogin(w, email) {
+	source := s.clientIP(r)
+	if s.refuseLogin(w, email, source) {
 		return
 	}
 	u, err := s.store.UserByEmail(email)
@@ -485,7 +994,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil || !VerifyPassword(u.PasswordHash, c.Password) {
-		s.loginBackoff.Fail(email)
+		s.loginBackoff.Fail(email, source)
 		if err != nil {
 			// Burn comparable CPU so timing doesn't reveal which emails exist.
 			VerifyPassword("argon2id$2$65536$2$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", c.Password)
@@ -493,8 +1002,14 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 401, "invalid_credentials", "Email or password is incorrect")
 		return
 	}
-	s.loginBackoff.Reset(email)
-	resp, err := s.issueTokens(u, validDeviceKind(c.DeviceKind), clip(c.DeviceID, 64), clip(c.DeviceName, 64))
+	s.loginBackoff.Reset(email, source)
+	deviceKind := validDeviceKind(c.DeviceKind)
+	deviceName := clip(c.DeviceName, 64)
+	ok, deviceID := s.ensurePCForAuth(w, u, deviceKind, c.DeviceID, deviceName)
+	if !ok {
+		return
+	}
+	resp, err := s.issueTokens(u, deviceKind, deviceID, deviceName)
 	if err != nil {
 		writeErr(w, 500, "internal", "Could not issue tokens")
 		return
@@ -514,17 +1029,49 @@ func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now()
+	oldHash := sha256Hex(body.RefreshToken)
+	// Idempotent retry inside the grace window: hand back the exact token pair we
+	// minted the first time, so a lost response or a duplicate in-flight refresh
+	// converges instead of permanently signing the device out (P1-5). The cache is
+	// in-memory only; no plaintext refresh token is written to disk.
+	if resp := s.graceGet(oldHash, now); resp != nil {
+		writeJSON(w, 200, resp)
+		return
+	}
 	newRefresh := randomToken(32)
-	u, newTok, err := s.store.RotateRefreshToken(sha256Hex(body.RefreshToken), sha256Hex(newRefresh), now, refreshTokenTTL)
+	newHash := sha256Hex(newRefresh)
+	gen := s.graceGeneration()
+	u, newTok, reusedUserID, reusedSessionIDs, revokedHashes, graceExpires, err := s.store.rotateRefreshToken(oldHash, newHash, now, refreshTokenTTL, s.cfg.RefreshGrace)
 	if err != nil {
-		writeErr(w, 401, "invalid_refresh_token", "Session expired, please sign in again")
+		switch {
+		case errors.Is(err, errTokenReused):
+			// The store already revoked the session family (or the whole legacy
+			// successor chain) and logged the event; evict matching grace-cache entries.
+			s.graceEvictRevoked(reusedUserID, reusedSessionIDs, revokedHashes, "")
+			writeErr(w, 401, "invalid_refresh_token", "Session expired, please sign in again")
+		case errors.Is(err, errNotFound):
+			writeErr(w, 401, "invalid_refresh_token", "Session expired, please sign in again")
+		default:
+			// A genuine store failure must not be reported as an expired session, or
+			// the client wipes a perfectly good credential and signs itself out (P1-5).
+			log.Printf("refresh: store error: %v", err)
+			writeErr(w, 500, "internal", "Could not refresh the session")
+		}
 		return
 	}
 	access := s.signer.Sign(Claims{Subject: u.ID, DeviceKind: newTok.DeviceKind, DeviceID: newTok.DeviceID,
 		SessionID: newTok.SessionID, TokenVersion: u.TokenVersion,
 		IssuedAt: now.Unix(), ExpiresAt: now.Add(accessTokenTTL).Unix()})
-	writeJSON(w, 200, &tokenResponse{AccessToken: access, RefreshToken: newRefresh,
-		ExpiresIn: int(accessTokenTTL.Seconds()), User: u.Public()})
+	resp := &tokenResponse{AccessToken: access, RefreshToken: newRefresh,
+		ExpiresIn: int(accessTokenTTL.Seconds()), User: u.Public()}
+	// r33 P2-C: cache the pair only until the ORIGINAL grace deadline anchored to
+	// the first rotation's ConsumedAt, so repeated replays can never stretch the
+	// window; the store keeps ConsumedAt from the first rotation.
+	if graceExpires.IsZero() {
+		graceExpires = now.Add(s.cfg.RefreshGrace)
+	}
+	s.gracePut(oldHash, newHash, newTok, resp, graceExpires, gen)
+	writeJSON(w, 200, resp)
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
@@ -535,7 +1082,19 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if body.RefreshToken != "" {
-		_ = s.store.DeleteRefreshToken(sha256Hex(body.RefreshToken))
+		tokHash := sha256Hex(body.RefreshToken)
+		userID, sessionIDs, revokedHashes, err := s.store.RevokeRefreshTokenFamily(tokHash)
+		if err != nil {
+			// A failed revocation must not be reported as success: the client would
+			// discard its local copy and believe the server did too, leaving a live
+			// 180-day token in the bucket (P2-10).
+			log.Printf("logout: could not revoke refresh token: %v", err)
+			writeErr(w, 500, "internal", "Could not sign out")
+			return
+		}
+		// r33 P2-B: one eviction path for both branches of the family revoke; the
+		// logged-out hash is included so its own grace entry always goes.
+		s.graceEvictRevoked(userID, sessionIDs, revokedHashes, tokHash)
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
@@ -568,11 +1127,21 @@ func (s *Server) handleUpdateMe(w http.ResponseWriter, r *http.Request) {
 		newName = clip(*body.Name, 64)
 	}
 	if body.NewPassword != nil {
-		if !s.checkPassword(w, u, body.CurrentPassword) {
+		if !s.checkPassword(w, r, u, body.CurrentPassword) {
 			return
 		}
 		if !validPassword(*body.NewPassword) {
 			writeErr(w, 400, "weak_password", weakPasswordMessage)
+			return
+		}
+		// ChangePassword keeps the refresh token whose SessionID equals keepSession
+		// and revokes the rest. A token minted before Claims.SessionID existed has an
+		// empty one, and keepSession=="" means "revoke everything" — which would sign
+		// this very session out, contradicting the comment below (P2-16). Ask the
+		// client to refresh first: rotation mints a session id, so the retry keeps it.
+		// The web app already answers a 401 by refreshing and replaying the request.
+		if claimsFrom(r).SessionID == "" {
+			writeErr(w, 401, "unauthorized", "Session expired, please sign in again")
 			return
 		}
 		newHash, hashErr := HashPassword(*body.NewPassword)
@@ -582,8 +1151,15 @@ func (s *Server) handleUpdateMe(w http.ResponseWriter, r *http.Request) {
 		}
 		// Everyone else is signed out. This session's access token goes too, but
 		// its refresh token stays, so it renews without asking again.
+		//
+		// TokenVersion (incremented inside ChangePassword) is the authoritative
+		// invalidation: every older access token carries a stale version and is
+		// rejected by authed. TokensValidAfter is a coarse second-granularity
+		// backstop only; it intentionally is NOT set to now+1, which would also
+		// reject this session's legitimate same-second refresh renewal (P2-15).
 		u, err = s.store.ChangePassword(u.ID, u.PasswordHash, newHash, newName, time.Now().Unix(), claimsFrom(r).SessionID)
 		if err == nil {
+			s.graceEvictUser(u.ID, claimsFrom(r).SessionID)
 			s.hub.DropSessions(u.ID)
 		}
 	} else {
@@ -612,12 +1188,13 @@ func (s *Server) handleDeleteMe(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "not_found", "Account not found")
 		return
 	}
-	if !s.checkPassword(w, u, body.Password) {
+	if !s.checkPassword(w, r, u, body.Password) {
 		return
 	}
 	s.deviceMu.Lock()
 	pcIDs, err := s.store.DeleteUser(u)
 	if err == nil {
+		s.graceEvictUser(u.ID, "")
 		s.hub.DropSessions(u.ID)
 		for _, id := range pcIDs {
 			s.hub.PushAndDrop(id, PCEvent{Type: "unlinked", Data: map[string]any{}})
@@ -634,6 +1211,12 @@ func (s *Server) handleDeleteMe(w http.ResponseWriter, r *http.Request) {
 
 // handleExportMe returns what the server holds about the user. Password and
 // token hashes are left out, and so are the ids tying tokens to sessions.
+//
+// Keep the scope narrow (P2-21): this route is "web"-only and returns the
+// caller's own data, which is why including each PC's live LAN addresses and
+// every session's device id/name is acceptable. Never widen requireKinds on this
+// route, and never add PasswordHash or the refresh-token hash keys to pcExport or
+// sessionExport — doing so would turn a self-service export into a credential leak.
 func (s *Server) handleExportMe(w http.ResponseWriter, r *http.Request) {
 	id := claimsFrom(r).Subject
 	u, err := s.store.UserByID(id)
@@ -696,7 +1279,14 @@ func (s *Server) handleDeviceCode(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "bad_request", "deviceId is required")
 		return
 	}
-	dc := s.hub.NewDeviceCode(deviceID, clip(body.DeviceName, 64), clip(body.Model, 64), deviceCodeTTL)
+	// Key the per-source device-code cap on the same limit key the rate limiters
+	// use, so an IPv6 /64 counts as one source (P2-3).
+	dc := s.hub.NewDeviceCode(deviceID, clip(body.DeviceName, 64), clip(body.Model, 64), limitKey(s.clientIP(r)), deviceCodeTTL)
+	if dc == nil {
+		// User-code space exhausted: fail closed rather than evicting a live code.
+		writeErr(w, 503, "try_again", "The server is busy; please request a new code in a moment")
+		return
+	}
 	base := strings.TrimRight(s.cfg.PublicURL, "/")
 	writeJSON(w, 200, map[string]any{
 		"deviceCode":              dc.DeviceCode,
@@ -738,9 +1328,15 @@ func (s *Server) handleDeviceToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now().UTC()
+	s.deviceMu.Lock()
 	err = s.store.AddHeadset(&Headset{ID: dc.DeviceID, UserID: u.ID, Name: dc.DeviceName, Model: dc.Model,
 		CreatedAt: now, LastSeenAt: now}, maxHeadsetsPerUser)
+	s.deviceMu.Unlock()
 	if err != nil {
+		if errors.Is(err, errNotFound) {
+			writeErr(w, 400, "access_denied", "Account not found")
+			return
+		}
 		if errors.Is(err, errExists) {
 			writeErr(w, 409, "headset_claimed", "This headset is linked to another account")
 			return
@@ -753,6 +1349,10 @@ func (s *Server) handleDeviceToken(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "internal", "Could not issue tokens")
 		return
 	}
+	// Second audit-trail line at the moment the headset actually receives a token
+	// bound to the approving user's account (P1-4).
+	log.Printf("headset linked: user=%s device=%s name=%q model=%q at=%s",
+		u.ID, dc.DeviceID, dc.DeviceName, dc.Model, time.Now().UTC().Format(time.RFC3339))
 	writeJSON(w, 200, resp)
 }
 
@@ -779,11 +1379,25 @@ func (s *Server) handleDeviceApprove(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// Per-account cap on approvals. The IP-based linkLimiter charges whoever types
+	// the code, but a phishing victim approves from their own IP, so also bound how
+	// many devices one account can link in an hour (P1-4). Checked after the
+	// too-many-headsets guard so a rejected attempt doesn't spend the budget.
+	if !s.approveLimiter.Allow(userID) {
+		w.Header().Set("Retry-After", "600")
+		writeErr(w, 429, "rate_limited", "Too many devices linked recently. Try again later.")
+		return
+	}
 	dc := s.hub.ApproveDeviceCode(body.UserCode, userID)
 	if dc == nil {
 		writeErr(w, 404, "invalid_code", "This code is invalid or expired")
 		return
 	}
+	// Audit trail (P1-4): who bound which device, claiming what name/model, from
+	// which token kind, and when. The device name/model are attacker-chosen, so an
+	// operator can spot a surprise link in the journal.
+	log.Printf("device approved: user=%s device=%s name=%q model=%q tokenKind=%s at=%s",
+		userID, dc.DeviceID, dc.DeviceName, dc.Model, claimsFrom(r).DeviceKind, time.Now().UTC().Format(time.RFC3339))
 	writeJSON(w, 200, map[string]any{"ok": true, "deviceName": dc.DeviceName})
 }
 
@@ -846,9 +1460,21 @@ func (s *Server) handleRegisterPC(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &body) {
 		return
 	}
-	pcID := strings.TrimSpace(body.ID)
-	if pcID == "" || len(pcID) > 64 {
-		writeErr(w, 400, "bad_request", "A PC id is required")
+	// A PC id is a storage key; it must arrive within bounds intact, never be
+	// silently clipped to a different identity (unlike the cosmetic register-time
+	// deviceId, which normalizeDeviceID clips).
+	rawPCID := strings.TrimSpace(body.ID)
+	if len(rawPCID) > 64 {
+		writeErr(w, 400, "bad_request", "PC id is limited to 64 characters")
+		return
+	}
+	pcID := normalizeDeviceID(rawPCID)
+	if pcID == "" || !deviceIDCharsOK(pcID) {
+		writeErr(w, 400, "bad_request", "A PC id using letters, digits, '-', '_', '.' or ':' is required")
+		return
+	}
+	if c.DeviceKind == "pc" && c.DeviceID != pcID {
+		writeErr(w, 403, "forbidden_device", "This PC token is not permitted for another PC")
 		return
 	}
 	addrs := sanitizeAddrs(body.LocalAddrs)
@@ -870,6 +1496,10 @@ func (s *Server) handleRegisterPC(w http.ResponseWriter, r *http.Request) {
 	s.deviceMu.Unlock()
 
 	if err != nil {
+		if errors.Is(err, errNotFound) {
+			writeErr(w, 401, "unauthorized", "Session expired, please sign in again")
+			return
+		}
 		if errors.Is(err, errExists) {
 			writeErr(w, 409, "pc_claimed", "This PC is linked to another account")
 			return
@@ -885,8 +1515,14 @@ func (s *Server) handleRegisterPC(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) ownedPC(w http.ResponseWriter, r *http.Request) *PC {
-	pc, err := s.store.PCByID(r.PathValue("id"))
-	if err != nil || pc.UserID != claimsFrom(r).Subject {
+	c := claimsFrom(r)
+	pcID := r.PathValue("id")
+	if c.DeviceKind == "pc" && c.DeviceID != pcID {
+		writeErr(w, 403, "forbidden_device", "This PC token is not permitted for another PC")
+		return nil
+	}
+	pc, err := s.store.PCByID(pcID)
+	if err != nil || pc.UserID != c.Subject {
 		writeErr(w, 404, "not_found", "PC not found")
 		return nil
 	}
@@ -898,30 +1534,22 @@ func (s *Server) handleDeletePC(w http.ResponseWriter, r *http.Request) {
 	if pc == nil {
 		return
 	}
-	// Credentials first: if that fails nothing has changed yet, so the caller can
-	// retry. The other order could leave live refresh tokens behind a deleted PC.
-	if err := s.store.DeleteRefreshTokensForDevice(pc.UserID, pc.ID); err != nil {
-		log.Printf("delete pc %s: credentials: %v", pc.ID, err)
-		writeErr(w, 500, "internal", "Could not delete PC credentials")
-		return
-	}
 	s.deviceMu.Lock()
-	cur, err := s.store.PCByID(pc.ID)
-	if err != nil || cur.UserID != pc.UserID {
-		s.deviceMu.Unlock()
-		writeErr(w, 404, "not_found", "PC not found")
-		return
-	}
-	err = s.store.DeletePC(pc.ID)
+	err := s.store.DeletePCAndTokens(pc.UserID, pc.ID)
 	if err == nil {
+		s.graceEvictDevice(pc.UserID, pc.ID)
 		// The PC has to hear that it was unlinked. Without this event it reads the
 		// next 404 as "re-register" and puts itself back into the account.
 		s.hub.DropSessionsForPC(pc.ID)
 		s.hub.PushAndDrop(pc.ID, PCEvent{Type: "unlinked", Data: map[string]any{}})
 	}
 	s.deviceMu.Unlock()
+	if errors.Is(err, errNotFound) {
+		writeErr(w, 404, "not_found", "PC not found")
+		return
+	}
 	if err != nil {
-		log.Printf("delete pc %s: %v", pc.ID, err)
+		log.Printf("delete pc %q: %v", pc.ID, err)
 		writeErr(w, 500, "internal", "Could not delete PC")
 		return
 	}
@@ -945,20 +1573,43 @@ func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 	}
 	// Re-verify ownership under deviceMu so a concurrent delete cannot be
 	// overwritten by PutPC or left with a recreated ghost Presence.
+	c := claimsFrom(r)
+	pcID := r.PathValue("id")
+	if c.DeviceKind == "pc" && c.DeviceID != pcID {
+		writeErr(w, 403, "forbidden_device", "This PC token is not permitted for another PC")
+		return
+	}
+	now := time.Now().UTC()
 	s.deviceMu.Lock()
-	pc, err := s.store.PCByID(r.PathValue("id"))
-	if err != nil || pc.UserID != claimsFrom(r).Subject {
+	pc, err := s.store.PCByID(pcID)
+	if err != nil || pc.UserID != c.Subject {
 		s.deviceMu.Unlock()
 		writeErr(w, 404, "not_found", "PC not found")
 		return
 	}
 	s.hub.Touch(pc.ID, body.Busy)
+	persist := false
 	if body.LocalAddrs != nil {
 		s.hub.SetLocalAddrs(pc.ID, addrs)
-		pc.LastSeenAt = time.Now().UTC()
-		_ = s.store.PutPC(pc)
+		// Throttle the disk write (P1-7). LastSeenAt on disk is only a fallback for
+		// when the hub has no live presence, and the hub already tracks it with a
+		// 70 s TTL, so persisting on every beat just fsyncs under deviceMu on the
+		// hottest path in the server. Write at most once per interval, and do it
+		// after releasing the lock.
+		persist = s.hub.ShouldPersistLastSeen(pc.ID, now, heartbeatPersistInterval)
+		if persist {
+			pc.LastSeenAt = now
+		}
 	}
 	s.deviceMu.Unlock()
+	if persist {
+		// PutPC re-checks ownership and refuses to recreate a deleted PC, so this is
+		// safe outside deviceMu. Log failures instead of swallowing them (P2-10): a
+		// silent failure would freeze the on-disk "last seen" with no diagnostic.
+		if perr := s.store.PutPC(pc); perr != nil && !errors.Is(perr, errNotFound) && !errors.Is(perr, errExists) {
+			log.Printf("heartbeat persist %q: %v", pcID, perr)
+		}
+	}
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
@@ -972,9 +1623,15 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	rc := http.NewResponseController(w)
 	_ = rc.SetWriteDeadline(time.Now().Add(wait + 10*time.Second))
 
+	c := claimsFrom(r)
+	pcID := r.PathValue("id")
+	if c.DeviceKind == "pc" && c.DeviceID != pcID {
+		writeErr(w, 403, "forbidden_device", "This PC token is not permitted for another PC")
+		return
+	}
 	s.deviceMu.Lock()
-	pc, err := s.store.PCByID(r.PathValue("id"))
-	if err != nil || pc.UserID != claimsFrom(r).Subject {
+	pc, err := s.store.PCByID(pcID)
+	if err != nil || pc.UserID != c.Subject {
 		s.deviceMu.Unlock()
 		writeErr(w, 404, "not_found", "PC not found")
 		return
@@ -990,8 +1647,13 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	// already drained the "unlinked" event, synthesize one so this client does
 	// not treat the next 404 as "re-register".
 	s.deviceMu.Lock()
-	if _, err := s.store.PCByID(pc.ID); errors.Is(err, errNotFound) && !hasUnlinked(events) {
+	cur, curErr := s.store.PCByID(pc.ID)
+	if errors.Is(curErr, errNotFound) && !hasUnlinked(events) {
 		s.hub.DropPresence(pc.ID)
+		events = append(events, PCEvent{Type: "unlinked", Data: map[string]any{}})
+	} else if curErr == nil && cur.UserID != c.Subject && !hasUnlinked(events) {
+		// The PC was re-claimed by another user: notify this old connection only, never drop the
+		// new owner's presence.
 		events = append(events, PCEvent{Type: "unlinked", Data: map[string]any{}})
 	}
 	s.deviceMu.Unlock()
@@ -1021,30 +1683,20 @@ func (s *Server) handleListHeadsets(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDeleteHeadset(w http.ResponseWriter, r *http.Request) {
 	c := claimsFrom(r)
-	h, err := s.store.HeadsetByID(r.PathValue("id"))
-	if err != nil || h.UserID != c.Subject {
-		writeErr(w, 404, "not_found", "Headset not found")
-		return
-	}
-	if err := s.store.DeleteRefreshTokensForDevice(c.Subject, h.ID); err != nil {
-		log.Printf("delete headset %s: credentials: %v", h.ID, err)
-		writeErr(w, 500, "internal", "Could not delete headset credentials")
-		return
-	}
+	hID := r.PathValue("id")
 	s.deviceMu.Lock()
-	cur, err := s.store.HeadsetByID(h.ID)
-	if err != nil || cur.UserID != c.Subject {
-		s.deviceMu.Unlock()
-		writeErr(w, 404, "not_found", "Headset not found")
-		return
-	}
-	err = s.store.DeleteHeadset(h.ID)
+	err := s.store.DeleteHeadsetAndTokens(c.Subject, hID)
 	if err == nil {
-		s.hub.DropSessionsForHeadset(h.ID)
+		s.graceEvictDevice(c.Subject, hID)
+		s.hub.DropSessionsForHeadset(hID)
 	}
 	s.deviceMu.Unlock()
+	if errors.Is(err, errNotFound) {
+		writeErr(w, 404, "not_found", "Headset not found")
+		return
+	}
 	if err != nil {
-		log.Printf("delete headset %s: %v", h.ID, err)
+		log.Printf("delete headset %q: %v", hID, err)
 		writeErr(w, 500, "internal", "Could not delete headset")
 		return
 	}
@@ -1076,10 +1728,28 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	headsetName := "Headset"
-	if h, err := s.store.HeadsetByID(c.DeviceID); err == nil && h.UserID == c.Subject {
+	if c.DeviceKind == "headset" {
+		h, err := s.store.HeadsetByID(c.DeviceID)
+		// Defense-in-depth under deviceMu: authed already returns 401 for unlinked
+		// headsets, but this catches a concurrent unlink or empty DeviceID claim.
+		if err != nil || h.UserID != c.Subject {
+			s.deviceMu.Unlock()
+			writeErr(w, 403, "device_unlinked", "Headset is no longer linked to this account")
+			return
+		}
 		headsetName = h.Name
 		h.LastSeenAt = time.Now().UTC()
-		_ = s.store.PutHeadset(h)
+		if err := s.store.PutHeadset(h); err != nil {
+			log.Printf("connect: could not update headset %q last-seen: %v", h.ID, err)
+		}
+	} else if c.DeviceID != "" {
+		if h, err := s.store.HeadsetByID(c.DeviceID); err == nil && h.UserID == c.Subject {
+			headsetName = h.Name
+			h.LastSeenAt = time.Now().UTC()
+			if perr := s.store.PutHeadset(h); perr != nil {
+				log.Printf("connect: could not update headset %q last-seen: %v", h.ID, perr)
+			}
+		}
 	}
 	sess := s.hub.NewSession(c.Subject, pc.ID, c.DeviceID, headsetName)
 	s.hub.PushEvent(pc.ID, PCEvent{Type: "connect", Data: map[string]any{

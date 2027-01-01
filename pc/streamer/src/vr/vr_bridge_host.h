@@ -31,6 +31,7 @@ class VrBridgeHost {
     using HapticHandler = std::function<void(const rcvr::HapticEvent&)>;
 
     bool Start(const rcvr::BridgeNames& names = {});
+    void SetSkipSharedReleaseOnStop(bool skip) { m_skipSharedReleaseOnStop.store(skip, std::memory_order_relaxed); }
     void Stop();
 
     // Applies a headset display configuration. Recreates textures when the
@@ -44,6 +45,10 @@ class VrBridgeHost {
     bool LookupTracking(uint64_t sequence, int64_t& targetDisplayPcNs, bool& clockValid) const;
     void PublishBody(const rcvr::BodySnapshot& snapshot);
     void PublishHand(int hand, const rcvr::HandSnapshot& snapshot);
+    void SetPlayspaceOffset(const rcvr::PlayspaceOffset& offset);
+    void AddPlayspaceDelta(float dx, float dy, float dz, float dYawRad);
+    void ResetPlayspaceOffset();
+    rcvr::PlayspaceOffset GetPlayspaceOffset() const;
     void Recenter();
     // Moves the driver's vsync by about half of shiftNs (+ = later), and learns the rate at
     // which the two clocks drift apart, from the headset's reports twice a second.
@@ -104,6 +109,7 @@ class VrBridgeHost {
 
     std::thread m_thread;
     std::atomic<bool> m_running{false};
+    std::atomic<bool> m_skipSharedReleaseOnStop{false};
     mutable std::mutex m_mutex;
     std::timed_mutex m_d3dGate;
     HapticHandler m_onHaptic;
@@ -117,6 +123,9 @@ class VrBridgeHost {
 
     mutable std::mutex m_trackingCacheMutex;
     rc::TrackingTargetCache m_trackingCache;
+
+    mutable std::mutex m_playspaceMutex;
+    rcvr::PlayspaceOffset m_playspace{};
 };
 
 }  // namespace rcs

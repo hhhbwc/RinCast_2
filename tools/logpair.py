@@ -30,15 +30,15 @@ import sys
 # Line parsers
 # ---------------------------------------------------------------------------
 
-PC_LINE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) (INFO|WARN|ERROR)\s{1,2}(.*)$")
+PC_LINE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) (DEBUG|INFO|WARN|ERROR)\s{1,2}(.*)$")
 HMD_LINE = re.compile(r"^(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})\.(\d{3}) ([VDIWE])/(\S+)\s*\((\d+)\): (.*)$")
 
 PC_THROUGHPUT = re.compile(
-    r"Stream \d+ throughput: ([\d.]+) Mbps actual, (\d+) fps, target (\d+) kbps, effective (\d+) kbps, "
-    r"wireCap (-?\d+) kbps, queue (\d+) ms, loss ([\d.]+)%")
+    r"Stream \d+ throughput: ([\d.]+) Mbps actual, (\d+) fps, target (\d+) kbps(?:, \d+ datagrams refused)?, effective (\d+) kbps, "
+    r"wireCap (-?\d+) kbps, queue (-?\d+) ms, loss ([\d.]+)%")
 PC_DIAG = re.compile(
     r"rc diag 1s: game (\d+)/s enc (\d+)/s drop (\d+)/s, halfRate (\w+), target (\d+) kbps, wire ([\d.]+) Mbps, "
-    r"queue (\d+) ms, qp ([\d.]+), render (\d+)x(\d+) enc (\d+)x(\d+)"
+    r"queue (-?\d+) ms, qp ([\d.]+), render (\d+)x(\d+) enc (\d+)x(\d+)"
     r"(?:, seq (\d+)-(\d+))?(?:, enc p50/p95 ([\d.]+)/([\d.]+) ms)?")
 PC_NVENC = re.compile(r"NVENC \w+ \d+x\d+ @(\d+) fps")
 PC_REQUEST = re.compile(r"stream requests (\d+) fps")
@@ -51,7 +51,7 @@ HMD_DIAG = re.compile(
     r"stages (\{.*?\})(?:, submit->lit ([\d.]+) ms)?(?:, dt-probe (-?\d+))?\s*$")
 HMD_RX = re.compile(
     r"rc vr rx 1s: ([\d.]+) Mbps in, loss ([\d.]+)% \((\d+) frags lost of (\d+), FEC recovered (\d+)\), "
-    r"(\d+) frames lost/s, queue ([\d.]+) ms, decode ([\d.]+) ms, net spread ([\d.]+) ms, total latency ([\d.]+) ms")
+    r"(\d+) frames lost/s, queue (-?[\d.]+) ms, decode ([\d.]+) ms, net spread ([\d.]+) ms, total latency ([\d.]+) ms")
 HMD_TIMING = re.compile(r"VR frame timing at (\d+) Hz")
 HMD_CONFIG = re.compile(r"Stream config: ([\d.]+) Hz asked, ([\d.]+) Hz on the display")
 HMD_DTPROBE = re.compile(r"^DisplayTime probe: delta=(-?\d+) frames")
@@ -578,6 +578,29 @@ def run_selftest():
                     and a98_match.group(11) == "1800" and a98_match.group(13) == "1"
                     and a98_match.group(14) == "60" and ", overruns1s 1" in a98_suffix
                     and ", motionPending 7" in a98_suffix))
+    q_neg_tp = PC_THROUGHPUT.search(
+        "Stream 1 throughput: 12.3 Mbps actual, 72 fps, target 20000 kbps, effective 20000 kbps, "
+        "wireCap 0 kbps, queue -1 ms, loss 0.0%, sendBacklog 1.0 ms, overruns 0, boundaryDebt 0.0 ms")
+    q_neg_diag = PC_DIAG.search(
+        "rc diag 1s: game 60/s enc 60/s drop 0/s, halfRate OFF, target 26000 kbps, wire 12.3 Mbps, "
+        "queue -1 ms, qp 16.0, render 2000x2000 enc 1800x1800")
+    q_neg_rx = HMD_RX.search(
+        "rc vr rx 1s: 12.3 Mbps in, loss 0.0% (0 frags lost of 100, FEC recovered 0), 0 frames lost/s, "
+        "queue -1 ms, decode 5.0 ms, net spread 1.0 ms, total latency 60.0 ms")
+    results.append(("queue -1 ms accepted by PC_THROUGHPUT/PC_DIAG/HMD_RX",
+                    bool(q_neg_tp and q_neg_tp.group(6) == "-1"
+                         and q_neg_diag and q_neg_diag.group(7) == "-1"
+                         and q_neg_rx and q_neg_rx.group(7) == "-1")))
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="logpair-selftest-") as td:
+        dbg_log = os.path.join(td, "streamer.log")
+        with open(dbg_log, "w", encoding="utf-8") as fh:
+            fh.write("2026-11-18 00:00:01 DEBUG  rc diag 1s: game 60/s enc 60/s drop 0/s, "
+                     "halfRate OFF, target 26000 kbps, wire 12.3 Mbps, queue 1 ms, qp 16.0, "
+                     "render 2000x2000 enc 1800x1800\n")
+        dbg_ev = parse_pc(dbg_log)
+    results.append(("DEBUG PC log line accepted by PC_LINE/parse_pc",
+                    len(dbg_ev) == 1 and dbg_ev[0]["kind"] == "diag" and dbg_ev[0]["wire"] == 12.3))
     for label, off in (("positive +2.7 s", 2.7), ("negative -2.7 s", -2.7)):
         pc_ev, hmd_ev = synth(off)
         est, detail = estimate_offset_entry(pc_ev, hmd_ev)
@@ -635,10 +658,12 @@ def main(argv=None):
     year = args.year if args.year else (pc_ev[0]["t"].year if pc_ev else 2000)
     hmd_ev = parse_hmd(args.hmd, year_hint=year)
     if not pc_ev:
-        print("logpair: PC log produced no parseable lines", file=sys.stderr)
+        print("SKIP: PC log produced no parseable lines")
+        sys.stdout.flush()
         return 2
     if not hmd_ev:
-        print("logpair: HMD log produced no parseable lines", file=sys.stderr)
+        print("SKIP: HMD log produced no parseable lines")
+        sys.stdout.flush()
         return 2
 
     offset, detail = estimate_offset_entry(pc_ev, hmd_ev)

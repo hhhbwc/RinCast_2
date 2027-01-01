@@ -96,8 +96,12 @@ bool MusicPlayer::Open() {
     }
     const aaudio_format_t actualFmt = AAudioStream_getFormat(m_stream);
     const int32_t actualCh = AAudioStream_getChannelCount(m_stream);
-    if (actualFmt != AAUDIO_FORMAT_PCM_I16 || actualCh != 2) {
-        RC_LOGW("Music: unexpected AAudio format=%d channels=%d, disabling output", int(actualFmt), int(actualCh));
+    const int32_t actualRate = AAudioStream_getSampleRate(m_stream);
+    // setSampleRate is only a request: a shared stream can come back at the device rate (44.1 kHz),
+    // while the mixer renders fixed 48 kHz PCM - playing it there would be slower and a pitch down.
+    if (actualFmt != AAUDIO_FORMAT_PCM_I16 || actualCh != 2 || actualRate != 48000) {
+        RC_LOGW("Music: unexpected AAudio format=%d channels=%d rate=%d, disabling output", int(actualFmt),
+                int(actualCh), int(actualRate));
         AAudioStream_close(m_stream);
         m_stream = nullptr;
         return false;

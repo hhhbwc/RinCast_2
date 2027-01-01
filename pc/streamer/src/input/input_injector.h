@@ -43,14 +43,15 @@ inline bool ComputeVirtualDesktopCursor(const RECT& monitorRect, float u, float 
     if (monitorRect.right <= monitorRect.left || monitorRect.bottom <= monitorRect.top) return false;
     u = std::clamp(u, 0.f, 1.f);
     v = std::clamp(v, 0.f, 1.f);
-    const double monW = double(std::max<long>(0L, monitorRect.right - monitorRect.left - 1));
-    const double monH = double(std::max<long>(0L, monitorRect.bottom - monitorRect.top - 1));
+    const double monW = double(monitorRect.right) - double(monitorRect.left) - 1.0;
+    const double monH = double(monitorRect.bottom) - double(monitorRect.top) - 1.0;
     const double px = double(monitorRect.left) + double(u) * monW;
     const double py = double(monitorRect.top) + double(v) * monH;
     const double normX = vw > 1 ? (px - double(vx)) * 65535.0 / double(vw - 1) : 0.0;
     const double normY = vh > 1 ? (py - double(vy)) * 65535.0 / double(vh - 1) : 0.0;
-    outDx = LONG(std::clamp(std::lround(normX), 0L, 65535L));
-    outDy = LONG(std::clamp(std::lround(normY), 0L, 65535L));
+    // Clamp in double before rounding: lround of an out-of-range value is unspecified.
+    outDx = LONG(std::lround(std::clamp(normX, 0.0, 65535.0)));
+    outDy = LONG(std::lround(std::clamp(normY, 0.0, 65535.0)));
     return true;
 }
 

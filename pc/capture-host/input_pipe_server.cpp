@@ -6,6 +6,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 namespace rcs::capture_host {
@@ -158,18 +159,77 @@ HANDLE CreateRestrictedPipe(const std::wstring& fullPipeName, const std::wstring
     return pipe;
 }
 
+// Flushes what the server still owes the client without handing a stalled peer an unbounded
+// block. DisconnectNamedPipe discards everything the client has not read, so skipping the flush
+// outright lost the last reply - which is exactly the reply the stop race drops. A watchdog thread
+// cancels the synchronous flush after `timeoutMs`; the compare_exchange makes the race
+// impossible, because either the flush finished first (0 -> 1) and the watchdog never cancels, or
+// the watchdog won (0 -> 2) and the flush returns ERROR_OPERATION_ABORTED.
+void BoundedFlush(HANDLE pipe, DWORD timeoutMs) {
+    HANDLE flusherThread = nullptr;
+    if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &flusherThread, 0, FALSE,
+                         DUPLICATE_SAME_ACCESS)) {
+        return;  // no handle to cancel with: skip the flush rather than risk an unbounded block
+    }
+    std::atomic<int> state{0};  // 0 = flushing, 1 = flush finished, 2 = watchdog cancelled it
+    std::thread watchdog([&state, flusherThread, timeoutMs] {
+        constexpr DWORD kStepMs = 10;
+        for (DWORD waited = 0; waited < timeoutMs; waited += kStepMs) {
+            if (state.load(std::memory_order_acquire) != 0) return;
+            Sleep(kStepMs);
+        }
+        int expected = 0;
+        if (state.compare_exchange_strong(expected, 2, std::memory_order_acq_rel)) {
+            CancelSynchronousIo(flusherThread);
+        }
+    });
+    const BOOL flushed = FlushFileBuffers(pipe);
+    int expected = 0;
+    state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel);
+    // Join before returning so the watchdog can never cancel the *next* blocking call on this
+    // thread (ConnectNamedPipe); CancelSynchronousIo is its last statement.
+    watchdog.join();
+    CloseHandle(flusherThread);
+    if (!flushed) {
+        const DWORD err = GetLastError();
+        if (err != ERROR_OPERATION_ABORTED && err != ERROR_NO_DATA && err != ERROR_BROKEN_PIPE) {
+            fwprintf(stderr, L"[WARN] CaptureHost: FlushFileBuffers failed (err=%lu)\n", err);
+        }
+    }
+}
+
 void RunInputPipeServer(HANDLE pipe, const std::filesystem::path& expectedStreamer, bool requireSignature,
                         const uint8_t expectedNonce[16], const std::atomic<bool>& stop,
                         const InputPipeServerHooks& hooks) {
+    // Every hook is optional at the type level and mandatory in practice: an empty std::function
+    // throws std::bad_function_call, and nothing in this loop catches, so one would abort a SYSTEM
+    // process. Each call site below is guarded and answers the request as a failure instead; this
+    // line says which hook was missing.
+    if (!hooks.verifyPeer || !hooks.switchDesktop || !hooks.sendInput || !hooks.sendSas) {
+        fwprintf(stderr,
+                 L"[ERROR] CaptureHost: input pipe hooks are incomplete (verifyPeer=%d switchDesktop=%d "
+                 L"sendInput=%d sendSas=%d); matching requests will be answered as failures\n",
+                 int(bool(hooks.verifyPeer)), int(bool(hooks.switchDesktop)), int(bool(hooks.sendInput)),
+                 int(bool(hooks.sendSas)));
+    }
     std::vector<INPUT> inputs;
     while (!stop.load(std::memory_order_relaxed)) {
-        const BOOL connected = ConnectNamedPipe(pipe, nullptr) || GetLastError() == ERROR_PIPE_CONNECTED;
+        // Read the error where it happens: GetLastError() after a successful ConnectNamedPipe is
+        // whatever the previous call left behind.
+        BOOL connected = ConnectNamedPipe(pipe, nullptr);
+        const DWORD connectErr = connected ? NO_ERROR : GetLastError();
+        if (!connected && connectErr == ERROR_PIPE_CONNECTED) connected = TRUE;
         if (!connected || stop.load(std::memory_order_relaxed)) {
+            // A persistent failure that is not "a client is already there" and not the stop
+            // watcher's cancellation used to spin this SYSTEM process at full CPU speed.
+            if (!connected && !stop.load(std::memory_order_relaxed) && connectErr != ERROR_OPERATION_ABORTED) {
+                Sleep(50);
+            }
             DisconnectNamedPipe(pipe);
             continue;
         }
 
-        if (hooks.verifyPeer(pipe, expectedStreamer, requireSignature, nullptr) &&
+        if (hooks.verifyPeer && hooks.verifyPeer(pipe, expectedStreamer, requireSignature, nullptr) &&
             !stop.load(std::memory_order_acquire)) {
             IpcHandshake hs{};
             if (ReadExact(pipe, &hs, sizeof(hs)) && hs.magic == kIpcMagic && hs.op == kOpAuth &&
@@ -185,8 +245,7 @@ void RunInputPipeServer(HANDLE pipe, const std::filesystem::path& expectedStream
                             uint32_t reply = 0;
                             if (hdr.seq > lastSeq) {
                                 lastSeq = hdr.seq;
-                                hooks.sendSas();
-                                reply = 1;
+                                reply = (hooks.sendSas && hooks.sendSas()) ? 1u : 0u;
                             }
                             if (!WriteExact(pipe, &reply, sizeof(reply))) break;
                             continue;
@@ -200,10 +259,19 @@ void RunInputPipeServer(HANDLE pipe, const std::filesystem::path& expectedStream
                         uint32_t reply = 0;
                         if (hdr.seq > lastSeq) {
                             lastSeq = hdr.seq;
-                            hooks.switchDesktop();
-                            UINT sent = hooks.sendInput(hdr.count, inputs.data(), int(sizeof(INPUT)));
-                            if (sent < hdr.count && hooks.switchDesktop()) {
-                                sent += hooks.sendInput(hdr.count - sent, inputs.data() + sent, int(sizeof(INPUT)));
+                            if (!hooks.switchDesktop || !hooks.switchDesktop()) {
+                                fwprintf(stderr, L"[WARN] CaptureHost: switchDesktop failed before SendInput (count=%u)\n",
+                                         hdr.count);
+                            }
+                            UINT sent = hooks.sendInput ? hooks.sendInput(hdr.count, inputs.data(), int(sizeof(INPUT))) : 0u;
+                            if (sent < hdr.count && hooks.switchDesktop && hooks.switchDesktop()) {
+                                sent += hooks.sendInput ? hooks.sendInput(hdr.count - sent, inputs.data() + sent,
+                                                                          int(sizeof(INPUT)))
+                                                        : 0u;
+                            }
+                            if (sent < hdr.count) {
+                                fwprintf(stderr, L"[WARN] CaptureHost: SendInput accepted %u of %u events (err=%lu)\n",
+                                         sent, hdr.count, GetLastError());
                             }
                             reply = uint32_t(sent);
                         }
@@ -215,7 +283,9 @@ void RunInputPipeServer(HANDLE pipe, const std::filesystem::path& expectedStream
             }
         }
 
-        if (!stop.load(std::memory_order_acquire)) FlushFileBuffers(pipe);
+        // Bounded, so a stalled client cannot block a SYSTEM process, but the last reply still
+        // reaches the peer instead of being discarded by DisconnectNamedPipe.
+        BoundedFlush(pipe, 200);
         DisconnectNamedPipe(pipe);
     }
 }

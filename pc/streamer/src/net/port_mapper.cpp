@@ -191,7 +191,11 @@ std::string FindUpnpControlUrl(const std::string& xml, const char* serviceType) 
 }  // namespace
 
 void PortMapper::Start(uint16_t internalPort) {
-    if (internalPort == 0 || m_running.exchange(true)) return;
+    if (internalPort == 0) return;
+    // Serialize lifecycle changes so a concurrent Stop cannot leave a fresh thread joinable
+    // while m_running is already false (its destructor would call std::terminate).
+    std::lock_guard lifecycle(m_lifecycleMutex);
+    if (m_running.exchange(true)) return;
     m_cancelIo = false;
     m_internalPort = internalPort;
     rc::RandomBytes(m_pcpNonce, sizeof(m_pcpNonce));
@@ -203,10 +207,10 @@ void PortMapper::Start(uint16_t internalPort) {
 }
 
 void PortMapper::Stop() {
+    std::lock_guard lifecycle(m_lifecycleMutex);
     {
         std::lock_guard lock(m_mutex);
-        if (!m_running.exchange(false)) return;
-        m_cancelIo = true;
+        if (m_running.exchange(false)) m_cancelIo = true;
     }
     m_cv.notify_all();
     if (m_thread.joinable()) m_thread.join();
@@ -275,7 +279,8 @@ bool PortMapper::MapPcp(uint32_t lifetime) {
     std::memcpy(req + 24, m_pcpNonce, 12);
     req[36] = 17;  // UDP
     Put16(req + 40, m_internalPort);
-    Put16(req + 42, m_internalPort);  // suggest the same external port
+    // RFC 6887 15.1: a delete request (lifetime 0) must carry a zero suggested external port.
+    Put16(req + 42, lifetime ? m_internalPort : 0);
     PutV4Mapped(req + 44, 0);
     uint8_t resp[1100];
     const int n = Exchange(m_gateway, req, sizeof(req), resp, sizeof(resp), 0x81, m_cancelIo, lifetime == 0 ? 2 : 4);

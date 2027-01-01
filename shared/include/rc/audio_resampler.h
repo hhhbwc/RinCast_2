@@ -140,7 +140,7 @@ class AudioResampler {
         if (!in || !out || inFrames == 0 || maxOutFrames == 0) return 0;
         if (m_bypass) {
             const size_t n = std::min(inFrames, maxOutFrames);
-            std::memcpy(out, in, n * sizeof(float));
+            if (out != in) std::memcpy(out, in, n * sizeof(float));
             return n;
         }
         size_t written = 0;
@@ -166,7 +166,8 @@ class AudioResampler {
         if (!inInterleaved || !outInterleaved || inFrames == 0 || maxOutFrames == 0) return 0;
         if (m_bypass) {
             const size_t n = std::min(inFrames, maxOutFrames);
-            std::memcpy(outInterleaved, inInterleaved, n * 2 * sizeof(float));
+            if (outInterleaved != inInterleaved)
+                std::memcpy(outInterleaved, inInterleaved, n * 2 * sizeof(float));
             return n;
         }
         size_t written = 0;

@@ -52,6 +52,8 @@ inline const char* BottleneckName(Bottleneck b) {
 struct BottleneckSignal {
     double decodeMs = -1;        // headset decode average (kStats, ~1 Hz), <0 unknown
     double decodeBudgetMs = 0;   // 0.8 x 1000/maxFpsAtMaxRes (the L7 budget), 0 = no hint
+    double encodeMs = -1;        // PC encoder rolling encode time ms, <0 unknown
+    double encodeBudgetMs = 0;   // nominal frame interval ms (1000 / nominalFps), 0 = unknown
     double droppedFps = -1;      // PC-side 10 s dropped average, <0 unknown
     double gameFps = 0;          // upstream game's 10 s average, 0 unknown
     double nominalFps = 0;       // the rate the stream requests, >0 known
@@ -88,6 +90,22 @@ constexpr double kClassifyQpScaleAv1 = 4.0;
 constexpr int64_t kAutoSignalFrameMaxAgeNs = 2'000'000'000LL;
 constexpr int64_t kAutoSignalFeedbackMaxAgeNs = 5'000'000'000LL;
 
+// "Decode-bound" for a profile step-down means the decoder cannot keep up with the
+// frames it is being fed. R1 fires on decodeMs > budget, a budget shaped for the NOMINAL
+// rate; when the game itself delivers well under that (below kDecodeSlowFpsShare, the
+// fill ladder's slow line), every frame has more time than the nominal interval and a
+// decode that fits the DELIVERED interval is not starvation. Only such a case is exempt,
+// and only while the decoder really keeps up (decode < the delivered frame interval).
+// At or near the nominal rate, with an unknown rate, or with droppedFps > 3 (the other
+// half of R1), the verdict is exactly what it was.
+constexpr double kDecodeSlowFpsShare = 0.85;
+inline bool DecodeBoundAtDeliveredRate(double decodeMs, double budgetMs, double fps, double nominalFps) {
+    if (!(decodeMs > 0 && budgetMs > 0 && decodeMs > budgetMs)) return false;
+    if (!(std::isfinite(fps) && fps > 0.0 && std::isfinite(nominalFps) && nominalFps > 0.0)) return true;
+    if (fps >= nominalFps * kDecodeSlowFpsShare) return true;
+    return decodeMs * fps >= 1000.0;  // decode fills the frame interval it actually gets
+}
+
 inline bool SignalFresh(int64_t sampleNs, int64_t nowNs, int64_t maxAgeNs) {
     return sampleNs > 0 && nowNs >= sampleNs && nowNs - sampleNs <= maxAgeNs;
 }
@@ -95,6 +113,7 @@ inline bool SignalFresh(int64_t sampleNs, int64_t nowNs, int64_t maxAgeNs) {
 inline BottleneckSignal WithFreshSignals(BottleneckSignal s, int64_t nowNs) {
     if (!s.streamActive || !SignalFresh(s.lastFrameNs, nowNs, kAutoSignalFrameMaxAgeNs)) {
         s.qp = -1;
+        s.encodeMs = -1;
         s.mbps = 0;
         s.ceilingKbps = 0;
         s.gameFps = 0;
@@ -449,6 +468,10 @@ class AutoTune {
         // unreported decode is not evidence of pressure (it never blocked the
         // Ok class either), so only a measured over-budget one vetoes the climb.
         if (s.decodeMs > 0 && s.decodeBudgetMs > 0 && s.decodeMs > s.decodeBudgetMs) return;
+        // Veto climbing toward higher QP depth / larger VBV / deeper queue when the encoder is
+        // already near saturation (matching StreamGovernor::kGateOpenEncodeUtil = 0.85).
+        if (!std::isfinite(s.encodeMs)) return;
+        if (s.encodeMs > 0 && s.encodeBudgetMs > 0 && s.encodeMs >= s.encodeBudgetMs * 0.85) return;
         m_lastActionNs = nowNs;
         r.action = AutoAction::ProfileUp;
         r.profileId = ClampProfileId(in.profileId) + 1;

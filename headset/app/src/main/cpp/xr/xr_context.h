@@ -132,7 +132,10 @@ class XrContext : public IXrBackend {
 
     XrInstance Instance() const { return m_instance; }
     XrSession Session() const { return m_session; }
-    XrSpace AppSpace() const override { return m_appSpace; }
+    XrSpace AppSpace() const override {
+        std::lock_guard<std::mutex> lock(m_spaceMutex);
+        return m_appSpace;
+    }
     // The stage rather than the local floor, when the runtime has one. Between frames only.
     void SetPreferStage(bool stage) override;
     XrSpace ViewSpace() const override { return m_viewSpace; }
@@ -172,7 +175,7 @@ class XrContext : public IXrBackend {
     XrSession m_session = XR_NULL_HANDLE;
     XrSpace m_appSpace = XR_NULL_HANDLE;
     // LocateSpace runs on the app's pose thread as well: the app space isn't replaced under it.
-    std::mutex m_spaceMutex;
+    mutable std::mutex m_spaceMutex;
     XrReferenceSpaceType m_appSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
     bool m_preferStage = false;
     XrSpace m_viewSpace = XR_NULL_HANDLE;

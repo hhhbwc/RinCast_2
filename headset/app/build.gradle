@@ -32,7 +32,11 @@ android {
         versionName fullVersionName
         externalNativeBuild {
             cmake {
-                arguments "-DANDROID_STL=c++_shared"
+                // c++_static: NDK r27's prebuilt libc++_shared.so keeps the legacy __ndk1 ABI namespace
+// while the headers now emit __1, and the toolchain's c++_shared compat wiring is not
+// applied on a fresh configure - the mix fails the link with hundreds of undefined
+// std::__1 symbols. The static libc++ matches the headers.
+                arguments "-DANDROID_STL=c++_static"
                 cFlags filePrefixMap
                 cppFlags "-std=c++20", filePrefixMap
             }
@@ -142,9 +146,12 @@ def checkReleaseSigning = tasks.register("checkReleaseSigning") {
 }
 
 tasks.matching { it.name == "preBuild" }.configureEach { dependsOn copyNotices }
-tasks.matching { it.name == "preReleaseBuild" }.configureEach { dependsOn checkReleaseSigning }
+tasks.matching { it.name ==~ /pre.*ReleaseBuild/ }.configureEach { dependsOn checkReleaseSigning }
 
 dependencies {
-    implementation "org.khronos.openxr:openxr_loader_for_android:1.1.61"
+    // The OpenXR loader ships only to OpenXR flavors (standard, quest1); the Neo 2
+    // legacy PICO flavor has no OpenXR runtime and must not package the loader .so.
+    standardImplementation "org.khronos.openxr:openxr_loader_for_android:1.1.61"
+    quest1Implementation "org.khronos.openxr:openxr_loader_for_android:1.1.61"
     neo2Implementation files("../../deps/pico-legacy/pvr_classes.jar")
 }

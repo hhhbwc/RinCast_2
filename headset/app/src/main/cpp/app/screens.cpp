@@ -402,6 +402,10 @@ void ResetDisconnectArmed() { g_disconnectArmedPage = g_disconnectArmedDock = g_
 // or VR overlay is hidden while a flag is still set, the release lands on a control that is no
 // longer built, so the pending write is flushed from BuildDock instead.
 bool g_vrQualityDirty = false;
+float g_dragVrScale = -1.f;
+float g_dragVrBitrate = -1.f;
+float g_dragVrFoveaSize = -1.f;
+float g_dragVrFoveaPeriph = -1.f;
 bool g_ctrlDeadzoneDirty = false;
 bool g_desktopSaveDirty = false;
 bool g_envSaveDirty = false;
@@ -411,6 +415,45 @@ bool g_vrVolDirty = false;
 bool g_vrMicVolDirty = false;
 
 void FlushVrQualitySettings(App& app) {
+    bool changed = false;
+    auto& s = app.Settings();
+    if (g_dragVrScale >= 0.f) {
+        const float clamped = std::clamp(g_dragVrScale, kMinVrScale, kMaxVrScale);
+        if (std::fabs(s.vrScale - clamped) > 0.001f) {
+            s.SetVrScale(clamped);
+            changed = true;
+        }
+        g_dragVrScale = -1.f;
+    }
+    if (g_dragVrBitrate >= 0.f) {
+        const int nextMbps = std::clamp(int(std::round(g_dragVrBitrate)), rc::bounds::kVrBitrateMin, rc::bounds::kVrBitrateMax);
+        if (s.vrBitrateMbps != nextMbps) {
+            s.vrBitrateMbps = nextMbps;
+            changed = true;
+        }
+        g_dragVrBitrate = -1.f;
+    }
+    if (g_dragVrFoveaSize >= 0.f) {
+        const float nextVal = g_dragVrFoveaSize <= 0.16f ? 0.0f : std::clamp(std::round(g_dragVrFoveaSize * 20.f) / 20.f, 0.20f, 0.80f);
+        if (std::fabs(s.foveaSize - nextVal) > 0.001f) {
+            s.foveaSize = nextVal;
+            changed = true;
+        }
+        g_dragVrFoveaSize = -1.f;
+    }
+    if (g_dragVrFoveaPeriph >= 0.f) {
+        const float nextVal = g_dragVrFoveaPeriph <= 0.21f ? 0.0f : std::clamp(std::round(g_dragVrFoveaPeriph * 20.f) / 20.f, 0.25f, 0.80f);
+        if (std::fabs(s.foveaPeriphery - nextVal) > 0.001f) {
+            s.foveaPeriphery = nextVal;
+            changed = true;
+        }
+        g_dragVrFoveaPeriph = -1.f;
+    }
+    if (changed) {
+        g_vrQualityDirty = false;
+        app.ApplyStreamSettings();
+        return;
+    }
     if (!g_vrQualityDirty) return;
     g_vrQualityDirty = false;
     app.SaveSettings();
@@ -541,8 +584,6 @@ void PageComputers(Ui& ui, const Rect& body) {
         ResetComputersFlow();
         const bool slowLink = PoorLatency(app.LatencyDisplayMs());  // A22: the smoothed value
         const bool armed = ui.Time() - g_disconnectArmedPage < 4.f;
-        const std::string disLabel = armed ? Tr("btn.disconnectAgain") : Tr("btn.disconnect");
-        const float disW = std::min(body.w * 0.42f, std::max(170.f, ButtonWidth(ui, disLabel)));
         const char* transport = app.Client().IsVpn() ? "vpn_lock" : app.Client().IsRemote() ? "cloud" : "wifi";
         const std::string detail = slowLink ? (app.Client().IsVpn() ? Tr("net.slowVpn") : app.Client().IsRemote() ? Tr("net.slowInternet") : Tr("net.slowLocal"))
                                             : app.Client().IsVpn() ? Tr("net.throughVpn") : app.Client().IsRemote() ? Tr("net.overInternet") : Tr("net.connected");
@@ -555,11 +596,17 @@ void PageComputers(Ui& ui, const Rect& body) {
         R.RectFill({hero.x + 30, hero.y + 32, 60, 60}, kSurfaceElevated, 30.f);
         R.Icon(transport, hero.x + 60, hero.y + 62, 30, linkTone);
         const float nameX = hero.x + 108;
-        const Rect disBtn{hero.Right() - 20 - disW, hero.y + (heroH - 54) * 0.5f, disW, 54};
-        const float nameW = std::max(120.f, disBtn.x - 16 - nameX);
+        // Disconnect lives alone in the hero's far corner: it is the one destructive control on
+        // this page and it used to share a row with "back to VR", where a mis-aim ended the
+        // session. The name and the link pill stop short of it.
+        const std::string disLabel = armed ? Tr("btn.disconnectAgain") : Tr("btn.disconnect");
+        const float disW = std::min(240.f, std::max(ButtonWidth(ui, disLabel), ButtonWidth(ui, Tr("btn.pressAgain"))) + 36.f);
+        const Rect disBtn{hero.Right() - 16.f - disW, hero.y + 14.f, disW, 44.f};
+        const float nameW = std::max(120.f, disBtn.x - 16.f - nameX);
         R.TextIn(app.Client().ServerName(), {nameX, hero.y + 22, nameW, 38}, 26, kText, Face::SemiBold);
         Pill(ui, nameX, hero.y + 68, detail, slowLink ? kWarnBg : kGoodBg, linkTone, Color(0, 0, 0, 0), "dot", 19.f, 30.f, nameW);
-        if (ui.Button("pc-disconnect", disBtn, disLabel, nullptr, armed ? ButtonStyle::Danger : ButtonStyle::Secondary)) {
+        if (ui.Button("pc-disconnect", disBtn, disLabel, armed ? "warning" : "logout",
+                      armed ? ButtonStyle::Danger : ButtonStyle::Secondary)) {
             if (armed) {
                 g_disconnectArmedPage = -100.f;
                 app.Disconnect();
@@ -568,7 +615,11 @@ void PageComputers(Ui& ui, const Rect& body) {
             }
         }
         if (armed) ArmBar(ui, disBtn, g_disconnectArmedPage);
+        // Session row first: the two actions you reach for mid-session. The view row under it
+        // holds the screen and keyboard toggles.
         ButtonRow b{body.x, hero.Bottom() + 16};
+        // Clamped to the page: two buttons in a long locale used to be able to run off the panel.
+        b.maxRight = body.Right();
         if (b.Add(ui, "pc-steamvr", app.VrRunning() ? Tr("btn.backToVr") : Tr("btn.startSteamvr"), ButtonStyle::Primary, true,
                   app.VrRunning() ? "view_in_ar" : "rocket_launch"))
             app.LaunchSteamVr();
@@ -585,30 +636,17 @@ void PageComputers(Ui& ui, const Rect& body) {
             }
             if (stopArmed) ArmBar(ui, b.last, g_stopSteamVrArmed);
         }
-        // Three headline numbers: the link's round trip, decode time and the picture itself.
-        const auto st = app.CurrentStats();
-        struct Kpi {
-            const char* icon;
-            std::string label, value;
-            bool poor = false;
-        };
-        const Kpi kpis[] = {{"network_check", Tr("stat.network"), st.rttMs > 0 ? FormatMs(st.rttMs) + " ms" : "–", PoorLatency(st.rttMs)},
-                            {"speed", Tr("stat.decoding"), st.decodeMs > 0 ? FormatMs(st.decodeMs) + " ms" : "–", false},
-                            {"high_quality", Tr("stat.video"), st.codec.empty() ? "–" : st.codec + ", " + PixelSize(st.width, st.height), false}};
-        const float gap = 16.f;
-        const float kpiW = (body.w - gap * 2) / 3;
-        const float kpiY = hero.Bottom() + 16 + 54 + 18;
-        for (int i = 0; i < 3; i++) {
-            const Rect k{body.x + i * (kpiW + gap), kpiY, kpiW, 96};
-            const Color tickColor = (i == 0) ? (kpis[i].poor ? kWarn : kGood) : kAccent;
-            CardShadow(ui, k, kCardRadius, 12.f);
-            R.RectBorder(k, kSurface, kCardRadius, kpis[i].poor ? kWarn.WithAlpha(0.55f) : kBorderSubtle, 1.5f);
-            R.RectFill({k.x + 18.f, k.y + 1.5f, 44.f, 3.5f}, tickColor, 1.75f);
-            R.Icon(kpis[i].icon, k.x + 36, k.y + 32, 24, tickColor);
-            R.TextIn(kpis[i].label, {k.x + 58, k.y + 17, std::max(40.f, k.w - 74), 30}, 20, kMuted, Face::Medium);
-            R.RectFill({k.x + 18, k.y + 52, k.w - 36, 1.f}, kLine);
-            R.TextIn(kpis[i].value, {k.x + 20, k.y + 56, std::max(40.f, k.w - 40), 34}, 24, kpis[i].poor ? kWarn : kText, Face::SemiBold);
-        }
+        ButtonRow viewRow{body.x, b.y + 54.f + 10.f};
+        viewRow.maxRight = body.Right();
+        const bool monitorsShown = app.MonitorsVisible();
+        if (viewRow.Add(ui, "pc-screens", monitorsShown ? Tr("menu.hideScreens") : Tr("menu.showScreens"),
+                        ButtonStyle::Secondary, true, "visibility"))
+            app.ShowMonitors(!monitorsShown);
+        if (viewRow.Add(ui, "pc-keyboard", Tr("dock.keyboard"), ButtonStyle::Secondary, true, "keyboard"))
+            app.SummonKeyboard();
+        // The three headline numbers (round trip, decode, picture) are gone from the page: the
+        // bottom strip already shows latency, fps and bitrate, and the two rows of cards repeated
+        // each other while pushing the session buttons into a wall of chrome.
         return;
     }
 
@@ -1076,17 +1114,13 @@ bool PageVrQuality(Ui& ui, const Rect& body) {
     OpeningCard(ui, l, "vr-image", Tr("vr.imageSection"), "high_quality");
     // Pixels per eye, against the headset's panel. Each change restarts the stream (and may ask
     // for a SteamVR restart), so it's applied when the handle is let go.
-    static float dragScale = -1.f;
-    static float dragBitrate = -1.f;
-    static float dragFoveaSize = -1.f;
-    static float dragFoveaPeriph = -1.f;
+    float& dragScale = g_dragVrScale;
+    float& dragBitrate = g_dragVrBitrate;
+    float& dragFoveaSize = g_dragVrFoveaSize;
+    float& dragFoveaPeriph = g_dragVrFoveaPeriph;
     static float lastVrPageSec = -1.f;
     const float nowSec = ui.Time();
     if (lastVrPageSec >= 0.f && (nowSec - lastVrPageSec) > 0.5f) {
-        dragScale = -1.f;
-        dragBitrate = -1.f;
-        dragFoveaSize = -1.f;
-        dragFoveaPeriph = -1.f;
         FlushVrQualitySettings(app);
     }
     lastVrPageSec = nowSec;
@@ -1408,6 +1442,7 @@ bool PageDesktop(Ui& ui, const Rect& body) {
     HeadsetSettings& s = app.Settings();
     bool changed = false;
     bool shapeChanged = false;
+    bool resetRelayout = false;
     const float gap = 24, w = (body.w - gap) / 2;
     const float distanceBefore = s.screenDistance;
     // The keyboard's settings made the page longer than it is: it scrolls, with the stick (see PageGeneral).
@@ -1433,6 +1468,19 @@ bool PageDesktop(Ui& ui, const Rect& body) {
     l.y += 8;
     ButtonRow b{l.x, l.y};
     if (b.Add(ui, "arrange", Tr("btn.recenter"), ButtonStyle::Secondary, true, "center_focus_strong")) app.Recenter();
+    // Reset the saved screen arrangement to the defaults: App::ResetDesktopLayout() empties the
+    // per-screen desktopLayouts, restores the three global placement values to their settings.h
+    // defaults, relayouts the monitors on the default arc (which levels any remembered tilt) and
+    // pulls the panels back in front of the monitors. The saved bounds are untouched.
+    // Do NOT call UpdateScreenShape here: it scales existing poses/widths by distScale and, when a
+    // stream is up, recaptures desktopLayouts from the current windows - which would refill the
+    // memory we just cleared and double-scale the width. The generic tail reshape below is skipped
+    // for this frame (resetRelayout).
+    if (b.Add(ui, "reset-layout", Tr("desktop.resetLayout"), ButtonStyle::Secondary, true, "refresh")) {
+        app.ResetDesktopLayout();
+        changed = true;       // persisted by the outer `if (changed) ApplyStreamSettings()` save below
+        resetRelayout = true;
+    }
     l.bottom = std::max(l.bottom, l.y + 54.f);
     l.y += 64;
     ClosingCard(ui, l);
@@ -1458,8 +1506,15 @@ bool PageDesktop(Ui& ui, const Rect& body) {
     changed |= KeyboardSettings(ui, l, c);
     contentBottom = std::max(l.y, c.y) + scroll;
     ui.EndScroll();
-    if (shapeChanged || changed) app.UpdateScreenShape(distanceBefore);
+    if ((shapeChanged || changed) && !resetRelayout) app.UpdateScreenShape(distanceBefore);
     if (changed) {
+        // UX P2-15: a deferred desktop save is honoured on this path too. On the `changed` path the
+        // BuildMainScreen caller runs `if (changed) app.ApplyStreamSettings()`, and ApplyStreamSettings
+        // owns the SaveSettings() for this frame; writing the file again here was a duplicate save of
+        // the same settings. The pending slider dirty flag is cleared without a local write, so the
+        // caller's single save persists both the checkbox/radio change and the deferred slider state,
+        // including m_settings.desktopLayouts. The non-`changed` deferral below still saves here, off
+        // the hot path: while a slider is held `changed` is false and the deferral still applies.
         g_desktopSaveDirty = false;
     } else if (g_desktopSaveDirty && !ui.IsHeld("curve") && !ui.IsHeld("distance") && !ui.IsHeld("kbbackdrop")) {
         g_desktopSaveDirty = false;
@@ -2073,6 +2128,38 @@ void PageHelp(Ui& ui, const Rect& body) {
         l.bottom = std::max(l.bottom, top + 52.f);
         l.y = top + 64.f;
     }
+    // Update check: one button, one short status line, and a link only when there is an update.
+    {
+        const int state = app.UpdateState();
+        const bool checking = state == static_cast<int>(update::State::Checking);
+        ButtonRow ub{l.x, l.y};
+        ub.maxRight = l.x + l.w;
+        if (ub.Add(ui, "help-update-check", Tr(checking ? "update.checking" : "update.button"),
+                   ButtonStyle::Secondary, !checking, "refresh")) {
+            app.CheckForUpdate();
+        }
+        l.bottom = std::max(l.bottom, ub.last.Bottom());
+        l.y = ub.last.Bottom() + 12.f;
+        if (state == static_cast<int>(update::State::UpToDate)) {
+            R.TextIn(Tr("update.latest"), {l.x, l.y, l.w, 28}, 20, kGood, Face::Medium);
+            l.bottom = std::max(l.bottom, l.y + 28.f);
+            l.y += 40.f;
+        } else if (state == static_cast<int>(update::State::Available)) {
+            R.TextIn(Trf("update.available", {{"version", app.UpdateTag()}}), {l.x, l.y, l.w, 28}, 20, kText, Face::SemiBold);
+            l.y += 34.f;
+            ButtonRow ob{l.x, l.y};
+            ob.maxRight = l.x + l.w;
+            if (ob.Add(ui, "help-update-open", Tr("update.open"), ButtonStyle::Primary, true, "launch")) {
+                app.OpenUpdatePage();
+            }
+            l.bottom = std::max(l.bottom, ob.last.Bottom());
+            l.y = ob.last.Bottom() + 12.f;
+        } else if (state == static_cast<int>(update::State::Failed)) {
+            R.TextIn(Tr("update.failed"), {l.x, l.y, l.w, 28}, 20, kMuted, Face::Medium);
+            l.bottom = std::max(l.bottom, l.y + 28.f);
+            l.y += 40.f;
+        }
+    }
     const json& info = app.ServerInfo();
     if (info.is_object() && !info.empty()) {
         const std::string pcInfo = JsonString(info, "pcName") + ": Streamer " + JsonString(info, "version") + ", " +
@@ -2166,7 +2253,10 @@ void BuildMain(Ui& ui, const Rect& r) {
         if (i == 0 && connected) Dot(ui, row.Right() - 16.f, row.y + row.h * 0.5f, 4.f, slowLink ? kWarn : kGood);
         if (i == 7 && signedIn) Dot(ui, row.Right() - 16.f, row.y + row.h * 0.5f, 4.f, kGood);
         ny += 46.f;
-        if (i == 1 || i == 5) {
+        // Session (PCs, Games) | Picture (VR quality, Desktop, Environment) | System (Controllers,
+        // General, Account, Help). The second divider used to sit after Controllers, which left
+        // the picture pages grouped with the controller settings and the system pages split.
+        if (i == 1 || i == 4) {
             R.RectFill({r.x + 24.f, ny + 8.f, navW - 48.f, 1.f}, kLine);
             ny += 17.f;
         } else {
@@ -2175,10 +2265,15 @@ void BuildMain(Ui& ui, const Rect& r) {
     }
     if (connected) {
         R.RectFill({r.x + 24.f, statusY - 14 - 54 - 12, navW - 48.f, 1.f}, kLine);
-        if (ui.Button("nav-close", {r.x + 12, statusY - 14 - 54, navW - 24, 54}, Tr("btn.hideMenu"), nullptr, ButtonStyle::Quiet)) {
+        const Rect hideBtn{r.x + 12, statusY - 14 - 54, navW - 24, 54};
+        if (ui.Button("nav-close", hideBtn, Tr("btn.hideMenu"), nullptr, ButtonStyle::Quiet)) {
             app.ToggleWindow("home", false);
             FlushPendingSaves(app);
         }
+        // Quiet style draws no frame of its own; the edge (plus a hover tint) is what makes this
+        // read as a button rather than dead rail space.
+        R.RectFill(hideBtn, ui.IsHot("nav-close") || ui.IsHeld("nav-close") ? kAccentSubtle : kSurfaceElevated, kRadius);
+        R.RectBorder(hideBtn, kSurfaceElevated, kRadius, ui.IsHot("nav-close") || ui.IsHeld("nav-close") ? kAccent.WithAlpha(0.55f) : kBorderSubtle, 1.5f);
         // Full-width status strip on the rail colour, with rounded lower corners that follow
         // the window frame.
         R.RectFill({r.x + 2.f, statusY, r.w - 4.f, statusH - 2.f}, kSidebar, kPanelRadius - 2.f);
@@ -2193,13 +2288,10 @@ void BuildMain(Ui& ui, const Rect& r) {
             fpsText = FormatMs(st.fps) + "→" + FormatMs(st.fps + st.generatedFps) + " fps";
         }
         const bool fpsPoor = app.CurrentMode() == Mode::Vr && PoorFrameRate(st, app.Settings().refreshRate);
-        const float capGap = 16.f;
         const float capY = statusY + 10.f;
         const float capH = statusH - 22.f;
         const float stripX = r.x + navW + 16.f;
         const float stripW = r.w - navW - 32.f;
-        const float capW = (stripW - capGap * 2.f) / 3.f;
-        float capX = stripX;
         struct Cap {
             const char* icon;
             std::string label, value;
@@ -2208,17 +2300,19 @@ void BuildMain(Ui& ui, const Rect& r) {
         const Cap caps[3] = {{"speed", Tr("stat.latency"), latencyEma >= 0 ? FormatMs(latencyEma) + " ms" : "–", latPoor},
                              {"high_quality", Tr("stat.fps"), fpsText, fpsPoor},
                              {"network_check", Tr("stat.bitrate"), st.mbps > 0 ? FormatMs(st.mbps) + " Mbps" : "–", false}};
-        for (const Cap& cap : caps) {
-            const Rect box{capX, capY, capW, capH};
+        // One compact strip instead of three floating cards: the same three numbers inside a
+        // single edge, thin dividers between the sections, and a poor value still tints only
+        // its own section.
+        for (int i = 0; i < 3; i++) {
+            const Cap& cap = caps[i];
+            const float segW = stripW / 3.f;
+            const float sx = stripX + segW * i;
             const Color tick = cap.poor ? kWarn : kAccent;
-            CardShadow(ui, box, 12.f, 8.f);
-            R.RectBorder(box, kSurface, 12.f, cap.poor ? kWarn.WithAlpha(0.55f) : kBorderSubtle, 1.5f);
-            R.RectFill({box.x + 14.f, box.y + 1.5f, 36.f, 3.f}, tick, 1.5f);
-            R.Icon(cap.icon, box.x + 22.f, box.y + box.h * 0.5f, 22.f, tick);
-            R.TextIn(cap.label, {box.x + 40.f, box.y + 8.f, std::max(40.f, box.w - 54.f), 24.f}, 18, kMuted, Face::Medium);
-            R.TextIn(cap.value, {box.x + 40.f, box.y + 32.f, std::max(40.f, box.w - 54.f), 28.f}, 22,
+            R.Icon(cap.icon, sx + 20.f, capY + capH * 0.5f, 20.f, tick);
+            R.TextIn(cap.label, {sx + 38.f, capY + 9.f, std::max(40.f, segW - 52.f), 22.f}, 16, kMuted, Face::Medium);
+            R.TextIn(cap.value, {sx + 38.f, capY + 30.f, std::max(40.f, segW - 52.f), 26.f}, 21,
                      cap.poor ? kWarn : kText, Face::SemiBold);
-            capX += capW + capGap;
+            if (i > 0) R.RectFill({sx, capY + 10.f, 1.f, capH - 20.f}, kLine);
         }
     } else {
         const bool reconn = app.Reconnecting();
@@ -2561,8 +2655,12 @@ void BuildVrOverlay(Ui& ui, const Rect& r) {
     UiRenderer& R = ui.R();
     Background(ui, r);
     const float pad = 24;
-    // The same menu opens on the desktop while SteamVR runs (double-press the menu button),
-    // with the way back to VR in place of the way out of it.
+    // The same bar on the desktop, and the quick way to change the volume or disconnect there
+    // without opening the nine-page panel. A 0.6 s hold of the LEFT menu
+    // button opens it (App::UpdateInput owns that wiring: `m_handState[h].menuHeld >= 0.6f`, and in
+    // Mode::Desktop only h == 0 qualifies - the right menu key stays a short-press home toggle;
+    // the same 0.6 s hold on EITHER hand raises this overlay in Mode::Vr). While SteamVR runs it is
+    // the same bar with the way back to VR in place of the way out of it.
     const bool inVr = app.CurrentMode() == Mode::Vr;
     const std::string close = inVr ? Tr("btn.resume") : Tr("btn.hideMenu");
     const float cw = std::min(280.f, std::max(120.f, ButtonWidth(ui, close) + 36.f));
@@ -2596,18 +2694,15 @@ void BuildVrOverlay(Ui& ui, const Rect& r) {
     const Rect dis{r.Right() - pad - disW, r.y + 88, disW, 54};
 
     const std::string modeLabel = inVr ? Tr("btn.backToDesktop") : (app.VrRunning() ? Tr("btn.backToVr") : Tr("btn.startSteamvr"));
-    const std::string recenterLabel = Tr("btn.recenter");
     const std::string statsLabel = app.Settings().showStats ? Tr("vrOverlay.hidePerf") : Tr("vrOverlay.showPerf");
     float w0 = ButtonWidth(ui, modeLabel) + 36.f;
-    float w1 = ButtonWidth(ui, recenterLabel) + 36.f;
     float w2 = ButtonWidth(ui, statsLabel) + 36.f;
     const float gap = 10.f;
-    const float avail = std::max(300.f, (dis.x - 16.f) - (r.x + pad) - 2.f * gap);
-    const float sum = w0 + w1 + w2;
+    const float avail = std::max(300.f, (dis.x - 16.f) - (r.x + pad) - gap);
+    const float sum = w0 + w2;
     if (sum > avail) {
         const float scale = avail / sum;
         w0 *= scale;
-        w1 *= scale;
         w2 *= scale;
     }
     float bx = r.x + pad;
@@ -2616,8 +2711,6 @@ void BuildVrOverlay(Ui& ui, const Rect& r) {
         else app.LaunchSteamVr();
     }
     bx += w0 + gap;
-    if (ui.Button("recenter", {bx, r.y + 88, w1, 54}, recenterLabel, "center_focus_strong")) app.Recenter();
-    bx += w1 + gap;
     if (ui.Button("stats", {bx, r.y + 88, w2, 54}, statsLabel, "speed")) {
         app.Settings().showStats = !app.Settings().showStats;
         app.SaveSettings();
@@ -2635,7 +2728,10 @@ void BuildVrOverlay(Ui& ui, const Rect& r) {
     }
     if (armed && g_disconnectArmedOverlay > -50.f) ArmBar(ui, dis, g_disconnectArmedOverlay);
 
-    // Audio tray: mic mute toggle + speaker and mic volume sliders on one floating surface.
+    // Session tray: the mic mute toggle and the speaker and mic volume sliders on one floating
+    // surface. The keyboard's quick-bar buttons are gone: the keyboard is summoned with the left
+    // controller's X or a held left pinch, and a keyboard that is visible is already in front of
+    // the eyes, so the old front/recenter shortcut had nothing left to do.
     const Rect tray{r.x + pad, r.y + 148.f, r.w - pad * 2.f, 76.f};
     CardShadow(ui, tray, kCardRadius, 10.f);
     R.RectBorder(tray, kSurface, kCardRadius, kBorderSubtle, 1.5f);
@@ -2644,20 +2740,21 @@ void BuildVrOverlay(Ui& ui, const Rect& r) {
     const bool micOn = s.micPassthrough && micAllowed;
     const std::string micLabel = micOn ? Tr("vrOverlay.micOn") : Tr("vrOverlay.micOff");
     const float micW = std::min(280.f, std::max(176.f, ButtonWidth(ui, micLabel) + 36.f));
-    if (ui.Button("vr-mic", {tray.x + 12.f, tray.y + 11.f, micW, 54.f}, micLabel, micOn ? "mic" : "mic_off",
+    const float trayY = tray.y + 11.f;
+    const float sliderGap = 20.f;
+    const float micX = tray.x + 12.f;
+    const float volX = micX + micW + sliderGap;
+    const float sliderW = std::max(140.f, (tray.Right() - 12.f - volX - sliderGap) * 0.5f);
+    const float micVolX = volX + sliderW + sliderGap;
+    const float ay = tray.y + 8.f;
+    R.RectFill({volX - sliderGap * 0.5f, tray.y + 14.f, 1.f, tray.h - 28.f}, kLine);
+    if (ui.Button("vr-mic", {micX, trayY, micW, 54.f}, micLabel, micOn ? "mic" : "mic_off",
                   micOn ? ButtonStyle::Primary : ButtonStyle::Secondary, micAllowed) && micAllowed) {
         s.micPassthrough = !s.micPassthrough;
         app.ApplyStreamSettings();
         // The saved-settings line says the value changed; this says where it was done.
         RC_LOGI("VR overlay: headset microphone turned %s", s.micPassthrough ? "on" : "off");
     }
-
-    const float sliderGap = 20.f;
-    const float volX = tray.x + 12.f + micW + sliderGap;
-    const float sliderW = std::max(140.f, (tray.Right() - 12.f - volX - sliderGap) * 0.5f);
-    const float micVolX = volX + sliderW + sliderGap;
-    const float ay = tray.y + 8.f;
-    R.RectFill({volX - sliderGap * 0.5f, tray.y + 14.f, 1.f, tray.h - 28.f}, kLine);
 
     bool& vrVolDirty = g_vrVolDirty;
     const bool volEnabled = s.streamAudio || (s.micPassthrough && micAllowed && s.micMonitor);

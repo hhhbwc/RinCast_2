@@ -1,6 +1,7 @@
 #include "color_convert.h"
 
 #include <atomic>
+#include <cstring>
 #include <utility>
 
 #include "../gpu.h"
@@ -79,7 +80,7 @@ cbuffer Params : register(b0) {
     float ditherAmp;
     float isStereo;
     float4 rangeParams;  // yScale, yOffset, uvScale, uvOffset
-    float4 extraParams;  // x = hdrFloatToSdr
+    float4 extraParams;  // x = hdrFloatToSdr, y = chromaLeftAligned, zw = temporal dither offset
 };
 Texture2D src : register(t0);
 SamplerState samp : register(s0);
@@ -98,13 +99,16 @@ float Ign(float2 pos) {
 
 float3 ToSdrSrgb(float3 c) {
     c = (isnan(c) || c <= 0.0) ? 0.0 : min(c, 65504.0);
-    // Preserve SDR [0, 0.8] linearly and roll off HDR highlights (> 0.8) smoothly to 1.0
-    // with C1 continuity instead of crushing SDR white (1.0) to 0.5 linear.
+    // Max-component peak compression: scale all channels by the same ratio above the knee so
+    // hue and saturation ratios survive, while [0, 0.8] stays bit-for-bit unchanged.
     const float kKnee = 0.8;
     const float kHeadroom = 1.0 - kKnee;
-    float3 d = max(c - kKnee, 0.0);
-    float3 shoulder = kKnee + (kHeadroom * d) / (kHeadroom + d);
-    c = lerp(c, shoulder, step(kKnee, c));
+    float peak = max(c.r, max(c.g, c.b));
+    if (peak > kKnee) {
+        float d = peak - kKnee;
+        float target = kKnee + (kHeadroom * d) / (kHeadroom + d);
+        c *= target / peak;
+    }
     float3 lo = c * 12.92;
     float3 hi = 1.055 * pow(max(c, 1e-6), 1.0 / 2.4) - 0.055;
     return saturate(lerp(lo, hi, step(0.0031308, c)));
@@ -125,13 +129,17 @@ float psY(V i) : SV_Target {
     float3 rgb = SampleSdrRgb(uv);
     float y = dot(rgb, kY) * rangeParams.x + rangeParams.y;
     if (ditherAmp > 0.0) {
-        float n = (Ign(i.pos.xy) + Ign(i.pos.xy + float2(17.0, 31.0)) - 1.0) * 0.5;
+        float2 p = i.pos.xy + extraParams.zw;
+        float n = (Ign(p) + Ign(p + float2(17.0, 31.0)) - 1.0) * 0.5;
         y += n * ditherAmp;
     }
     return clamp(y, rangeParams.y, rangeParams.y + rangeParams.x);
 }
 float2 psUV(V i) : SV_Target {
     float2 uv = i.uv;
+    // AMF co-sited 4:2:0 chroma on AMD (0x1002): chroma sample j sits at luma x = 2j, not 2j+0.5,
+    // so read half a luma texel left of the default co-sited-corner midpoint before eye clamping.
+    if (extraParams.y > 0.5) uv.x -= 0.5 * invSize.x;
     if (isStereo > 0.5) {
         float eye = step(0.5, uv.x);
         uv.x = clamp(uv.x, eye * 0.5 + 0.5 * invSize.x, eye * 0.5 + 0.5 - 0.5 * invSize.x);
@@ -139,8 +147,9 @@ float2 psUV(V i) : SV_Target {
     float3 rgb = SampleSdrRgb(uv);
     float2 chroma = float2(dot(rgb, kU), dot(rgb, kV)) * rangeParams.z + rangeParams.w;
     if (ditherAmp > 0.0) {
-        float nu = (Ign(i.pos.xy) + Ign(i.pos.xy + float2(17.0, 31.0)) - 1.0) * 0.5;
-        float nv = (Ign(i.pos.xy + float2(13.0, 7.0)) + Ign(i.pos.xy + float2(29.0, 41.0)) - 1.0) * 0.5;
+        float2 p = i.pos.xy + extraParams.zw;
+        float nu = (Ign(p) + Ign(p + float2(17.0, 31.0)) - 1.0) * 0.5;
+        float nv = (Ign(p + float2(13.0, 7.0)) + Ign(p + float2(29.0, 41.0)) - 1.0) * 0.5;
         chroma += float2(nu, nv) * ditherAmp;
     }
     float uvLo = rangeParams.w - 0.5 * rangeParams.z;
@@ -150,6 +159,9 @@ float2 psUV(V i) : SV_Target {
 )";
 
 namespace {
+
+// Shared across the 3 rotating VR ColorConverter instances so consecutive frames never repeat phase.
+std::atomic<uint32_t> g_ditherPhase{0};
 
 void DropSrvCache(ID3D11Texture2D* yuv, const GUID& guid) {
     if (!yuv) return;
@@ -189,15 +201,20 @@ ColorConverter& ColorConverter::operator=(ColorConverter&& other) {
     m_width = other.m_width;
     m_height = other.m_height;
     m_tenBit = other.m_tenBit;
+    m_isStereo = other.m_isStereo;
+    m_chromaLeftAligned = other.m_chromaLeftAligned;
     other.m_lastInput = nullptr;
     other.m_inputIsHdrFloat = false;
     other.m_width = 0;
     other.m_height = 0;
     other.m_tenBit = false;
+    other.m_isStereo = false;
+    other.m_chromaLeftAligned = false;
     return *this;
 }
 
-bool ColorConverter::Init(ID3D11Device* device, UINT width, UINT height, bool tenBit, bool isStereo) {
+bool ColorConverter::Init(ID3D11Device* device, UINT width, UINT height, bool tenBit, bool isStereo,
+                          bool chromaLeftAligned) {
     // Reset all resources up front and on any failure path so Init() is atomic
     // and never leaks partially-created GPU objects.
     auto resetAll = [this]() {
@@ -207,6 +224,8 @@ bool ColorConverter::Init(ID3D11Device* device, UINT width, UINT height, bool te
         m_width = 0;
         m_height = 0;
         m_tenBit = false;
+        m_isStereo = false;
+        m_chromaLeftAligned = false;
         m_yuv.Reset();
         m_rtvY.Reset();
         m_rtvUV.Reset();
@@ -236,6 +255,8 @@ bool ColorConverter::Init(ID3D11Device* device, UINT width, UINT height, bool te
     m_width = width;
     m_height = height;
     m_tenBit = tenBit;
+    m_isStereo = isStereo;
+    m_chromaLeftAligned = chromaLeftAligned;
 
     D3D11_TEXTURE2D_DESC td{};
     td.Width = width;
@@ -345,8 +366,9 @@ bool ColorConverter::Init(ID3D11Device* device, UINT width, UINT height, bool te
     paramsHdrData[8] = 1.0f;
     D3D11_BUFFER_DESC bd{};
     bd.ByteWidth = sizeof(paramsData);
-    bd.Usage = D3D11_USAGE_IMMUTABLE;
+    bd.Usage = D3D11_USAGE_DYNAMIC;
     bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
     D3D11_SUBRESOURCE_DATA initData{paramsData, 0, 0};
     hr = device->CreateBuffer(&bd, &initData, &m_params);
     if (FAILED(hr)) {
@@ -486,6 +508,29 @@ bool ColorConverter::Convert(ID3D11DeviceContext* ctx, ID3D11Texture2D* rgb) {
     ctx->PSSetShaderResources(0, 1, m_inputSrv.GetAddressOf());
     ctx->PSSetSamplers(0, 1, m_sampler.GetAddressOf());
     ID3D11Buffer* cb = m_inputIsHdrFloat ? m_paramsHdr.Get() : m_params.Get();
+    const uint32_t phase = g_ditherPhase.fetch_add(1u, std::memory_order_relaxed) & 1023u;
+    float dynParams[12] = {
+        1.0f / float(m_width),
+        1.0f / float(m_height),
+        m_tenBit ? (32.0f / 65535.0f) : (1.0f / 255.0f),
+        m_isStereo ? 1.0f : 0.0f,
+        m_tenBit ? (56064.0f / 65535.0f) : (219.0f / 255.0f),
+        m_tenBit ? (4096.0f / 65535.0f) : (16.0f / 255.0f),
+        m_tenBit ? (57344.0f / 65535.0f) : (224.0f / 255.0f),
+        m_tenBit ? (32768.0f / 65535.0f) : (128.0f / 255.0f),
+        m_inputIsHdrFloat ? 1.0f : 0.0f,
+        m_chromaLeftAligned ? 1.0f : 0.0f,
+        float((phase * 37u) % 64u),
+        float((phase * 17u) % 64u),
+    };
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    const HRESULT mapHr = ctx->Map(cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+    if (FAILED(mapHr) || !mapped.pData) {
+        RC_LOGE("Colour conversion: constant buffer map failed (%s)", HResultString(mapHr).c_str());
+        return false;
+    }
+    std::memcpy(mapped.pData, dynParams, sizeof(dynParams));
+    ctx->Unmap(cb, 0);
     ctx->PSSetConstantBuffers(0, 1, &cb);
     ctx->RSSetState(m_raster.Get());
     ctx->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);

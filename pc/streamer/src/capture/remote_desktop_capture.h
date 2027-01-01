@@ -19,14 +19,25 @@
 
 namespace rcs {
 
+// Shared budget (ms) for the desktop device gate wait + the keyed-mutex acquire, matching the
+// VR pipeline's kVrDeviceGateBudgetMs: the gate wait and the AcquireSync cannot stack two
+// independent 100 ms waits.
+inline constexpr DWORD kDesktopDeviceGateBudgetMs = 100;
+
 class RemoteDesktopCapture {
    public:
     ~RemoteDesktopCapture() { Shutdown(); }
 
-    bool Init(ID3D11Device* device, const MonitorInfo& monitor, UINT outWidth, UINT outHeight);
+    bool Init(ID3D11Device* device, const MonitorInfo& monitor, UINT outWidth, UINT outHeight,
+              const std::atomic<bool>* stopFlag = nullptr);
     void Shutdown();
+    // Binds the shared D3D device gate for the keyed-mutex acquire (see Capture()). Null restores
+    // the bare acquire path.
+    void SetDeviceGate(std::timed_mutex* gate);
     // Cancels any blocking synchronous pipe ReadFile/WriteFile from another thread (e.g. DesktopStream::Stop).
-    void CancelIo();
+    // waitForExit=false issues the non-blocking cancel only (one wake-up) and returns immediately; the
+    // bounded 3 s wait for the worker to finish is kept for the shutdown/join paths that default to true.
+    void CancelIo(bool waitForExit = true);
 
     DesktopCapture::Result Capture(UINT timeoutMs);
     void Recompose();
@@ -39,6 +50,8 @@ class RemoteDesktopCapture {
     bool ConnectAndInit();
     void Disconnect();
     bool ReloadPipeInfoFromDisk();
+    // True if either this object's own cancel flag or the parent source's stop flag is set.
+    bool CancelRequested() const;
 
     MonitorInfo m_monitor;
     ComPtr<ID3D11Device> m_device;
@@ -48,6 +61,8 @@ class RemoteDesktopCapture {
     ComPtr<IDXGIKeyedMutex> m_ringMutex[ipc::kVideoRingSlots];
     std::mutex m_ioMutex;
     std::atomic<bool> m_cancelled{false};
+    const std::atomic<bool>* m_stopFlag = nullptr;
+    std::timed_mutex* m_deviceGate = nullptr;
     HANDLE m_pipe = INVALID_HANDLE_VALUE;
     HANDLE m_ioThread = nullptr;
     UINT m_outWidth = 0;
@@ -69,7 +84,9 @@ class DesktopCaptureSource {
    public:
     bool Init(ID3D11Device* device, const MonitorInfo& monitor, UINT outWidth, UINT outHeight);
     void Shutdown();
-    void CancelIo();
+    void CancelIo(bool waitForExit = true);
+    // Forwards the shared D3D device gate to the remote capture backend (re-applied on each rebuild).
+    void SetDeviceGate(std::timed_mutex* gate);
 
     DesktopCapture::Result Capture(UINT timeoutMs);
     void Recompose();
@@ -89,8 +106,10 @@ class DesktopCaptureSource {
     mutable std::mutex m_ownerMutex;
     bool m_useRemote = false;
     // Latched by CancelIo: an Init that starts after the stream was quieted must not rebuild a
-    // capture pipeline nobody is going to stop again.
-    bool m_cancelled = false;
+    // capture pipeline nobody is going to stop again. Atomic so the remote backend can poll it
+    // without holding m_ownerMutex (written under the lock, read lock-free).
+    std::atomic<bool> m_cancelled{false};
+    std::timed_mutex* m_deviceGate = nullptr;
     std::shared_ptr<DesktopCapture> m_local;
     std::shared_ptr<RemoteDesktopCapture> m_remote;
 };

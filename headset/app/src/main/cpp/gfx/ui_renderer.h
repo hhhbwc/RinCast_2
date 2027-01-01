@@ -45,6 +45,7 @@ struct GlyphInfo {
 class Font {
    public:
     bool Load(Assets& assets);
+    void Shutdown();
     float Measure(const std::string& text, float size, Face face) const;
     float Ascent(float size, Face face) const;
     float Descent(float size, Face face) const;  // negative: below the baseline
@@ -72,6 +73,7 @@ uint32_t NextCodepoint(const std::string& s, size_t& i);
 class UiRenderer {
    public:
     bool Init(Assets& assets);
+    void Shutdown();
     Font& GetFont() { return m_font; }
 
     // `scale` maps logical px (what callers use) to target px (supersampling).

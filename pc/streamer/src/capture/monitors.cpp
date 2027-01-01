@@ -54,7 +54,7 @@ static void QueryDisplayConfig(std::map<std::wstring, DisplayConfigInfo>& out) {
         whiteLevel.header.size = sizeof(whiteLevel);
         whiteLevel.header.adapterId = path.targetInfo.adapterId;
         whiteLevel.header.id = path.targetInfo.id;
-        if (DisplayConfigGetDeviceInfo(&whiteLevel.header) == ERROR_SUCCESS && whiteLevel.SDRWhiteLevel > 0) {
+        if (DisplayConfigGetDeviceInfo(&whiteLevel.header) == ERROR_SUCCESS && whiteLevel.SDRWhiteLevel >= 1000) {
             sdrWhiteLevel = std::clamp(float(whiteLevel.SDRWhiteLevel) / 1000.0f, 1.0f, 12.5f);
         }
         auto [it, inserted] = out.emplace(source.viewGdiDeviceName, DisplayConfigInfo{friendly, hz, sdrWhiteLevel});

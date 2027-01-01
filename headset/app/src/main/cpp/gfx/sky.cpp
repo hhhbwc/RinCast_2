@@ -573,6 +573,37 @@ bool SkyRenderer::Init(Assets&) {
     return ok;
 }
 
+void SkyRenderer::Shutdown() {
+    for (int i = 0; i < 2; i++) {
+        if (m_slots[i].texture) {
+            glDeleteTextures(1, &m_slots[i].texture);
+            m_slots[i].texture = 0;
+        }
+        m_slots[i].ready = false;
+        m_slots[i].env = Environment::Passthrough;
+    }
+    if (m_bakeFbo) {
+        glDeleteFramebuffers(1, &m_bakeFbo);
+        m_bakeFbo = 0;
+    }
+    if (m_timer) {
+        glDeleteQueries(1, &m_timer);
+        m_timer = 0;
+    }
+    m_timerPending = false;
+    m_bake = {};
+    m_hasTarget = false;
+    m_from = {};
+    m_to = {};
+    m_sky.Reset();
+    m_gradient.Reset();
+    m_bakeSpace.Reset();
+    m_bakeClouds.Reset();
+    m_bakeStars.Reset();
+    m_streaks.Reset();
+    m_ring.Reset();
+}
+
 int SkyRenderer::FindReadySlot(Environment env) const {
     for (int i = 0; i < 2; i++)
         if (m_slots[i].ready && m_slots[i].env == env) return i;
@@ -623,9 +654,19 @@ void SkyRenderer::StartBake(Environment env, int slotIndex) {
     slot.ready = false;
     slot.env = env;
     if (!slot.texture) {
+        while (glGetError() != GL_NO_ERROR) {}
         glGenTextures(1, &slot.texture);
         glBindTexture(GL_TEXTURE_CUBE_MAP, slot.texture);
         glTexStorage2D(GL_TEXTURE_CUBE_MAP, kMipLevels, GL_SRGB8_ALPHA8, kFaceSize, kFaceSize);
+        const GLenum err = glGetError();
+        if (err != GL_NO_ERROR) {
+            glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
+            glDeleteTextures(1, &slot.texture);
+            slot.texture = 0;
+            m_bake.active = false;
+            RC_LOGW("Sky %d cubemap allocation failed (glErr=0x%x); keeping fallback gradient", int(env), unsigned(err));
+            return;
+        }
         glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
         glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -690,6 +731,17 @@ void SkyRenderer::BakeStars() {
 
 void SkyRenderer::FinishBake() {
     Slot& slot = m_slots[m_bake.slot];
+    const GLenum fbStatus = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    if (!slot.texture || fbStatus != GL_FRAMEBUFFER_COMPLETE) {
+        if (slot.texture) {
+            glDeleteTextures(1, &slot.texture);
+            slot.texture = 0;
+        }
+        slot.ready = false;
+        m_bake.active = false;
+        RC_LOGW("Sky %d bake incomplete (fbStatus=0x%x); keeping fallback gradient", int(slot.env), unsigned(fbStatus));
+        return;
+    }
     glBindTexture(GL_TEXTURE_CUBE_MAP, slot.texture);
     glGenerateMipmap(GL_TEXTURE_CUBE_MAP);
     glBindTexture(GL_TEXTURE_CUBE_MAP, 0);

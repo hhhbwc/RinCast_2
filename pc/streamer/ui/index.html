@@ -193,6 +193,15 @@
               </div>
             </div>
             <small id="externalEyeStatus" class="note" role="status" aria-live="polite"></small>
+            <div class="osc-sources">
+              <div class="group-title"><span data-i18n="video.oscSources">OSC sources</span></div>
+              <div id="oscSourceList"></div>
+              <div class="port-row">
+                <button type="button" class="btn small" id="oscSourceAddBtn" data-i18n="video.oscSourceAdd">Add source</button>
+              </div>
+              <div id="oscSourceStatusList" class="osc-source-status-list"></div>
+              <p class="note" data-i18n="video.oscSourceNote">With no source listed, the OSC port above is used as a single Subscribe source.</p>
+            </div>
           </div>
 
           <!-- 分组 2: 缩放与码率策略 -->
@@ -322,6 +331,32 @@
         </div>
         <p class="note" id="runtimeNote"></p>
       </div>
+
+      <h2 data-i18n="playspace.title">Playspace</h2>
+      <label class="check"><input type="checkbox" data-setting="playspaceEnabled"><span data-i18n="playspace.enable">Enable Space Drag &amp; Turn</span><small data-i18n="playspace.hint">Hold modifier + WASD to move, Q/E for height, Left/Right to turn.</small></label>
+      <div class="sub-panel" id="playspaceOpts">
+        <div id="playspaceModifierRow">
+          <h3><label for="playspaceModifier" data-i18n="playspace.modifier">Modifier keys</label></h3>
+          <select id="playspaceModifier" class="select" data-setting="playspaceModifier">
+            <option value="ctrl+alt">Ctrl + Alt</option>
+            <option value="ctrl+shift">Ctrl + Shift</option>
+            <option value="alt+shift">Alt + Shift</option>
+          </select>
+        </div>
+        <div class="sub-sliders">
+          <div class="sub-slider">
+            <h3 id="l-ps-move" data-i18n="playspace.moveSpeed">Move speed</h3>
+            <label class="bar" id="playspaceMoveSpeedBar"><input type="range" aria-labelledby="l-ps-move" data-setting="playspaceMoveSpeed" data-unit="mps" min="0.1" max="10" step="0.1"><output></output></label>
+          </div>
+          <div class="sub-slider">
+            <h3 id="l-ps-turn" data-i18n="playspace.turnSpeed">Turn speed</h3>
+            <label class="bar" id="playspaceTurnSpeedBar"><input type="range" aria-labelledby="l-ps-turn" data-setting="playspaceTurnSpeed" data-unit="dps" min="15" max="360" step="5"><output></output></label>
+          </div>
+        </div>
+      </div>
+      <div class="btns spaced">
+        <button type="button" class="btn" id="resetPlayspace" data-i18n="playspace.reset">Reset playspace offset</button>
+      </div>
     </section>
 
     <!-- Account -->
@@ -351,6 +386,18 @@
           <input type="url" id="cloudUrl" data-setting="cloudUrl" spellcheck="false">
           <p class="note" data-i18n="general.cloudUrlNote">Only change this if you run your own server</p>
           <label class="check spaced"><input type="checkbox" data-setting="recordLogs"><span data-i18n="general.recordLogs">Record diagnostic logs</span></label>
+          <!-- Log detail follows the switch above: renderDependents() greys this row out
+               while nothing is being recorded. A <select>, not three radios, because
+               the three tiers are ordered and only one of them is ever right. -->
+          <div id="logLevelRow">
+            <h3><label for="logLevel" data-i18n="general.logLevel">Log detail</label></h3>
+            <select id="logLevel" class="select" data-setting="logLevel">
+              <option value="0" data-i18n="general.logLevelMinimal">Minimal</option>
+              <option value="1" data-i18n="general.logLevelStandard" selected>Standard</option>
+              <option value="2" data-i18n="general.logLevelFull">Full</option>
+            </select>
+            <p class="note" data-i18n="general.logLevelNote">Minimal keeps warnings and the milestones of a session, Standard leaves out the per-second measurements, Full keeps everything.</p>
+          </div>
           <div class="btns spaced"><button class="btn" id="openLogs" data-i18n="general.openLogs">Open logs folder</button></div>
         </div>
       </div>

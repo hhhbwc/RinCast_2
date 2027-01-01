@@ -1,0 +1,7 @@
+{
+  global:
+    ANativeActivity_onCreate;
+    Java_app_rincast_vr_*;
+  local:
+    *;
+};

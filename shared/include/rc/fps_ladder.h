@@ -44,7 +44,11 @@ constexpr int QuantizeFps(double measured, int current) {
             rung = step;
             break;
         }
-    if (current > 0 && std::fabs(measured - double(current)) <= double(current) * 0.15) return current;
+    // Asymmetric stateless hysteresis (P0-2): hold -18% down / +15% up to curb oscillation.
+    if (current > 0) {
+        const double cur = double(current);
+        if (measured >= cur * 0.82 && measured <= cur * 1.15) return current;
+    }
     return rung;
 }
 
@@ -165,16 +169,33 @@ inline bool SameRatePlan(const EncoderRatePlan& a, const EncoderRatePlan& b) {
            a.budget.vbvBufferSize == b.budget.vbvBufferSize;
 }
 
-inline EncoderRatePlan PlanEncoderRate(uint32_t kbps, double nominal, bool desktop, bool startup,
-                                      const EncoderRateTracker& tracker, uint32_t currentRateNum,
-                                      uint32_t averagePercent, uint32_t vbvFramesPercent,
-                                      bool fillMode = false, bool cadenceFill = false) {
+// 2026-12-26 (AUTO loop B): a rate-gate-open plan lets the fill rung drop below
+// FillFloorRung down to the ladder bottom (24 fps). VBV then follows rateNum instead of
+// nominal so the per-frame budget can never exceed the bucket; with the gate closed the
+// arithmetic is byte-identical to the frozen D-034 plan (existing goldens untouched).
+namespace detail {
+
+// A gate-open bucket grows as 1 / rung (kbps * vbvPct% / rateNum), so a high ceiling on a
+// slow rung would let one frame outgrow the transport: a frame needs kMaxFragmentsPerFrame
+// (2048) datagrams of ~1352 payload bytes, about 2.77 MB, and a frame past that is dropped
+// and answered with a keyframe request - the largest frame of all. 2.5 MB keeps every
+// bucket under it; only the gate-open path is bounded (the closed-gate arithmetic is the
+// frozen D-034 plan and stays byte-identical).
+constexpr uint32_t kGateOpenVbvMaxBits = 20'000'000;
+
+inline EncoderRatePlan PlanEncoderRateImpl(uint32_t kbps, double nominal, bool desktop, bool startup,
+                                           const EncoderRateTracker& tracker, uint32_t currentRateNum,
+                                           uint32_t averagePercent, uint32_t vbvFramesPercent,
+                                           bool fillMode, bool cadenceFill, bool rateGateOpen,
+                                           uint32_t maxFrameKb = 0) {
     // 帧率补偿已冻结（D-034）：不再让 frameRateNum 跟随实时 fps 降档。降档会把每帧预算放大
     // real/rung 倍（真机 38fps@30档 = 390KB/帧、124Mbps、190-215ms 的根因），再和标称 VBV 互相
     // 打架造成 QP「呼吸」。冻结在标称后：每帧预算 = kbps/nominal（恒定小帧），VBV = 标称线上
     // 时间上限，预算恒小于桶 → 既不爆队列也不泵。低帧率时码率自然降低，这是延迟优先的物理取舍。
     nominal = std::isfinite(nominal) && nominal >= 1.0 ? std::min(nominal, 1000.0) : 72.0;  // ROUND18 L4 fallback
     uint32_t rateNum = uint32_t(nominal * 1000.0);
+    const uint32_t vbvPct = std::clamp(vbvFramesPercent, 25u, 400u);
+    const int nominalFillFloor = FillFloorRung(int(nominal + 0.5), int(vbvPct));
     // L17 opt-in fill branch (default off = byte-identical to the frozen path): only
     // the frame-rate rung follows the slow fps EMA, floored at FillFloorRung(nominal, vbvPct) and never
     // above nominal. `scaled` and the VBV formula below stay on the frozen D-034
@@ -182,16 +203,22 @@ inline EncoderRatePlan PlanEncoderRate(uint32_t kbps, double nominal, bool deskt
     if (fillMode && !cadenceFill && !desktop && !startup) {
         const double slow = tracker.slowIntervalNs > 0 ? 1e9 / tracker.slowIntervalNs : nominal;
         int rung = QuantizeFps(slow, int(currentRateNum / 1000));
-        const int lo = std::min(FillFloorRung(int(nominal + 0.5), int(vbvFramesPercent)), int(nominal));
+        const int floorRung = rateGateOpen ? kFpsLadder[0] : nominalFillFloor;
+        const int lo = std::min(floorRung, int(nominal));
         rung = std::clamp(rung, lo, int(nominal));
         rateNum = uint32_t(rung) * 1000u;
     }
+    const bool gateActive = rateGateOpen && fillMode && !cadenceFill && !desktop && !startup &&
+                            (rateNum < uint32_t(nominalFillFloor) * 1000u);
     const uint32_t scaled = kbps;
     auto budget = ComputeCappedVbr(scaled, 1, averagePercent, vbvFramesPercent);
-    // 桶按标称帧率算，与档位无关：固定的线上时间上限（1.5 帧 = 16.7ms，2 帧 = 22ms），
-    // 且恒 ≥ 每帧预算（kbps/nominal），驱动不会被桶夹住而振荡。
-    const uint32_t vbvPct = std::clamp(vbvFramesPercent, 25u, 400u);
-    const uint32_t vbv = uint32_t(std::min(double(kbps) * 1000.0 * vbvPct / 100.0 / nominal, double(UINT32_MAX)));
+    // 桶的线上时间跨度：仅在门开且 rung 真正低于 FillFloorRung 时切到 rateNum 算
+    // 并受 kGateOpenVbvMaxBits 约束，保证每帧预算 ≤ 桶（否则就是 D-034 的 QP 呼吸根）；
+    // rateNum >= FillFloorRung 时与门关公式字节一致，避免低负载段反复开关切 VBV 重配。
+    const double vbvDenom = gateActive ? (double(rateNum) / 1000.0) : nominal;
+    const double rawVbv = double(kbps) * 1000.0 * vbvPct / 100.0 / vbvDenom;
+    const uint32_t vbv = uint32_t(
+        std::min({rawVbv, gateActive ? double(kGateOpenVbvMaxBits) : double(UINT32_MAX), double(UINT32_MAX)}));
     budget.vbvBufferSize = vbv;
     if (cadenceFill && !desktop && !startup && tracker.slowIntervalNs > 0 && vbv > 0) {
         const double slowFps = 1e9 / tracker.slowIntervalNs;
@@ -208,33 +235,105 @@ inline EncoderRatePlan PlanEncoderRate(uint32_t kbps, double nominal, bool deskt
             }
         }
     }
+    if (gateActive) {
+        // Per-frame budget <= bucket, the gate's own invariant (the D-034 QP-breathing
+        // root). With vbvPct >= 100 and an unclamped bucket this is already true to the
+        // bit, so it changes nothing there; it matters once the bucket hit the cap above.
+        const double frameInBucket = double(budget.vbvBufferSize) * (double(rateNum) / 1000.0);
+        if (frameInBucket < double(budget.maxBitrate)) {
+            budget.maxBitrate = uint32_t(frameInBucket);
+            budget.averageBitrate = std::min(budget.averageBitrate, budget.maxBitrate);
+        }
+    }
+    if (maxFrameKb > 0 && rateNum > 0) {
+        // Device tune (rc/device_tune.h): this headset's decode grows with the bits a
+        // frame carries, so bound what one frame may spend - maxBitrate / rungFps is the
+        // per-frame budget the encoder plans with. 0 (the default) leaves the plan
+        // byte-identical; with a cap the user's ceiling stays what the wire, the guard and
+        // the telemetry all read.
+        const double capBits = double(maxFrameKb) * 8000.0 * (double(rateNum) / 1000.0);
+        if (capBits < double(budget.maxBitrate)) {
+            budget.maxBitrate = uint32_t(capBits);
+            budget.averageBitrate = std::min(budget.averageBitrate, budget.maxBitrate);
+        }
+        // P0-1 (2026-12-27): unconditionally clamp VBV whenever maxFrameKb > 0 using
+        // effectiveVbvCapPct = 120% (480 KB for PICO 4's 400 KB cap) without altering
+        // global vbvPct (preserves FillFloorRung and D-034 when maxFrameKb == 0).
+        constexpr uint32_t kEffectiveVbvCapPct = 120u;
+        const double cappedVbv = double(maxFrameKb) * 8000.0 * double(kEffectiveVbvCapPct) / 100.0;
+        budget.vbvBufferSize = uint32_t(std::min(double(budget.vbvBufferSize), cappedVbv));
+    }
     return {kbps, rateNum, budget};
+}
+
+}  // namespace detail
+
+inline EncoderRatePlan PlanEncoderRate(uint32_t kbps, double nominal, bool desktop, bool startup,
+                                      const EncoderRateTracker& tracker, uint32_t currentRateNum,
+                                      uint32_t averagePercent, uint32_t vbvFramesPercent,
+                                      bool fillMode = false, bool cadenceFill = false, uint32_t maxFrameKb = 0) {
+    return detail::PlanEncoderRateImpl(kbps, nominal, desktop, startup, tracker, currentRateNum,
+                                       averagePercent, vbvFramesPercent, fillMode, cadenceFill, false, maxFrameKb);
+}
+
+// AUTO loop B: same plan with the rate gate open (fill rung may reach kFpsLadder[0];
+// VBV switches to rateNum and kGateOpenVbvMaxBits only once rateNum drops below
+// FillFloorRung(nominal, vbvPct) * 1000). Byte-identical to PlanEncoderRate otherwise.
+inline EncoderRatePlan PlanEncoderRateGated(uint32_t kbps, double nominal, bool desktop, bool startup,
+                                            const EncoderRateTracker& tracker, uint32_t currentRateNum,
+                                            uint32_t averagePercent, uint32_t vbvFramesPercent,
+                                            bool fillMode, bool cadenceFill, uint32_t maxFrameKb = 0) {
+    return detail::PlanEncoderRateImpl(kbps, nominal, desktop, startup, tracker, currentRateNum,
+                                       averagePercent, vbvFramesPercent, fillMode, cadenceFill, true, maxFrameKb);
 }
 
 // applied 只在 API 成功后改变；attempt 在失败时也记账，避免逐帧失败重试。
 struct EncoderRateState {
+    static constexpr int64_t kRungHoldNs = 4'000'000'000LL;
+
     EncoderRatePlan applied{};
     int64_t lastAttemptNs = 0;
     int64_t growSinceNs = 0;
+    uint32_t pendingRateNum = 0;
+    int64_t pendingRateSinceNs = 0;
     bool failed = false;
 
     bool ShouldAttempt(const EncoderRatePlan& next, int64_t now) {
         if (SameRatePlan(applied, next)) {
             growSinceNs = 0;
+            pendingRateNum = 0;
+            pendingRateSinceNs = 0;
             return false;
         }
         const double oldFrame = double(applied.budget.maxBitrate) / std::max(1u, applied.rateNum);
         const double newFrame = double(next.budget.maxBitrate) / std::max(1u, next.rateNum);
         const bool requested = next.requestedKbps != applied.requestedKbps;
         const bool grows = newFrame > oldFrame || next.budget.vbvBufferSize > applied.budget.vbvBufferSize;
-        if (!requested && grows && newFrame >= oldFrame) {
-            // 恢复至少变化 2% 且持续需要增加三秒；缩小每帧预算优先，不套这个死区。
-            if (newFrame <= oldFrame * 1.02 &&
-                next.budget.vbvBufferSize <= double(applied.budget.vbvBufferSize) * 1.02) {
-                growSinceNs = 0;
+        const bool growDeadband =
+            !requested && grows && newFrame >= oldFrame &&
+            newFrame <= oldFrame * 1.02 &&
+            next.budget.vbvBufferSize <= double(applied.budget.vbvBufferSize) * 1.02;
+        if (!requested && grows && newFrame >= oldFrame && !growDeadband) {
+            if (!growSinceNs) growSinceNs = now;
+        } else {
+            growSinceNs = 0;
+        }
+        // P0-2 / RATE-1: hold rung oscillations for kRungHoldNs (4 s) in parallel with kRateGrowNs (3 s)
+        // when frame budget does not shrink, avoiding 4s + 3s = 7s serial stacking.
+        if (next.rateNum != applied.rateNum && !requested && newFrame >= oldFrame) {
+            if (pendingRateNum != next.rateNum) {
+                pendingRateNum = next.rateNum;
+                pendingRateSinceNs = now;
                 return false;
             }
-            if (!growSinceNs) growSinceNs = now;
+            if (now - pendingRateSinceNs < kRungHoldNs) return false;
+        } else {
+            pendingRateNum = 0;
+            pendingRateSinceNs = 0;
+        }
+        if (!requested && grows && newFrame >= oldFrame) {
+            // 恢复至少变化 2% 且持续需要增加三秒；缩小每帧预算优先，不套这个死区。
+            if (growDeadband) return false;
             if (now - growSinceNs < kRateGrowNs) return false;
         } else {
             growSinceNs = 0;
@@ -252,6 +351,8 @@ bool ApplyEncoderRateTransaction(EncoderRateState& state, const EncoderRatePlan&
     if (state.failed) return false;
     state.applied = candidate;
     state.growSinceNs = 0;
+    state.pendingRateNum = 0;
+    state.pendingRateSinceNs = 0;
     return true;
 }
 

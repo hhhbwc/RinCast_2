@@ -1,9 +1,13 @@
 #include "stream_server.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
 #include <set>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
 #include "../app.h"
 #include "../json_field.h"
@@ -41,6 +45,27 @@ constexpr int64_t kPromptNs = 15'000'000'000LL;
 
 // Cap on the per-device maps (keyed by strings off the network) kept by PruneDeviceState.
 constexpr size_t kMaxDevices = 64;
+constexpr size_t kMaxProtectedPrompts = 4;
+constexpr size_t kMaxDeviceStateHardCap = 128;
+
+bool AllowPeerReply(std::unordered_map<std::string, int64_t>& lastReplyByPeer,
+                    const std::string& peerKey, int64_t now) {
+    const auto existing = lastReplyByPeer.find(peerKey);
+    if (existing != lastReplyByPeer.end()) {
+        if (now - existing->second < 20'000'000LL) return false;
+        existing->second = now;
+        return true;
+    }
+    if (lastReplyByPeer.size() >= 64) {
+        for (auto it = lastReplyByPeer.begin(); it != lastReplyByPeer.end();) {
+            if (now - it->second > 5'000'000'000LL) it = lastReplyByPeer.erase(it);
+            else ++it;
+        }
+        while (lastReplyByPeer.size() >= 64) EvictEarliest(lastReplyByPeer);
+    }
+    lastReplyByPeer[peerKey] = now;
+    return true;
+}
 
 // Optional A/B override for UDP IP TOS / DSCP (default 0x88 = DSCP AF41 / WMM AC_VI;
 // e.g. 0xB8 = DSCP EF / AC_VO, 0x80 = CS4 / AC_VI, 0x00 = AC_BE).
@@ -251,13 +276,38 @@ void StreamServer::PruneDeviceState(int64_t now) {
     for (auto it = m_cloudSessions.begin(); it != m_cloudSessions.end();) {
         it = it->second.expiresNs < now ? m_cloudSessions.erase(it) : std::next(it);
     }
+    while (m_approved.size() > kMaxDevices) EvictEarliest(m_approved);
+    while (m_denied.size() > kMaxDevices) EvictEarliest(m_denied);
     // Backstop for a clock that jumped backwards (deadlines then look far in the future) and
     // for a flood inside the window above. Dropping an entry only costs that device one more
     // round of "ask again", so the policy is simply: keep the newest handful.
+    // Protect at most kMaxProtectedPrompts earliest live prompts so a LAN ID-flood cannot
+    // freeze m_askedAt growth for kPromptNs (15 s) or turn every packet into an unbounded scan.
+    const bool allowPromptProtection = m_askedAt.size() <= kMaxDeviceStateHardCap;
+    std::vector<std::pair<int64_t, std::string>> livePrompts;
+    if (allowPromptProtection && m_askedAt.size() > kMaxDevices) {
+        for (const auto& [id, ts] : m_promptedAt) {
+            if (now - ts >= kPromptNs) continue;
+            if (m_approved.count(id) || !m_askedAt.count(id)) continue;
+            livePrompts.emplace_back(ts, id);
+        }
+        if (livePrompts.size() > kMaxProtectedPrompts) {
+            std::partial_sort(livePrompts.begin(), livePrompts.begin() + kMaxProtectedPrompts, livePrompts.end(),
+                              [](const auto& a, const auto& b) { return a.first < b.first; });
+            livePrompts.resize(kMaxProtectedPrompts);
+        }
+    }
+    auto isProtectedPrompt = [&](const std::string& id) {
+        for (const auto& p : livePrompts)
+            if (p.second == id) return true;
+        return false;
+    };
     while (m_askedAt.size() > kMaxDevices) {
         auto oldest = m_askedAt.end();
         for (auto it = m_askedAt.begin(); it != m_askedAt.end(); ++it) {
             if (m_approved.count(it->first)) continue;  // never drop an approved device's binding
+            // NET-1: protect devices with a live on-screen approval prompt from LAN ID-flood eviction.
+            if (allowPromptProtection && isProtectedPrompt(it->first)) continue;
             if (oldest == m_askedAt.end() || it->second < oldest->second) oldest = it;
         }
         if (oldest == m_askedAt.end()) break;
@@ -265,8 +315,6 @@ void StreamServer::PruneDeviceState(int64_t now) {
         m_promptedAt.erase(oldest->first);
         m_askedAt.erase(oldest);
     }
-    while (m_approved.size() > kMaxDevices) EvictEarliest(m_approved);
-    while (m_denied.size() > kMaxDevices) EvictEarliest(m_denied);
     while (m_cloudSessions.size() > 32) {
         auto oldest = m_cloudSessions.begin();
         for (auto it = std::next(oldest); it != m_cloudSessions.end(); ++it)
@@ -297,7 +345,14 @@ void StreamServer::HandleHello(const uint8_t* data, size_t size, const rc::NetAd
     info.raw = j;
     if (info.deviceName.empty()) info.deviceName = "Headset";
     if (info.deviceId.empty()) return;
-    const std::string clientNonce = ClampField(StrField(j, "nonce"), 64);
+    const std::string clientNonce = StrField(j, "nonce");
+    // SessionContext() joins the nonces with '|'; a client nonce containing it would make
+    // the KDF context ambiguous. Validate the raw field before any truncation, and reject
+    // over-long values instead of silently cutting them down to a different nonce.
+    if (!rc::SessionNonceSafe(clientNonce) || clientNonce.size() > 64) {
+        RC_LOGW("Rejecting Hello with malformed nonce");
+        return;
+    }
     const std::string pkHex = rc::HexEncode(hello.publicKey.data(), hello.publicKey.size());
     const Settings settings = SettingsStore::Get().Snapshot();
     const int64_t now = rc::NowNs();
@@ -422,8 +477,10 @@ void StreamServer::HandleHello(const uint8_t* data, size_t size, const rc::NetAd
         authorized = true;
     }
 
-    // One headset at a time; the same device may reconnect and take over.
-    if (m_session && m_session->DeviceId() != info.deviceId && now - m_session->LastReceiveNs() < 5'000'000'000LL) {
+    // One headset at a time; the same device (matching verified deviceKey when bound) may reconnect and take over (NET-1).
+    const bool sameActiveDevice = m_session && m_session->DeviceId() == info.deviceId &&
+                                  (m_session->DeviceKey().empty() || m_session->DeviceKey() == info.deviceKey);
+    if (m_session && !sameActiveDevice && now - m_session->LastReceiveNs() < 5'000'000'000LL) {
         const std::string busyWith = m_session->DeviceName();
         lock.unlock();
         SendReject(from, "busy", "This PC is streaming to " + busyWith + ".");
@@ -461,9 +518,10 @@ void StreamServer::HandleHello(const uint8_t* data, size_t size, const rc::NetAd
             ++it;
     }
 
+    std::string context = rc::SessionContext(clientNonce, hs.serverNonce, connectSecret);
     const auto keys = rc::crypto::DeriveSessionKeys(hs.serverKeys.secretKey, hello.publicKey, hello.publicKey,
-                                                    hs.serverKeys.publicKey,
-                                                    rc::SessionContext(clientNonce, hs.serverNonce, connectSecret));
+                                                    hs.serverKeys.publicKey, context);
+    rc::crypto::Wipe(context.data(), context.size());
     if (!keys.valid) {
         m_handshakes.erase(pkHex);
         RC_LOGW("Rejecting Hello with low-order X25519 public key");
@@ -532,7 +590,9 @@ void StreamServer::HandleHello(const uint8_t* data, size_t size, const rc::NetAd
         // Hello superseded this one while the old session was being closed - means the previous session
         // really did end, and this one must not start.
         const bool live = m_running.load() && ActiveSession() == session;
-        if (previous && !live) App::Get().OnSessionEnded(previous.get(), "replaced");
+        // A superseded session still has a newer one coming up in the same queue, so only
+        // report a disconnect when no active session remains to push its own "connected".
+        if (previous && !live && !ActiveSession()) App::Get().OnSessionEnded(previous.get(), "replaced");
         if (!live) return;
         session->Start();
         if (ActiveSession() == session) App::Get().OnSessionStarted(session.get());
@@ -619,7 +679,7 @@ void StreamServer::DiscoveryV6Loop() {
     rc::NetAddress from;
     std::set<uint32_t> joined;
     int64_t lastScan = 0;
-    int64_t lastReply = 0;
+    std::unordered_map<std::string, int64_t> lastReplyByPeer;
     while (m_running) {
         const int64_t now = rc::NowNs();
         if (now - lastScan > 2'000'000'000LL) {
@@ -643,11 +703,13 @@ void StreamServer::DiscoveryV6Loop() {
         }
         rc::DiscoveryProbe probe;
         const int64_t replyNow = rc::NowNs();
-        if (n > 0 && from.IsLinkLocalV6() && replyNow - lastReply >= 20'000'000LL &&
-            rc::ParseProbe(buffer.data(), size_t(n), probe)) {
-            lastReply = replyNow;
-            auto reply = MakeAnnounce(probe.nonce);
-            m_discoveryV6.SendTo(from, reply.data(), reply.size());
+        if (n > 0 && from.IsLinkLocalV6() && rc::ParseProbe(buffer.data(), size_t(n), probe)) {
+            const std::string peerKey =
+                from.scope ? from.IpString() + "%" + std::to_string(from.scope) : from.IpString();
+            if (AllowPeerReply(lastReplyByPeer, peerKey, replyNow)) {
+                auto reply = MakeAnnounce(probe.nonce);
+                m_discoveryV6.SendTo(from, reply.data(), reply.size());
+            }
         }
     }
 }
@@ -656,7 +718,8 @@ void StreamServer::DiscoveryLoop() {
     std::vector<uint8_t> buffer(2048);
     rc::NetAddress from;
     int64_t lastAnnounce = 0;
-    int64_t lastReply = 0;
+    // NET-1: per-source-IP discovery rate limit (bounded to 64 peers) so one noisy host cannot starve others.
+    std::unordered_map<std::string, int64_t> lastReplyByPeer;
     auto makeAnnounce = [this](uint32_t nonce) { return MakeAnnounce(nonce); };
     while (m_running) {
         const int n = m_discovery.RecvFrom(buffer.data(), buffer.size(), from, 100);
@@ -671,14 +734,13 @@ void StreamServer::DiscoveryLoop() {
             // Answer only address space a session could come from - the same rule the Hello path
             // applies. An announce carries the PC name, GPU, OS and the busy state, and it is
             // several times the size of the probe that asks for it, so replying to a spoofed
-            // source would turn this into a reflector. Capping replies at 50/s bounds that and a
-            // flood alike. A headset on the LAN, on a USB link-local address or behind Tailscale
-            // is private; from anywhere else the connect would be refused anyway.
-            if (rc::IsLocalSource(from) && now - lastReply >= 20'000'000LL &&
-                rc::ParseProbe(buffer.data(), size_t(n), probe)) {
-                lastReply = now;
-                auto reply = makeAnnounce(probe.nonce);
-                m_discovery.SendTo(from, reply.data(), reply.size());
+            // source would turn this into a reflector. Capping replies per peer at 50/s bounds that
+            // without letting a single peer starve other headsets on the LAN.
+            if (rc::IsLocalSource(from) && rc::ParseProbe(buffer.data(), size_t(n), probe)) {
+                if (AllowPeerReply(lastReplyByPeer, from.IpString(), now)) {
+                    auto reply = makeAnnounce(probe.nonce);
+                    m_discovery.SendTo(from, reply.data(), reply.size());
+                }
             }
         }
         if (now - lastAnnounce > 3'000'000'000LL) {

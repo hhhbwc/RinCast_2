@@ -117,7 +117,15 @@ void PicoBody::Stop() {
 
 bool PicoBody::Locate(XrContext& xr, XrTime time, rc::BodyTrackingPayload& out) {
     out = {};
-    if (m_trackers && LocateTrackers(xr, time, out)) return true;
+    if (m_trackers && LocateTrackers(xr, time, out)) {
+        // Trackers came (back) online: the whole-body tracker from the fallback is no longer used.
+        if (m_body && m_destroy) {
+            m_destroy(m_body);
+            m_body = XR_NULL_HANDLE;
+            m_retryFrames = 0;
+        }
+        return true;
+    }
     if (m_bodySupported) return LocateWholeBody(xr, time, out);
     return false;
 }
@@ -203,6 +211,10 @@ bool PicoBody::LocateTrackers(XrContext& xr, XrTime time, rc::BodyTrackingPayloa
             }
         }
     }
+    // AssignRole classifies a tracker by its height (floor / knee / chest), which only means
+    // something once the origin is the stage: with the still-eye-level local origin every y is
+    // below 0.3 and every tracker would be bound to a foot role for good.
+    if (!m_originSet) return false;
     MotionTrackerConnectStateBD state{};
     if (XR_FAILED(m_connectState(xr.Instance(), &state))) return false;
     const int maxCount = std::min(kMotionTrackerUsed, static_cast<int>(sizeof(state.serials) / sizeof(state.serials[0])));

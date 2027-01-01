@@ -3,8 +3,11 @@
 // when IPv4 sits behind a carrier NAT, e.g. DS-Lite or mobile networks).
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <vector>
 
@@ -41,8 +44,8 @@ struct NetAddress {
 
 struct NetInterface {
     std::string name;
-    uint32_t ip;         // host order
-    uint32_t netmask;    // host order
+    uint32_t ip = 0;         // host order
+    uint32_t netmask = 0;    // host order
     // VPN / tunnel / virtual-machine adapter (Tailscale, WireGuard, NordLynx, WARP,
     // Hyper-V/WSL, VMware, VirtualBox) or a CGNAT/VPN-range address. Such paths are
     // never the local network, so they are not offered as direct LAN routes.
@@ -94,8 +97,11 @@ class UdpSocket {
 
     // Binds to the wildcard address on `port` (0 = ephemeral). Broadcast sockets
     // are IPv4-only; all others are dual-stack where the system supports it.
+    // Not reentrant: Open/OpenV6 internally Close() the old handle first, so a caller
+    // must not run them concurrently with Close() or another Open/OpenV6 on this object.
     bool Open(uint16_t port, bool broadcast = false, bool reuse = false);
     // IPv6 only: next to an IPv4 socket on the same port, for link-local discovery.
+    // Same concurrency rule as Open().
     bool OpenV6(uint16_t port, bool reuse = false);
     // Also receive what's sent to an IPv6 multicast group on one interface.
     bool JoinGroupV6(const NetAddress& group, uint32_t ifIndex);
@@ -105,7 +111,7 @@ class UdpSocket {
 #endif
     void Close();
     bool IsOpen() const;
-    bool DualStack() const { return m_dualStack; }
+    bool DualStack() const { return IsOpen() && m_dualStack.load(std::memory_order_acquire); }
 
     void SetBuffers(int sendBytes, int recvBytes);
     // DSCP/TOS marking (e.g. 0xB8 = EF for voice/video). Best effort.
@@ -119,12 +125,19 @@ class UdpSocket {
 
    private:
 #ifdef _WIN32
-    uintptr_t m_socket = ~uintptr_t(0);
+    std::atomic<uintptr_t> m_socket{~uintptr_t(0)};
 #else
-    int m_socket = -1;
+    std::atomic<int> m_socket{-1};
 #endif
-    bool m_dualStack = false;
-    bool m_v6Only = false;
+    // Read from the receive thread while another thread may call Close(), so these are atomic.
+    // Published before m_socket is stored, never cleared by Close(): a thread that sees the
+    // new handle through the release/acquire pair also sees the matching flags.
+    std::atomic<bool> m_dualStack{false};
+    std::atomic<bool> m_v6Only{false};
+    // Shared by SendTo/RecvFrom/SetTos/... while a syscall on the descriptor is in flight;
+    // Close() takes it exclusively before closing, so the OS cannot recycle the descriptor
+    // while another thread is still using its number.
+    mutable std::shared_mutex m_ioMu;
 };
 
 void NetInit();  // WSAStartup on Windows; no-op elsewhere.

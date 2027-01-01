@@ -12,6 +12,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "rc/socket.h"
 
@@ -42,6 +43,32 @@ inline std::string ExtractSsdpLocation(const std::string& reply) {
     return loc;
 }
 
+inline std::string NormalizeUpnpPath(const std::string& path) {
+    // RFC 3986 5.2.4 remove_dot_segments for an absolute path (always starts with '/').
+    std::vector<std::string> segments;
+    const bool trailingSlash = !path.empty() && path.back() == '/';
+    size_t i = 0;
+    while (i < path.size()) {
+        size_t j = path.find('/', i);
+        if (j == std::string::npos) j = path.size();
+        const std::string seg = path.substr(i, j - i);
+        if (seg == "..") {
+            if (!segments.empty()) segments.pop_back();
+        } else if (!seg.empty() && seg != ".") {
+            segments.push_back(seg);
+        }
+        i = j + 1;
+    }
+    std::string out;
+    for (const auto& s : segments) {
+        out += '/';
+        out += s;
+    }
+    if (out.empty()) return "/";
+    if (trailingSlash) out += '/';
+    return out;
+}
+
 // Resolves a UPnP <controlURL> (absolute or relative) against the device description location URL.
 // Prevents npos+3 wraparound when locationUrl lacks "://" and rejects control characters or bad schemes.
 // Called by PortMapper::MapUpnp() in port_mapper.cpp and unit-tested by rincast-streamer-tests.
@@ -65,9 +92,22 @@ inline std::string ResolveUpnpControlUrl(const std::string& locationUrl, const s
     if (schemePos == std::string::npos) return {};
     const size_t hostStart = schemePos + 3;
     if (hostStart >= locationUrl.size() || locationUrl[hostStart] == '/') return {};
-    const size_t hostEnd = locationUrl.find('/', hostStart);
-    const std::string origin = hostEnd == std::string::npos ? locationUrl : locationUrl.substr(0, hostEnd);
-    return origin + (control.front() == '/' ? "" : "/") + control;
+    const size_t pathStart = locationUrl.find('/', hostStart);
+    const size_t queryStart = locationUrl.find_first_of("?#", hostStart);
+    const size_t pathEnd = queryStart == std::string::npos ? locationUrl.size() : queryStart;
+    const size_t originEnd = std::min(pathStart, pathEnd);
+    const std::string origin = originEnd == std::string::npos ? locationUrl : locationUrl.substr(0, originEnd);
+    if (control.rfind("//", 0) == 0) return {};  // network-path reference is not a valid control URL here
+    if (control.front() == '/') return origin + NormalizeUpnpPath(control);
+    // RFC 3986 5.2.3: a relative reference replaces the last segment of the base path,
+    // so http://gw/igd/rootDesc.xml + "ctl/IPConn" resolves under /igd/, not at the root.
+    std::string baseDir = origin + "/";
+    if (pathStart != std::string::npos && pathStart < pathEnd) {
+        const size_t lastSlash = locationUrl.rfind('/', pathEnd - 1);
+        if (lastSlash != std::string::npos && lastSlash >= hostStart)
+            baseDir = locationUrl.substr(0, lastSlash + 1);
+    }
+    return origin + NormalizeUpnpPath(baseDir.substr(origin.size()) + control);
 }
 
 // Validates that a UPnP discovery/control URL uses http:// with a literal IPv4 host matching
@@ -120,6 +160,7 @@ class PortMapper {
     std::atomic<bool> m_running{false};
     std::atomic<bool> m_cancelIo{false};  // set by Stop(): in-flight router I/O gives up
     mutable std::mutex m_mutex;
+    std::mutex m_lifecycleMutex;  // serializes Start()/Stop()
     std::condition_variable m_cv;
 
     uint32_t m_gateway = 0;   // host order

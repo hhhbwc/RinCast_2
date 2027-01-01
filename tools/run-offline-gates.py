@@ -8,8 +8,15 @@ product EXE and never touches a device.
 
   python tools/run-offline-gates.py --fast   # contracts + PC tests (~1-2 min)
   python tools/run-offline-gates.py --full   # + Android build, APK integrity, WebUI browser
+
+SKIP contract: a gate is recorded as SKIP only when the child process exits 2
+AND its stdout/stderr contains a line whose stripped form starts with ``SKIP:``
+(case-sensitive). Any other exit 2 (argparse usage error, uncaught crash, tool
+failure) is recorded as FAIL so a real failure can no longer be masked as a
+skip.
 """
 import argparse
+import importlib.util
 import json
 import os
 import signal
@@ -27,37 +34,66 @@ OUT = REPO / "build/gate-out"
 JAVA_HOME = os.environ.get("JAVA_HOME", r"C:/Program Files/Eclipse Adoptium/jdk-17.0.20.8-hotspot")
 ANDROID_HOME = os.environ.get("ANDROID_HOME", r"C:/Android/Sdk")
 
+# Python modules that the py: gates import and that must be importable by the
+# interpreter used to launch them (sys.executable). Kept here so the dependency
+# preflight can be reviewed and tested as a plain list.
+REQUIRED_PY_MODULES = ["numpy", "yaml"]
+
 PY_GATES = [
     "test-bounds-sync",
     "test-setting-sync",
     "test-pc-video-settings",
     "test-pc-runtime-contracts",
+    "audit_mutations",
     "test-offline-suite-contracts",
     "test-diagnostic-logging-contracts",
     "test-decoder-contracts",
     "test-headset-layer-contracts",
     "test-generation-contracts",
     "test-i18n-integrity",
+    "test-assetbaker-charset",
     "test-thumbstick-contracts",
+    "test-installer-firewall-contracts",
+    "test-headset-xr-p3-contracts",
+    "test-osc-multi-sources",
     "test-shader-coordinate-pixels",
     "test-image-effect-contracts",
     "triage",
     "export-diagnostics",
+    "logpair",
+    "test-installer-runtime-contracts",
+    "test-packaging-contracts",
+    "test-offline-runner-contracts",
+    "test-gate-registry-contracts",
 ]
 # Per-gate extra args; gates not listed run bare. "--out" writes its report into gate-out/.
 GATE_ARGS = {
     "test-bounds-sync": ["--out"],
     "test-setting-sync": ["--out"],
     "test-generation-contracts": ["--self-test"],
-    "test-shader-coordinate-pixels": ["--out"],
+    "test-shader-coordinate-pixels": ["--selftest", "--out"],
     "test-image-effect-contracts": ["--selftest", "--out"],
     "triage": ["--selftest"],
     "export-diagnostics": ["--selftest"],
+    "logpair": ["--selftest"],
 }
 NODE_CHECKS = ["app.js", "i18n.js"]
 PC_EXES = ["rincast-streamer-tests", "rincast-core-tests", "rincast-headset-tests",
            "vr-motion-test", "json-field-test", "hello-trust-test", "portmap-test",
            "rincast-input-ipc-test"]
+
+# Exit code for runner-owned configuration / preflight / filter errors. Deliberately
+# not 2, which the runner reserves for child SKIP signalling.
+EXIT_CONFIG = 3
+
+
+def _has_skip_marker(stdout, stderr):
+    """True if stdout or stderr has a stripped line starting with ``SKIP:``."""
+    for stream in (stdout or "", stderr or ""):
+        for line in stream.splitlines():
+            if line.strip().startswith("SKIP:"):
+                return True
+    return False
 
 
 def _execute_item(name, cmd, cwd, log_dir, timeout=1200, advisory=False, env=None):
@@ -106,12 +142,22 @@ def _execute_item(name, cmd, cwd, log_dir, timeout=1200, advisory=False, env=Non
                 encoding="utf-8", errors="replace")
             return False, {"name": name, "status": "FAIL", "seconds": round(time.time() - start, 1),
                            "log": f"TIMEOUT ({termination})"}
-        ok = returncode == 0
-        if returncode == 2:
+        skip_marker = _has_skip_marker(stdout, stderr)
+        if returncode == 2 and skip_marker:
             log_path.write_text(f"cmd: {' '.join(str(c) for c in cmd)}\nexit: {returncode} (SKIP)\n\n"
                                 f"{stdout}\n{stderr}", encoding="utf-8", errors="replace")
             return True, {"name": name, "status": "SKIP", "seconds": round(time.time() - start, 1),
                           "log": str(log_path)}
+        if returncode == 2:
+            # Exit 2 without an explicit SKIP: marker: argparse usage error, crash or
+            # tool failure. Must not be demoted to SKIP; record as FAIL.
+            log_path.write_text(
+                f"cmd: {' '.join(str(c) for c in cmd)}\nexit: {returncode} "
+                f"(no SKIP: marker; treated as FAIL)\n\n{stdout}\n{stderr}",
+                encoding="utf-8", errors="replace")
+            return False, {"name": name, "status": "FAIL", "seconds": round(time.time() - start, 1),
+                           "log": str(log_path)}
+        ok = returncode == 0
         status = "PASS" if ok else ("WARN" if advisory else "FAIL")
         log_path.write_text(f"cmd: {' '.join(str(c) for c in cmd)}\nexit: {returncode}\n\n"
                             f"{stdout}\n{stderr}", encoding="utf-8", errors="replace")
@@ -128,14 +174,69 @@ def run_item(name, cmd, cwd, results, log_dir, timeout=1200, advisory=False, env
     return ok
 
 
+def _validate_config(py_gates, gate_args):
+    """Validate PY_GATES / GATE_ARGS consistency. Raises ValueError on problems."""
+    seen = set()
+    duplicates = []
+    for gate in py_gates:
+        if gate in seen:
+            duplicates.append(gate)
+        seen.add(gate)
+    if duplicates:
+        raise ValueError("duplicate PY_GATES entries: " + ", ".join(sorted(set(duplicates))))
+    unknown_args = [key for key in gate_args if key not in seen]
+    if unknown_args:
+        raise ValueError("GATE_ARGS keys not present in PY_GATES: " + ", ".join(unknown_args))
+
+
+def _gate_command(gate, gate_args, out_dir):
+    """Build the py: gate command line; ``--out`` only affects this gate's json path."""
+    cmd = [sys.executable, "-I", f"tools/{gate}.py"]
+    for flag in gate_args.get(gate, []):
+        if flag == "--out":
+            cmd += ["--out", str(out_dir / f"{gate}.json")]
+        else:
+            cmd += [flag]
+    return cmd
+
+
 def _parse_filter_tokens(values):
+    """Split comma-separated --only/--skip values. Returns (tokens, empty_parts)."""
     tokens = set()
+    empties = []
     for raw in values or []:
         for part in raw.split(","):
             item = part.strip()
             if item:
                 tokens.add(item)
-    return tokens
+            else:
+                empties.append(part)
+    return tokens, empties
+
+
+def _all_gate_names(py_gates, pc_exes):
+    """Concrete gate item names that can appear in a run (used for unknown-token checks)."""
+    names = {
+        "build-pc-tests", "env:preflight",
+        "node:check:app.js", "node:check:i18n.js", "node:setting-intents",
+        "node:setting-browser", "node:osc-multi-ui",
+        "android:assembleStandardDebug", "android:assembleCompatDebug", "apk:integrity",
+        "asan:configure", "asan:build",
+    }
+    for gate in py_gates:
+        names.add(f"py:{gate}")
+    for exe in pc_exes:
+        names.add(f"exe:{exe}")
+    return names
+
+
+def _token_resolves(token, known_names):
+    """Whether a filter token matches any known gate name (``py:name`` or bare ``name``)."""
+    if token in known_names:
+        return True
+    if token.startswith("py:"):
+        return token[3:] in {n[3:] for n in known_names if n.startswith("py:")}
+    return f"py:{token}" in known_names
 
 
 def _matches_filter(name, tokens):
@@ -152,6 +253,34 @@ def _should_run(name, only_set, skip_set):
     if skip_set and _matches_filter(name, skip_set):
         return False
     return True
+
+
+def _validate_filters(only_raw, skip_raw, known_names):
+    """Validate --only/--skip raw values.
+
+    Returns (only_set, skip_set, problems, overlap). ``problems`` is a list of
+    human-readable strings (empty when the filters are valid); ``overlap`` lists
+    tokens present in both --only and --skip.
+    """
+    only_set, only_empties = _parse_filter_tokens(only_raw)
+    skip_set, skip_empties = _parse_filter_tokens(skip_raw)
+    problems = []
+    if only_empties or skip_empties:
+        problems.append("empty token in --only/--skip (check stray commas or spaces)")
+    unknown = sorted(t for t in (only_set | skip_set) if not _token_resolves(t, known_names))
+    if unknown:
+        problems.append("unknown gate name(s): " + ", ".join(unknown))
+    overlap = sorted(only_set & skip_set)
+    return only_set, skip_set, problems, overlap
+
+
+def _missing_py_modules(modules):
+    """Return module names not importable by the current interpreter."""
+    missing = []
+    for name in modules:
+        if importlib.util.find_spec(name) is None:
+            missing.append(name)
+    return missing
 
 
 def main():
@@ -171,8 +300,38 @@ def main():
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error("--jobs must be >= 1")
-    only_set = _parse_filter_tokens(args.only)
-    skip_set = _parse_filter_tokens(args.skip)
+
+    # Validate filters before anything runs so an unknown --only/--skip token fails
+    # fast even when the Python interpreter is missing optional modules.
+    known_names = _all_gate_names(PY_GATES, PC_EXES)
+    only_set, skip_set, filter_problems, overlap = _validate_filters(args.only, args.skip, known_names)
+    if filter_problems:
+        print("FAIL: " + "; ".join(filter_problems), file=sys.stderr)
+        print("available gates: " + ", ".join(sorted(known_names)), file=sys.stderr)
+        return EXIT_CONFIG
+
+    try:
+        _validate_config(PY_GATES, GATE_ARGS)
+    except ValueError as exc:
+        print(f"FAIL: runner config invalid: {exc}", file=sys.stderr)
+        return EXIT_CONFIG
+
+    # Dependency preflight only when a py: gate is actually going to run.
+    will_run_py = any(_should_run(f"py:{gate}", only_set, skip_set) for gate in PY_GATES)
+    if will_run_py:
+        missing = _missing_py_modules(REQUIRED_PY_MODULES)
+        if missing:
+            print("FAIL: missing Python module(s) required by py gates: " + ", ".join(missing),
+                  file=sys.stderr)
+            print(f"current interpreter: {sys.executable}", file=sys.stderr)
+            print("Use C:\\Users\\wzy\\AppData\\Local\\Programs\\Python\\Python311\\python.exe",
+                  file=sys.stderr)
+            return EXIT_CONFIG
+
+    if overlap:
+        print(f"NOTE: gate(s) listed in both --only and --skip; --skip wins: "
+              f"{', '.join(overlap)}")
+
     full = args.full or not args.fast
     test_env = dict(os.environ, RINCAST_STRESS="1") if args.stress else None
 
@@ -193,10 +352,7 @@ def main():
         item_name = f"py:{gate}"
         if not _should_run(item_name, only_set, skip_set):
             continue
-        gate_cmd = [sys.executable, "-I", f"tools/{gate}.py"]
-        for flag in GATE_ARGS.get(gate, []):
-            gate_cmd += [flag, str(OUT / f"{gate}.json")] if flag == "--out" else [flag]
-        independent_items.append((item_name, gate_cmd, REPO))
+        independent_items.append((item_name, _gate_command(gate, GATE_ARGS, OUT), REPO))
 
     for js in NODE_CHECKS:
         item_name = f"node:check:{js}"
@@ -333,28 +489,38 @@ def main():
         if _should_run("node:setting-browser", only_set, skip_set):
             run_item("node:setting-browser", ["node", "tools/test-setting-browser.mjs", str(OUT)],
                      REPO, results, log_dir, timeout=900)
+        if _should_run("node:osc-multi-ui", only_set, skip_set):
+            run_item("node:osc-multi-ui", ["node", "tools/test-osc-multi-ui.mjs", str(OUT)],
+                     REPO, results, log_dir, timeout=900)
         env = dict(os.environ, JAVA_HOME=JAVA_HOME, ANDROID_HOME=ANDROID_HOME)
         gradle = True
+        compat_gradle = True
         if _should_run("android:assembleStandardDebug", only_set, skip_set):
             gradle = run_item("android:assembleStandardDebug",
                               ["cmd", "/c", "gradlew.bat", "--no-daemon", ":app:assembleStandardDebug",
                                "--offline", "--console=plain"],
                               REPO / "headset", results, log_dir, timeout=1800, env=env)
             results[-1]["cmd_env"] = f"JAVA_HOME={JAVA_HOME}"
+        if _should_run("android:assembleCompatDebug", only_set, skip_set):
+            compat_gradle = run_item("android:assembleCompatDebug",
+                                     ["cmd", "/c", "gradlew.bat", "--no-daemon", ":app:assembleQuest1Debug",
+                                      ":app:assembleNeo2Debug", "--offline", "--console=plain"],
+                                     REPO / "headset", results, log_dir, timeout=1800, env=env)
+            results[-1]["cmd_env"] = f"JAVA_HOME={JAVA_HOME}"
         if _should_run("apk:integrity", only_set, skip_set):
             if gradle:
-                run_item("apk:integrity",
-                         [sys.executable, "-I", "tools/test-apk-integrity.py",
-                          "--out", str(OUT / "apk-integrity.json")], REPO, results, log_dir)
+                apk_cmd = [sys.executable, "-I", "tools/test-apk-integrity.py",
+                           "--apk", str(REPO / "headset/app/build/outputs/apk/standard/debug/app-standard-debug.apk")]
+                if compat_gradle:
+                    apk_cmd += [
+                        "--apk", str(REPO / "headset/app/build/outputs/apk/quest1/debug/app-quest1-debug.apk"),
+                        "--apk", str(REPO / "headset/app/build/outputs/apk/neo2/debug/app-neo2-debug.apk"),
+                    ]
+                apk_cmd += ["--out", str(OUT / "apk-integrity.json")]
+                run_item("apk:integrity", apk_cmd, REPO, results, log_dir)
             else:
                 results.append({"name": "apk:integrity", "status": "SKIP", "seconds": 0,
                                 "log": "skipped: Android build failed"})
-        if _should_run("android:assembleCompatDebug", only_set, skip_set):
-            run_item("android:assembleCompatDebug",
-                     ["cmd", "/c", "gradlew.bat", "--no-daemon", ":app:assembleQuest1Debug",
-                      ":app:assembleNeo2Debug", "--offline", "--console=plain"],
-                     REPO / "headset", results, log_dir, timeout=1800, env=env)
-            results[-1]["cmd_env"] = f"JAVA_HOME={JAVA_HOME}"
 
     if not results:
         print("FAIL: no gate items matched the active --only/--skip filter")

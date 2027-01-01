@@ -4,6 +4,7 @@
 // the charset from this file when it runs.
 #include "strings.h"
 
+#include <atomic>
 #include <cctype>
 #include <cstddef>
 #include <iterator>
@@ -103,6 +104,7 @@ const Entry kEn[] = {
     {"btn.restart", "Restart"},
     {"btn.backToDesktop", "Back to desktop"},
     {"btn.resume", "Resume"},
+    {"btn.keyboardToFront", "Keyboard to front"},
     {"computers.waitingPc", "Waiting for your PC"},
     {"computers.reconnecting", "Reconnecting"},
     {"computers.connectingTo", "Connecting to {name}"},
@@ -325,11 +327,11 @@ const Entry kEn[] = {
     {"help.action5", "Move the window"},
     {"help.input6", "Hold Grip on the window and push the stick left or right"},
     {"help.action6", "Resize the window"},
-    {"help.input7", "Left controller X"},
+    {"help.input7", "Left controller X, or hold a left pinch on empty space"},
     {"help.action7", "Show or hide keyboard"},
     {"help.input8", "Short-press the left menu button"},
     {"help.action8", "Open the menu"},
-    {"help.input9", "Hold the right Home button, or the right stick"},
+    {"help.input9", "Hold the right stick pressed in"},
     {"help.action9", "Recenter to the current view"},
     {"help.input10", "Hold the left menu button"},
     {"help.action10", "Open the quick bar"},
@@ -360,6 +362,7 @@ const Entry kEn[] = {
     {"stage.nextFrame", "Wait vsync"},
     {"stage.compositor", "Compositor"},
     {"notice.menuHint", "Hold the left menu button to open the quick bar."},
+    {"notice.desktopHint", "Hold the right stick to recenter the picture on your view. Hold the left menu button for the quick bar."},
     {"notice.disconnected", "Disconnected"},
     {"notice.cantShow", "Your PC is sending the game, but this headset can't show it. Try H.264 or a lower VR quality in Settings."},
     {"notice.vrError", "VR couldn't start on your PC. Check that SteamVR opens there."},
@@ -394,7 +397,49 @@ const Entry kEn[] = {
     {"speech.on", "On"},
     {"speech.off", "Off"},
     {"speech.selected", "selected"},
+    // The keyboard's top bar tooltips. The only text on the keyboard that is localized: the
+    // keycap labels are baked into its own atlas (see the header comment in kb_layout.cpp),
+    // while these are drawn with the UI's face, whose atlas covers all seven tables here.
+    {"kb.tip.more", "More"},
+    {"kb.tip.undo", "Undo"},
+    {"kb.tip.cut", "Cut"},
+    {"kb.tip.copy", "Copy"},
+    {"kb.tip.paste", "Paste"},
+    {"kb.tip.selectAll", "Select all"},
+    {"kb.tip.clipboardHistory", "Clipboard history (Win+V)"},
+    {"kb.tip.minimal", "Minimal"},
+    {"kb.tip.standard", "Standard"},
+    {"kb.tip.full", "Full"},
+    {"kb.tip.ctrlAltDel", "Send Ctrl+Alt+Del"},
+    {"kb.tip.recenter", "Bring to front and forget the saved spot"},
+    {"kb.tip.emoji", "Emoticon"},
+    {"kb.tip.swipe", "Swipe typing"},
+    {"kb.tip.curved", "Curved keyboard"},
+    {"kb.tip.backdrop", "Backdrop"},
+    {"kb.tip.hide", "Close keyboard"},
+    {"kb.tip.ime", "Input method"},
+    {"desktop.resetLayout", "Reset screen layout"},
+    {"kb.tip.emojiRecent", "Recent"},
+    {"kb.tip.emojiFaces", "Faces"},
+    {"kb.tip.emojiPeople", "People"},
+    {"kb.tip.emojiNature", "Animals & nature"},
+    {"kb.tip.emojiFood", "Food & drink"},
+    {"kb.tip.emojiTravel", "Travel & places"},
+    {"kb.tip.emojiActivities", "Activities"},
+    {"kb.tip.emojiObjects", "Objects"},
+    {"kb.tip.emojiSymbols", "Symbols"},
+    {"kb.tip.emojiFlags", "Flags"},
+    {"kb.tip.emojiFavorites", "Favorites"},
+    {"kb.tip.emojiSkinTone", "Skin tone"},
+    {"kb.tip.emojiRecentEmpty", "Emoji you use show up here"},
+    {"kb.tip.emojiFavEmpty", "Hold any emoji to add it to your Favorites"},
     {"computers.timeout.remoteNoDirect", "No direct connection was possible: both networks block incoming connections. Using the same Wi-Fi, IPv6, or allowing automatic port sharing for the PC in its router helps."},
+    {"update.button", "Check for updates"},
+    {"update.checking", "Checking..."},
+    {"update.latest", "Up to date"},
+    {"update.available", "New version {version}"},
+    {"update.open", "Open update page"},
+    {"update.failed", "Can't reach update server"},
 };
 
 const Entry kZhCN[] = {
@@ -480,6 +525,7 @@ const Entry kZhCN[] = {
     {"btn.restart", "重启"},
     {"btn.backToDesktop", "返回桌面"},
     {"btn.resume", "继续"},
+    {"btn.keyboardToFront", "键盘到眼前"},
     {"computers.waitingPc", "等待你的电脑"},
     {"computers.reconnecting", "重新连接中"},
     {"computers.connectingTo", "正在连接 {name}"},
@@ -702,11 +748,11 @@ const Entry kZhCN[] = {
     {"help.action5", "移动窗口"},
     {"help.input6", "抓握键按住窗口，左右推摇杆"},
     {"help.action6", "调整窗口大小"},
-    {"help.input7", "左手柄 X 键"},
+    {"help.input7", "左手柄 X 键，或在空白处长按左手捏合"},
     {"help.action7", "显示或隐藏键盘"},
     {"help.input8", "短按左侧菜单键"},
     {"help.action8", "打开菜单"},
-    {"help.input9", "长按右手主页键，或长按右摇杆"},
+    {"help.input9", "长按右摇杆"},
     {"help.action9", "居中到当前视野"},
     {"help.input10", "长按左侧菜单键"},
     {"help.action10", "打开快捷栏"},
@@ -737,6 +783,7 @@ const Entry kZhCN[] = {
     {"stage.nextFrame", "等待刷新"},
     {"stage.compositor", "合成显示"},
     {"notice.menuHint", "长按左侧菜单键，打开快捷栏。"},
+    {"notice.desktopHint", "长按右摇杆，把画面居中到当前视野。长按左侧菜单键，打开快捷栏。"},
     {"notice.disconnected", "已断开"},
     {"notice.cantShow", "电脑已发送游戏画面，但头显无法显示。请尝试 H.264 或在设置中调低 VR 画质。"},
     {"notice.vrError", "电脑上的 VR 无法启动，请确认 SteamVR 能正常打开。"},
@@ -771,7 +818,49 @@ const Entry kZhCN[] = {
     {"speech.on", "开"},
     {"speech.off", "关"},
     {"speech.selected", "已选中"},
+    // The keyboard's top bar tooltips. The only text on the keyboard that is localized: the
+    // keycap labels are baked into its own atlas (see the header comment in kb_layout.cpp),
+    // while these are drawn with the UI's face, whose atlas covers all seven tables here.
+    {"kb.tip.more", "更多"},
+    {"kb.tip.undo", "撤销"},
+    {"kb.tip.cut", "剪切"},
+    {"kb.tip.copy", "复制"},
+    {"kb.tip.paste", "粘贴"},
+    {"kb.tip.selectAll", "全选"},
+    {"kb.tip.clipboardHistory", "剪贴板历史 (Win+V)"},
+    {"kb.tip.minimal", "精简"},
+    {"kb.tip.standard", "标准"},
+    {"kb.tip.full", "完整"},
+    {"kb.tip.ctrlAltDel", "发送 Ctrl+Alt+Del"},
+    {"kb.tip.recenter", "移到眼前并清除保存的位置"},
+    {"kb.tip.emoji", "表情"},
+    {"kb.tip.swipe", "滑动输入"},
+    {"kb.tip.curved", "弯曲键盘"},
+    {"kb.tip.backdrop", "背景板"},
+    {"kb.tip.hide", "关闭键盘"},
+    {"kb.tip.ime", "输入法"},
+    {"desktop.resetLayout", "重置屏幕布局"},
+    {"kb.tip.emojiRecent", "最近"},
+    {"kb.tip.emojiFaces", "表情"},
+    {"kb.tip.emojiPeople", "人物"},
+    {"kb.tip.emojiNature", "动物与自然"},
+    {"kb.tip.emojiFood", "美食"},
+    {"kb.tip.emojiTravel", "旅行与地点"},
+    {"kb.tip.emojiActivities", "活动"},
+    {"kb.tip.emojiObjects", "物品"},
+    {"kb.tip.emojiSymbols", "符号"},
+    {"kb.tip.emojiFlags", "旗帜"},
+    {"kb.tip.emojiFavorites", "收藏"},
+    {"kb.tip.emojiSkinTone", "肤色"},
+    {"kb.tip.emojiRecentEmpty", "你使用过的表情会显示在这里"},
+    {"kb.tip.emojiFavEmpty", "长按任意表情即可加入收藏"},
     {"computers.timeout.remoteNoDirect", "无法建立直连：两个网络不允许传入连接。同一 Wi-Fi、IPv6，或在路由器里允许电脑自动开端口，可能有帮助。"},
+    {"update.button", "检查更新"},
+    {"update.checking", "正在检查"},
+    {"update.latest", "已是最新版本"},
+    {"update.available", "有新版本 {version}"},
+    {"update.open", "打开更新页"},
+    {"update.failed", "暂时连不上"},
 };
 
 const Entry kZhTW[] = {
@@ -857,6 +946,7 @@ const Entry kZhTW[] = {
     {"btn.restart", "重新啟動"},
     {"btn.backToDesktop", "返回桌面"},
     {"btn.resume", "繼續"},
+    {"btn.keyboardToFront", "鍵盤到眼前"},
     {"computers.waitingPc", "等待你的電腦"},
     {"computers.reconnecting", "重新連線中"},
     {"computers.connectingTo", "正在連線 {name}"},
@@ -1079,11 +1169,11 @@ const Entry kZhTW[] = {
     {"help.action5", "移動視窗"},
     {"help.input6", "抓握鍵按住視窗，左右推搖桿"},
     {"help.action6", "調整視窗大小"},
-    {"help.input7", "左手把 X 鍵"},
+    {"help.input7", "左手把 X 鍵，或在空白處長按左手捏合"},
     {"help.action7", "顯示或隱藏鍵盤"},
     {"help.input8", "短按左側選單鍵"},
     {"help.action8", "開啟選單"},
-    {"help.input9", "長按右手主頁鍵，或長按右搖桿"},
+    {"help.input9", "長按右搖桿"},
     {"help.action9", "置中到目前視野"},
     {"help.input10", "長按左側選單鍵"},
     {"help.action10", "開啟快捷欄"},
@@ -1114,6 +1204,7 @@ const Entry kZhTW[] = {
     {"stage.nextFrame", "等待重新整理"},
     {"stage.compositor", "合成顯示"},
     {"notice.menuHint", "長按左側選單鍵，開啟快捷欄。"},
+    {"notice.desktopHint", "長按右搖桿，把畫面置中到目前視野。長按左側選單鍵，開啟快捷欄。"},
     {"notice.disconnected", "已中斷"},
     {"notice.cantShow", "電腦已傳送遊戲畫面，但頭戴裝置無法顯示。請嘗試 H.264 或在設定中調低 VR 畫質。"},
     {"notice.vrError", "電腦上的 VR 無法啟動，請確認 SteamVR 能正常開啟。"},
@@ -1148,7 +1239,49 @@ const Entry kZhTW[] = {
     {"speech.on", "開"},
     {"speech.off", "關"},
     {"speech.selected", "已選取"},
+    // The keyboard's top bar tooltips. The only text on the keyboard that is localized: the
+    // keycap labels are baked into its own atlas (see the header comment in kb_layout.cpp),
+    // while these are drawn with the UI's face, whose atlas covers all seven tables here.
+    {"kb.tip.more", "更多"},
+    {"kb.tip.undo", "復原"},
+    {"kb.tip.cut", "剪下"},
+    {"kb.tip.copy", "複製"},
+    {"kb.tip.paste", "貼上"},
+    {"kb.tip.selectAll", "全選"},
+    {"kb.tip.clipboardHistory", "剪貼簿歷史 (Win+V)"},
+    {"kb.tip.minimal", "精簡"},
+    {"kb.tip.standard", "標準"},
+    {"kb.tip.full", "完整"},
+    {"kb.tip.ctrlAltDel", "傳送 Ctrl+Alt+Del"},
+    {"kb.tip.recenter", "移到眼前並清除保存的位置"},
+    {"kb.tip.emoji", "表情符號"},
+    {"kb.tip.swipe", "滑動輸入"},
+    {"kb.tip.curved", "彎曲鍵盤"},
+    {"kb.tip.backdrop", "背景板"},
+    {"kb.tip.hide", "關閉鍵盤"},
+    {"kb.tip.ime", "輸入法"},
+    {"desktop.resetLayout", "重置螢幕版面"},
+    {"kb.tip.emojiRecent", "最近"},
+    {"kb.tip.emojiFaces", "表情"},
+    {"kb.tip.emojiPeople", "人物"},
+    {"kb.tip.emojiNature", "動物與自然"},
+    {"kb.tip.emojiFood", "美食"},
+    {"kb.tip.emojiTravel", "旅行與地點"},
+    {"kb.tip.emojiActivities", "活動"},
+    {"kb.tip.emojiObjects", "物品"},
+    {"kb.tip.emojiSymbols", "符號"},
+    {"kb.tip.emojiFlags", "旗幟"},
+    {"kb.tip.emojiFavorites", "收藏"},
+    {"kb.tip.emojiSkinTone", "膚色"},
+    {"kb.tip.emojiRecentEmpty", "你使用過的表情會顯示在這裡"},
+    {"kb.tip.emojiFavEmpty", "長按任意表情即可加入收藏"},
     {"computers.timeout.remoteNoDirect", "無法建立直連：兩個網路不允許傳入連線。同一 Wi-Fi、IPv6，或在路由器裡允許電腦自動開連接埠，可能有幫助。"},
+    {"update.button", "檢查更新"},
+    {"update.checking", "正在檢查"},
+    {"update.latest", "已是最新版本"},
+    {"update.available", "有新版本 {version}"},
+    {"update.open", "打開更新頁"},
+    {"update.failed", "暫時連不上"},
 };
 
 const Entry kDe[] = {
@@ -1234,6 +1367,7 @@ const Entry kDe[] = {
     {"btn.restart", "Neustart"},
     {"btn.backToDesktop", "Zurück zum Desktop"},
     {"btn.resume", "Fortsetzen"},
+    {"btn.keyboardToFront", "Tastatur nach vorn"},
     {"computers.waitingPc", "Warte auf deinen PC"},
     {"computers.reconnecting", "Verbinde erneut"},
     {"computers.connectingTo", "Verbinde mit {name}"},
@@ -1456,13 +1590,13 @@ const Entry kDe[] = {
     {"help.action5", "Fenster verschieben"},
     {"help.input6", "Griff am Fenster halten und den Stick nach links oder rechts drücken"},
     {"help.action6", "Fenstergröße ändern"},
-    {"help.input7", "Linke X-Taste"},
+    {"help.input7", "Linke X-Taste, oder eine linke Pinch-Geste auf leerer Fläche halten"},
     {"help.action7", "Tastatur zeigen/verbergen"},
     {"help.input8", "Linke Menütaste kurz drücken"},
     {"help.action8", "Menü öffnen"},
-    {"help.input9", "Rechte Home-Taste oder rechten Stick halten"},
+    {"help.input9", "Den rechten Stick hineingedrückt halten"},
     {"help.action9", "Im aktuellen Blickfeld zentrieren"},
-    {"help.input10", "Linke Menütaste halten"},
+    {"help.input10", "Linke Menütaste gedrückt halten"},
     {"help.action10", "Schnellleiste öffnen"},
     {"menu.showScreens", "Bildschirme zeigen"},
     {"menu.hideScreens", "Bildschirme verbergen"},
@@ -1491,6 +1625,7 @@ const Entry kDe[] = {
     {"stage.nextFrame", "Warten auf VSync"},
     {"stage.compositor", "Compositor"},
     {"notice.menuHint", "Linke Menütaste halten, um die Schnellleiste zu öffnen."},
+    {"notice.desktopHint", "Halte den rechten Stick gedrückt, um das Bild im Blickfeld zu zentrieren. Halte die linke Menütaste gedrückt für die Schnellleiste."},
     {"notice.disconnected", "Getrennt"},
     {"notice.cantShow", "Dein PC sendet das Spiel, aber dieses Headset kann es nicht zeigen. Probier H.264 oder eine niedrigere VR-Qualität in den Einstellungen."},
     {"notice.vrError", "VR konnte auf deinem PC nicht starten. Prüfe, ob SteamVR dort aufgeht."},
@@ -1525,7 +1660,49 @@ const Entry kDe[] = {
     {"speech.on", "Ein"},
     {"speech.off", "Aus"},
     {"speech.selected", "ausgewählt"},
+    // The keyboard's top bar tooltips. The only text on the keyboard that is localized: the
+    // keycap labels are baked into its own atlas (see the header comment in kb_layout.cpp),
+    // while these are drawn with the UI's face, whose atlas covers all seven tables here.
+    {"kb.tip.more", "Mehr"},
+    {"kb.tip.undo", "Rückgängig"},
+    {"kb.tip.cut", "Ausschneiden"},
+    {"kb.tip.copy", "Kopieren"},
+    {"kb.tip.paste", "Einfügen"},
+    {"kb.tip.selectAll", "Alles auswählen"},
+    {"kb.tip.clipboardHistory", "Verlauf der Zwischenablage (Win+V)"},
+    {"kb.tip.minimal", "Minimal"},
+    {"kb.tip.standard", "Standard"},
+    {"kb.tip.full", "Voll"},
+    {"kb.tip.ctrlAltDel", "Strg+Alt+Entf senden"},
+    {"kb.tip.recenter", "Nach vorn holen und gespeicherte Position löschen"},
+    {"kb.tip.emoji", "Emoticon"},
+    {"kb.tip.swipe", "Swype-Eingabe"},
+    {"kb.tip.curved", "Gebogene Tastatur"},
+    {"kb.tip.backdrop", "Hintergrund"},
+    {"kb.tip.hide", "Tastatur schließen"},
+    {"kb.tip.ime", "Eingabemethode"},
+    {"desktop.resetLayout", "Bildschirmlayout zurücksetzen"},
+    {"kb.tip.emojiRecent", "Kürzlich"},
+    {"kb.tip.emojiFaces", "Smileys"},
+    {"kb.tip.emojiPeople", "Personen"},
+    {"kb.tip.emojiNature", "Tiere & Natur"},
+    {"kb.tip.emojiFood", "Essen & Trinken"},
+    {"kb.tip.emojiTravel", "Reise & Orte"},
+    {"kb.tip.emojiActivities", "Aktivitäten"},
+    {"kb.tip.emojiObjects", "Objekte"},
+    {"kb.tip.emojiSymbols", "Symbole"},
+    {"kb.tip.emojiFlags", "Flaggen"},
+    {"kb.tip.emojiFavorites", "Favoriten"},
+    {"kb.tip.emojiSkinTone", "Hautton"},
+    {"kb.tip.emojiRecentEmpty", "Hier erscheinen die Emoji, die du nutzt"},
+    {"kb.tip.emojiFavEmpty", "Halte ein Emoji gedrückt, um es zu den Favoriten hinzuzufügen"},
     {"computers.timeout.remoteNoDirect", "Keine Direktverbindung möglich: Beide Netzwerke blockieren eingehende Verbindungen. Gleiches WLAN, IPv6 oder automatische Portfreigabe im Router hilft."},
+    {"update.button", "Nach Updates suchen"},
+    {"update.checking", "Wird geprüft"},
+    {"update.latest", "Ist aktuell"},
+    {"update.available", "Neue Version {version}"},
+    {"update.open", "Update-Seite öffnen"},
+    {"update.failed", "Update-Server nicht erreichbar"},
 };
 
 const Entry kEs[] = {
@@ -1611,6 +1788,7 @@ const Entry kEs[] = {
     {"btn.restart", "Reiniciar"},
     {"btn.backToDesktop", "Volver al escritorio"},
     {"btn.resume", "Reanudar"},
+    {"btn.keyboardToFront", "Teclado al frente"},
     {"computers.waitingPc", "Esperando a tu PC"},
     {"computers.reconnecting", "Reconectando"},
     {"computers.connectingTo", "Conectando con {name}"},
@@ -1833,13 +2011,13 @@ const Entry kEs[] = {
     {"help.action5", "Mover la ventana"},
     {"help.input6", "Mantén Agarre en la ventana y empuja el stick a izquierda o derecha"},
     {"help.action6", "Redimensionar la ventana"},
-    {"help.input7", "Botón X izquierdo"},
+    {"help.input7", "Botón X izquierdo, o mantén un pellizco izquierdo en un espacio vacío"},
     {"help.action7", "Mostrar u ocultar teclado"},
     {"help.input8", "Pulsa brevemente el menú izquierdo"},
     {"help.action8", "Abrir el menú"},
-    {"help.input9", "Mantén el botón Inicio derecho, o el stick derecho"},
+    {"help.input9", "Mantén pulsado el stick derecho"},
     {"help.action9", "Centrar a la vista actual"},
-    {"help.input10", "Mantén el menú izquierdo"},
+    {"help.input10", "Mantén pulsado el menú izquierdo"},
     {"help.action10", "Abrir la barra rápida"},
     {"menu.showScreens", "Mostrar pantallas"},
     {"menu.hideScreens", "Ocultar pantallas"},
@@ -1868,6 +2046,7 @@ const Entry kEs[] = {
     {"stage.nextFrame", "Espera de vsync"},
     {"stage.compositor", "Compositor"},
     {"notice.menuHint", "Mantén el menú izquierdo para abrir la barra rápida."},
+    {"notice.desktopHint", "Mantén el stick derecho para centrar la imagen en tu vista. Mantén pulsado el menú izquierdo para la barra rápida."},
     {"notice.disconnected", "Desconectado"},
     {"notice.cantShow", "Tu PC envía el juego, pero este casco no puede mostrarlo. Prueba H.264 o una calidad VR más baja en Ajustes."},
     {"notice.vrError", "VR no pudo iniciarse en tu PC. Comprueba que SteamVR abra allí."},
@@ -1902,7 +2081,49 @@ const Entry kEs[] = {
     {"speech.on", "Activado"},
     {"speech.off", "Desactivado"},
     {"speech.selected", "seleccionado"},
+    // The keyboard's top bar tooltips. The only text on the keyboard that is localized: the
+    // keycap labels are baked into its own atlas (see the header comment in kb_layout.cpp),
+    // while these are drawn with the UI's face, whose atlas covers all seven tables here.
+    {"kb.tip.more", "Más"},
+    {"kb.tip.undo", "Deshacer"},
+    {"kb.tip.cut", "Cortar"},
+    {"kb.tip.copy", "Copiar"},
+    {"kb.tip.paste", "Pegar"},
+    {"kb.tip.selectAll", "Seleccionar todo"},
+    {"kb.tip.clipboardHistory", "Historial del portapapeles (Win+V)"},
+    {"kb.tip.minimal", "Mínimo"},
+    {"kb.tip.standard", "Estándar"},
+    {"kb.tip.full", "Completo"},
+    {"kb.tip.ctrlAltDel", "Enviar Ctrl+Alt+Del"},
+    {"kb.tip.recenter", "Traer al frente y olvidar la posición guardada"},
+    {"kb.tip.emoji", "Emoticono"},
+    {"kb.tip.swipe", "Escritura deslizante"},
+    {"kb.tip.curved", "Teclado curvo"},
+    {"kb.tip.backdrop", "Fondo"},
+    {"kb.tip.hide", "Cerrar teclado"},
+    {"kb.tip.ime", "Método de entrada"},
+    {"desktop.resetLayout", "Restablecer disposición de pantalla"},
+    {"kb.tip.emojiRecent", "Recientes"},
+    {"kb.tip.emojiFaces", "Caras"},
+    {"kb.tip.emojiPeople", "Personas"},
+    {"kb.tip.emojiNature", "Animales y naturaleza"},
+    {"kb.tip.emojiFood", "Comida y bebida"},
+    {"kb.tip.emojiTravel", "Viajes y lugares"},
+    {"kb.tip.emojiActivities", "Actividades"},
+    {"kb.tip.emojiObjects", "Objetos"},
+    {"kb.tip.emojiSymbols", "Símbolos"},
+    {"kb.tip.emojiFlags", "Banderas"},
+    {"kb.tip.emojiFavorites", "Favoritos"},
+    {"kb.tip.emojiSkinTone", "Tono de piel"},
+    {"kb.tip.emojiRecentEmpty", "Aquí aparecen los emoji que usas"},
+    {"kb.tip.emojiFavEmpty", "Mantén pulsado un emoji para añadirlo a favoritos"},
     {"computers.timeout.remoteNoDirect", "No se pudo establecer conexión directa: ambas redes bloquean conexiones entrantes. Usar la misma Wi-Fi, IPv6 o habilitar apertura de puertos automática ayuda."},
+    {"update.button", "Buscar actualizaciones"},
+    {"update.checking", "Comprobando"},
+    {"update.latest", "Al día"},
+    {"update.available", "Nueva versión {version}"},
+    {"update.open", "Abrir página"},
+    {"update.failed", "No se puede conectar"},
 };
 
 const Entry kFr[] = {
@@ -1988,6 +2209,7 @@ const Entry kFr[] = {
     {"btn.restart", "Redémarrer"},
     {"btn.backToDesktop", "Retour au bureau"},
     {"btn.resume", "Reprendre"},
+    {"btn.keyboardToFront", "Clavier devant"},
     {"computers.waitingPc", "En attente de votre PC"},
     {"computers.reconnecting", "Reconnexion"},
     {"computers.connectingTo", "Connexion à {name}"},
@@ -2210,13 +2432,13 @@ const Entry kFr[] = {
     {"help.action5", "Déplacer la fenêtre"},
     {"help.input6", "Maintenez Grip sur la fenêtre et poussez le stick à gauche ou à droite"},
     {"help.action6", "Redimensionner la fenêtre"},
-    {"help.input7", "Bouton X gauche"},
+    {"help.input7", "Bouton X gauche, ou maintenez un pincement gauche sur un espace vide"},
     {"help.action7", "Afficher/masquer le clavier"},
     {"help.input8", "Appui court sur le menu gauche"},
     {"help.action8", "Ouvrir le menu"},
-    {"help.input9", "Maintenez le bouton Accueil droit, ou le stick droit"},
+    {"help.input9", "Maintenez le stick droit enfoncé"},
     {"help.action9", "Recentrer dans la vue actuelle"},
-    {"help.input10", "Maintenez le menu gauche"},
+    {"help.input10", "Maintenez le menu gauche enfoncé"},
     {"help.action10", "Ouvrir la barre rapide"},
     {"menu.showScreens", "Afficher les écrans"},
     {"menu.hideScreens", "Masquer les écrans"},
@@ -2245,6 +2467,7 @@ const Entry kFr[] = {
     {"stage.nextFrame", "Attente vsync"},
     {"stage.compositor", "Compositeur"},
     {"notice.menuHint", "Maintenez le menu gauche pour ouvrir la barre rapide."},
+    {"notice.desktopHint", "Maintenez le stick droit pour recentrer l'image dans votre vue. Maintenez le menu gauche enfoncé pour la barre rapide."},
     {"notice.disconnected", "Déconnecté"},
     {"notice.cantShow", "Votre PC envoie le jeu, mais ce casque ne peut pas l'afficher. Essayez H.264 ou une qualité VR plus basse dans Paramètres."},
     {"notice.vrError", "La VR n'a pas pu démarrer sur votre PC. Vérifiez que SteamVR s'y ouvre."},
@@ -2279,7 +2502,49 @@ const Entry kFr[] = {
     {"speech.on", "Activé"},
     {"speech.off", "Désactivé"},
     {"speech.selected", "sélectionné"},
+    // The keyboard's top bar tooltips. The only text on the keyboard that is localized: the
+    // keycap labels are baked into its own atlas (see the header comment in kb_layout.cpp),
+    // while these are drawn with the UI's face, whose atlas covers all seven tables here.
+    {"kb.tip.more", "Plus"},
+    {"kb.tip.undo", "Annuler"},
+    {"kb.tip.cut", "Couper"},
+    {"kb.tip.copy", "Copier"},
+    {"kb.tip.paste", "Coller"},
+    {"kb.tip.selectAll", "Tout sélectionner"},
+    {"kb.tip.clipboardHistory", "Historique du presse-papiers (Win+V)"},
+    {"kb.tip.minimal", "Minimal"},
+    {"kb.tip.standard", "Standard"},
+    {"kb.tip.full", "Complet"},
+    {"kb.tip.ctrlAltDel", "Envoyer Ctrl+Alt+Suppr"},
+    {"kb.tip.recenter", "Ramener devant et oublier la position enregistrée"},
+    {"kb.tip.emoji", "Émoticône"},
+    {"kb.tip.swipe", "Saisie glissée"},
+    {"kb.tip.curved", "Clavier incurvé"},
+    {"kb.tip.backdrop", "Arrière-plan"},
+    {"kb.tip.hide", "Fermer le clavier"},
+    {"kb.tip.ime", "Méthode de saisie"},
+    {"desktop.resetLayout", "Réinitialiser la disposition de l'écran"},
+    {"kb.tip.emojiRecent", "Récents"},
+    {"kb.tip.emojiFaces", "Émoticônes"},
+    {"kb.tip.emojiPeople", "Personnes"},
+    {"kb.tip.emojiNature", "Animaux et nature"},
+    {"kb.tip.emojiFood", "Nourriture et boisson"},
+    {"kb.tip.emojiTravel", "Voyage et lieux"},
+    {"kb.tip.emojiActivities", "Activités"},
+    {"kb.tip.emojiObjects", "Objets"},
+    {"kb.tip.emojiSymbols", "Symboles"},
+    {"kb.tip.emojiFlags", "Drapeaux"},
+    {"kb.tip.emojiFavorites", "Favoris"},
+    {"kb.tip.emojiSkinTone", "Teinte de peau"},
+    {"kb.tip.emojiRecentEmpty", "Les émoticônes que vous utilisez apparaissent ici"},
+    {"kb.tip.emojiFavEmpty", "Maintenez un émoticône pour l'ajouter aux favoris"},
     {"computers.timeout.remoteNoDirect", "Connexion directe impossible : les deux réseaux bloquent les connexions entrantes. Utilisez le même Wi-Fi, l'IPv6 ou l'ouverture automatique de ports."},
+    {"update.button", "Vérifier les mises à jour"},
+    {"update.checking", "Vérification"},
+    {"update.latest", "Version actuelle"},
+    {"update.available", "Nouvelle version {version}"},
+    {"update.open", "Ouvrir la page"},
+    {"update.failed", "Serveur indisponible"},
 };
 
 const Entry kJa[] = {
@@ -2365,6 +2630,7 @@ const Entry kJa[] = {
     {"btn.restart", "再起動"},
     {"btn.backToDesktop", "デスクトップに戻る"},
     {"btn.resume", "再開"},
+    {"btn.keyboardToFront", "キーボードを手前に"},
     {"computers.waitingPc", "PC の応答を待っています"},
     {"computers.reconnecting", "再接続中"},
     {"computers.connectingTo", "{name} に接続中"},
@@ -2587,11 +2853,11 @@ const Entry kJa[] = {
     {"help.action5", "ウィンドウを移動"},
     {"help.input6", "グリップでウィンドウを掴み、スティックを左右に押す"},
     {"help.action6", "ウィンドウのサイズを変更"},
-    {"help.input7", "左の X ボタン"},
+    {"help.input7", "左の X ボタン、または何もない場所で左のピンチを長押し"},
     {"help.action7", "キーボードの表示/非表示"},
     {"help.input8", "左のメニューボタンを短押し"},
     {"help.action8", "メニューを開く"},
-    {"help.input9", "右のホームボタン、または右スティックを長押し"},
+    {"help.input9", "右スティックを長押し"},
     {"help.action9", "現在の視界へ中央配置"},
     {"help.input10", "左のメニューボタンを長押し"},
     {"help.action10", "クイックバーを開く"},
@@ -2622,6 +2888,7 @@ const Entry kJa[] = {
     {"stage.nextFrame", "垂直同期待機"},
     {"stage.compositor", "コンポジター"},
     {"notice.menuHint", "左メニューボタンを長押ししてクイックバーを開く。"},
+    {"notice.desktopHint", "右スティックを長押しすると画面を現在の視界に中央配置します。左のメニューボタンを長押しするとクイックバーが開きます。"},
     {"notice.disconnected", "切断されました"},
     {"notice.cantShow", "PC はゲームを送信していますが、このヘッドセットでは表示できません。H.264 か設定で低い VR 画質をお試しください。"},
     {"notice.vrError", "PC で VR を開始できませんでした。SteamVR が起動するか確認してください。"},
@@ -2656,7 +2923,49 @@ const Entry kJa[] = {
     {"speech.on", "オン"},
     {"speech.off", "オフ"},
     {"speech.selected", "選択中"},
+    // The keyboard's top bar tooltips. The only text on the keyboard that is localized: the
+    // keycap labels are baked into its own atlas (see the header comment in kb_layout.cpp),
+    // while these are drawn with the UI's face, whose atlas covers all seven tables here.
+    {"kb.tip.more", "その他"},
+    {"kb.tip.undo", "元に戻す"},
+    {"kb.tip.cut", "切り取り"},
+    {"kb.tip.copy", "コピー"},
+    {"kb.tip.paste", "貼り付け"},
+    {"kb.tip.selectAll", "すべて選択"},
+    {"kb.tip.clipboardHistory", "クリップボード履歴 (Win+V)"},
+    {"kb.tip.minimal", "ミニマル"},
+    {"kb.tip.standard", "標準"},
+    {"kb.tip.full", "フル"},
+    {"kb.tip.ctrlAltDel", "Ctrl+Alt+Del を送る"},
+    {"kb.tip.recenter", "手前に移動し、保存位置を消す"},
+    {"kb.tip.emoji", "絵文字"},
+    {"kb.tip.swipe", "スワイプ入力"},
+    {"kb.tip.curved", "湾曲キーボード"},
+    {"kb.tip.backdrop", "背景"},
+    {"kb.tip.hide", "キーボードを閉じる"},
+    {"kb.tip.ime", "入力方式"},
+    {"desktop.resetLayout", "画面レイアウトをリセット"},
+    {"kb.tip.emojiRecent", "最近"},
+    {"kb.tip.emojiFaces", "顔文字"},
+    {"kb.tip.emojiPeople", "人物"},
+    {"kb.tip.emojiNature", "動物と自然"},
+    {"kb.tip.emojiFood", "食べ物"},
+    {"kb.tip.emojiTravel", "旅行と場所"},
+    {"kb.tip.emojiActivities", "アクティビティ"},
+    {"kb.tip.emojiObjects", "道具"},
+    {"kb.tip.emojiSymbols", "記号"},
+    {"kb.tip.emojiFlags", "旗"},
+    {"kb.tip.emojiFavorites", "お気に入り"},
+    {"kb.tip.emojiSkinTone", "肌の色"},
+    {"kb.tip.emojiRecentEmpty", "よく使う絵文字がここに表示されます"},
+    {"kb.tip.emojiFavEmpty", "絵文字を長押ししてお気に入りに追加できます"},
     {"computers.timeout.remoteNoDirect", "直接接続できませんでした: 両方のネットワークで着信がブロックされています。同一 Wi-Fi、IPv6、またはルーターでの自動ポート開放が有効です。"},
+    {"update.button", "更新を確認"},
+    {"update.checking", "確認中"},
+    {"update.latest", "最新です"},
+    {"update.available", "新しい版 {version}"},
+    {"update.open", "更新ページを開く"},
+    {"update.failed", "接続できません"},
 };
 
 struct Lang {
@@ -2671,8 +2980,42 @@ const Lang kLangs[] = {
     {"ja", kJa, std::size(kJa)},
 };
 
-std::unordered_map<std::string_view, const char*> g_active;
-std::string g_code = "en";
+// The active language: every English key, with the chosen language's values laid over the
+// ones it translates. Published by an atomic pointer swap, so Tr()/Trf()/Language() on any
+// thread read a complete table and never one that is still being built.
+struct Table {
+    std::unordered_map<std::string_view, const char*> map;
+    std::string code;  // this table's language, e.g. "zh-CN"
+};
+
+// Null until the first lookup builds the English table (Active()). Constant-initialized, so
+// unlike the std::string/std::unordered_map this replaces it cannot be read before it exists.
+std::atomic<const Table*> g_active{nullptr};
+
+Table* MakeTable(const Lang& lang) {
+    Table* t = new Table();
+    t->code = lang.code;
+    // English first, then the chosen language over it. Reserving for both means a language
+    // that ever carries more keys than English cannot rehash part-way through the build.
+    t->map.reserve(kLangs[0].count + lang.count);
+    for (size_t i = 0; i < kLangs[0].count; i++) t->map[kLangs[0].entries[i].key] = kLangs[0].entries[i].value;
+    if (lang.entries != kLangs[0].entries)
+        for (size_t i = 0; i < lang.count; i++) t->map[lang.entries[i].key] = lang.entries[i].value;
+    return t;
+}
+
+// The table to read, building the English one on the first call. Two threads racing here may
+// each build one; the compare_exchange picks a single winner and the loser's copy is deleted,
+// which is safe because it was never published and so nothing else can be holding it.
+const Table* Active() {
+    const Table* t = g_active.load(std::memory_order_acquire);
+    if (t) return t;
+    Table* fresh = MakeTable(kLangs[0]);
+    if (g_active.compare_exchange_strong(t, fresh, std::memory_order_acq_rel, std::memory_order_acquire))
+        return fresh;
+    delete fresh;
+    return t;  // (compare_exchange_strong loaded the winner into t)
+}
 
 std::string_view TrimAscii(std::string_view s) {
     while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.remove_prefix(1);
@@ -2732,17 +3075,14 @@ std::string Normalize(const std::string& tag) {
     return "";
 }
 
-void BuildActive(const Lang& lang) {
-    g_active.clear();
-    g_active.reserve(kLangs[0].count);
-    for (size_t i = 0; i < kLangs[0].count; i++) g_active[kLangs[0].entries[i].key] = kLangs[0].entries[i].value;
-    if (lang.entries != kLangs[0].entries)
-        for (size_t i = 0; i < lang.count; i++) g_active[lang.entries[i].key] = lang.entries[i].value;
-    g_code = lang.code;
-}
-
-void EnsureActive() {
-    if (g_active.empty()) BuildActive(kLangs[0]);
+// Hands readers the new table in one release store. The table it replaces is deliberately
+// leaked: a Tr() that loaded the old pointer before the swap may still be walking it, and
+// there is no way to learn when it has finished. Language switching happens at startup and on
+// a tap in the language picker, so this costs a handful of 374-entry maps over the life of the
+// process rather than growing; freeing them would need a lock or an epoch scheme on the read
+// path, which is what this design exists to avoid.
+void Publish(const Lang& lang) {
+    g_active.store(MakeTable(lang), std::memory_order_release);
 }
 
 }  // namespace
@@ -2753,13 +3093,13 @@ void SetLanguage(const std::string& choice, const std::string& systemLocale) {
     if (code.empty()) code = "en";
     for (const Lang& l : kLangs)
         if (l.code == code) {
-            BuildActive(l);
+            Publish(l);
             return;
         }
-    BuildActive(kLangs[0]);
+    Publish(kLangs[0]);
 }
 
-const std::string& Language() { return g_code; }
+const std::string& Language() { return Active()->code; }
 
 const LanguageChoice* LanguageChoices(size_t& count) {
     static const LanguageChoice kChoices[] = {{"en", "English"},  {"zh-CN", "简体中文"}, {"zh-TW", "繁體中文"},
@@ -2771,9 +3111,9 @@ const LanguageChoice* LanguageChoices(size_t& count) {
 
 const char* Tr(const char* key) {
     if (!key) return "";
-    EnsureActive();
-    const auto it = g_active.find(std::string_view(key));
-    return it != g_active.end() ? it->second : key;
+    const Table* t = Active();
+    const auto it = t->map.find(std::string_view(key));
+    return it != t->map.end() ? it->second : key;
 }
 
 std::string Trf(const char* key, std::initializer_list<std::pair<const char*, std::string>> params) {

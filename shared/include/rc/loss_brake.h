@@ -34,19 +34,49 @@ struct LossBrakeResult {
 // user's number is a contract, and a brake this deep means the path is gone.
 constexpr LossBrakeResult LossBrakeStep(LossBrakeState& state, double lossAvg, uint32_t userKbps,
                                         int64_t nowNs) {
-    LossBrakeResult r{state.capKbps, false, false};
-    const uint32_t floorKbps = userKbps * 3 / 5;
     const int64_t second = 1'000'000'000LL;
+    // A backward clock step must not keep the hold in the future until the clock
+    // catches up: shift the remaining hold (capped at the longest hold) with the clock.
+    if (nowNs < state.lastCutNs) {
+        int64_t holdLeft = state.holdUntilNs > state.lastCutNs ? state.holdUntilNs - state.lastCutNs : 0;
+        if (holdLeft > 15 * second) holdLeft = 15 * second;
+        state.holdUntilNs = nowNs + holdLeft;
+        state.lastCutNs = nowNs;
+    }
+    LossBrakeResult r{state.capKbps, false, false};
+
+    // The user's ceiling is a contract: a cap at or above it (user lowered the
+    // setting, or the ceiling shrank under an active brake) is released at once,
+    // even inside a hold.
+    if (state.capKbps && (!userKbps || state.capKbps >= userKbps)) {
+        state.capKbps = 0;
+        state.holdUntilNs = 0;
+        state.lastCutNs = nowNs;
+        return {userKbps, true, true};
+    }
+
+    const uint32_t floorKbps = uint32_t(uint64_t(userKbps) * 3 / 5);
 
     if (lossAvg > 0.05) {
         // Heavy loss: 70% of the user's number (never through the floor), and a
         // long hold. From an existing brake it only deepens if that is deeper.
-        uint32_t target = userKbps * 7 / 10;
+        uint32_t target = uint32_t(uint64_t(userKbps) * 7 / 10);
         if (state.capKbps && state.capKbps < target) target = state.capKbps;
         if (target < floorKbps) target = floorKbps;
+        // Refresh the hold on every heavy-loss tick, not only when the cap moved:
+        // sustained heavy loss must keep the full settling window armed. lastCutNs
+        // moves with it so the rollback detector sees the latest activity. Skip when
+        // the cut truncates to 0 (userKbps <= 1): that is not a brake, arming a hold
+        // would block a later real cut for 15 s.
+        if (target > 0) {
+            const int64_t nextHold = nowNs + 15 * second;
+            if (nextHold > state.holdUntilNs) {
+                state.holdUntilNs = nextHold;
+                state.lastCutNs = nowNs;
+            }
+        }
         if (target != state.capKbps) {
             state.capKbps = target;
-            state.holdUntilNs = nowNs + 15 * second;
             state.lastCutNs = nowNs;
             r.capKbps = target;
             r.changed = true;
@@ -56,8 +86,9 @@ constexpr LossBrakeResult LossBrakeStep(LossBrakeState& state, double lossAvg, u
         // still above 1%) tightens by another 10%, down to the floor. During the
         // hold nothing happens - that is what the hold is.
         if (nowNs >= state.holdUntilNs) {
-            uint32_t target = (state.capKbps && state.capKbps < userKbps) ? state.capKbps * 9 / 10
-                                                                          : userKbps * 17 / 20;
+            uint32_t target = (state.capKbps && state.capKbps < userKbps)
+                                  ? uint32_t(uint64_t(state.capKbps) * 9 / 10)
+                                  : uint32_t(uint64_t(userKbps) * 17 / 20);
             if (target < floorKbps) target = floorKbps;
             if (target != state.capKbps) {
                 state.capKbps = target;
@@ -73,7 +104,11 @@ constexpr LossBrakeResult LossBrakeStep(LossBrakeState& state, double lossAvg, u
         // After the hold: 2% of the user's number per second, and the brake comes
         // off once it is back at the ceiling.
         if (nowNs >= state.holdUntilNs && lossAvg < 0.003 && nowNs - state.lastCutNs >= second) {
-            uint32_t next = state.capKbps + uint32_t(userKbps * 2 / 100);
+            // At least 1 kbps per step: below 50 kbps the 2% step truncates to 0
+            // and the brake would stall and report changed forever.
+            const uint64_t rawStep = uint64_t(userKbps) * 2 / 100;
+            const uint64_t step = rawStep > 0 ? rawStep : 1u;
+            const uint64_t next = uint64_t(state.capKbps) + step;
             if (next >= userKbps) {
                 state.capKbps = 0;
                 state.holdUntilNs = 0;
@@ -82,9 +117,9 @@ constexpr LossBrakeResult LossBrakeStep(LossBrakeState& state, double lossAvg, u
                 r.changed = true;
                 r.released = true;
             } else {
-                state.capKbps = next;
+                state.capKbps = uint32_t(next);
                 state.lastCutNs = nowNs;
-                r.capKbps = next;
+                r.capKbps = state.capKbps;
                 r.changed = true;
             }
         }

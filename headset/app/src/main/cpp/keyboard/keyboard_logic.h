@@ -118,7 +118,11 @@ inline ImeMode ParseImeMode(std::string_view mode) {
 inline std::string ImeBadge(const ImeState& ime) {
     switch (ime.mode) {
         case ImeMode::Unknown: return "";
-        case ImeMode::Native: return ime.lang == "zh" ? "中" : ime.lang == "ja" ? "あ" : "KO";
+        case ImeMode::Native:
+            if (ime.lang == "zh") return "中";
+            if (ime.lang == "ja") return "あ";
+            if (ime.lang == "ko") return "KO";
+            return "";  // native, but a language the bar has no badge for: say nothing
         case ImeMode::Alphanumeric: return "EN";
     }
     return "";

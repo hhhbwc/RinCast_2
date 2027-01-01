@@ -7,6 +7,7 @@
 #include <shellapi.h>
 #include <wrl.h>
 
+#include <atomic>
 #include <exception>
 #include <memory>
 #include <string>
@@ -15,9 +16,11 @@
 #include "WebView2.h"
 #include "app.h"
 #include "audio/audio.h"
+#include "https_url.h"
 #include "input/input_injector.h"
 #include "rc/platform.h"
 #include "resource.h"
+#include "service_protocol.h"
 #include "settings.h"
 #include "util.h"
 
@@ -32,14 +35,15 @@ constexpr UINT WM_APP_UI = WM_APP + 1;
 constexpr UINT WM_APP_TRAY = WM_APP + 2;
 constexpr UINT WM_APP_SHOW = WM_APP + 3;
 constexpr UINT kTrayId = 1;
-constexpr UINT kCmdOpen = 100, kCmdDisconnect = 101, kCmdQuit = 102;
+constexpr UINT kCmdOpen = 100, kCmdDisconnect = 101, kCmdQuit = 102, kCmdServiceStop = 103;
 const wchar_t* kWindowClass = L"RinCastStreamerWindow";
 
-HWND g_hwnd = nullptr;
+std::atomic<HWND> g_hwnd{nullptr};
 HINSTANCE g_instance = nullptr;
 ComPtr<ICoreWebView2Controller> g_controller;
 ComPtr<ICoreWebView2> g_webview;
 bool g_quitting = false;
+bool g_userQuit = false;
 bool g_trayHintShown = false;
 UINT g_taskbarCreated = 0;
 
@@ -124,8 +128,10 @@ ShellText ShellStrings() {
 }  // namespace
 
 void TrayBalloon(const wchar_t* title, const wchar_t* text) {
+    HWND hwnd = g_hwnd.load(std::memory_order_acquire);
+    if (!hwnd) return;
     NOTIFYICONDATAW nid{sizeof(nid)};
-    nid.hWnd = g_hwnd;
+    nid.hWnd = hwnd;
     nid.uID = kTrayId;
     nid.uFlags = NIF_INFO;
     nid.dwInfoFlags = NIIF_USER | NIIF_LARGE_ICON;
@@ -136,15 +142,19 @@ void TrayBalloon(const wchar_t* title, const wchar_t* text) {
 }
 
 void ShowMainWindow() {
-    ShowWindow(g_hwnd, IsIconic(g_hwnd) ? SW_RESTORE : SW_SHOW);
-    SetForegroundWindow(g_hwnd);
+    HWND hwnd = g_hwnd.load(std::memory_order_acquire);
+    if (!hwnd) return;
+    ShowWindow(hwnd, IsIconic(hwnd) ? SW_RESTORE : SW_SHOW);
+    SetForegroundWindow(hwnd);
     if (g_controller) g_controller->put_IsVisible(TRUE);
 }
 
 void ResizeWebView() {
     if (!g_controller) return;
+    HWND hwnd = g_hwnd.load(std::memory_order_acquire);
+    if (!hwnd) return;
     RECT rc;
-    GetClientRect(g_hwnd, &rc);
+    GetClientRect(hwnd, &rc);
     g_controller->put_Bounds(rc);
 }
 
@@ -207,6 +217,12 @@ void InitWebView(HWND hwnd) {
                                   g_webview->add_WebMessageReceived(
                                       Callback<ICoreWebView2WebMessageReceivedEventHandler>(
                                           [](ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* args) -> HRESULT {
+                                              LPWSTR source = nullptr;
+                                              const bool trusted =
+                                                  SUCCEEDED(args->get_Source(&source)) && source &&
+                                                  RcIsInternalAppUrl(source);
+                                              if (source) CoTaskMemFree(source);
+                                              if (!trusted) return S_OK;
                                               LPWSTR message = nullptr;
                                               if (SUCCEEDED(args->TryGetWebMessageAsString(&message)) && message) {
                                                   App::Get().HandleUiMessage(Narrow(message));
@@ -216,13 +232,25 @@ void InitWebView(HWND hwnd) {
                                           })
                                           .Get(),
                                       nullptr);
-                                  // Only allow internal app.rincast navigations; external links only allow http(s).
+                                  // Only allow internal app.rincast navigations (top-level and iframes).
                                   g_webview->add_NavigationStarting(
                                       Callback<ICoreWebView2NavigationStartingEventHandler>(
                                           [](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs* args) -> HRESULT {
                                               LPWSTR uri = nullptr;
                                               args->get_Uri(&uri);
-                                              const bool allowed = uri && _wcsnicmp(uri, L"https://app.rincast/", 20) == 0;
+                                              const bool allowed = uri && RcIsInternalAppUrl(uri);
+                                              if (uri) CoTaskMemFree(uri);
+                                              if (!allowed) args->put_Cancel(TRUE);
+                                              return S_OK;
+                                          })
+                                          .Get(),
+                                      nullptr);
+                                  g_webview->add_FrameNavigationStarting(
+                                      Callback<ICoreWebView2NavigationStartingEventHandler>(
+                                          [](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs* args) -> HRESULT {
+                                              LPWSTR uri = nullptr;
+                                              args->get_Uri(&uri);
+                                              const bool allowed = uri && RcIsInternalAppUrl(uri);
                                               if (uri) CoTaskMemFree(uri);
                                               if (!allowed) args->put_Cancel(TRUE);
                                               return S_OK;
@@ -236,8 +264,8 @@ void InitWebView(HWND hwnd) {
                                               LPWSTR uri = nullptr;
                                               args->get_Uri(&uri);
                                               if (uri) {
-                                                  if (_wcsnicmp(uri, L"https://", 8) == 0 ||
-                                                      _wcsnicmp(uri, L"http://", 7) == 0) {
+                                                  // R11 A11-02: https only out of the webview.
+                                                  if (RcIsHttpsUrlWithHost(uri)) {
                                                       ShellExecuteW(nullptr, L"open", uri, nullptr, nullptr,
                                                                     SW_SHOWNORMAL);
                                                   }
@@ -324,6 +352,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 case kCmdOpen: ShowMainWindow(); break;
                 case kCmdDisconnect: App::Get().HandleUiMessage(R"({"type":"disconnect"})"); break;
                 case kCmdQuit:
+                    g_userQuit = true;
+                    g_quitting = true;
+                    DestroyWindow(hwnd);
+                    break;
+                case kCmdServiceStop:
                     g_quitting = true;
                     DestroyWindow(hwnd);
                     break;
@@ -358,7 +391,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             App::Get().SetUiSink(nullptr);
             g_controller.Reset();
             g_webview.Reset();
-            g_hwnd = nullptr;
+            g_hwnd.store(nullptr, std::memory_order_release);
             PostQuitMessage(0);
             return 0;
         }
@@ -506,10 +539,11 @@ static int RunStreamer(HINSTANCE instance, PWSTR cmdLine) {
     const int workH = work.bottom - work.top;
     const int w = rawW > workW ? workW : rawW;
     const int h = rawH > workH ? workH : rawH;
-    g_hwnd = CreateWindowExW(0, kWindowClass, L"RinCast Streamer", WS_OVERLAPPEDWINDOW,
-                             work.left + (workW - w) / 2,
-                             work.top + (workH - h) / 2, w, h, nullptr, nullptr, instance, nullptr);
-    if (!g_hwnd) {
+    HWND hwnd = CreateWindowExW(0, kWindowClass, L"RinCast Streamer", WS_OVERLAPPEDWINDOW,
+                                work.left + (workW - w) / 2,
+                                work.top + (workH - h) / 2, w, h, nullptr, nullptr, instance, nullptr);
+    g_hwnd.store(hwnd, std::memory_order_release);
+    if (!hwnd) {
         RC_LOGE("CreateWindowExW failed: %lu", GetLastError());
         App::Get().Shutdown();
         input::ShutdownCaptureHost();
@@ -519,21 +553,22 @@ static int RunStreamer(HINSTANCE instance, PWSTR cmdLine) {
     }
 
     App::Get().SetUiSink([](const std::string& json) {
-        if (!g_hwnd) return;
+        HWND h = g_hwnd.load(std::memory_order_acquire);
+        if (!h) return;
         auto* text = new std::wstring(Widen(json));
-        if (!PostMessageW(g_hwnd, WM_APP_UI, 0, reinterpret_cast<LPARAM>(text))) delete text;
+        if (!PostMessageW(h, WM_APP_UI, 0, reinterpret_cast<LPARAM>(text))) delete text;
     });
     App::Get().ShowWindowRequest = [] {
-        if (g_hwnd) PostMessageW(g_hwnd, WM_APP_SHOW, 0, 0);
+        if (HWND h = g_hwnd.load(std::memory_order_acquire)) PostMessageW(h, WM_APP_SHOW, 0, 0);
     };
     App::Get().QuitRequest = [] {
-        if (g_hwnd) PostMessageW(g_hwnd, WM_COMMAND, kCmdQuit, 0);
+        if (HWND h = g_hwnd.load(std::memory_order_acquire)) PostMessageW(h, WM_COMMAND, kCmdQuit, 0);
     };
 
-    InitWebView(g_hwnd);
+    InitWebView(hwnd);
     if (!minimized) {
-        ShowWindow(g_hwnd, SW_SHOW);
-        UpdateWindow(g_hwnd);
+        ShowWindow(hwnd, SW_SHOW);
+        UpdateWindow(hwnd);
     } else {
         g_trayHintShown = true;
     }
@@ -547,8 +582,10 @@ static int RunStreamer(HINSTANCE instance, PWSTR cmdLine) {
             serviceStopWatcher = std::thread([svcStopEvent, localExitEvent] {
                 HANDLE waits[2] = {localExitEvent, svcStopEvent};
                 const DWORD res = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
-                if (res == WAIT_OBJECT_0 + 1 && g_hwnd) {
-                    PostMessageW(g_hwnd, WM_COMMAND, kCmdQuit, 0);
+                if (res == WAIT_OBJECT_0 + 1) {
+                    if (HWND h = g_hwnd.load(std::memory_order_acquire)) {
+                        PostMessageW(h, WM_COMMAND, kCmdServiceStop, 0);
+                    }
                 }
                 CloseHandle(svcStopEvent);
             });
@@ -569,13 +606,18 @@ static int RunStreamer(HINSTANCE instance, PWSTR cmdLine) {
     input::ShutdownCaptureHost();
     CoUninitialize();
     if (singleton) CloseHandle(singleton);
-    return 0;
+    return g_userQuit ? int(rc_ipc::kExitUserQuit) : 0;
 }
 
 // ROUND20 L16 diagnostic: an uncaught C++ exception escaping here exits the process
 // with 0xE06D7363 and no log, no WER (the CRT's __except bypasses set_terminate for
 // GUI apps). Catch it at the boundary and surface what was thrown.
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdLine, int) {
+    // r34 RI-08: restrict the process-wide DLL search to System32 before any third-party
+    // DLL is loaded; SetDllDirectoryW(L"") drops the current working directory from the
+    // legacy search path. Both are best-effort: an unsupported API must not be fatal.
+    SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    SetDllDirectoryW(L"");
     try {
         return RunStreamer(instance, cmdLine);
     } catch (const std::exception& ex) {

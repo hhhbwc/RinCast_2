@@ -21,6 +21,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <iterator>
 #include <string>
 
 #include "rc/platform.h"
@@ -109,6 +110,7 @@ VideoDecoder::~VideoDecoder() { Shutdown(); }
 
 DecoderCaps VideoDecoder::Capabilities() {
     DecoderCaps caps;
+    caps.decoderStack = "v4l2";
     caps.h264 = caps.hevc = false;
     const int fd = OpenDecoder();
     if (fd < 0) {
@@ -148,6 +150,7 @@ bool VideoDecoder::Init(rc::VideoCodec codec, int width, int height, float fps) 
     glGenTextures(1, &texture);
     if (!texture) {
         RC_LOGE("Decoder %s %dx%d: glGenTextures failed", CodecName(codec), width, height);
+        Shutdown();
         m_failed = true;
         return false;
     }
@@ -161,6 +164,7 @@ bool VideoDecoder::Init(rc::VideoCodec codec, int width, int height, float fps) 
     if (!pCreateImage || !pImageTargetTexture) {
         RC_LOGE("Decoder %s: EGL can't import dmabufs (eglCreateImageKHR / glEGLImageTargetTexture2DOES missing)",
                 CodecName(codec));
+        Shutdown();
         m_failed = true;
         return false;
     }
@@ -168,6 +172,7 @@ bool VideoDecoder::Init(rc::VideoCodec codec, int width, int height, float fps) 
     m_device = OpenDecoder();
     if (m_device < 0) {
         RC_LOGE("Decoder %s %dx%d: no V4L2 decoder", CodecName(codec), width, height);
+        Shutdown();
         m_failed = true;
         return false;
     }
@@ -175,12 +180,15 @@ bool VideoDecoder::Init(rc::VideoCodec codec, int width, int height, float fps) 
     v4l2_format fmt{};
     fmt.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
     fmt.fmt.pix_mp.pixelformat = PixelFormat(codec);
-    fmt.fmt.pix_mp.width = uint32_t(width);
-    fmt.fmt.pix_mp.height = uint32_t(height);
+    fmt.fmt.pix_mp.width = uint32_t(std::max(0, width));
+    fmt.fmt.pix_mp.height = uint32_t(std::max(0, height));
     fmt.fmt.pix_mp.num_planes = 1;
-    fmt.fmt.pix_mp.plane_fmt[0].sizeimage = uint32_t(std::max(width * height, 2 << 20));
+    const uint64_t pixelArea = (width > 0 && height > 0) ? (uint64_t(width) * uint64_t(height)) : 0ULL;
+    const uint64_t minSizeImage = std::max<uint64_t>(pixelArea, 2ULL << 20);
+    fmt.fmt.pix_mp.plane_fmt[0].sizeimage = uint32_t(std::min<uint64_t>(minSizeImage, UINT32_MAX));
     if (Ioctl(m_device, VIDIOC_S_FMT, &fmt) < 0) {
         RC_LOGE("Decoder %s %dx%d: the driver refused the format (%s)", CodecName(codec), width, height, strerror(errno));
+        Shutdown();
         m_failed = true;
         return false;
     }
@@ -196,6 +204,7 @@ bool VideoDecoder::Init(rc::VideoCodec codec, int width, int height, float fps) 
     req.memory = V4L2_MEMORY_MMAP;
     if (Ioctl(m_device, VIDIOC_REQBUFS, &req) < 0 || req.count == 0) {
         RC_LOGE("Decoder %s: no bitstream buffers (%s)", CodecName(codec), strerror(errno));
+        Shutdown();
         m_failed = true;
         return false;
     }
@@ -216,6 +225,7 @@ bool VideoDecoder::Init(rc::VideoCodec codec, int width, int height, float fps) 
     int type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
     if (m_bitstream.empty() || Ioctl(m_device, VIDIOC_STREAMON, &type) < 0) {
         RC_LOGE("Decoder %s: couldn't start the bitstream queue (%s)", CodecName(codec), strerror(errno));
+        Shutdown();
         m_failed = true;
         return false;
     }
@@ -331,21 +341,31 @@ bool VideoDecoder::SetUpCapture() {
     const uint32_t captureWidth = fmt.fmt.pix_mp.width;
     const uint32_t captureHeight = fmt.fmt.pix_mp.height;
     const uint32_t captureStride = fmt.fmt.pix_mp.plane_fmt[0].bytesperline;
-    const uint32_t captureUvOffset = captureStride * captureHeight;
+    const uint64_t uvOffset64 = uint64_t(captureStride) * uint64_t(captureHeight);
+    if (!captureWidth || !captureHeight || !captureStride || uvOffset64 > UINT32_MAX) {
+        RC_LOGE("Decoder: invalid capture plane layout %ux%u stride %u", captureWidth, captureHeight, captureStride);
+        return fail();
+    }
+    const uint32_t captureUvOffset = uint32_t(uvOffset64);
 
     // The visible part (the rest is the decoder's padding).
     v4l2_selection sel{};
     sel.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
     sel.target = V4L2_SEL_TGT_COMPOSE;
-    uint32_t vx = 0, vy = 0, vw = uint32_t(m_width), vh = uint32_t(m_height);
+    uint32_t vx = 0, vy = 0, vw = uint32_t(std::max(0, m_width)), vh = uint32_t(std::max(0, m_height));
     if (Ioctl(m_device, VIDIOC_G_SELECTION, &sel) == 0 && sel.r.width && sel.r.height) {
+        if (sel.r.left < 0 || sel.r.top < 0) {
+            RC_LOGE("Decoder: negative capture crop offset %d,%d", sel.r.left, sel.r.top);
+            return fail();
+        }
         vx = uint32_t(sel.r.left);
         vy = uint32_t(sel.r.top);
         vw = sel.r.width;
         vh = sel.r.height;
     }
     if (!captureWidth || !captureHeight || !captureStride || !vw || !vh ||
-        uint64_t(vx) + vw > captureWidth || uint64_t(vy) + vh > captureHeight) {
+        uint64_t(vx) + uint64_t(vw) > uint64_t(captureWidth) ||
+        uint64_t(vy) + uint64_t(vh) > uint64_t(captureHeight)) {
         RC_LOGE("Decoder: invalid capture geometry %ux%u stride %u visible %ux%u at %u,%u", captureWidth,
                 captureHeight, captureStride, vw, vh, vx, vy);
         return fail();
@@ -420,6 +440,18 @@ bool VideoDecoder::SetUpCapture() {
     }
     RC_LOGI("Decoder %s: %ux%u NV12 pictures (stride %u, visible %ux%u at %u,%u), %u buffers", CodecName(m_codec),
             captureWidth, captureHeight, captureStride, vw, vh, vx, vy, req.count);
+    const int64_t cfgNs = rc::NowNs();
+    m_configuredNs.store(cfgNs, std::memory_order_relaxed);
+    m_firstFedNs.store(0, std::memory_order_relaxed);
+    m_fedNs.store(0, std::memory_order_relaxed);
+    m_pendingSinceNs.store(0, std::memory_order_relaxed);
+    m_progressNs.store(0, std::memory_order_relaxed);
+    m_firstPictureNs.store(0, std::memory_order_relaxed);
+    m_polled.store(0, std::memory_order_relaxed);
+    m_readable.store(0, std::memory_order_relaxed);
+    m_lastReadableNs.store(0, std::memory_order_relaxed);
+    m_firstPollNs.store(0, std::memory_order_relaxed);
+    m_unreadableSinceNs.store(0, std::memory_order_relaxed);
     m_configured = true;
     return true;
 }
@@ -465,7 +497,15 @@ void VideoDecoder::InputLoop() {
             buf.length = 1;
             buf.m.planes = &plane;
             if (Ioctl(m_device, VIDIOC_DQBUF, &buf) == 0) {
-                m_bitstreamFree[buf.index] = true;
+                if (size_t(buf.index) >= m_bitstreamFree.size()) {
+                    Warn("driver returned out-of-range OUTPUT buffer index");
+                    // R7 C-03: hand the buffer back to the driver so a non-compliant
+                    // index does not shrink the OUTPUT pool permanently.
+                    if (Ioctl(m_device, VIDIOC_QBUF, &buf) != 0)
+                        Warn("failed to re-queue the out-of-range OUTPUT buffer");
+                    continue;
+                }
+                m_bitstreamFree[size_t(buf.index)] = true;
                 continue;
             }
             pollfd pfd{m_device, POLLOUT, 0};
@@ -500,7 +540,8 @@ void VideoDecoder::InputLoop() {
         buf.timestamp = Timestamp(p.frameIndex);
         {
             std::lock_guard lock(m_statsMutex);
-            m_inputTimes[int64_t(p.frameIndex)] = rc::NowNs();
+            const uint32_t ahead = uint32_t(m_inputTimes.size());
+            m_inputTimes[int64_t(p.frameIndex)] = {rc::NowNs(), ahead};
             while (m_inputTimes.size() > 64) m_inputTimes.erase(m_inputTimes.begin());
         }
         if (Ioctl(m_device, VIDIOC_QBUF, &buf) < 0) {
@@ -512,6 +553,12 @@ void VideoDecoder::InputLoop() {
             continue;
         }
         m_bitstreamFree[size_t(index)] = false;
+        const int64_t queuedNs = rc::NowNs();
+        m_fedNs.store(queuedNs, std::memory_order_relaxed);
+        int64_t firstFedExpected = 0;
+        m_firstFedNs.compare_exchange_strong(firstFedExpected, queuedNs, std::memory_order_relaxed);
+        int64_t pendingExpected = 0;
+        m_pendingSinceNs.compare_exchange_strong(pendingExpected, queuedNs, std::memory_order_relaxed);
         {
             std::lock_guard lock(m_mutex);
             m_chain.OnCodecQueued(p.frameIndex);
@@ -524,12 +571,19 @@ void VideoDecoder::OutputLoop() {
     setpriority(PRIO_PROCESS, pid_t(syscall(SYS_gettid)), -10);  // best effort
     while (m_running) {
         pollfd pfd{m_device, short(POLLIN | POLLPRI), 0};
-        if (poll(&pfd, 1, 10) <= 0) continue;
+        if (poll(&pfd, 1, 10) <= 0) {
+            CheckDecoderStall(rc::NowNs());
+            if (!m_running) break;
+            continue;
+        }
         if (pfd.revents & POLLPRI) {
             v4l2_event ev{};
             while (Ioctl(m_device, VIDIOC_DQEVENT, &ev) == 0) {
                 if (ev.type == V4L2_EVENT_SOURCE_CHANGE && !m_configured) {
-                    if (!SetUpCapture()) m_failed = true;
+                    if (!SetUpCapture()) {
+                        Fail("failed to configure V4L2 capture");
+                        break;
+                    }
                 } else if (ev.type == V4L2_EVENT_SOURCE_CHANGE) {
                     // The PC starts a new stream (and a new decoder) for a new size, so this
                     // shouldn't happen mid-stream.
@@ -537,7 +591,11 @@ void VideoDecoder::OutputLoop() {
                 }
             }
         }
-        if (!(pfd.revents & POLLIN) || !m_configured) continue;
+        if (!(pfd.revents & POLLIN) || !m_configured) {
+            CheckDecoderStall(rc::NowNs());
+            if (!m_running) break;
+            continue;
+        }
         v4l2_plane plane{};
         v4l2_buffer buf{};
         buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
@@ -545,34 +603,92 @@ void VideoDecoder::OutputLoop() {
         buf.length = 1;
         buf.m.planes = &plane;
         if (Ioctl(m_device, VIDIOC_DQBUF, &buf) < 0) continue;
+        bool foreignPicture = false;
+        {
+            std::lock_guard lock(m_pictureMutex);
+            foreignPicture = size_t(buf.index) >= m_pictures.size();
+        }
+        if (foreignPicture) {
+            Warn("driver returned out-of-range CAPTURE buffer index");
+            // R7 C-03: re-queue outside m_pictureMutex so the buffer returns to the
+            // driver pool instead of being lost for the rest of the session.
+            if (Ioctl(m_device, VIDIOC_QBUF, &buf) != 0)
+                Warn("failed to re-queue the out-of-range CAPTURE buffer");
+            continue;
+        }
         if (plane.bytesused == 0 || (buf.flags & V4L2_BUF_FLAG_ERROR)) {
             if (buf.flags & V4L2_BUF_FLAG_ERROR) Warn("the driver returned a corrupt picture");
+            const uint32_t droppedIndex = FrameIndex(buf.timestamp);
+            {
+                std::lock_guard lock(m_statsMutex);
+                m_inputTimes.erase(m_inputTimes.begin(), m_inputTimes.upper_bound(int64_t(droppedIndex)));
+                m_pendingSinceNs.store(m_inputTimes.empty() ? 0 : m_inputTimes.begin()->second.queuedNs,
+                                       std::memory_order_relaxed);
+            }
             QueuePicture(int(buf.index));
             continue;
         }
         const uint32_t frameIndex = FrameIndex(buf.timestamp);
         const int64_t now = rc::NowNs();
+        const int64_t prevProgress = m_progressNs.exchange(now, std::memory_order_relaxed);
+        // First picture after the last readable one starts the NotReadable clock; a pause in the
+        // codec's output restarts it on the next picture (see decoder_watchdog.h). A successful
+        // Latch() clears the clock again (store-release / acquire in the stall check).
+        if (m_lastReadableNs.load(std::memory_order_acquire) > 0) {
+            const int64_t anchor = m_unreadableSinceNs.load(std::memory_order_relaxed);
+            const bool outputGap =
+                prevProgress == 0 || now < prevProgress || now - prevProgress > kDecoderOutputGapNs;
+            if (anchor == 0 || outputGap) {
+                m_unreadableSinceNs.store(now, std::memory_order_release);
+            }
+        }
+        int64_t expectedFirst = 0;
+        m_firstPictureNs.compare_exchange_strong(expectedFirst, now, std::memory_order_relaxed);
         {
             std::lock_guard lock(m_statsMutex);
             auto it = m_inputTimes.find(int64_t(frameIndex));
             if (it != m_inputTimes.end()) {
-                m_decodeMsSum += rc::NsToMs(now - it->second);
-                m_decodeMsMax = std::max(m_decodeMsMax, rc::NsToMs(now - it->second));
+                const double ms = rc::NsToMs(now - it->second.queuedNs);
+                m_decodeMsSum += ms;
+                m_decodeMsMax = std::max(m_decodeMsMax, ms);
                 m_decodeCount++;
-                m_inputTimes.erase(it);
+                if (it->second.ahead == 0) {
+                    m_exclDecodeMsSum += ms;
+                    m_exclDecodeCount++;
+                }
+                // Drop this frame and any older skipped ones; keep the pending timer anchored on
+                // the earliest frame still inside the decoder (same rule as video_decoder.cpp).
+                m_inputTimes.erase(m_inputTimes.begin(), std::next(it));
+            } else if (!m_inputTimes.empty() && int64_t(frameIndex) >= m_inputTimes.rbegin()->first) {
+                m_inputTimes.clear();
             }
+            m_pendingSinceNs.store(m_inputTimes.empty() ? 0 : m_inputTimes.begin()->second.queuedNs,
+                                   std::memory_order_relaxed);
         }
         {
             std::lock_guard lock(m_mutex);
             auto it = m_infos.find(int64_t(frameIndex));
             if (it != m_infos.end()) it->second.decodedNs = now;
         }
+        bool foreignPictureLate = false;
         {
             std::lock_guard lock(m_pictureMutex);
-            m_pictures[buf.index].frameIndex = frameIndex;
-            m_ready.push_back(int(buf.index));
+            if (size_t(buf.index) >= m_pictures.size()) {
+                foreignPictureLate = true;
+            } else {
+                m_pictures[size_t(buf.index)].frameIndex = frameIndex;
+                m_ready.push_back(int(buf.index));
+            }
+        }
+        if (foreignPictureLate) {
+            Warn("driver returned out-of-range CAPTURE buffer index");
+            if (Ioctl(m_device, VIDIOC_QBUF, &buf) != 0)
+                Warn("failed to re-queue the out-of-range CAPTURE buffer");
+            continue;
         }
         if (!m_decoded++) RC_LOGI("Decoder %s %dx%d: first frame decoded", CodecName(m_codec), m_width, m_height);
+        CheckDecoderStall(now);
+        if (!m_running) break;
     }
 }
 
@@ -595,6 +711,11 @@ bool VideoDecoder::Latch(DecodedFrameInfo& out) {
         std::lock_guard lock(m_pictureMutex);
         // Latch runs on the GL thread: destroy images retired by a rebuild/failure here.
         DestroyRetiredImagesLocked();
+        {
+            int64_t noPollYet = 0;
+            m_firstPollNs.compare_exchange_strong(noPollYet, rc::NowNs(), std::memory_order_relaxed);
+        }
+        m_polled.fetch_add(1, std::memory_order_release);
         if (m_ready.empty()) return false;
         index = m_ready.back();  // the newest; older ones go straight back to the driver
         m_ready.pop_back();
@@ -703,6 +824,11 @@ bool VideoDecoder::Latch(DecodedFrameInfo& out) {
     }
 
     const int64_t pts = int64_t(latched.frameIndex);
+    // Same order as the Android path: timestamp, clear the unreadable anchor, then publish
+    // readable (release) so a stall check that sees readable > 0 also sees the cleared anchor.
+    m_lastReadableNs.store(rc::NowNs(), std::memory_order_relaxed);
+    m_unreadableSinceNs.store(0, std::memory_order_release);
+    m_readable.fetch_add(1, std::memory_order_release);
     std::lock_guard lock(m_mutex);
     auto it = m_infos.find(pts);
     if (it != m_infos.end()) {

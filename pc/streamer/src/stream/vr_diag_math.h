@@ -77,7 +77,19 @@ inline HeadMotionSample SampleHeadMotion(HeadMotionState& state, bool hmdValid, 
                                          const float* orientation, const float* linearVelocity,
                                          const float* angularVelocity, int64_t sampleNs) {
     HeadMotionSample out;
-    if (!hmdValid || !position || !orientation || !linearVelocity || !angularVelocity) return out;
+    if (!hmdValid || !position || !orientation || !linearVelocity || !angularVelocity) {
+        state.havePrev = false;  // a tracking loss breaks the baseline: the next sample starts fresh
+        return out;
+    }
+    bool finite = true;
+    for (int i = 0; i < 3; i++) finite = finite && std::isfinite(position[i]) && std::isfinite(linearVelocity[i]);
+    for (int i = 0; i < 4; i++) finite = finite && std::isfinite(orientation[i]);
+    for (int i = 0; i < 3; i++) finite = finite && std::isfinite(angularVelocity[i]);
+    if (!finite) {
+        // Never let a NaN sample poison prevPos/prevOri for every later frame.
+        state.havePrev = false;
+        return out;
+    }
     out.valid = true;
     out.angDegS = HeadVecLen3(angularVelocity) * 57.2957795f;
     const float linMs = HeadVecLen3(linearVelocity);

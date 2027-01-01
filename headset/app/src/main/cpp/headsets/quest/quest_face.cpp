@@ -47,6 +47,8 @@ void QuestEyes::Stop() {
 
 bool QuestEyes::Read(XrContext& xr, XrTime time, float gaze[2][3], uint8_t confidence[2], uint8_t& valid) {
     valid = 0;
+    if (xr.Instance() == XR_NULL_HANDLE || xr.Session() == XR_NULL_HANDLE || xr.ViewSpace() == XR_NULL_HANDLE)
+        return false;
     if (!m_eyes) {
         // Fails until the permission is granted.
         if (!Supported(xr) || m_retryFrames-- > 0) return false;
@@ -83,7 +85,15 @@ bool QuestEyes::Read(XrContext& xr, XrTime time, float gaze[2][3], uint8_t confi
     return valid != 0;
 }
 
-bool QuestFace::Supported(const XrContext& xr) { return xr.HasExtension(XR_FB_FACE_TRACKING2_EXTENSION_NAME); }
+bool QuestFace::Supported(const XrContext& xr) {
+    if (!xr.HasExtension(XR_FB_FACE_TRACKING2_EXTENSION_NAME)) return false;
+    if (xr.Instance() == XR_NULL_HANDLE || xr.System() == XR_NULL_SYSTEM_ID) return false;
+    XrSystemFaceTrackingProperties2FB face{XR_TYPE_SYSTEM_FACE_TRACKING_PROPERTIES2_FB};
+    XrSystemProperties props{XR_TYPE_SYSTEM_PROPERTIES};
+    props.next = &face;
+    return XR_SUCCEEDED(xrGetSystemProperties(xr.Instance(), xr.System(), &props)) &&
+           (face.supportsVisualFaceTracking || face.supportsAudioFaceTracking);
+}
 
 void QuestFace::Stop() {
     if (m_face && m_destroyFace) m_destroyFace(m_face);
@@ -92,49 +102,58 @@ void QuestFace::Stop() {
 }
 
 bool QuestFace::Read(XrContext& xr, XrTime time, rc::FaceTrackingPayload& out) {
+    out = {};
     if (!m_face) {
         // Fails until the permission is granted.
-        if (m_retryFrames-- > 0) return false;
-        m_retryFrames = 120;
-        auto create = Proc<PFN_xrCreateFaceTracker2FB>(xr.Instance(), "xrCreateFaceTracker2FB");
-        m_destroyFace = Proc<PFN_xrDestroyFaceTracker2FB>(xr.Instance(), "xrDestroyFaceTracker2FB");
-        m_getWeights = Proc<PFN_xrGetFaceExpressionWeights2FB>(xr.Instance(), "xrGetFaceExpressionWeights2FB");
-        if (!create || !m_destroyFace || !m_getWeights) return false;
-        // The cameras where there are some, the microphone where not: the headset picks.
-        XrFaceTrackingDataSource2FB sources[] = {XR_FACE_TRACKING_DATA_SOURCE2_VISUAL_FB, XR_FACE_TRACKING_DATA_SOURCE2_AUDIO_FB};
-        XrFaceTrackerCreateInfo2FB ci{XR_TYPE_FACE_TRACKER_CREATE_INFO2_FB};
-        ci.faceExpressionSet = XR_FACE_EXPRESSION_SET2_DEFAULT_FB;
-        ci.requestedDataSourceCount = 2;
-        ci.requestedDataSources = sources;
-        const XrResult r = create(xr.Session(), &ci, &m_face);
-        if (XR_FAILED(r)) {
-            RC_LOGW("Face tracking did not start (%d)", int(r));
-            m_face = XR_NULL_HANDLE;
-            return false;
+        if (m_retryFrames-- <= 0) {
+            m_retryFrames = 120;
+            if (xr.Instance() != XR_NULL_HANDLE && xr.Session() != XR_NULL_HANDLE) {
+                auto create = Proc<PFN_xrCreateFaceTracker2FB>(xr.Instance(), "xrCreateFaceTracker2FB");
+                m_destroyFace = Proc<PFN_xrDestroyFaceTracker2FB>(xr.Instance(), "xrDestroyFaceTracker2FB");
+                m_getWeights = Proc<PFN_xrGetFaceExpressionWeights2FB>(xr.Instance(), "xrGetFaceExpressionWeights2FB");
+                if (create && m_destroyFace && m_getWeights) {
+                    // The cameras where there are some, the microphone where not: the headset picks.
+                    XrFaceTrackingDataSource2FB sources[] = {XR_FACE_TRACKING_DATA_SOURCE2_VISUAL_FB,
+                                                             XR_FACE_TRACKING_DATA_SOURCE2_AUDIO_FB};
+                    XrFaceTrackerCreateInfo2FB ci{XR_TYPE_FACE_TRACKER_CREATE_INFO2_FB};
+                    ci.faceExpressionSet = XR_FACE_EXPRESSION_SET2_DEFAULT_FB;
+                    ci.requestedDataSourceCount = 2;
+                    ci.requestedDataSources = sources;
+                    const XrResult r = create(xr.Session(), &ci, &m_face);
+                    if (XR_FAILED(r)) {
+                        RC_LOGW("Face tracking did not start (%d)", int(r));
+                        m_face = XR_NULL_HANDLE;
+                    } else {
+                        RC_LOGI("Face tracking started");
+                    }
+                }
+            }
         }
-        RC_LOGI("Face tracking started");
     }
-    out = {};
-    float weights[XR_FACE_EXPRESSION2_COUNT_FB] = {};
-    float confidences[XR_FACE_CONFIDENCE2_COUNT_FB] = {};
-    XrFaceExpressionWeights2FB w{XR_TYPE_FACE_EXPRESSION_WEIGHTS2_FB};
-    w.weightCount = XR_FACE_EXPRESSION2_COUNT_FB;
-    w.weights = weights;
-    w.confidenceCount = XR_FACE_CONFIDENCE2_COUNT_FB;
-    w.confidences = confidences;
-    XrFaceExpressionInfo2FB info{XR_TYPE_FACE_EXPRESSION_INFO2_FB};
-    info.time = time;
-    const XrResult wr = m_getWeights(m_face, &info, &w);
-    if (wr == XR_ERROR_HANDLE_INVALID) {
-        m_face = XR_NULL_HANDLE;
-        m_retryFrames = 120;
-    } else if (XR_SUCCEEDED(wr) && w.isValid) {
-        out.flags |= rc::kFaceTrackedValid;
-        if (w.dataSource == XR_FACE_TRACKING_DATA_SOURCE2_AUDIO_FB) out.flags |= rc::kFaceTrackedFromAudio;
-        static_assert(rc::kFaceExpressionCount == XR_FACE_EXPRESSION2_COUNT_FB);
-        for (int i = 0; i < rc::kFaceExpressionCount; i++) out.expressions[i] = Byte(weights[i]);
-        out.upperFaceConfidence = Byte(confidences[XR_FACE_CONFIDENCE2_UPPER_FACE_FB]);
-        out.lowerFaceConfidence = Byte(confidences[XR_FACE_CONFIDENCE2_LOWER_FACE_FB]);
+    // Face and eye tracking are separate permissions: refusing face tracking must not silence
+    // the gaze output the eyes tracker can still provide.
+    if (m_face) {
+        float weights[XR_FACE_EXPRESSION2_COUNT_FB] = {};
+        float confidences[XR_FACE_CONFIDENCE2_COUNT_FB] = {};
+        XrFaceExpressionWeights2FB w{XR_TYPE_FACE_EXPRESSION_WEIGHTS2_FB};
+        w.weightCount = XR_FACE_EXPRESSION2_COUNT_FB;
+        w.weights = weights;
+        w.confidenceCount = XR_FACE_CONFIDENCE2_COUNT_FB;
+        w.confidences = confidences;
+        XrFaceExpressionInfo2FB info{XR_TYPE_FACE_EXPRESSION_INFO2_FB};
+        info.time = time;
+        const XrResult wr = m_getWeights(m_face, &info, &w);
+        if (wr == XR_ERROR_HANDLE_INVALID) {
+            m_face = XR_NULL_HANDLE;
+            m_retryFrames = 120;
+        } else if (XR_SUCCEEDED(wr) && w.isValid) {
+            out.flags |= rc::kFaceTrackedValid;
+            if (w.dataSource == XR_FACE_TRACKING_DATA_SOURCE2_AUDIO_FB) out.flags |= rc::kFaceTrackedFromAudio;
+            static_assert(rc::kFaceExpressionCount == XR_FACE_EXPRESSION2_COUNT_FB);
+            for (int i = 0; i < rc::kFaceExpressionCount; i++) out.expressions[i] = Byte(weights[i]);
+            out.upperFaceConfidence = Byte(confidences[XR_FACE_CONFIDENCE2_UPPER_FACE_FB]);
+            out.lowerFaceConfidence = Byte(confidences[XR_FACE_CONFIDENCE2_LOWER_FACE_FB]);
+        }
     }
     uint8_t eyes = 0;
     m_eyes.Read(xr, time, out.gaze, out.gazeConfidence, eyes);

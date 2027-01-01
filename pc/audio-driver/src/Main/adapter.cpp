@@ -64,7 +64,7 @@ void ReleaseRegistryStringBuffer()
 
     if (g_RegistryPath.Buffer != NULL)
     {
-        ExFreePool(g_RegistryPath.Buffer);
+        ExFreePoolWithTag(g_RegistryPath.Buffer, MINADAPTER_POOLTAG);
         g_RegistryPath.Buffer = NULL;
         g_RegistryPath.Length = 0;
         g_RegistryPath.MaximumLength = 0;
@@ -153,7 +153,14 @@ NTSTATUS - SUCCESS if able to configure the framework
     // Initializing the unicode string, so that if it is not allocated it will not be deallocated too.
     RtlInitUnicodeString(&g_RegistryPath, NULL);
 
-    g_RegistryPath.MaximumLength = RegistryPath->Length + sizeof(WCHAR);
+    if ((RegistryPath == NULL) ||
+        (RegistryPath->Length > (MAXUSHORT - sizeof(WCHAR))) ||
+        ((RegistryPath->Length > 0) && (RegistryPath->Buffer == NULL)))
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    g_RegistryPath.MaximumLength = (USHORT)(RegistryPath->Length + sizeof(WCHAR));
 
     g_RegistryPath.Buffer = (PWCH)ExAllocatePool2(POOL_FLAG_PAGED, g_RegistryPath.MaximumLength, MINADAPTER_POOLTAG);
 
@@ -162,7 +169,13 @@ NTSTATUS - SUCCESS if able to configure the framework
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    RtlAppendUnicodeToString(&g_RegistryPath, RegistryPath->Buffer);
+    // Copy the bounded UNICODE_STRING contents instead of treating the
+    // registry path buffer as null-terminated. The pool allocation is zeroed,
+    // so the trailing WCHAR is already NUL.
+    if (RegistryPath->Length > 0)
+    {
+        RtlCopyUnicodeString(&g_RegistryPath, RegistryPath);
+    }
 
     return STATUS_SUCCESS;
 }
@@ -487,10 +500,14 @@ InstallEndpointRenderFilters(
         &unknownWave,
         NULL, NULL);
 
-    if (unknownWave) // IID_IPortClsEtwHelper and IID_IPortClsRuntimePower interfaces are only exposed on the WaveRT port.
+    // Do not let optional QueryInterface results below overwrite a failed
+    // InstallEndpointFilters() status (or turn a failure into success).
+    if (NT_SUCCESS(ntStatus) && unknownWave) // IID_IPortClsEtwHelper and IID_IPortClsRuntimePower interfaces are only exposed on the WaveRT port.
     {
-        ntStatus = unknownWave->QueryInterface (IID_IPortClsEtwHelper, (PVOID *)&pPortClsEtwHelper);
-        if (NT_SUCCESS(ntStatus))
+        NTSTATUS qiStatus;
+
+        qiStatus = unknownWave->QueryInterface (IID_IPortClsEtwHelper, (PVOID *)&pPortClsEtwHelper);
+        if (NT_SUCCESS(qiStatus))
         {
             _pAdapterCommon->SetEtwHelper(pPortClsEtwHelper);
             ASSERT(pPortClsEtwHelper != NULL);
@@ -499,8 +516,8 @@ InstallEndpointRenderFilters(
 
 #ifdef _USE_IPortClsRuntimePower
         // Let's get the runtime power interface on PortCls.  
-        ntStatus = unknownWave->QueryInterface(IID_IPortClsRuntimePower, (PVOID *)&pPortClsRuntimePower);
-        if (NT_SUCCESS(ntStatus))
+        qiStatus = unknownWave->QueryInterface(IID_IPortClsRuntimePower, (PVOID *)&pPortClsRuntimePower);
+        if (NT_SUCCESS(qiStatus))
         {
             // This interface would typically be stashed away for later use.  Instead,
             // let's just send an empty control with GUID_NULL.
@@ -518,15 +535,11 @@ InstallEndpointRenderFilters(
 
             if (NT_SUCCESS(ntStatusTest) || STATUS_NOT_IMPLEMENTED == ntStatusTest || STATUS_NOT_SUPPORTED == ntStatusTest)
             {
-                ntStatus = pPortClsRuntimePower->RegisterPowerControlCallback(_pDeviceObject, &PowerControlCallback, NULL);
-                if (NT_SUCCESS(ntStatus))
+                NTSTATUS regStatus = pPortClsRuntimePower->RegisterPowerControlCallback(_pDeviceObject, &PowerControlCallback, NULL);
+                if (NT_SUCCESS(regStatus))
                 {
-                    ntStatus = pPortClsRuntimePower->UnregisterPowerControlCallback(_pDeviceObject);
+                    pPortClsRuntimePower->UnregisterPowerControlCallback(_pDeviceObject);
                 }
-            }
-            else
-            {
-                ntStatus = ntStatusTest;
             }
 
             pPortClsRuntimePower->Release();
@@ -539,8 +552,8 @@ InstallEndpointRenderFilters(
         // (i.e., do NOT add the current thread as streaming resource).
         //
         // testing IPortClsStreamResourceManager:
-        ntStatus = unknownWave->QueryInterface(IID_IPortClsStreamResourceManager, (PVOID *)&pPortClsResMgr);
-        if (NT_SUCCESS(ntStatus))
+        qiStatus = unknownWave->QueryInterface(IID_IPortClsStreamResourceManager, (PVOID *)&pPortClsResMgr);
+        if (NT_SUCCESS(qiStatus))
         {
             PCSTREAMRESOURCE_DESCRIPTOR res;
             PCSTREAMRESOURCE hRes = NULL;
@@ -564,8 +577,8 @@ InstallEndpointRenderFilters(
         }
         
         // testing IPortClsStreamResourceManager2:
-        ntStatus = unknownWave->QueryInterface(IID_IPortClsStreamResourceManager2, (PVOID *)&pPortClsResMgr2);
-        if (NT_SUCCESS(ntStatus))
+        qiStatus = unknownWave->QueryInterface(IID_IPortClsStreamResourceManager2, (PVOID *)&pPortClsResMgr2);
+        if (NT_SUCCESS(qiStatus))
         {
             PCSTREAMRESOURCE_DESCRIPTOR res;
             PCSTREAMRESOURCE hRes = NULL;

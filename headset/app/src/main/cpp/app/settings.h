@@ -6,7 +6,9 @@
 #include <cstdint>
 #include <map>
 #include <string>
+#include <vector>
 
+#include "desktop_layout_logic.h"
 #include "keyboard/kb_config.h"
 #include "nlohmann/json.hpp"
 #include "../xr/thumbstick_deadzone.h"
@@ -61,6 +63,20 @@ struct HeadsetSettings {
     float screenWidthM = 1.53f;
     float screenHeightM = 0.15f;
     bool screenDistanceVdMigrated = true;
+    // Every streamed monitor's own window, as the user last left it, HEAD-RELATIVE: a yaw, a
+    // distance and a height offset measured from the head that was wearing it - the exact triple
+    // WindowManager::PlaceInFront takes - plus that screen's width, curve and tilt
+    // (app/desktop_layout_logic.h holds the shape, the bounds and the round trip). No world position
+    // and no quaternion is stored; that was the first version and it restored the picture wherever
+    // the room happened to leave it rather than in front of the eyes.
+    // The three values above are still the one global arrangement - App::SaveDesktopLayout writes
+    // them, and they remain the fallback for a screen that has no entry here, so a settings.json
+    // from before this key lays out exactly as it did. What was lost without it was everything
+    // per-screen: a stack, a second row or a portrait screen turned sideways went back to the
+    // default arc on the next connection.
+    // Headset-local, like the keyboard pose below: never part of StreamSettingsJson(), so the PC
+    // handshake wire is untouched.
+    std::vector<DesktopWindowLayout> desktopLayouts;
     // Keyboard pose relative to the desktop window, kept across hide/show and restarts.
     bool keyboardPoseSaved = false;
     bool keyboardPoseMonitorAnchored = false;
@@ -72,6 +88,7 @@ struct HeadsetSettings {
     float keyboardLocalQz = 0.f;
     float keyboardLocalQw = 1.f;
     float keyboardRoll = 0.f;
+    bool keyboardScaleTightened = true;  // V2.3: one-time shrink of the old oversized default keyboard
     bool desktopInput = true;           // send pointer and click events to PC monitors
     bool usePcKeyboard = false;         // prefer Windows touch keyboard over built-in 3D keyboard
     bool usePcKeyboardV22Migrated = true;  // V2.2: one-time migration from legacy default usePcKeyboard=true
@@ -99,6 +116,14 @@ struct HeadsetSettings {
     bool uiSounds = true;
     bool readAloud = false;             // speak what the pointer is on
     int vrMenuHints = 0;                // times the "how to open the menu" hint was shown
+    // Times the desktop's own hint was shown. The notice it counts is strings.cpp
+    // "notice.desktopHint", whose en text is "Hold the right stick to recenter the picture on your
+    // view. Hold the left menu button for the quick bar." - two long presses, the quick bar's being
+    // the 0.6 s hold of the LEFT menu button App::UpdateInput watches, not a double-press. The
+    // desktop needs its counter because vrMenuHints is the VR-mode one, posted from
+    // EnterMode(Mode::Vr) and already capped there. Headset-local, like vrMenuHints: not in
+    // StreamSettingsJson().
+    int desktopHints = 0;
     kb::Config keyboard;                // the keyboard's own settings
 
     // Account

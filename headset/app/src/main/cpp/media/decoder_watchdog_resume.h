@@ -28,8 +28,20 @@ inline DecoderStallVerdict DecideDecoderStallWithResume(
     DecoderStallState adjusted = s;
     if (resumedNs > 0) {
         if (adjusted.configuredNs < resumedNs) adjusted.configuredNs = resumedNs;
+        if (adjusted.queuedSinceNs > 0 && adjusted.queuedSinceNs < resumedNs) {
+            adjusted.queuedSinceNs = resumedNs;
+        }
+        if (adjusted.lastProgressNs > 0 && adjusted.lastProgressNs < resumedNs) {
+            adjusted.lastProgressNs = resumedNs;
+        }
         if (adjusted.lastReadableNs > 0 && adjusted.lastReadableNs < resumedNs) {
             adjusted.lastReadableNs = resumedNs;
+        }
+        if (adjusted.firstPollNs > 0 && adjusted.firstPollNs < resumedNs) {
+            adjusted.firstPollNs = resumedNs;
+        }
+        if (adjusted.unreadableSinceNs > 0 && adjusted.unreadableSinceNs < resumedNs) {
+            adjusted.unreadableSinceNs = resumedNs;
         }
     }
     return DecideDecoderStall(adjusted);

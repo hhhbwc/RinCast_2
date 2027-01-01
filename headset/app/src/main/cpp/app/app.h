@@ -1,6 +1,7 @@
 // RinCast headset application.
 #pragma once
 
+#include <atomic>
 #include <condition_variable>
 #include <deque>
 #include <functional>
@@ -32,6 +33,8 @@
 #include "../xr/pico_legacy_backend.h"
 #endif
 #include "../xr/xr_input.h"
+#include "reconnect_policy.h"
+#include "update_check_logic.h"
 #include "../xr/thumbstick_deadzone.h"
 #include "rc/frame_generation.h"
 #include "rc/link_policy.h"
@@ -143,12 +146,27 @@ class App {
     // Returns the pose; callers write it to the keyboard window.
     Pose PlaceKeyboard();
     // Puts the keyboard where the user last left it, or under the desktop the first time.
+    // A remembered pose that is off the current gaze - over 45 deg horizontally, over 25 deg
+    // vertically, the two limits being deliberately unequal because down is the direction neither
+    // the hands nor the lap cover - or further than 2.5 m from the head, is skipped in favour of a
+    // fresh placement, without clearing the memory (app/keyboard_summon_logic.h).
     void PlaceOrRestoreKeyboard(Window* keyboard);
+    // Shows the keyboard right in front of the eyes wherever it was, and keeps the remembered
+    // pose for the usual save-on-drag / save-on-hide paths to update. Usable in Desktop and VR.
+    void PullKeyboardToView();
+    // Shared keyboard-entry routing: summon the PC touch keyboard when it is preferred and the
+    // link is up, otherwise the built-in 3D keyboard. Every UI entry goes through this so none
+    // bypasses the usePcKeyboard preference the controller/hand summon already honors.
+    void SummonKeyboard();
     void SaveKeyboardPose();
     void ClearKeyboardPose();
     // Applies the curve and distance settings to the screens where they are now.
     void UpdateScreenShape(float previousDistance);
     void PullPanelsInFrontOfMonitors();
+    // "Reset screen layout": clears the remembered per-screen arrangement, restores the three
+    // placement defaults, relayouts to the default arc (which levels any stale tilt) and pulls the
+    // panels back in front of the monitors. Callers own the settings save.
+    void ResetDesktopLayout();
     void RememberDesktopDragPoses();
     void BeginDesktopDragLink(const Window* anchor);
     void ApplyDesktopDragLink(const Window* anchor);
@@ -156,17 +174,26 @@ class App {
     // Why the last connection failed, until retried or dismissed. While the connection is
     // being retried by itself, Reconnecting() is true.
     const std::string& ConnectionProblem() const { return m_problem; }
-    bool Reconnecting() const { return m_retryUntil > m_time; }
+    bool Reconnecting() const {
+        return rc::ReconnectActive(m_retryUntil, m_time, m_reconnectAutoConnecting && m_mode == Mode::Connecting);
+    }
     int ReconnectAttempt() const { return m_retryAttempt; }
     float GamesRequestedAgo() const { return m_time - m_gamesRequestedAt; }
     bool GamesAnswered() const { return m_gamesAnswered; }
     float Time() const { return m_time; }
     bool CanRetry() const { return m_haveLast; }
     void RetryConnection();
-    void DismissProblem() { m_problem.clear(); m_retryUntil = 0; }
+    void DismissProblem() {
+        m_problem.clear();
+        rc::ReconnectCancel(m_retryUntil, m_reconnectAutoConnecting);
+    }
     void SetManualPc(const std::string& address);
     float TimeOnHomeWithoutPcs(bool noPcs);
     void ApplyAccessibility();
+    void CheckForUpdate();
+    void OpenUpdatePage();
+    int UpdateState() const { return m_updateState.load(std::memory_order_acquire); }
+    std::string UpdateTag() const;
     void ToggleWindow(const std::string& id, bool show);
     void ToggleWindow(const std::string& id);
     bool IsVisible(const std::string& id);
@@ -240,6 +267,7 @@ class App {
     void BuildLayers(const FrameState& frame, bool hasEyeProjection);
     void SendHello();
     void CreateWindows();
+    void ReleaseAllInputState(bool sendNetworkUp);
     void DisconnectNow();
     void PollDebugProperties();
     bool VrFrameAvailable() const { return m_vrHasFrame; }
@@ -295,6 +323,16 @@ class App {
     size_t m_hmdLogOffset = 0;              // bytes of the live log already sent
     uint32_t m_hmdLogGen = 0;               // FileLogGeneration() currently opened
     int64_t m_hmdLogNextPumpNs = 0;         // 0 = no PC connected yet
+    // PC log takeover ("log.control"): the PC's record switch and three-position
+    // level also govern this headset. Defaults = the legacy full behavior, so a
+    // PC that never sends log.control (old build) changes nothing.
+    //
+    // Log audit P2-3: only the record half lives here. The level used to be mirrored into an
+    // App::m_logLevel that nothing ever read - rv::FileLogSetPolicy() hands it straight to
+    // file_log.cpp's own g_logLevel, which is the one the sink filters on - so the member was
+    // write-only state that could only drift from the value actually in force. m_logRecord is
+    // kept because App::PumpHmdLog reads it.
+    std::atomic<bool> m_logRecord{true};    // false: don't write the file, don't pump it
     json m_loggedSettings = json::object(); // last logged settings snapshot for change-diff logging
 
     json m_serverInfo = json::object();
@@ -330,6 +368,7 @@ class App {
     CloudPc m_lastCloud;
     float m_retryUntil = 0, m_lastRetry = 0;
     int m_retryAttempt = 0;
+    bool m_reconnectAutoConnecting = false;
     float m_gamesRequestedAt = -100;
     bool m_gamesAnswered = false;
     float m_noPcsSince = -1;
@@ -349,18 +388,23 @@ class App {
     std::map<uint8_t, std::shared_ptr<VideoDecoder>> m_decoders;
     std::map<uint8_t, int64_t> m_decoderRetryNs;
     std::map<uint8_t, int> m_decoderFailStreak;
+    std::map<int, int> m_failedTierFloor;  // codec enum -> next start tier (0..2) after tier-0 fails with 0 decoded frames
+    std::map<uint8_t, bool> m_streamTenBit;  // streamId -> live kVideoHdr10 bit
     std::string m_runtimeCodecFallback;
+    int m_runtimeTenBitFallback = -1;  // -1 = unset, 0 = 8-bit, 1 = 10-bit
     std::map<uint8_t, DesktopStreamInfo> m_desktopStreams;
     std::map<uint8_t, XrSwapchainGl> m_monitorLayers;
     std::map<uint8_t, bool> m_monitorFresh;
     bool m_monitorsVisible = true;
     bool m_monitorsLaidOut = false;
     int m_vrEyeWidth = 0, m_vrEyeHeight = 0;
+    int m_vrCodedEyeWidth = 0, m_vrCodedEyeHeight = 0;
     rc::VideoCodec m_vrCodec = rc::VideoCodec::HEVC;
     // Foveated encoding: the stream's frames are squeezed (see rc::VrFoveationMetadata);
     // m_vrEyeWidth x m_vrEyeHeight is the size they're stretched back to.
     bool m_vrFoveated = false;
     VideoFoveation m_vrFoveation;
+    void UpdateVrFoveationFromMeta(const float foveaStart[2][2]);
     // Where the eyes look: the family's own eye tracking, or XR_EXT_eye_gaze_interaction.
     bool ReadGaze(XrTime time, rc::GazePayload& out);
     XrSwapchainGl m_vrSwapchain;
@@ -451,6 +495,8 @@ class App {
         uint64_t skewNsTotal = 0, skewNsMax = 0;
         void ResetWindow() { *this = GpuSyncDiagnostics{}; }
     } m_gpuSyncDiag;
+    int m_vrGpuSyncMode = 0;  // 0=wait_each (default), 1=poll_only, 2=single_tail_wait
+    std::string m_lastInvalidVrGpuSyncMode;
     size_t m_vrMetadataBytes = 0;
     int64_t m_generatedLogNs = 0;
     // Zero-generation causal trace: at most 6 fixed-size samples per logging window,
@@ -518,11 +564,17 @@ class App {
     // output thread; Percentile() feeds the diag line's dec p50/p95 (no more -1.0/-1.0
     // placeholder) and the debug-gated 1 Hz line. Reset rides the 5 s flow window.
     rc::DecodeMsSamples m_decSamples;
+    rc::DecodeMsSamples m_decSamples1s;  // always-on 1 s window reported in stats.client
+    uint32_t m_queueDropsPrev = 0;
     // Where the stream's frames went in the same 5 s: displays, the ones with a new picture,
     // pictures decoded after the late latch, and the decoder's count when the window began.
     // Each controller's last tracked pose, kept for SteamVR while it sleeps (UpdateTracking).
     rc::Pose m_controllerPose[2] = {};
     bool m_haveControllerPose[2] = {false, false};
+    // Each bare hand's last tracked root pose, for the frames hand tracking blinks out while
+    // the hand is still the input (UpdateTracking).
+    rc::Pose m_handPose[2] = {};
+    bool m_haveHandPose[2] = {false, false};
     int m_flowDisplays = 0, m_flowShown = 0, m_flowLate = 0;
     int m_diagFlowDisplays = 0, m_diagFlowShown = 0, m_diagFlowLate = 0;
     uint32_t m_flowGenerated = 0;  // TASK-POLICY-FIX-TESTS-2026-11-20 §B: this window's display slots drawn from an extrapolated frame
@@ -611,10 +663,15 @@ class App {
         bool menuLongFired = false;
         int lastMenuPress = 0;
         bool primary = false;
-        bool stickClickDown = false;
-        float stickClickHeld = 0.f;
     } m_handState[2];
-    int64_t m_lastMenuPressNs = 0;
+    // UX P2-13: the left menu key's quick bar is a LONG press in both modes now, timed by
+    // HandState::menuHeld / menuLongFired above. The double-press detector that Desktop used to
+    // run instead - a 400 ms window, m_lastMenuPressNs and m_menuDoublePending - is gone, so
+    // nothing here carries state from a press edge to a release edge any more.
+    // Tracked hands have no X key, so holding the left pinch on empty space summons the
+    // keyboard instead: how long it has been held, and whether this hold already fired.
+    float m_handPinchHeld = 0;
+    bool m_handPinchFired = false;
     struct DockDragLink {
         bool active = false;
         std::string anchorId;
@@ -645,6 +702,12 @@ class App {
     Quat m_tunnelOrientation;
 
     Stats m_stats;
+    double m_vrTargetMbps = 0.0;
+    bool m_vrSharpenBitrateOk = true;
+    bool m_fovCmpValid = false;
+    int64_t m_fovCmpLastLogNs = 0;
+    double m_fovCmpPrevRt[2][4] = {};
+    float m_fovCmpPrevMeta[2][4] = {};
     float m_lastDebugPoll = 0;
     std::string m_debugUi, m_debugTab, m_debugPc;
     float m_debugPreLatchMs = 0;    // debug.rincast.prelatch_ms
@@ -676,6 +739,11 @@ class App {
     XrCompositionLayerProjectionView m_vrViews[2]{};
     std::vector<const XrCompositionLayerBaseHeader*> m_underlays;
     std::vector<const XrCompositionLayerBaseHeader*> m_overlays;
+    // Update check: worker thread fetches the latest GitHub release without blocking the UI.
+    std::atomic<int> m_updateState{0};
+    mutable std::mutex m_updateMutex;
+    std::string m_updateTag, m_updateUrl;
+    std::thread m_updateThread;
 };
 
 }  // namespace rv

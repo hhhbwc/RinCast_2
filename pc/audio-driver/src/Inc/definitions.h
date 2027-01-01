@@ -78,11 +78,17 @@ DEFINE_GUIDSTRUCT("836BA6D1-3FF7-4411-8BCD-469553452DCE", PID_SIMPLEAUDIOSAMPLE)
 #define PEAKMETER_SIGNED_MAXIMUM    LONG_MAX
 #define PEAKMETER_SIGNED_MINIMUM    LONG_MIN
 
+#define VALUE_NORMALIZE_P_LL(v, step) \
+    (((((LONGLONG)(v)) + ((LONGLONG)(step))/2) / ((LONGLONG)(step))) * ((LONGLONG)(step)))
+
 #define VALUE_NORMALIZE_P(v, step) \
-    ((((v) + (step)/2) / (step)) * (step))
+    ((VALUE_NORMALIZE_P_LL((v), (step)) > (LONGLONG)LONG_MAX) ? \
+        LONG_MAX : (LONG)VALUE_NORMALIZE_P_LL((v), (step)))
 
 #define VALUE_NORMALIZE(v, step) \
-    ((v) > 0 ? VALUE_NORMALIZE_P((v), (step)) : -(VALUE_NORMALIZE_P(-(v), (step))))
+    ((v) > 0 ? VALUE_NORMALIZE_P((v), (step)) : \
+     ((-VALUE_NORMALIZE_P_LL(-(LONGLONG)(v), (step)) < (LONGLONG)LONG_MIN) ? \
+        LONG_MIN : (LONG)(-VALUE_NORMALIZE_P_LL(-(LONGLONG)(v), (step)))))
 
 #define VALUE_NORMALIZE_IN_RANGE_EX(v, min, max, step) \
     ((v) > (max) ? (max) : \

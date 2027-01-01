@@ -1,0 +1,6 @@
+# Pinned Python dependencies for the CI Windows runner (Python 3.12).
+# Hashes are the win_amd64 wheel SHA-256 values locked in plan section 2.
+# The cp313 hash is kept for reference / a future Python 3.13 CI job.
+numpy==2.5.5 \
+    --hash=sha256:919eb420662b0b4ba34889df503f3d5329775b0c1d5f7e5f5af4fba8315b1e30 \
+    --hash=sha256:e0608d1585557b68dcb6a70a41654f7536567960afad79d91752d2863b242b68

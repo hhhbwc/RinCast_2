@@ -1,0 +1,14 @@
+# gitleaks baseline for the r34 secret-scan job (RI-16). Extends gitleaks' built-in
+# default rules. The allowlist below only covers known local-loopback test placeholders
+# and vendored third-party code; trim or remove entries after the first green CI run.
+
+[extend]
+useDefault = true
+
+[allowlist]
+paths = [
+  '''third_party/''',
+  '''docs/''',
+  '''tools/headset-tests/''',
+  '''tools/remote-e2e/''',
+]

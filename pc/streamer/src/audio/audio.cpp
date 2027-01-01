@@ -450,6 +450,10 @@ struct FormatReader {
             const float c = Sample(frame, 2) * 0.707f;
             l += c + Sample(frame, 4) * 0.5f;
             r += c + Sample(frame, 5) * 0.5f;
+            if (channels >= 8) {
+                l += Sample(frame, 6) * 0.5f;
+                r += Sample(frame, 7) * 0.5f;
+            }
         }
     }
 };
@@ -613,35 +617,65 @@ void RestoreDefaults() {
         RC_LOGW("Audio: couldn't acquire audio policy interface; keeping saved defaults for later restore");
         return;
     }
-    auto restoreSet = [&](Replaced (&set)[2]) -> bool {
+    auto restoreSet = [&](Replaced (&set)[2], bool& allOk, bool& restoredAnyInSet) -> bool {
+        allOk = true;
+        restoredAnyInSet = false;
         if (set[0].ours.empty() && set[1].ours.empty()) return false;
+        bool changed = false;
         for (int flow = 0; flow < 2 && e && policy; flow++) {
             Replaced& r = set[flow];
             for (int role = 0; role < ERole_enum_count; role++) {
-                // Only where our device is still the default: one the user picked meanwhile stays.
-                if (r.previous[role].empty() || DefaultId(e.Get(), EDataFlow(flow), ERole(role)) != r.ours) continue;
+                if (r.previous[role].empty()) continue;
+                // Only where our device is still the default: one the user picked meanwhile stays,
+                // and stale saved state for that role is cleared so future sessions don't overwrite it.
+                if (DefaultId(e.Get(), EDataFlow(flow), ERole(role)) != r.ours) {
+                    r.previous[role].clear();
+                    changed = true;
+                    continue;
+                }
                 const HRESULT hr = policy->SetDefaultEndpoint(r.previous[role].c_str(), ERole(role));
-                if (FAILED(hr))
+                if (FAILED(hr)) {
+                    allOk = false;
                     RC_LOGW("Audio: couldn't restore the previous default device (0x%08lx)", static_cast<unsigned long>(hr));
+                } else {
+                    r.previous[role].clear();
+                    changed = true;
+                    restoredAnyInSet = true;
+                }
+            }
+            bool anyRemaining = false;
+            for (int role = 0; role < ERole_enum_count; role++) {
+                if (!r.previous[role].empty()) anyRemaining = true;
+            }
+            if (!anyRemaining && !r.ours.empty()) {
+                r.ours.clear();
+                changed = true;
             }
         }
-        return true;
+        return changed;
     };
     bool restoredAny = false;
-    if (restoreSet(g_replaced)) {
-        g_replaced[0] = g_replaced[1] = {};
+    bool memAllOk = true;
+    bool memRestored = false;
+    if (restoreSet(g_replaced, memAllOk, memRestored)) {
         SaveReplaced();
-        restoredAny = true;
+        if (memRestored) restoredAny = true;
     }
     // Also check both %LOCALAPPDATA%\RinCast and %ProgramData%\RinCast so uninstall/recovery
     // restores defaults regardless of whether the streamer ran under user or SYSTEM context.
+    const std::filesystem::path selfFile = DefaultsFile();
     for (const auto& path : AllDefaultsFiles()) {
+        if (path == selfFile) continue;
         std::error_code ec;
         if (!std::filesystem::exists(path, ec)) continue;
         Replaced fileSet[2]{};
-        if (LoadReplacedFrom(path, fileSet) && restoreSet(fileSet)) {
-            std::filesystem::remove(path, ec);
-            restoredAny = true;
+        bool fileAllOk = true;
+        bool fileRestored = false;
+        if (LoadReplacedFrom(path, fileSet) && restoreSet(fileSet, fileAllOk, fileRestored)) {
+            if (fileAllOk) {
+                std::filesystem::remove(path, ec);
+                if (fileRestored) restoredAny = true;
+            }
         }
     }
     if (restoredAny) RC_LOGI("Audio: restored the Windows default devices");
@@ -1059,14 +1093,17 @@ void MicPlayer::PushPacket(const uint8_t* payload, size_t size) {
     std::memcpy(&h, payload, sizeof(h));
     // A packet that arrives after a newer one is too late: its slot was already
     // concealed or skipped, and playing it now would scramble the speech.
-    // (A big jump back means the headset restarted its microphone: start over.)
+    // (A big jump back or a >500 ms silence gap means the headset restarted its microphone.)
+    const int64_t nowNs = rc::NowNs();
+    const bool idleRestart = m_lastPacketNs > 0 && (nowNs - m_lastPacketNs) > 500'000'000LL;
     const int32_t ahead = int32_t(h.sequence - m_lastSeq);
-    if (m_lastSeq && ahead <= 0 && ahead > -50) return;
-    if (m_lastSeq && ahead <= 0) {
+    if (m_lastSeq && !idleRestart && ahead <= 0 && ahead > -50) return;
+    if (m_lastSeq && (idleRestart || ahead <= 0)) {
         m_lastSeq = 0;
         m_redundancy.Clear();
         m_jitter.Clear();
     }
+    m_lastPacketNs = nowNs;
     int16_t pcm[5760];
     // Conceal up to 5 lost packets (50 ms) with Opus PLC; after longer gaps just carry on.
     const uint32_t missing = (m_lastSeq && ahead > 1) ? uint32_t(ahead - 1) : 0;

@@ -26,6 +26,7 @@ add_executable(rincast-streamer WIN32
   src/audio/audio.cpp
   src/vr/vr_bridge_host.cpp
   src/vr/osc_eye_receiver.cpp
+  src/vr/playspace_hotkey.cpp
   src/vr/face_share.cpp
   src/vr/steamvr.cpp
   src/games/game_library.cpp
@@ -48,7 +49,9 @@ target_link_libraries(rincast-streamer PRIVATE
 )
 if(MSVC)
   target_compile_options(rincast-streamer PRIVATE /W3 /utf-8 /permissive- /Zc:__cplusplus /MP)
+  target_compile_options(rincast-streamer PRIVATE $<$<CONFIG:Release>:/sdl /guard:cf>)
   target_link_options(rincast-streamer PRIVATE /MANIFEST:NO)
+  target_link_options(rincast-streamer PRIVATE $<$<CONFIG:Release>:/guard:cf /CETCOMPAT /HIGHENTROPYVA /DYNAMICBASE>)
 endif()
 
 # Ship the web UI next to the executable.

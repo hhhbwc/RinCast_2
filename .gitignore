@@ -20,6 +20,10 @@ e2e-data/
 __pycache__/
 *.pyc
 HANDOFF-*.md
+HANDOFF_*.md
+/V2.2_*.md
+.patchwork/
+.workbuddy/
 
 
 

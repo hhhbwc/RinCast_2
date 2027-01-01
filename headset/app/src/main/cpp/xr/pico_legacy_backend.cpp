@@ -425,41 +425,70 @@ void PicoLegacyBackend::ReclaimControllerLink() {
 }
 
 void PicoLegacyBackend::RemovePlatformLogo() {
-    if (m_logoRemoved) return;
+    if (m_logoRemoved || m_logoGiveUp) return;
+    const int64_t nowNs = rc::NowNs();
+    if (m_logoRetryAfterNs > 0 && nowNs < m_logoRetryAfterNs) return;  // transient backoff, not a 75 Hz storm
     JavaVM* vm = nullptr;
     jclass vrActCls = nullptr;
     {
         std::lock_guard lock(g_bridgeMutex);
-        if (!m_vrActivityClass || !m_androidApp || !m_androidApp->activity || !m_androidApp->activity->vm) {
-            m_logoRemoved = true;
+        if (!m_vrActivityClass) {
+            // Unrecoverable: the activity class never bound. Retrying every frame only floods the
+            // JNI reflection and the log, so warn once and give up permanently.
+            m_logoGiveUp = true;
+            RC_LOGW("Neo 2: VrActivity class unavailable; giving up on platform logo");
             return;
+        }
+        if (!m_androidApp || !m_androidApp->activity || !m_androidApp->activity->vm) {
+            // prerequisites not up yet: retry on a later frame
+            m_logoRetryAfterNs = nowNs + kLogoRetryBackoffNs;
+            if (++m_logoRetries >= kLogoMaxTransientRetries) m_logoGiveUp = true;
+            return;  // prerequisites not up yet: retry on a later frame
         }
         vm = m_androidApp->activity->vm;
         vrActCls = m_vrActivityClass;
     }
-    m_logoRemoved = true;
     ScopedJniEnv jni(vm);
     JNIEnv* env = jni.Get();
-    if (!env) return;
+    if (!env) {
+        m_logoRetryAfterNs = nowNs + kLogoRetryBackoffNs;
+        if (++m_logoRetries >= kLogoMaxTransientRetries) m_logoGiveUp = true;
+        return;
+    }
     jclass localCls = nullptr;
     {
         std::lock_guard lock(g_bridgeMutex);
-        if (!m_vrActivityClass || m_vrActivityClass != vrActCls) return;
+        if (!m_vrActivityClass || m_vrActivityClass != vrActCls) {
+            m_logoGiveUp = true;
+            RC_LOGW("Neo 2: VrActivity class unavailable; giving up on platform logo");
+            return;
+        }
         localCls = static_cast<jclass>(env->NewLocalRef(m_vrActivityClass));
     }
-    if (!localCls) return;
+    if (!localCls) {
+        m_logoRetryAfterNs = nowNs + kLogoRetryBackoffNs;
+        if (++m_logoRetries >= kLogoMaxTransientRetries) m_logoGiveUp = true;
+        return;
+    }
     jmethodID id = env->GetStaticMethodID(localCls, "removePlatformLogo", "()V");
-    if (env->ExceptionCheck() || !id) {
-        if (env->ExceptionCheck()) env->ExceptionClear();
-        RC_LOGW("Neo 2: VrActivity.removePlatformLogo not found");
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    if (!id) {
+        // Unrecoverable: the method is not present on the class; warn once and stop retrying.
+        m_logoGiveUp = true;
+        RC_LOGW("Neo 2: VrActivity.removePlatformLogo not found; giving up on platform logo");
+        env->DeleteLocalRef(localCls);
+        return;
+    }
+    env->CallStaticVoidMethod(localCls, id);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        // Transient: the JVM threw. Back off 1 s and retry until the cap, then give up.
+        m_logoRetryAfterNs = nowNs + kLogoRetryBackoffNs;
+        if (++m_logoRetries >= kLogoMaxTransientRetries) m_logoGiveUp = true;
+        RC_LOGW("Neo 2: VrActivity.removePlatformLogo threw exception");
     } else {
-        env->CallStaticVoidMethod(localCls, id);
-        if (env->ExceptionCheck()) {
-            env->ExceptionClear();
-            RC_LOGW("Neo 2: VrActivity.removePlatformLogo threw exception");
-        } else {
-            RC_LOGI("Neo 2: VrActivity.removePlatformLogo called");
-        }
+        m_logoRemoved = true;
+        RC_LOGI("Neo 2: VrActivity.removePlatformLogo called");
     }
     env->DeleteLocalRef(localCls);
 }
@@ -470,10 +499,11 @@ void PicoLegacyBackend::DetachWindowSurface() {
     if (m_warpInited) {
         const PvrSymCache syms = GetPvrSyms(m_sdk);
         if (RenderEventFn re = syms.getRenderEvent ? syms.getRenderEvent() : nullptr) {
+            EGLBoolean madeCurrent = EGL_TRUE;
             if (m_warpContext != EGL_NO_CONTEXT) {
-                eglMakeCurrent(m_eglDisplay, m_windowSurface, m_windowSurface, m_warpContext);
+                madeCurrent = eglMakeCurrent(m_eglDisplay, m_windowSurface, m_windowSurface, m_warpContext);
             }
-            re(kEvPause);
+            if (madeCurrent == EGL_TRUE) re(kEvPause);
         }
     }
     if (m_pbuffer != EGL_NO_SURFACE && m_eglContext != EGL_NO_CONTEXT) {
@@ -723,6 +753,9 @@ bool PicoLegacyBackend::StartSession(bool preferStage, bool velocitiesFromPoses)
     m_useVrRenderPoses = false;
     m_logoRemoved = false;
     m_submittedFrames = 0;
+    m_logoGiveUp = false;
+    m_logoRetries = 0;
+    m_logoRetryAfterNs = 0;
     m_eyeSlot = 0;
     m_running = true;
     m_epochNs = rc::NowNs();
@@ -804,6 +837,9 @@ void PicoLegacyBackend::Shutdown() {
     m_useVrRenderPoses = false;
     m_logoRemoved = false;
     m_submittedFrames = 0;
+    m_logoGiveUp = false;
+    m_logoRetries = 0;
+    m_logoRetryAfterNs = 0;
     m_eyeSlot = 0;
     m_lastDiagNs = 0;
     m_frameStartNs = 0;
@@ -925,7 +961,7 @@ bool PicoLegacyBackend::BeginFrame(FrameState& frame) {
         }
         const int psensor = syms.getPsensor ? syms.getPsensor() : -1;
         const float hmdTemp = syms.getHmdTemp ? syms.getHmdTemp() : -1.f;
-        RC_LOGI("Neo 2 5s: views=%d ipd=%.4f fov=%.1fx%.1f eye=%d/%d ctrl0=%d(%d%%) ctrl1=%d(%d%%) "
+        RC_LOGD("Neo 2 5s: views=%d ipd=%.4f fov=%.1fx%.1f eye=%d/%d ctrl0=%d(%d%%) ctrl1=%d(%d%%) "
                 "psensor=%d temp=%.1f vsync=%.2f warp=%d",
                 views, ipd, sdkFovX, sdkFovY, m_eyeSupported ? 1 : 0, m_eyeEnabled ? 1 : 0,
                 c0 ? 1 : 0, b0, c1 ? 1 : 0, b1, psensor, hmdTemp, fv, m_warpInited ? 1 : 0);
@@ -997,7 +1033,10 @@ void PicoLegacyBackend::EndFrame(const FrameState& frame,
     m_useVrRenderPoses = false;
     syms.timeWarp(0);
     m_eyeSlot ^= 1;
-    if (!m_logoRemoved && ++m_submittedFrames >= 3) RemovePlatformLogo();
+    if (!m_logoRemoved) {
+        if (m_submittedFrames < kLogoSubmittedFrameCap) ++m_submittedFrames;
+        if (m_submittedFrames >= 3) RemovePlatformLogo();
+    }
 
     // One-vsync trailing pacing (alvr-pico-legacy render_thread.cpp:3616): PVR_TimeWarpEvent is
     // non-blocking, so pace each frame to >= 1 panel period and always yield >= 2 ms so two

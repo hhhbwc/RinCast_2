@@ -67,7 +67,10 @@ inline bool NoteVrEncoderGateTimeout(
     const int64_t blockedNs = nowNs >= firstBlockedNs ? nowNs - firstBlockedNs : 0;
     if (blockedMsOut) *blockedMsOut = blockedNs / 1'000'000LL;
     if (blockedNs < kVrEncoderStallSelfHealNs) return false;
-    if (lastTriggerNs > 0 && nowNs - lastTriggerNs < kVrEncoderSelfHealCooldownNs) return false;
+    // A clock that stepped backwards (nowNs < lastTriggerNs) must not read as "still cooling
+    // down" forever: that negative difference is < cooldown and would suppress self-heal.
+    if (lastTriggerNs > 0 && nowNs >= lastTriggerNs && nowNs - lastTriggerNs < kVrEncoderSelfHealCooldownNs)
+        return false;
     lastTriggerNs = nowNs;
     firstBlockedNs = nowNs;
     return true;

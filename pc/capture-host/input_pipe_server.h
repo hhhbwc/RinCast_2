@@ -52,17 +52,26 @@ HANDLE CreateRestrictedPipe(const std::wstring& fullPipeName, const std::wstring
 // Injectable side effects of the input pipe server. Production supplies the real
 // SwitchThreadToInputDesktop / SendInput / TriggerSoftwareSas / VerifyPeerProcess; tests
 // supply fakes so no input is sent, no SAS fires and no desktop is switched.
+// All four hooks must be set in production. The server guards every call site (an empty
+// std::function throws std::bad_function_call out of a SYSTEM process), so a missing hook degrades
+// to "that request is answered as a failure" rather than to a crash.
 struct InputPipeServerHooks {
     std::function<bool(HANDLE, const std::filesystem::path&, bool, ULONG*)> verifyPeer;
     std::function<bool()> switchDesktop;
     std::function<UINT(UINT, const INPUT*, int)> sendInput;
-    std::function<void()> sendSas;
+    // false means Ctrl+Alt+Del was NOT delivered, and the reply on the pipe becomes 0 - the
+    // Streamer logs that as "CaptureHost reported Ctrl+Alt+Del failed". SendSAS is a no-op unless
+    // the SoftwareSASGeneration policy allows the calling context, so "the call returned" is not
+    // "the user got the screen"; report the policy state instead.
+    std::function<bool()> sendSas;
 };
 
 // Runs the input pipe accept/authenticate/execute loop until `stop` becomes true.
 // Mirrors the previous wmain loop: handshake with nonce, strictly increasing seq, SAS
-// only when count==0, SendInput batches 1..64 with the switch-desktop retry, then
-// FlushFileBuffers + DisconnectNamedPipe before accepting the next client.
+// only when count==0, SendInput batches 1..64 with the switch-desktop retry, then a
+// time-bounded flush + DisconnectNamedPipe before accepting the next client. The flush is bounded
+// (not skipped, not open-ended) so the final reply is delivered without letting a stalled client
+// wedge the loop forever.
 void RunInputPipeServer(HANDLE pipe, const std::filesystem::path& expectedStreamer, bool requireSignature,
                         const uint8_t expectedNonce[16], const std::atomic<bool>& stop,
                         const InputPipeServerHooks& hooks);

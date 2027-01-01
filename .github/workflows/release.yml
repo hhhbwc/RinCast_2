@@ -22,6 +22,8 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 concurrency:
   group: release
@@ -31,12 +33,20 @@ jobs:
   release:
     if: github.actor == github.repository_owner
     runs-on: windows-2022
+    timeout-minutes: 60
     steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c
+        with:
+          egress-policy: audit
+
       - name: Check where it runs from
         if: github.ref != 'refs/heads/main'
         run: throw "Releases are made from main, not $env:GITHUB_REF."
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Read the version and check the tag is new
         env:
@@ -46,8 +56,14 @@ jobs:
           if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "VERSION must be major.minor.patch, got '$version'" }
           $tag = "v$version"
           git ls-remote --exit-code --tags origin "refs/tags/$tag" | Out-Null
-          if ($LASTEXITCODE -eq 0) { throw "$tag already exists. Raise the version in VERSION first." }
+          $lsExit = $LASTEXITCODE
+          if ($lsExit -eq 0) { throw "$tag already exists. Raise the version in VERSION first." }
+          if ($lsExit -ne 2) { throw "git ls-remote failed with exit code $lsExit." }
           $global:LASTEXITCODE = 0
+
+          $shortSha = (git rev-parse --short HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or -not $shortSha) { throw 'Failed to determine git short SHA.' }
+          $verTag = "$version-$shortSha"
 
           # The notes are this version's section of CHANGELOG.md, without its heading.
           $lines = Get-Content CHANGELOG.md
@@ -59,17 +75,20 @@ jobs:
           if ($lines[$start] -match 'unreleased') { throw "CHANGELOG.md still says '$($lines[$start])'. Put the release date in." }
           $end = $lines.Count
           for ($i = $start + 1; $i -lt $lines.Count; $i++) { if ($lines[$i] -match '^## ') { $end = $i; break } }
+          if ($end -le $start + 1) { throw "CHANGELOG.md section '## $version' is empty." }
           $notes = ($lines[($start + 1)..($end - 1)] -join "`n").Trim()
+          if (-not $notes) { throw "CHANGELOG.md section '## $version' has no release notes." }
           Set-Content (Join-Path $env:RUNNER_TEMP 'notes.md') $notes -Encoding utf8
 
           Add-Content $env:GITHUB_ENV "RC_VERSION=$version"
+          Add-Content $env:GITHUB_ENV "RC_VERTAG=$verTag"
           Add-Content $env:GITHUB_ENV "RC_TAG=$tag"
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: server/go.mod
           cache-dependency-path: server/go.sum
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
         with:
           distribution: temurin
           java-version: '17'
@@ -112,7 +131,7 @@ jobs:
           RINCAST_KEY_PASSWORD: ${{ env.APK_SIGNED == 'true' && secrets.RINCAST_KEY_PASSWORD || '' }}
         run: |
           $extra = if ($env:APK_SIGNED -eq 'true') { @() } else { @('-DebugApk') }
-          powershell -ExecutionPolicy Bypass -File scripts\build-all.ps1 -Package -Skip audio @extra
+          powershell -ExecutionPolicy Bypass -File scripts\build-all.ps1 -Package -IncludeNeo2 -Skip audio @extra
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Delete the signing key
@@ -124,33 +143,111 @@ jobs:
       - name: Check what gets published
         run: |
           # Nothing secret may be among the uploads.
-          $leaks = Get-ChildItem dist -Recurse -File | Where-Object { $_.Extension -in '.keystore', '.jks', '.p12', '.pfx' }
+          $leaks = Get-ChildItem dist -Recurse -File | Where-Object { $_.Extension -in '.keystore', '.jks', '.p12', '.pfx', '.key', '.pem', '.cer', '.p7b', '.der' }
           if ($leaks) { throw "Signing material in dist: $($leaks.Name -join ', ')" }
-          # A signed release must really be signed with the release key, not Android's debug key.
-          if ($env:APK_SIGNED -eq 'true') {
-            $apksigner = Get-ChildItem "$env:ANDROID_HOME\build-tools" -Directory | Sort-Object Name | Select-Object -Last 1
-            foreach ($name in "RinCast-$env:RC_VERSION.apk", "RinCast-$env:RC_VERSION-quest1.apk") {
-              $apk = Get-Item "dist\$name"
-              $certs = & (Join-Path $apksigner.FullName 'apksigner.bat') verify --print-certs $apk.FullName
-              if ($LASTEXITCODE -ne 0) { throw "$name's signature does not verify." }
-              if ($certs -match 'Android Debug') { throw "$name is signed with the debug key." }
-              "$name"; $certs | Select-String 'certificate DN|SHA-256'
+          # Verify every packaged APK (and require standard, quest1, and neo2 flavors).
+          $apkSuffix = if ($env:APK_SIGNED -eq 'true') { '' } else { '-debug' }
+          $expectedApks = @(
+            "RinCast-$env:RC_VERTAG$apkSuffix.apk",
+            "RinCast-$env:RC_VERTAG-quest1$apkSuffix.apk",
+            "RinCast-$env:RC_VERTAG-neo2$apkSuffix.apk"
+          )
+          $apks = @(Get-ChildItem 'dist\*.apk' -File)
+          if ($apks.Count -eq 0) { throw 'No APK files found in dist\.' }
+          $apkNames = $apks | ForEach-Object { $_.Name }
+          foreach ($exp in $expectedApks) {
+            if ($apkNames -notcontains $exp) { throw "Expected APK missing from dist\: $exp (found: $($apkNames -join ', '))" }
+          }
+          $apksignerDir = Get-ChildItem "$env:ANDROID_HOME\build-tools" -Directory | Sort-Object Name | Select-Object -Last 1
+          if (-not $apksignerDir) { throw "Android build-tools not found under $env:ANDROID_HOME\build-tools." }
+          $apksigner = Join-Path $apksignerDir.FullName 'apksigner.bat'
+          foreach ($apk in $apks) {
+            $certs = & $apksigner verify --print-certs $apk.FullName
+            if ($LASTEXITCODE -ne 0) { throw "$($apk.Name)'s signature does not verify." }
+            if ($env:APK_SIGNED -eq 'true' -and ($certs -match 'Android Debug')) {
+              throw "$($apk.Name) is signed with the debug key."
+            }
+            "$($apk.Name)"; $certs | Select-String 'certificate DN|SHA-256'
+          }
+          # Verify SHA256SUMS.txt matches every listed artifact in dist\.
+          $shaFile = 'dist\SHA256SUMS.txt'
+          if (-not (Test-Path $shaFile)) { throw "Missing $shaFile." }
+          $shaEntries = @(Get-Content $shaFile | Where-Object { $_.Trim() -ne '' })
+          if ($shaEntries.Count -eq 0) { throw "$shaFile is empty." }
+          foreach ($line in $shaEntries) {
+            if ($line -notmatch '^([0-9a-f]{64})  (.+)$') { throw "Malformed line in SHA256SUMS.txt: $line" }
+            $expectedHash = $Matches[1]
+            $targetFile = Join-Path 'dist' $Matches[2]
+            if (-not (Test-Path $targetFile)) { throw "File listed in SHA256SUMS.txt is missing: $targetFile" }
+            $actualHash = (Get-FileHash $targetFile -Algorithm SHA256).Hash.ToLower()
+            if ($actualHash -ne $expectedHash) { throw "SHA-256 mismatch for $($Matches[2]): expected $expectedHash, got $actualHash" }
+          }
+          # Reverse check (R7 E-05 / R8 E8-01): every artifact that will be uploaded must also
+          # be listed in SHA256SUMS.txt, so nothing can be published without a checksum. The
+          # patterns mirror the upload patterns below EXACTLY: broader wildcards would also
+          # match build-all's un-renamed intermediates (rincast-server.exe,
+          # rincast-server-linux-amd64/arm64), which are intentionally not published or hashed.
+          # LICENSE, THIRD_PARTY_NOTICES.md and SHA256SUMS.txt itself are metadata, not hashed.
+          # The SPDX SBOM is generated in this job after build-all, so it is not hashed here.
+          $listedNames = @($shaEntries | ForEach-Object { if ($_ -match '^[0-9a-f]{64}  (.+)$') { $Matches[1] } })
+          foreach ($pat in @(
+            "RinCast-$env:RC_VERTAG-windows-x64.zip",
+            "RinCast-$env:RC_VERTAG-Setup.exe",
+            "RinCast-$env:RC_VERTAG*.apk",
+            "rincast-server-$env:RC_VERSION-*"
+          )) {
+            foreach ($f in @(Get-ChildItem (Join-Path 'dist' $pat) -File -ErrorAction SilentlyContinue)) {
+              if ($listedNames -notcontains $f.Name) { throw "Artifact not covered by SHA256SUMS.txt: $($f.Name)" }
             }
           }
+
+      - name: Generate SPDX SBOM
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          format: spdx-json
+          path: dist
+          output-file: dist/RinCast-${{ env.RC_VERSION }}.spdx.json
+          upload-release-assets: false
+          upload-artifact: false
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/RinCast-*.zip
+            dist/RinCast-*-Setup.exe
+            dist/RinCast-*.apk
+            dist/rincast-server-*
+
+      - name: Attest SBOM
+        uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        with:
+          sbom-path: dist/RinCast-${{ env.RC_VERSION }}.spdx.json
 
       - name: Tag the commit and create the release
         env:
           GH_TOKEN: ${{ github.token }}
           DRAFT: ${{ inputs.draft }}
         run: |
-          $files = @(
-            Get-ChildItem "dist\RinCast-$env:RC_VERSION-*.zip", "dist\RinCast-$env:RC_VERSION-Setup.exe", "dist\RinCast-$env:RC_VERSION*.apk", "dist\rincast-server-$env:RC_VERSION-*"
-            Get-Item dist\SHA256SUMS.txt, dist\LICENSE, dist\THIRD_PARTY_NOTICES.md
-          ) | ForEach-Object { $_.FullName }
+          $patterns = @(
+            "dist\RinCast-$env:RC_VERTAG-windows-x64.zip",
+            "dist\RinCast-$env:RC_VERTAG-Setup.exe",
+            "dist\RinCast-$env:RC_VERTAG*.apk",
+            "dist\rincast-server-$env:RC_VERSION-*",
+            "dist\RinCast-$env:RC_VERSION.spdx.json"
+          )
+          $files = @()
+          foreach ($pat in $patterns) {
+            $matched = @(Get-ChildItem $pat -ErrorAction SilentlyContinue)
+            if ($matched.Count -eq 0) { throw "No release artifacts matched pattern: $pat" }
+            $files += ($matched | ForEach-Object { $_.FullName })
+          }
+          $files += (Get-Item dist\SHA256SUMS.txt, dist\LICENSE, dist\THIRD_PARTY_NOTICES.md | ForEach-Object { $_.FullName })
           $notes = Join-Path $env:RUNNER_TEMP 'notes.md'
           if ($env:APK_SIGNED -ne 'true') {
             Add-Content $notes "`n`nThe APK in this release is debug-signed."
           }
+          Add-Content $notes "`n`nVerify the provenance and SBOM attestations locally: gh attestation verify <asset> --repo hhhbwc/RinCast_2"
           $flags = @('--target', $env:GITHUB_SHA, '--title', "RinCast $env:RC_VERSION", '--notes-file', $notes)
           if ($env:DRAFT -eq 'true') { $flags += '--draft' }
           # Creating the release creates the tag on the commit that was built.

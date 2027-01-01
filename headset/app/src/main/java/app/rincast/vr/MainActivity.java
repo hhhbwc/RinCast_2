@@ -42,7 +42,6 @@ public class MainActivity extends NativeActivity {
     }
 
     private WifiManager.WifiLock wifiLock;
-    private WifiManager.WifiLock wifiHighPerfLock;
     private WifiManager.MulticastLock multicastLock;
     private PowerManager.WakeLock wakeLock;
     private volatile boolean activityDestroyed = false;
@@ -315,6 +314,67 @@ public class MainActivity extends NativeActivity {
         return result;
     }
 
+    /**
+     * Reports whether a decoder for the given MIME type advertises the Android 11
+     * (API 30) low-latency decode feature. The feature is API 30+, so older
+     * builds report false instead of probing an unknown capability.
+     */
+    public boolean hasLowLatencyDecoder(String mime) {
+        if (Build.VERSION.SDK_INT < 30 || mime == null) return false;
+        try {
+            MediaCodecList list = new MediaCodecList(MediaCodecList.REGULAR_CODECS);
+            MediaCodecInfo[] codecInfos = list.getCodecInfos();
+            if (codecInfos == null) return false;
+            for (MediaCodecInfo info : codecInfos) {
+                if (info == null || info.isEncoder()) continue;
+                try {
+                    MediaCodecInfo.CodecCapabilities caps = info.getCapabilitiesForType(mime);
+                    if (caps != null &&
+                        caps.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency)) {
+                        return true;
+                    }
+                } catch (Throwable ignored) {}
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    /**
+     * Checks whether any decoder for the MIME type supports the given resolution
+     * and frame rate together: on XR2-class headsets the size and rate are not
+     * independent limits, so the upper-width/height alone can mislead.
+     */
+    public boolean isVideoSizeAndRateSupported(String mime, int w, int h, double fps) {
+        if (mime == null || w <= 0 || h <= 0 || fps <= 0) return false;
+        try {
+            MediaCodecList list = new MediaCodecList(MediaCodecList.REGULAR_CODECS);
+            MediaCodecInfo[] codecInfos = list.getCodecInfos();
+            if (codecInfos == null) return false;
+            for (MediaCodecInfo info : codecInfos) {
+                if (info == null || info.isEncoder()) continue;
+                String[] types = info.getSupportedTypes();
+                if (types == null) continue;
+                boolean matches = false;
+                for (String type : types) {
+                    if (type != null && type.equalsIgnoreCase(mime)) { matches = true; break; }
+                }
+                if (!matches) continue;
+                MediaCodecInfo.CodecCapabilities caps = info.getCapabilitiesForType(mime);
+                if (caps == null) continue;
+                MediaCodecInfo.VideoCapabilities vc = caps.getVideoCapabilities();
+                if (vc == null) continue;
+                try {
+                    if (vc.getSupportedWidths().contains(w) &&
+                        vc.getSupportedHeightsFor(w).contains(h) &&
+                        vc.areSizeAndRateSupported(w, h, fps)) {
+                        return true;
+                    }
+                } catch (Throwable ignored) {}
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
     /** Stable random id for this installation (used to recognize the headset). */
     public synchronized String getRinCastDeviceId() {
         SharedPreferences prefs = getSharedPreferences("rincast", Context.MODE_PRIVATE);
@@ -371,12 +431,6 @@ public class MainActivity extends NativeActivity {
                     wifiLock.acquire();
                 } catch (Throwable ignored) { wifiLock = null; }
             }
-            if (wifiHighPerfLock == null && wifi != null && Build.VERSION.SDK_INT >= 29) {
-                try {
-                    wifiHighPerfLock = wifi.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "rincast:stream-hp");
-                    wifiHighPerfLock.acquire();
-                } catch (Throwable ignored) { wifiHighPerfLock = null; }
-            }
             if (multicastLock == null && wifi != null) {
                 try {
                     multicastLock = wifi.createMulticastLock("rincast:discovery");
@@ -396,10 +450,6 @@ public class MainActivity extends NativeActivity {
             if (wifiLock != null) {
                 try { if (wifiLock.isHeld()) wifiLock.release(); } catch (Throwable ignored) {}
                 wifiLock = null;
-            }
-            if (wifiHighPerfLock != null) {
-                try { if (wifiHighPerfLock.isHeld()) wifiHighPerfLock.release(); } catch (Throwable ignored) {}
-                wifiHighPerfLock = null;
             }
             if (multicastLock != null) {
                 try { if (multicastLock.isHeld()) multicastLock.release(); } catch (Throwable ignored) {}
@@ -544,6 +594,37 @@ public class MainActivity extends NativeActivity {
 
     private static final int MAX_HTTP_RESPONSE_BYTES = 1024 * 1024;
     private static final int DEFAULT_HTTP_TIMEOUT_MS = 10000;
+    private final java.util.Set<HttpURLConnection> mActiveHttp =
+            java.util.Collections.synchronizedSet(new java.util.HashSet<>());
+    private long mHttpCancelGen = 0L;
+    private volatile boolean mHttpCancelled = false;
+
+    public void cancelHttpRequests() {
+        final HttpURLConnection[] snapshot;
+        synchronized (mActiveHttp) {
+            mHttpCancelGen++;
+            mHttpCancelled = true;
+            snapshot = mActiveHttp.toArray(new HttpURLConnection[0]);
+            mActiveHttp.clear();
+        }
+        for (HttpURLConnection c : snapshot) {
+            try {
+                c.disconnect();
+            } catch (Exception ignored) {}
+        }
+    }
+
+    /**
+     * Re-arms HTTP for a fresh Cloud::Start(). A cancel pulse is latched so a worker thread
+     * that reaches httpRequest() after cancelHttpRequests() still bails out instead of
+     * opening a new connection and blocking the join for up to the full timeout.
+     */
+    public void resetHttpCancel() {
+        synchronized (mActiveHttp) {
+            mHttpCancelGen++;
+            mHttpCancelled = false;
+        }
+    }
 
     /**
      * Blocking HTTP(S) request, called from a native worker thread.
@@ -567,7 +648,28 @@ public class MainActivity extends NativeActivity {
                 throw new java.io.IOException("This server needs an https:// address.");
             }
             final int effectiveTimeout = timeoutMs > 0 ? timeoutMs : DEFAULT_HTTP_TIMEOUT_MS;
+            final long startCancelGen;
+            final boolean cancelledBefore;
+            synchronized (mActiveHttp) {
+                startCancelGen = mHttpCancelGen;
+                cancelledBefore = mHttpCancelled;
+            }
+            if (cancelledBefore) {
+                return "0\nIOException: cancelled";
+            }
             conn = (HttpURLConnection) parsed.openConnection();
+            final boolean cancelledNow;
+            synchronized (mActiveHttp) {
+                if (mHttpCancelled || mHttpCancelGen != startCancelGen) {
+                    cancelledNow = true;
+                } else {
+                    mActiveHttp.add(conn);
+                    cancelledNow = false;
+                }
+            }
+            if (cancelledNow) {
+                return "0\nIOException: cancelled";
+            }
             conn.setInstanceFollowRedirects(false);
             conn.setRequestMethod(method);
             conn.setConnectTimeout(effectiveTimeout);
@@ -619,8 +721,25 @@ public class MainActivity extends NativeActivity {
             // a 200 OK response from masquerading as HTTP 200.
             return (status >= 400 ? status : 0) + "\n" + e.getClass().getSimpleName() + ": " + e.getMessage();
         } finally {
-            if (conn != null) conn.disconnect();
+            if (conn != null) {
+                mActiveHttp.remove(conn);
+                conn.disconnect();
+            }
         }
+    }
+
+    /** Opens the update release page in the headset browser. Called from native UI code. */
+    public void openUrl(String url) {
+        if (url == null || !url.startsWith("https://")) return;
+        runOnUiThread(() -> {
+            try {
+                android.content.Intent intent = new android.content.Intent(android.content.Intent.ACTION_VIEW);
+                intent.setData(android.net.Uri.parse(url));
+                startActivity(intent);
+            } catch (Exception e) {
+                android.util.Log.w("RinCast", "Cannot open update page", e);
+            }
+        });
     }
 }
 

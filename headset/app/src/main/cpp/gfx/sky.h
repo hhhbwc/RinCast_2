@@ -36,6 +36,7 @@ Environment EnvironmentFromKey(const std::string& key);
 class SkyRenderer {
    public:
     bool Init(Assets& assets);
+    void Shutdown();
 
     // Once per frame, before any eye is bound: advances the crossfade and runs a
     // few milliseconds of baking if `env` isn't ready yet. Changes the framebuffer

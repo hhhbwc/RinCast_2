@@ -93,8 +93,6 @@ class SceneRenderer {
                            float u0 = 0, float v0 = 0, float u1 = 1, float v1 = 1);
     void UploadMotion(const int8_t* grid, int width, int height);
     void Blit2D(GLuint texture, int width, int height, float u0 = 0, float v0 = 0, float u1 = 1, float v1 = 1);
-    // As Blit2D, scaled by `alpha` over cleared black: a window fading in or out as a layer.
-    void Blit2DAlpha(GLuint texture, int width, int height, float alpha);
 
    private:
     Program m_panel2D, m_panelExt, m_beam, m_dot, m_blitExt, m_blitExtMono, m_blit2D, m_blitExtGamma, m_blitExtGsr, m_gsr, m_kept, m_keptMoved, m_externalMoved;
@@ -114,6 +112,12 @@ class SceneRenderer {
     float m_vrSharpen = 0.0f;
     float m_vrVibrance = 0.0f;
     float m_vrDarkGamma = 0.0f;
+    unsigned m_ditherPhase = 0;
+    void BindDitherOffset(Program& prog) {
+        m_ditherPhase = (m_ditherPhase + 1u) & 1023u;
+        glUniform2f(prog.Uniform("uDitherOffset"), float((m_ditherPhase * 37u) % 64u),
+                    float((m_ditherPhase * 17u) % 64u));
+    }
     bool m_rawSrgbWrites = false;
     bool m_foveaDebug = false;  // GL_EXT_sRGB_write_control: video goes into sRGB images as it is
     GLuint m_gsrTexture = 0, m_gsrFbo = 0;

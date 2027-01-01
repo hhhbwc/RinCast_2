@@ -40,6 +40,7 @@ private:
 
     // weak ref of running streams.
     PCMiniportWaveRTStream            * m_SystemStreams;
+    KSPIN_LOCK                          m_SystemStreamsLock;
 
     BOOL                                m_bGfxEnabled;
     PBOOL                               m_pbMuted;
@@ -121,13 +122,26 @@ public:
         _In_opt_        PVOID                                   DeviceContext
     )
         :CUnknown(0),
+        m_ulSystemAllocated(0),
         m_ulMaxSystemStreams(0),
+        m_ulMaxOffloadStreams(0),
+        m_ulMaxLoopbackStreams(0),
+        m_SystemStreams(NULL),
+        m_bGfxEnabled(FALSE),
+        m_pbMuted(NULL),
+        m_plVolumeLevel(NULL),
+        m_pMixFormat(NULL),
+        m_pDeviceFormat(NULL),
+        m_pDrmPort(NULL),
+        m_ulMixDrmContentId(0),
         m_DeviceType(MiniportPair->DeviceType),
+        m_pAdapterCommon(NULL),
         m_DeviceContext(DeviceContext),
         m_DeviceMaxChannels(MiniportPair->DeviceMaxChannels),
         m_DeviceFormatsAndModes(MiniportPair->PinDeviceFormatsAndModes),
         m_DeviceFormatsAndModesCount(MiniportPair->PinDeviceFormatsAndModesCount),
         m_DeviceFlags(MiniportPair->DeviceFlags),
+        m_pPortEvents(NULL),
         m_pMiniportPair(MiniportPair)
     {
         PAGED_CODE();
@@ -166,6 +180,7 @@ public:
         }
 
         KeInitializeSpinLock(&m_DeviceFormatsAndModesLock);
+        KeInitializeSpinLock(&m_SystemStreamsLock);
         m_DeviceFormatsAndModesIrql = PASSIVE_LEVEL;
     }
 

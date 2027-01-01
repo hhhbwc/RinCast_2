@@ -67,6 +67,13 @@ public:
     void Configure(const QueueGuardConfig& cfg) { m_cfg = cfg; }
     const QueueGuardConfig& Config() const { return m_cfg; }
     uint32_t Cap() const { return m_cap; }
+    uint32_t Ceiling() const { return m_ceiling; }
+    // Where the climb is allowed to stop: just under the last rate that failed.
+    uint32_t AimKbps(uint32_t targetKbps) const {
+        if (!m_ceiling) return targetKbps;
+        const uint32_t under = static_cast<uint32_t>(uint64_t(m_ceiling) * 97 / 100);
+        return std::min(targetKbps, std::max<uint32_t>(under, 2000u));
+    }
     void Reset() {
         m_cap = 0;
         m_ceiling = 0;
@@ -79,6 +86,11 @@ public:
         m_episodeDips = 0;
         m_recoverWaitNs = 0;
         m_recoverPermille = 0;
+        m_cleanSinceNs = -1;
+        m_ceilingReady = false;
+        m_cleanCeilingCycles = 0;
+        m_lossConsec = 0;
+        m_dipLossEma = 0.0;
     }
     // Puts the guard at a cap without a dip (a settings change, a new session).
     void Seed(uint32_t capKbps) { m_cap = capKbps; }
@@ -93,9 +105,18 @@ public:
     // One feedback report. targetKbps is what the user asked for; queueMs is the headset's
     // queueing delay estimate (relative to its own recent best, see DelayTracker), or < 0
     // when the headset does not measure it; queueFloorMs is the device's own idle queue.
-    Result Update(uint32_t targetKbps, double queueMs, double queueFloorMs, bool keyframeRequested, int64_t nowNs) {
+    Result Update(uint32_t targetKbps, double queueMs, double queueFloorMs, bool keyframeRequested, int64_t nowNs,
+                  double lossRate = 0.0) {
         Result r{0, Action::None};
         if (!targetKbps) return r;
+        // A backward clock step must not freeze the dip/climb/ceiling timers until
+        // the clock catches up: rebase any timestamp that now sits in the future.
+        if (nowNs < m_lastDipNs) m_lastDipNs = nowNs;
+        if (nowNs < m_lastClimbNs) m_lastClimbNs = nowNs;
+        if (nowNs < m_lastKeyDipNs) m_lastKeyDipNs = nowNs;
+        if (nowNs < m_ceilingNs) m_ceilingNs = nowNs;
+        if (nowNs < m_firstReportNs) m_firstReportNs = nowNs;
+        if (m_cleanSinceNs >= 0 && nowNs < m_cleanSinceNs) m_cleanSinceNs = nowNs;
         if (m_firstReportNs < 0) m_firstReportNs = nowNs;
         const bool starting = nowNs - m_firstReportNs < m_cfg.startupGraceNs;
         const uint32_t hardFloor =
@@ -129,12 +150,31 @@ public:
         // it, so the next flood starts the recovery ladder at the cheap rung again; the pair
         // the last dip latched is what the climb reads, so an episode that is over still pays
         // for the dips it took.
+        const double safeLoss = std::isfinite(lossRate) ? std::max(0.0, lossRate) : 0.0;
+        if (safeLoss >= kSignificantLossRate) {
+            if (m_lossConsec < 1000) ++m_lossConsec;
+        } else {
+            m_lossConsec = 0;
+        }
+        m_dipLossEma = m_dipLossEma * (1.0 - kDipLossEmaAlpha) + safeLoss * kDipLossEmaAlpha;
+        const bool lossClean = safeLoss < kSignificantLossRate && m_dipLossEma < kSignificantLossRate;
+        const bool significantLoss =
+            (safeLoss >= kSignificantLossRate && m_lossConsec >= 2) || m_dipLossEma >= kSignificantLossRate;
         if (measured && queueMs < climbUnder) {
             m_lastDipQueueMs = 0;
             m_episodeDips = 0;
+            if (m_cleanSinceNs < 0) m_cleanSinceNs = nowNs;
+            if (nowNs - m_cleanSinceNs >= kCeilingConfirmCleanNs) m_ceilingReady = true;
+        } else if (measured) {
+            m_cleanSinceNs = -1;
+            m_cleanCeilingCycles = 0;
+        }
+        if (!lossClean) {
+            m_cleanCeilingCycles = 0;
+            m_cleanSinceNs = -1;
         }
 
-        // The ceiling only rises after a long clean stretch, so the climb stops just under
+        // The ceiling only rises after a clean stretch, so the climb stops just under
         // the level that failed instead of running back into it every few seconds.
         // "Clean" means no dip at all, not "no dip that was worth recording": a cascade of
         // dips leaves the ceiling timer alone, so a timer measured from the ceiling alone
@@ -142,11 +182,42 @@ public:
         // creeps up risePercent every period whatever the path does (field 2026-11-22:
         // climbed to 114664 at 22:50:36 and to 118104 at 22:51:36 - exactly 1.0300, one climb
         // a minute, with dips still in the log between them).
-        if (m_ceiling && nowNs - m_ceilingNs > ceilingRiseNs && nowNs - m_lastDipNs > ceilingRiseNs) {
-            const uint64_t step = std::max<uint64_t>(uint64_t(m_ceiling) * m_cfg.ceilingRisePercent / 100, 1);
-            const uint64_t raised = uint64_t(m_ceiling) + step;
-            m_ceiling = raised >= targetKbps ? 0 : static_cast<uint32_t>(raised);  // cleared: try the target again
-            m_ceilingNs = nowNs;
+        // P0-4: when the ceiling is depressed (< 70% of target) or already in a zero-loss
+        // recovery streak, 30 s of clean reports (loss < 0.5% && queue < climbUnder)
+        // ramps the ceiling by +10% every 15 s and clears it after 3 consecutive clean cycles.
+        if (m_ceiling) {
+            const bool cleanNow = measured && queueMs < climbUnder && lossClean && m_cleanSinceNs >= 0;
+            const int64_t cleanElapsedNs = cleanNow ? (nowNs - m_cleanSinceNs) : 0;
+            const bool depressedCeiling =
+                uint64_t(m_ceiling) * 100 < uint64_t(targetKbps) * kZeroLossDepressedPct ||
+                m_cleanCeilingCycles > 0;
+            const int64_t zeroLossStepWaitNs =
+                m_cleanCeilingCycles == 0 ? kZeroLossCleanStartNs : kZeroLossStepNs;
+            const bool zeroLossAccel =
+                depressedCeiling && cleanNow && cleanElapsedNs >= kZeroLossCleanStartNs &&
+                nowNs - m_ceilingNs >= zeroLossStepWaitNs &&
+                nowNs - m_lastDipNs >= kZeroLossCleanStartNs;
+            if (zeroLossAccel) {
+                ++m_cleanCeilingCycles;
+                // QG-1 (r32): the third clean cycle used to snap m_ceiling straight to 0
+                // (full target). That one jump can overshoot a path the ceiling was
+                // recording, so keep raising it by the step percentage on that cycle too
+                // and let the reach check below clear it once it has actually reached the
+                // target. The clear cycle steps by 20% instead of 10% so a depressed
+                // ceiling still recovers inside the 5-minute P0-4 floor-recovery budget.
+                const uint32_t stepPct =
+                    m_cleanCeilingCycles >= kZeroLossClearCycles ? kZeroLossClearStepPercent : kZeroLossStepPercent;
+                const uint64_t step = std::max<uint64_t>(uint64_t(m_ceiling) * stepPct / 100, 1);
+                const uint64_t raised = uint64_t(m_ceiling) + step;
+                m_ceiling = raised >= targetKbps ? 0 : static_cast<uint32_t>(raised);
+                if (!m_ceiling) m_cleanCeilingCycles = 0;
+                m_ceilingNs = nowNs;
+            } else if (nowNs - m_ceilingNs > ceilingRiseNs && nowNs - m_lastDipNs > ceilingRiseNs) {
+                const uint64_t step = std::max<uint64_t>(uint64_t(m_ceiling) * m_cfg.ceilingRisePercent / 100, 1);
+                const uint64_t raised = uint64_t(m_ceiling) + step;
+                m_ceiling = raised >= targetKbps ? 0 : static_cast<uint32_t>(raised);  // cleared: try the target again
+                m_ceilingNs = nowNs;
+            }
         }
 
         const auto dip = [&](uint32_t permille, bool congestion) {
@@ -163,6 +234,9 @@ public:
             const uint32_t base = m_cap ? m_cap : targetKbps;
             const uint32_t next =
                 std::max<uint32_t>(static_cast<uint32_t>(uint64_t(base) * permille / 1000), hardFloor);
+            // No-op dip: at the hard floor there is no rate reduction to report, and
+            // this must return before touching the ceiling bookkeeping below.
+            if (next >= base) return false;
             // The level that failed is the new ceiling: climbing straight back to it is what
             // made the stream pump between two levels every few seconds. Only a fresh episode
             // counts - while the queue from the last dip is still draining, every 400 ms looks
@@ -175,10 +249,31 @@ public:
             // walked the rate *down* - the stream sat at 16 Mb/s and could not climb out.
             const bool meaningful = uint64_t(base) > uint64_t(hardFloor) + uint64_t(hardFloor) / 20;
             if (congestion && meaningful && nowNs - m_lastDipNs > 2'000'000'000LL) {
-                m_ceiling = base;
-                m_ceilingNs = nowNs;
+                const uint32_t floorGuard = std::min(targetKbps, hardFloor * 2u);
+                if (m_ceiling == 0) {
+                    m_ceiling = significantLoss ? base : std::max(base, floorGuard);
+                    m_ceilingNs = nowNs;
+                    m_ceilingReady = false;
+                    m_cleanCeilingCycles = 0;
+                } else {
+                    const uint32_t maxDropCeiling =
+                        static_cast<uint32_t>(uint64_t(m_ceiling) * 80 / 100);
+                    const uint32_t minAllowed = std::max(floorGuard, maxDropCeiling);
+                    const bool mildDiscoveryStep = base >= minAllowed;
+                    if (m_ceilingReady || mildDiscoveryStep) {
+                        uint32_t nextCeiling = base;
+                        if (!significantLoss && nextCeiling < m_ceiling) {
+                            nextCeiling = std::max(nextCeiling, minAllowed);
+                        }
+                        if (nextCeiling != m_ceiling) {
+                            m_ceiling = nextCeiling;
+                            m_ceilingNs = nowNs;
+                        }
+                        m_ceilingReady = false;
+                        m_cleanCeilingCycles = 0;
+                    }
+                }
             }
-            if (m_cap && next >= m_cap) return false;  // already at the floor
             m_cap = next;
             m_lastDipNs = nowNs;
             m_lastDipQueueMs = queueMs;  // both dip paths only fire on a measured queue past dipAt
@@ -292,13 +387,6 @@ public:
     }
 
 private:
-    // Where the climb is allowed to stop: just under the last rate that failed.
-    uint32_t AimKbps(uint32_t targetKbps) const {
-        if (!m_ceiling) return targetKbps;
-        const uint32_t under = static_cast<uint32_t>(uint64_t(m_ceiling) * 97 / 100);
-        return std::min(targetKbps, std::max<uint32_t>(under, 2000u));
-    }
-
     QueueGuardConfig m_cfg{};
     uint32_t m_cap = 0;
     uint32_t m_ceiling = 0;    // the rate that last caused a dip; 0 = unknown
@@ -311,7 +399,44 @@ private:
     uint32_t m_episodeDips = 0;    // how many dips the current episode has taken; 0 = none
     int64_t m_recoverWaitNs = 0;   // how long the climb waits after the last dip of that episode
     uint32_t m_recoverPermille = 0;  // the step the climbs use on the way back
+    int64_t m_cleanSinceNs = -1;
+    bool m_ceilingReady = false;
+    uint32_t m_cleanCeilingCycles = 0;
+    int m_lossConsec = 0;
+    double m_dipLossEma = 0.0;
+
+    static constexpr double kSignificantLossRate = 0.005;
+    static constexpr double kDipLossEmaAlpha = 0.2;
+    static constexpr int64_t kCeilingConfirmCleanNs = 10'000'000'000LL;
+    static constexpr int64_t kZeroLossCleanStartNs = 30'000'000'000LL;
+    static constexpr int64_t kZeroLossStepNs = 15'000'000'000LL;
+    static constexpr uint32_t kZeroLossStepPercent = 10;
+    // QG-1 (r32): the cycle that reaches the clear threshold keeps stepping instead of
+    // snapping m_ceiling to 0; the reach check (raised >= targetKbps) clears it. The
+    // clear cycle steps at this percent so a depressed ceiling still recovers inside the
+    // 5-minute P0-4 budget. Keeping kZeroLossClearCycles == 3 means the old snap would
+    // have fired on this cycle; the step percent is the only behavior change.
+    static constexpr uint32_t kZeroLossClearStepPercent = 20;
+    static constexpr uint32_t kZeroLossClearCycles = 3;
+    static constexpr uint32_t kZeroLossDepressedPct = 70;
 };
+
+// Rebase a frame's encode timestamps to the actual wire-dispatch moment right before
+// VideoSender::Send(), excluding post-encode PC-internal delays (WaitForMotionField,
+// sendWait, and packetizer sendBacklog) from HMD downlink/DelayTracker while preserving
+// the original encode duration (pcEncodeEndNs - pcEncodeStartNs) and pcSubmitNs.
+inline void RebaseFrameTimestampsForSend(int64_t& pcEncodeStartNs, int64_t& pcEncodeEndNs,
+                                         int64_t pcSendStartNs, int64_t sendBacklogNs) {
+    if (pcEncodeEndNs <= 0 || pcSendStartNs <= 0) return;
+    constexpr int64_t kMaxBacklogBiasNs = 500'000'000LL;
+    const int64_t clampedBacklogNs = std::clamp<int64_t>(sendBacklogNs, 0, kMaxBacklogBiasNs);
+    const int64_t wireRefNs = std::max(pcEncodeEndNs, pcSendStartNs + clampedBacklogNs);
+    if (pcEncodeStartNs > 0) {
+        const int64_t encodeDurNs = std::max<int64_t>(0, pcEncodeEndNs - pcEncodeStartNs);
+        pcEncodeStartNs = wireRefNs - encodeDurNs;
+    }
+    pcEncodeEndNs = wireRefNs;
+}
 
 }  // namespace rc
 

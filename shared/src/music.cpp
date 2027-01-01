@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 
 namespace rc {
 
@@ -39,15 +40,44 @@ bool OggOpusReader::Open(TrackData data) {
     // The last page's granule position is the track's length, pre-skip included.
     const auto& d = *m_data;
     for (size_t at = d.size() >= 27 ? d.size() - 27 : 0;; at--) {
-        if (IsPage(d, at)) {
+        // Round 14 P0-4: only a real Ogg page header counts, not "OggS" bytes that merely
+        // appear inside a packet payload; and its segment table must fit the file, or a
+        // page claimed by garbage would let the body/size arithmetic below run off the end.
+        if (IsPage(d, at) && d[at + 4] == 0) {
+            const uint8_t segs = d[at + 26];
+            const size_t bodyAt = at + 27 + segs;
+            if (bodyAt > d.size()) {
+                if (at == 0) return false;
+                continue;
+            }
+            size_t body = 0;
+            for (int i = 0; i < segs; i++) body += d[at + 27 + i];
+            if (body > d.size() - bodyAt) {
+                if (at == 0) return false;
+                continue;
+            }
             // A54: a granule of 0xFFFFFFFFFFFFFFFF is Ogg's "-1", meaning no packet ends on
             // this page. A truncated file can leave that on the final page; taking it as a
             // length gave m_total == 0, so Read() stopped immediately and the track never
             // played at all. Fall back to the previous page that does close a packet.
             const uint64_t granule = Le64(&d[at + 6]);
             if (granule != ~uint64_t(0)) {
-                m_total = std::max<int64_t>(0, int64_t(granule) - m_skip);
-                break;
+                // Round 14 P0-4: a corrupt granule can have the high bit set, so the old
+                // int64_t(granule) - m_skip overflowed into a huge or negative length.
+                // Reject only what cannot be a length at all. Round 15: the file-size
+                // bound tried here (frames <= size * 8) was inverted -- it holds only at
+                // >= 48 kbps, so lower-bitrate Opus had its last page read as corrupt and
+                // got truncated to bitrate/48000 of its real duration. Pseudo-pages are
+                // already rejected by the version and segment-table checks above.
+                // The bound is on the granule itself, not on granule - skip: with the usual
+                // preSkip of 312, a granule of exactly 2^63 subtracts down to just under
+                // INT64_MAX and would otherwise be accepted as a real length.
+                const uint64_t skip = uint64_t(std::max(0, m_skip));
+                if (granule <= uint64_t(std::numeric_limits<int64_t>::max())) {
+                    m_total = int64_t(granule > skip ? granule - skip : 0);
+                    break;
+                }
+                // Granule too large to be a length: keep walking back to an earlier page.
             }
         }
         if (at == 0) return false;
@@ -144,8 +174,17 @@ MusicMixer::Voice* MusicMixer::Start(float fadeSeconds) {
         if (!voice) return nullptr;
     }
     // A track that doesn't open is skipped, not retried forever.
-    for (size_t tries = 0; tries < m_tracks.size(); tries++) {
-        const int track = NextTrack();
+    // Round 14 P1-5: walk every track index exactly once. NextTrack() re-randomises over the
+    // whole list on every call, so with a broken library it could draw the same bad track
+    // again and again and never reach the good one.
+    const int count = int(m_tracks.size());
+    if (count <= 0) {
+        voice->alive = false;
+        return nullptr;
+    }
+    const int base = NextTrack();
+    for (int tries = 0; tries < count; tries++) {
+        const int track = (base + tries) % count;
         m_lastTrack = track;
         if (voice->reader.Open(m_tracks[size_t(track)])) {
             voice->alive = true;
@@ -159,6 +198,9 @@ MusicMixer::Voice* MusicMixer::Start(float fadeSeconds) {
 }
 
 void MusicMixer::Render(int16_t* out, int frames) {
+    // Round 14 P2-3: the audio callback can legitimately pass a null buffer or a
+    // non-positive frame count (device paused / unusual period); memset would fault.
+    if (!out || frames <= 0) return;
     std::memset(out, 0, size_t(frames) * 2 * sizeof(int16_t));
     std::unique_lock lock(m_mutex, std::try_to_lock);
     if (!lock.owns_lock()) return;  // tracks are being swapped in: a moment of silence
@@ -181,7 +223,14 @@ void MusicMixer::Render(int16_t* out, int frames) {
                 Voice* ending = m_current;
                 // Start may have to reuse a voice; it never takes the current one.
                 m_current = Start(kCrossfadeSeconds);
-                ending->rate = -std::max(ending->level, 0.01f) / float(std::max<int64_t>(left, 1));
+                // Round 14 P1-5 (2): a track shorter than the crossfade window entered this
+                // branch on its very first frame, while ending->level was still 0 (no samples
+                // mixed yet). A negative rate then killed it before it ever became audible
+                // (the "rate < 0 && level <= 0" check below). The fade-out slope must be
+                // positive even when level is 0: only fade out what has actually faded in.
+                if (ending->level > 0.f) {
+                    ending->rate = -std::max(ending->level, 0.01f) / float(std::max<int64_t>(left, 1));
+                }
             }
         }
     }

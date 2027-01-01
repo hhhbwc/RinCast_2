@@ -46,10 +46,12 @@ class CAdapterCommon :
 
         PCSimpleAudioSampleHW   m_pHW;                  // Virtual Simple Audio Sample HW object
         PPORTCLSETWHELPER       m_pPortClsEtwHelper;
+        KSPIN_LOCK              m_EtwHelperLock;
 
         static LONG             m_AdapterInstances;     // # of adapter objects.
 
-        DWORD                   m_dwIdleRequests;
+        LONG                    m_dwIdleRequests;
+        KMUTEX                  m_IdlePowerLock;
 
     public:
         //=====================================================================
@@ -392,6 +394,8 @@ Return Value:
     CAdapterCommon *p = new(PoolFlags, MINADAPTER_POOLTAG) CAdapterCommon(UnknownOuter);
     if (p == NULL)
     {
+        // Release the singleton slot so a later attempt can succeed.
+        InterlockedDecrement(&CAdapterCommon::m_AdapterInstances);
         ntStatus = STATUS_INSUFFICIENT_RESOURCES;
         DPF(D_ERROR, ("NewAdapterCommon failed, 0x%x", ntStatus));
         goto Done;
@@ -568,7 +572,10 @@ Return Value:
     m_PowerState            = PowerDeviceD0;
     m_pHW                   = NULL;
     m_pPortClsEtwHelper     = NULL;
+    m_dwIdleRequests        = 0;
 
+    KeInitializeSpinLock(&m_EtwHelperLock);
+    KeInitializeMutex(&m_IdlePowerLock, 1);
     InitializeListHead(&m_SubdeviceCache);
 
     //
@@ -723,30 +730,48 @@ CAdapterCommon::WriteEtwEvent
 {
     NTSTATUS ntStatus = STATUS_SUCCESS;
 
-    if (m_pPortClsEtwHelper)
+    PPORTCLSETWHELPER helper = NULL;
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&m_EtwHelperLock, &oldIrql);
+    helper = m_pPortClsEtwHelper;
+    if (helper)
     {
-        ntStatus = m_pPortClsEtwHelper->MiniportWriteEtwEvent( miniportEventType, ullData1, ullData2, ullData3, ullData4) ;
+        helper->AddRef();
+    }
+    KeReleaseSpinLock(&m_EtwHelperLock, oldIrql);
+
+    if (helper)
+    {
+        ntStatus = helper->MiniportWriteEtwEvent( miniportEventType, ullData1, ullData2, ullData3, ullData4) ;
+        helper->Release();
     }
     return ntStatus;
 } // WriteEtwEvent
 
 //=============================================================================
-#pragma code_seg("PAGE")
+#pragma code_seg()
 STDMETHODIMP_(void)
 CAdapterCommon::SetEtwHelper
 ( 
     PPORTCLSETWHELPER _pPortClsEtwHelper
 )
 {
-    PAGED_CODE();
-    
-    SAFE_RELEASE(m_pPortClsEtwHelper);
+    PPORTCLSETWHELPER oldHelper = NULL;
+    KIRQL oldIrql;
 
-    m_pPortClsEtwHelper = _pPortClsEtwHelper;
-
-    if (m_pPortClsEtwHelper)
+    if (_pPortClsEtwHelper)
     {
-        m_pPortClsEtwHelper->AddRef();
+        _pPortClsEtwHelper->AddRef();
+    }
+
+    KeAcquireSpinLock(&m_EtwHelperLock, &oldIrql);
+    oldHelper = m_pPortClsEtwHelper;
+    m_pPortClsEtwHelper = _pPortClsEtwHelper;
+    KeReleaseSpinLock(&m_EtwHelperLock, oldIrql);
+
+    if (oldHelper)
+    {
+        oldHelper->Release();
     }
 } // SetEtwHelper
 
@@ -1660,7 +1685,7 @@ Return Value:
                 );
         }
 
-        if (OutPortInterface)
+        if (NT_SUCCESS(ntStatus) && OutPortInterface)
         {
             ntStatus = 
                 port->QueryInterface
@@ -1670,7 +1695,7 @@ Return Value:
                 );
         }
 
-        if (OutMiniportUnknown)
+        if (NT_SUCCESS(ntStatus) && OutMiniportUnknown)
         {
             ntStatus = 
                 miniport->QueryInterface
@@ -1905,7 +1930,7 @@ Return Value:
                     }
                     break;
                 case CONNECTIONTYPE_WAVE_OUTPUT:
-                    ntStatus =
+                    ntStatus2 =
                         unregisterPhysicalConnection->UnregisterPhysicalConnection(
                             m_pDeviceObject,
                             UnknownWave,
@@ -2180,6 +2205,10 @@ CAdapterCommon::InstallEndpointFilters
         }
     }
 
+    // Preserve a topology installation failure; the wave lookup below must not
+    // overwrite it.
+    NTSTATUS ntStatusTopology = ntStatus;
+
     ntStatus = GetCachedSubdevice(MiniportPair->WaveName, &unknownWave, &unknownMiniWave);
     if (!NT_SUCCESS(ntStatus) || NULL == unknownWave || NULL == unknownMiniWave)
     {
@@ -2222,6 +2251,11 @@ CAdapterCommon::InstallEndpointFilters
             unknownWave,
             MiniportPair->PhysicalConnections,
             MiniportPair->PhysicalConnectionCount);
+    }
+
+    if (NT_SUCCESS(ntStatus) && !NT_SUCCESS(ntStatusTopology))
+    {
+        ntStatus = ntStatusTopology;
     }
 
     if (NT_SUCCESS(ntStatus))
@@ -2424,13 +2458,21 @@ CAdapterCommon::SetIdlePowerManagement
 
     if (NT_SUCCESS(ntStatus))
     {
+        // Serialize the counter transitions together with the PortCls calls so
+        // concurrent enable/disable requests cannot underflow the count or
+        // call SetIdlePowerManagement() out of order. KMUTEX keeps the wait at
+        // PASSIVE_LEVEL as required by IPortClsPower::SetIdlePowerManagement.
+        KeWaitForSingleObject(&m_IdlePowerLock, Executive, KernelMode, FALSE, NULL);
+
         if (bEnabled)
         {
-            m_dwIdleRequests--;
-
-            if (0 == m_dwIdleRequests)
+            if (m_dwIdleRequests > 0)
             {
-                pPortClsPower->SetIdlePowerManagement(m_pDeviceObject, TRUE);
+                m_dwIdleRequests--;
+                if (0 == m_dwIdleRequests)
+                {
+                    pPortClsPower->SetIdlePowerManagement(m_pDeviceObject, TRUE);
+                }
             }
         }
         else
@@ -2439,9 +2481,10 @@ CAdapterCommon::SetIdlePowerManagement
             {
                 pPortClsPower->SetIdlePowerManagement(m_pDeviceObject, FALSE);
             }
-
             m_dwIdleRequests++;
         }
+
+        KeReleaseMutex(&m_IdlePowerLock, FALSE);
     }
 
     SAFE_RELEASE(pUnknown);
@@ -2635,14 +2678,14 @@ Return Value:
 
         // Open the currently enumerated source key
         ntStatus = ZwOpenKey(&hCurrentSourceKey, KEY_READ, &hCurrentSourceKeyAttributes);
-        IF_FAILED_ACTION_JUMP(ntStatus, ZwClose(hCurrentSourceKey), loop_exit);
+        IF_FAILED_JUMP(ntStatus, loop_exit);
 
         // Initialize attributes to create the new destination key
         InitializeObjectAttributes(&hNewDestinationKeyAttributes, &strKeyName, OBJ_KERNEL_HANDLE, _hDestinationKey, NULL);
 
         // Create the key at the destination
         ntStatus = ZwCreateKey(&hNewDestinationKey, KEY_WRITE, &hNewDestinationKeyAttributes, 0, NULL, REG_OPTION_NON_VOLATILE, &ulDisposition);
-        IF_FAILED_ACTION_JUMP(ntStatus, ZwClose(hCurrentSourceKey), loop_exit);
+        IF_FAILED_JUMP(ntStatus, loop_exit);
 
         // Now copy the contents of the currently enumerated key to the destination
         ntStatus = CopyRegistryKey(hCurrentSourceKey, hNewDestinationKey, TRUE);
@@ -2660,12 +2703,14 @@ Return Value:
         if (hCurrentSourceKey)
         {
             ZwClose(hCurrentSourceKey);
+            hCurrentSourceKey = NULL;
         }
 
         // Close the new destination key
         if (hNewDestinationKey)
         {
             ZwClose(hNewDestinationKey);
+            hNewDestinationKey = NULL;
         }
 
         // Bail if anything failed
@@ -2747,6 +2792,7 @@ Return Value:
         &KSCATEGORY_AUDIO,
         &referenceString,
         &TemplateSymbolicLinkName);
+    IF_FAILED_JUMP(ntStatus, Exit);
 
     // Open the template device interface's registry key path
     ntStatus = IoOpenDeviceInterfaceRegistryKey(&TemplateSymbolicLinkName, GENERIC_READ, &hTemplateDeviceInterfaceParametersKey);

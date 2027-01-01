@@ -433,14 +433,28 @@ DesktopCapture::Result DesktopCapture::Capture(UINT timeoutMs) {
     resource.Reset();
     const HRESULT releaseHr = m_dup->ReleaseFrame();
     if (releaseHr == DXGI_ERROR_ACCESS_LOST || releaseHr == DXGI_ERROR_INVALID_CALL) {
-        m_dup.Reset();
-        if (!changed || !m_haveDesktop) {
-            m_haveDesktop = false;
-            m_desktopSrv.Reset();
-            m_desktop.Reset();
-            m_cursorVisible = false;
-            return FAILED(m_device->GetDeviceRemovedReason()) ? Result::Error : Result::Lost;
+        const HRESULT remHr = m_device->GetDeviceRemovedReason();
+        if (FAILED(remHr)) {
+            RC_LOGW("DesktopCapture %s: ReleaseFrame lost (%s), deviceRemoved=%s", m_monitor.id.c_str(),
+                    HResultString(releaseHr).c_str(), HResultString(remHr).c_str());
         }
+        m_haveDesktop = false;
+        m_dup.Reset();
+        m_desktopSrv.Reset();
+        m_desktop.Reset();
+        m_cursorVisible = false;
+        return FAILED(remHr) ? Result::Error : Result::Lost;
+    }
+    if (FAILED(releaseHr)) {
+        const HRESULT remHr = m_device->GetDeviceRemovedReason();
+        RC_LOGW("DesktopCapture %s: ReleaseFrame error=%s deviceRemoved=%s", m_monitor.id.c_str(),
+                HResultString(releaseHr).c_str(), HResultString(remHr).c_str());
+        m_haveDesktop = false;
+        m_dup.Reset();
+        m_desktopSrv.Reset();
+        m_desktop.Reset();
+        m_cursorVisible = false;
+        return FAILED(remHr) ? Result::Error : Result::Lost;
     }
     if (!changed || !m_haveDesktop) return Result::NoChange;
     Compose();

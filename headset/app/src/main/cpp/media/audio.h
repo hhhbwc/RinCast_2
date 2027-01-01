@@ -262,13 +262,18 @@ class AudioPlayer {
     bool StartLocked();
     void ConfigureJitterLocked();
     void StopLocked();
+    void RestartWorker();
 #ifdef __ANDROID__
+    AAudioStream* OpenAndStartStream(bool lowLatencyPath, bool driftSmoothEnabled,
+                                     const std::atomic<bool>* stopRequested, int32_t* outInitialXRuns);
     static aaudio_data_callback_result_t Callback(AAudioStream*, void* user, void* audio, int32_t frames);
     static void ErrorCallback(AAudioStream*, void* user, aaudio_result_t error);
     AAudioStream* m_stream = nullptr;
     int32_t m_lastXRunCount = 0;
 #else
-    void Run();
+    void* OpenAndStartStream(bool lowLatencyPath, bool driftSmoothEnabled,
+                             const std::atomic<bool>* stopRequested, int32_t* outInitialXRuns);
+    void Run(void* stream);
     void* m_stream = nullptr;  // pa_simple
     std::thread m_thread;
     std::atomic<bool> m_running{false};
@@ -285,6 +290,11 @@ class AudioPlayer {
     float m_monFade = 0.f;
     std::atomic<bool> m_restart{false};
     std::atomic<bool> m_enabled{false};
+    std::atomic<bool> m_restarting{false};
+    std::atomic<bool> m_stopRequested{false};
+    std::thread m_restartThread;
+    // Lock order: m_restartJoinMutex may be held while acquiring m_mutex, never the reverse.
+    std::mutex m_restartJoinMutex;
     AudioRestartBackoff m_recovery{500'000'000LL, 5'000'000'000LL};
     bool m_lowLatencyPath = false;
     AudioAvSyncController m_avSync;
@@ -339,6 +349,9 @@ class MicCapture {
     int NoiseSuppression() const { return m_noiseSuppression.load(std::memory_order_relaxed); }
     // Lock-free local sidetone target (must outlive active capture or be cleared before destruction).
     void SetMonitorPlayer(AudioPlayer* player) { m_monitorTarget.store(player, std::memory_order_release); }
+    bool MonitoringPlayer(const AudioPlayer* player) const {
+        return m_monitorTarget.load(std::memory_order_acquire) == player;
+    }
 
    private:
     bool StartImpl(PacketSink sink);
@@ -368,7 +381,7 @@ class MicCapture {
     std::atomic<int> m_diagLevelPeak{0};  // loudest sample sent since the last 10 s line
     int64_t m_lastDiagNs = 0;
 #else
-    void Run();
+    void Run(void* stream);
     void* m_stream = nullptr;  // pa_simple
     std::thread m_thread;
     std::atomic<bool> m_running{false};

@@ -348,7 +348,7 @@ in vec2 vUv;
 out vec4 oColor;
 float gsrTap(int ix, int iy, int iMin, int iMax, int jMin, int jMax) {
     vec2 uv = (vec2(float(clamp(ix, iMin, iMax)), float(clamp(iy, jMin, jMax))) + 0.5) * uInvTexSize;
-    return texture(uTex, uv).g;
+    return dot(texture(uTex, uv).rgb, vec3(0.2126, 0.7152, 0.0722));
 }
 void main() {
     const float edgeThreshold = 8.0 / 255.0;
@@ -405,7 +405,7 @@ void main() {
         vec2 pl = imgCoord - imgCoordPixel;
         int px = int(imgCoordPixel.x);
         int py = int(imgCoordPixel.y);
-        float c = col.g;
+        float c = dot(col, vec3(0.2126, 0.7152, 0.0722));
         float ly = gsrTap(px, py, iMin, iMax, jMin, jMax);
         float lz = gsrTap(px, py - 1, iMin, iMax, jMin, jMax);
         float edgeVote = abs(lz - ly) + abs(c - ly) + abs(c - lz);
@@ -637,7 +637,7 @@ void main() {
     uv.x = clamp(uv.x, eye * 0.5 + uHalfTexel.x, 0.5 + eye * 0.5 - uHalfTexel.x);
     uv.y = clamp(uv.y, uHalfTexel.y, 1.0 - uHalfTexel.y);
     mediump vec3 g = uSharpen > 0.001
-        ? ApplyCas2D(uTex, vec2(uv.x, 1.0 - uv.y), uInvTexSize, uSharpen * foveaWeight)
+        ? ApplyCas2D(uTex, vec2(uv.x, 1.0 - uv.y), uInvTexSize, uSharpen * foveaWeight * damp)
         : texture(uTex, vec2(uv.x, 1.0 - uv.y)).rgb;
     g = ColorGrade(g);
     oColor = vec4(ToLayer(g), 1.0);
@@ -706,7 +706,7 @@ void main() {
         foveaWeight = smoothstep(0.0, 0.015, min(dIn.x, dIn.y));
     }
     mediump vec3 g = uSharpen > 0.001
-        ? ApplyCasExtAt(sampleUv, casLo, casHi, uInvTexSize, uSharpen * foveaWeight)
+        ? ApplyCasExtAt(sampleUv, casLo, casHi, uInvTexSize, uSharpen * foveaWeight * damp)
         : texture(uTex, sampleUv).rgb;
     g = ColorGrade(g);
     g = ApplyFoveaDebug(vec2(vUv.x, 1.0 - vUv.y), step(0.5, vUv.x), g);
@@ -761,6 +761,19 @@ void SceneRenderer::Shutdown() {
     m_blitExtGsrReady = false;
     m_externalMovedReady = false;
     ClearExternal();
+    m_panel2D.Reset();
+    m_panelExt.Reset();
+    m_beam.Reset();
+    m_dot.Reset();
+    m_blitExt.Reset();
+    m_blitExtMono.Reset();
+    m_blit2D.Reset();
+    m_blitExtGamma.Reset();
+    m_blitExtGsr.Reset();
+    m_gsr.Reset();
+    m_kept.Reset();
+    m_keptMoved.Reset();
+    m_externalMoved.Reset();
 }
 
 bool SceneRenderer::Init(bool srgbSwapchain) {
@@ -786,9 +799,23 @@ bool SceneRenderer::Init(bool srgbSwapchain) {
     GLint maxTexSize = 4096;
     glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maxTexSize);
     m_maxTexSize = maxTexSize > 0 ? maxTexSize : 4096;
+    // r17: ±0.5 LSB triangular dither (highp IGN in gamma space) on 8-bit swapchains so
+    // 10-bit video gradients do not band at the final GL_SRGB8_ALPHA8 / GL_RGBA8 write;
+    // exact black/white stay pinned. Gate off when a 10-bit/float swapchain is enabled.
+    const std::string dither8 =
+        "uniform highp vec2 uDitherOffset;\n"
+        "float RcIgn(highp vec2 p) { return fract(52.9829189 * fract(dot(p, highp vec2(0.06711056, 0.00583715)))); }\n"
+        "vec3 RcDither8(vec3 g) {\n"
+        "    g = clamp(g, 0.0, 1.0);\n"
+        "    highp float r1 = RcIgn(gl_FragCoord.xy + uDitherOffset);\n"
+        "    highp float r2 = RcIgn(gl_FragCoord.xy + highp vec2(17.0, 59.0) + uDitherOffset);\n"
+        "    highp float tri = (r1 + r2 - 1.0) * (0.5 / 255.0);\n"
+        "    highp vec3 mask = step(highp vec3(1e-5), g) * step(g, highp vec3(1.0 - 1e-5));\n"
+        "    return clamp(g + vec3(tri) * mask, 0.0, 1.0);\n"
+        "}\n";
     const std::string toLayer = (!srgbSwapchain || m_rawSrgbWrites)
-        ? "vec3 ToLayer(vec3 g) { return clamp(g, 0.0, 1.0); }\n"
-        : "vec3 ToLayer(vec3 g) { g = clamp(g, 0.0, 1.0); return mix(g / 12.92, pow(max((g + 0.055) / 1.055, vec3(1e-6)), vec3(2.4)), step(0.04045, g)); }\n";
+        ? (dither8 + "vec3 ToLayer(vec3 g) { return RcDither8(g); }\n")
+        : (dither8 + "vec3 ToLayer(vec3 g) { g = RcDither8(g); return mix(g / 12.92, pow(max((g + 0.055) / 1.055, vec3(1e-6)), vec3(2.4)), step(0.04045, g)); }\n");
     const std::string ext = "#extension GL_OES_EGL_image_external_essl3 : require\n";
     const std::string blitExt = ext + toLayer + kColorGradeFs + kCasExtFs + kFoveateFs + kBlitExtFs;
     const std::string blitExtGamma = ext + kFoveateFs + kBlitExtGammaFs;
@@ -947,6 +974,7 @@ void SceneRenderer::BlitExternal(GLuint dstFbo, GLuint texture, int width, int h
     DiscardTarget();
     RawSrgbWrites raw(m_rawSrgbWrites);
     m_blitExt.Use();
+    BindDitherOffset(m_blitExt);
     glUniform4f(m_blitExt.Uniform("uRect"), u0, v0, u1, v1);
     glUniform4fv(m_blitExt.Uniform("uCrop"), 1, crop ? crop : kFull);
     SetFoveation(m_blitExt, foveation, m_foveaDebug);
@@ -974,6 +1002,7 @@ void SceneRenderer::BlitExternalMono(GLuint dstFbo, GLuint texture, int width, i
     DiscardTarget();
     RawSrgbWrites raw(m_rawSrgbWrites);
     m_blitExtMono.Use();
+    BindDitherOffset(m_blitExtMono);
     glUniform4f(m_blitExtMono.Uniform("uRect"), u0, v0, u1, v1);
     glUniform4fv(m_blitExtMono.Uniform("uCrop"), 1, crop ? crop : kFull);
     const float tw = srcWidth > 0 ? float(srcWidth) : float(width);
@@ -998,6 +1027,7 @@ void SceneRenderer::BlitExternalUpscaled(GLuint dstFbo, GLuint texture, int dstW
     DiscardTarget();
     RawSrgbWrites raw(m_rawSrgbWrites);
     m_blitExtGsr.Use();
+    BindDitherOffset(m_blitExtGsr);
     glUniform4f(m_blitExtGsr.Uniform("uRect"), u0, v0, u1, v1);
     glUniform4fv(m_blitExtGsr.Uniform("uCrop"), 1, crop ? crop : kFull);
     SetFoveation(m_blitExtGsr, foveation, m_foveaDebug);
@@ -1119,6 +1149,7 @@ void SceneRenderer::DrawKeptUpscaled(GLuint dstFbo, int dstW, int dstH, float u0
     DiscardTarget();
     RawSrgbWrites raw(m_rawSrgbWrites);
     m_gsr.Use();
+    BindDitherOffset(m_gsr);
     glUniform4f(m_gsr.Uniform("uRect"), u0, v0, u1, v1);
     glUniform4f(m_gsr.Uniform("uViewport"), 1.f / m_gsrWidth, 1.f / m_gsrHeight, float(m_gsrWidth), float(m_gsrHeight));
     glUniform1i(m_gsr.Uniform("uFoveated"), m_keptFoveated ? 1 : 0);
@@ -1146,6 +1177,7 @@ void SceneRenderer::DrawKept(GLuint dstFbo, int dstW, int dstH) {
     DiscardTarget();
     RawSrgbWrites raw(m_rawSrgbWrites);
     m_kept.Use();
+    BindDitherOffset(m_kept);
     glUniform4f(m_kept.Uniform("uRect"), 0, 0, 1, 1);
     SetFoveation(m_kept, m_keptFoveated ? &m_keptFoveation : nullptr);
     glUniform2f(m_kept.Uniform("uInvTexSize"), m_gsrWidth > 0 ? 1.f / m_gsrWidth : 0.f, m_gsrHeight > 0 ? 1.f / m_gsrHeight : 0.f);
@@ -1169,6 +1201,7 @@ bool SceneRenderer::DrawKeptMoved(GLuint dstFbo, int dstW, int dstH, float scale
     glDisable(GL_BLEND);
     glDisable(GL_DEPTH_TEST);
     m_keptMoved.Use();
+    BindDitherOffset(m_keptMoved);
     glUniform4f(m_keptMoved.Uniform("uRect"), u0, v0, u1, v1);
     SetFoveation(m_keptMoved, m_keptFoveated ? &m_keptFoveation : nullptr);
     glUniform2f(m_keptMoved.Uniform("uInvTexSize"), m_gsrWidth > 0 ? 1.f / m_gsrWidth : 0.f, m_gsrHeight > 0 ? 1.f / m_gsrHeight : 0.f);
@@ -1221,6 +1254,7 @@ bool SceneRenderer::DrawExternalMoved(GLuint dstFbo, int dstW, int dstH, float s
     glDisable(GL_BLEND);
     glDisable(GL_DEPTH_TEST);
     m_externalMoved.Use();
+    BindDitherOffset(m_externalMoved);
     glUniform4f(m_externalMoved.Uniform("uRect"), u0, v0, u1, v1);
     glUniform4fv(m_externalMoved.Uniform("uCrop"), 1, m_externalCrop);
     SetFoveation(m_externalMoved, m_externalFoveated ? &m_externalFoveation : nullptr, m_foveaDebug);
@@ -1287,27 +1321,6 @@ void SceneRenderer::UploadMotion(const int8_t* grid, int width, int height) {
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RG, GL_UNSIGNED_BYTE, m_motionUpload.data());
     glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-}
-
-// The same, faded: premultiplied canvas times `alpha` over cleared black, for a window that is
-// a compositor layer while it fades in or out.
-void SceneRenderer::Blit2DAlpha(GLuint texture, int width, int height, float alpha) {
-    glViewport(0, 0, width, height);
-    glDisable(GL_SCISSOR_TEST);
-    glDisable(GL_DEPTH_TEST);
-    glClearColor(0, 0, 0, 0);
-    glClear(GL_COLOR_BUFFER_BIT);
-    glEnable(GL_BLEND);
-    glBlendColor(0, 0, 0, alpha);
-    glBlendFunc(GL_CONSTANT_ALPHA, GL_ONE_MINUS_CONSTANT_ALPHA);
-    m_blit2D.Use();
-    glUniform4f(m_blit2D.Uniform("uRect"), 0, 0, 1, 1);
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, texture);
-    glUniform1i(m_blit2D.Uniform("uTex"), 0);
-    glBindVertexArray(EmptyVao());
-    glDrawArrays(GL_TRIANGLES, 0, 3);
-    glDisable(GL_BLEND);
 }
 
 void SceneRenderer::Blit2D(GLuint texture, int width, int height, float u0, float v0, float u1, float v1) {

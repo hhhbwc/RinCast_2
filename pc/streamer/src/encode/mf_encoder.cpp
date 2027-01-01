@@ -31,10 +31,32 @@ namespace rcs {
 
 namespace {
 
+std::atomic<bool> g_mfStarted{false};
+std::mutex g_mfStartMutex;
+
 void EnsureMfStarted() {
-    static bool started = [] { return SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_FULL)); }();
-    (void)started;
+    if (g_mfStarted.load(std::memory_order_acquire)) return;
+    std::lock_guard<std::mutex> lock(g_mfStartMutex);
+    if (g_mfStarted.load(std::memory_order_acquire)) return;
+    // MFStartup only counts as started when it succeeds; a failure leaves the flag clear so
+    // the next call retries instead of the old one-shot static locking the backend out.
+    if (SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_FULL))) {
+        g_mfStarted.store(true, std::memory_order_release);
+    }
 }
+
+// Per-thread MTA COM apartment for the encoder/probe thread. CoInitializeEx is apartment-
+// and thread-scoped: if the calling thread already lives in a different apartment, COM
+// returns RPC_E_CHANGED_MODE and we must neither CoUninitialize nor switch it - the existing
+// apartment stays authoritative. S_OK/S_FALSE both pair with CoUninitialize; the changed-mode
+// failure does not.
+struct MtaComInit {
+    bool own = false;
+    MtaComInit() { own = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)); }
+    ~MtaComInit() { if (own) CoUninitialize(); }
+    MtaComInit(const MtaComInit&) = delete;
+    MtaComInit& operator=(const MtaComInit&) = delete;
+};
 
 GUID Subtype(rc::VideoCodec codec) {
     switch (codec) {
@@ -119,6 +141,7 @@ struct MfSelectionInfo {
 
 ComPtr<IMFTransform> FindEncoder(ID3D11Device* device, rc::VideoCodec codec, bool tenBit,
                                  bool requireExactInputType = false, MfSelectionInfo* sel = nullptr) {
+    MtaComInit com;
     EnsureMfStarted();
     const LUID want = DeviceLuid(device);
     const bool haveWant = (want.LowPart != 0 || want.HighPart != 0);
@@ -185,6 +208,7 @@ class MfEncoder final : public VideoEncoder {
 
     bool Init(ID3D11Device* device, const EncoderConfig& config) override {
         std::lock_guard<std::mutex> lock(m_mutex);
+        MtaComInit com;
         ShutdownLocked();
         EncoderConfig sanitized = config;
         if (!device || !ValidateAndSanitizeEncoderConfig(sanitized)) {
@@ -257,6 +281,10 @@ class MfEncoder final : public VideoEncoder {
                 t->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
                 t->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
                 t->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
+                // Chroma siting: psUV samples each 2x2 block at its centre (0.5, 0.5);
+                // MPEG-2 centre siting matches H.264/HEVC chroma_sample_location_type 1,
+                // instead of the default top-left cosited type 0.
+                t->SetUINT32(MF_MT_VIDEO_CHROMA_SITING, MFVideoChromaSubsampling_MPEG2);
             }
             if (withProfile) {
                 if (m_config.codec == rc::VideoCodec::H264) t->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High);
@@ -299,6 +327,9 @@ class MfEncoder final : public VideoEncoder {
                 t->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
                 t->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
                 t->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
+                // Same centre (MPEG-2) chroma siting as the output type: the converter's
+                // psUV also samples the 2x2 block at its centre (0.5, 0.5).
+                t->SetUINT32(MF_MT_VIDEO_CHROMA_SITING, MFVideoChromaSubsampling_MPEG2);
             }
             return t;
         };
@@ -317,7 +348,7 @@ class MfEncoder final : public VideoEncoder {
         MFT_OUTPUT_STREAM_INFO info{};
         m_transform->GetOutputStreamInfo(0, &info);
         m_providesSamples = (info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)) != 0;
-        m_outputBufferSize = std::max<DWORD>(info.cbSize, m_config.width * m_config.height);
+        m_outputBufferSize = std::max<DWORD>({info.cbSize, m_config.width * m_config.height, 4u * 1024u * 1024u});
 
         m_transform->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
         m_transform->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
@@ -443,6 +474,11 @@ class MfEncoder final : public VideoEncoder {
         m_needInput = 0;
         m_hasEmittedOutput = false;
         m_primingSubmitted = 0;
+        // Re-prime the frame-number sequence after a flush: keeping the old counter would let
+        // the post-recovery priming frames reuse timestamps that collided with the pre-stall
+        // sequence.
+        m_timestamp = 0;
+        m_frameCount = 0;
         m_forceNextKeyframe = true;
     }
 
@@ -553,7 +589,7 @@ class MfEncoder final : public VideoEncoder {
                 m_transform->GetOutputStreamInfo(0, &info);
                 m_providesSamples =
                     (info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)) != 0;
-                m_outputBufferSize = std::max<DWORD>(info.cbSize, m_config.width * m_config.height);
+                m_outputBufferSize = std::max<DWORD>({info.cbSize, m_config.width * m_config.height, 4u * 1024u * 1024u});
                 continue;
             }
             if (FAILED(hr)) {
@@ -650,7 +686,6 @@ bool MfProbe(ID3D11Device* device, EncoderCaps& caps) {
         ComPtr<IMFTransform> mft = FindEncoder(device, codec, true, false);
         return MftSupportsInputSubtype(mft.Get(), codec, MFVideoFormat_P010);
     };
-    caps.backend = "mf";
     caps.h264 = hasEncoder(rc::VideoCodec::H264, false);
     caps.hevc = hasEncoder(rc::VideoCodec::HEVC, false);
     caps.av1 = hasEncoder(rc::VideoCodec::AV1, false);
@@ -658,7 +693,11 @@ bool MfProbe(ID3D11Device* device, EncoderCaps& caps) {
     caps.av110 = caps.av1 && probe10(rc::VideoCodec::AV1);
     caps.maxWidth = 4096;
     caps.maxHeight = 4096;
-    return caps.h264 || caps.hevc || caps.av1;
+    // The MF backend label is only written when an encoder was actually found; a probe that
+    // found nothing leaves caps.backend empty instead of a misleading "mf" tag.
+    if (!(caps.h264 || caps.hevc || caps.av1)) return false;
+    caps.backend = "mf";
+    return true;
 }
 
 std::unique_ptr<VideoEncoder> CreateMfEncoder() { return std::make_unique<MfEncoder>(); }

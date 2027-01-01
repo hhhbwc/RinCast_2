@@ -95,6 +95,7 @@ inline void HandJointsToBones(int hand, const Pose joints[kHandJointCount], Pose
 
 // How closed a finger is, 0 straight to 1 a fist. finger: 1 index, 2 middle, 3 ring, 4 little.
 inline float HandFingerCurl(const Pose joints[kHandJointCount], int finger) {
+    if (finger < 1 || finger > 4) return 0.f;  // 1 index .. 4 little; out of range is not a finger
     using namespace hand_detail;
     const int base = 1 + finger * 5;  // the metacarpal
     float bent = 0;
@@ -103,7 +104,8 @@ inline float HandFingerCurl(const Pose joints[kHandJointCount], int finger) {
         bent += 2 * std::atan2(std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z), std::fabs(d.w));
     }
     constexpr float kFist = 200.f * 3.14159265f / 180.f;
-    return std::clamp(bent / kFist, 0.f, 1.f);
+    // NaN in a joint orientation must not leak out as the grip value.
+    return std::isfinite(bent) ? std::clamp(bent / kFist, 0.f, 1.f) : 0.f;
 }
 
 // The grip button for a tracked hand: closing the three lower fingers.

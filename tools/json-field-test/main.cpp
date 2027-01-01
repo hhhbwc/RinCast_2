@@ -130,6 +130,15 @@ int main() {
     Expect(rcs::Int64Field(cloud, "num", -1) == 123, "A92 int64: a real number passes through");
     Expect(rcs::Int64Field(cloud, "text", -1) == -1, "A92 int64: a string uses the fallback");
     Expect(rcs::Int64Field(j, "huge", -1) == -1, "A92 int64: 1e300 is out of range, not a wrap");
+    // Integer JSON is read as an integer: no double round-trip above 2^53 and up to INT64_MAX.
+    const json bigInts = json::parse(
+        R"({"ns":1800000000123456789,"odd":9007199254740993,"max":9223372036854775807,"min":-9223372036854775807})");
+    Expect(rcs::Int64Field(bigInts, "ns", 0) == 1800000000123456789LL, "A92 int64: ns epoch keeps full precision");
+    Expect(rcs::Int64Field(bigInts, "odd", 0) == 9007199254740993LL, "A92 int64: 2^53+1 keeps its low bit");
+    Expect(rcs::Int64Field(bigInts, "max", 0) == 9223372036854775807LL, "A92 int64: INT64_MAX is accepted");
+    Expect(rcs::Int64Field(bigInts, "min", 0) == -9223372036854775807LL, "A92 int64: large negative is accepted");
+    const json tooBigUnsigned = json::parse(R"({"u":18446744073709551615})");
+    Expect(rcs::Int64Field(tooBigUnsigned, "u", -7) == -7, "A92 int64: uint64 above INT64_MAX uses the fallback");
 
     if (failures) {
         std::printf("\n%d check(s) FAILED\n", failures);

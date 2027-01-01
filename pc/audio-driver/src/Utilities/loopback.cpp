@@ -39,6 +39,13 @@ VOID RinCastLoopbackReset()
 
 VOID RinCastLoopbackWrite(_In_reads_bytes_(Size) const UCHAR* Data, _In_ ULONG Size)
 {
+    // Keep 4-byte frame alignment (48 kHz 16-bit stereo).
+    Size -= Size % 4;
+    if (Size == 0)
+    {
+        return;
+    }
+
     KIRQL irql;
     KeAcquireSpinLock(&g_Lock, &irql);
 
@@ -89,26 +96,34 @@ VOID RinCastLoopbackRead(_Out_writes_bytes_(Size) UCHAR* Data, _In_ ULONG Size)
     ULONG available = min(requestedInBytes, g_Fill);
     available -= available % 4;
     ULONG remaining = available;
+    ULONG totalConsumed = 0;
     INT32* out32 = reinterpret_cast<INT32*>(Data);
-    while (remaining >= 2)
+    while (remaining >= 4)
     {
         const ULONG run = min(remaining, RINCAST_LOOPBACK_BYTES - g_Read);
-        const ULONG sampleCount = run / 2;
+        const ULONG frameCount = run / 4;
+        const ULONG consumed = frameCount * 4;
+        if (consumed == 0)
+        {
+            // Defensive guard: never spin if g_Read is ever unaligned at wrap boundary.
+            break;
+        }
+        const ULONG sampleCount = frameCount * 2;
         const INT16* src16 = reinterpret_cast<const INT16*>(g_Buffer + g_Read);
         for (ULONG i = 0; i < sampleCount; ++i)
         {
             *out32++ = static_cast<INT32>(src16[i]) << 16;
         }
-        const ULONG consumed = sampleCount * 2;
         remaining -= consumed;
+        totalConsumed += consumed;
         g_Read = (g_Read + consumed) % RINCAST_LOOPBACK_BYTES;
     }
-    g_Fill -= available;
+    g_Fill -= totalConsumed;
 
     KeReleaseSpinLock(&g_Lock, irql);
 
     // Underrun: silence.
-    const ULONG writtenBytes = available * 2;
+    const ULONG writtenBytes = totalConsumed * 2;
     if (writtenBytes < Size)
     {
         RtlZeroMemory(Data + writtenBytes, Size - writtenBytes);

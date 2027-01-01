@@ -63,6 +63,7 @@ UNCOVERED_ALLOWLIST = {
     "streamer/src/stream/desktop_stream.cpp": "GPU loop; retry schedule extracted + tested",
     "streamer/src/stream/vr_stream.cpp": "GPU capture/encode loop, hardware-bound",
     "streamer/src/vr/face_share.cpp": "VR bridge payload helpers, static contracts",
+    "streamer/src/vr/playspace_hotkey.cpp": "header tests in streamer-tests; TU is Win32 hook glue",
     "streamer/src/vr/steamvr.cpp": "SteamVR process/file glue",
 }
 

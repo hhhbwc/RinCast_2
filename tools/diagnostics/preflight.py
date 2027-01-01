@@ -42,7 +42,8 @@ def has(p, pattern, flags=0):
 
 def run(cmd, timeout=12, enc="utf-8"):
     try:
-        r = subprocess.run(cmd, capture_output=True, timeout=timeout, shell=True)
+        # R11 E11-04: argv list, no shell. Callers pass only fixed strings and the local repo path.
+        r = subprocess.run(cmd, capture_output=True, timeout=timeout)
         return (r.stdout or b"").decode(enc, errors="replace").strip()
     except (subprocess.SubprocessError, OSError):
         return ""
@@ -111,9 +112,9 @@ def main():
         return "OK" if ok else "MISMATCH"
 
     # ---- A. 仓库与现场 ----
-    head = run('git -C "%s" rev-parse --short HEAD' % repo)
-    branch = run('git -C "%s" branch --show-current' % repo)
-    dirty = run('git -C "%s" status --short' % repo)
+    head = run(["git", "-C", str(repo), "rev-parse", "--short", "HEAD"])
+    branch = run(["git", "-C", str(repo), "branch", "--show-current"])
+    dirty = run(["git", "-C", str(repo), "status", "--short"])
     add("F01", "仓库 HEAD / 分支 / 是否干净",
         {"head": head or "UNKNOWN", "branch": branch or "UNKNOWN",
          "dirty_entries": len(dirty.splitlines()) if dirty else 0},
@@ -313,7 +314,7 @@ def main():
         ping = run_ping(os.environ.get("RINCAST_HEADSET_IP", "192.168.1.100"))
         online = "TTL=" in ping
         unreachable = "无法访问目标" in ping
-        adb = run("adb devices", timeout=8)
+        adb = run(["adb", "devices"], timeout=8)
         add("F27", "PICO 4 在线 / 无线 adb 是否可用",
             {"ping_online": online, "icmp_unreachable": unreachable,
              "adb_wireless": (os.environ.get("RINCAST_HEADSET_IP", "192.168.1.100") + ":5555") in adb and "device" in adb},

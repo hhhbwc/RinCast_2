@@ -16,8 +16,11 @@ namespace {
 
 // Default-on knobs with an env opt-out: only "0" disables; unset (or any other value) keeps on.
 bool ReadEnvFlagDefaultOn(const char* name) {
-    const char* val = std::getenv(name);
-    return !(val && val[0] == '0' && val[1] == '\0');
+    char* val = nullptr;
+    if (_dupenv_s(&val, nullptr, name) != 0 || !val) { free(val); return true; }
+    bool off = val[0] == '0' && val[1] == '\0';
+    free(val);
+    return !off;
 }
 
 struct PacingSync {
@@ -92,6 +95,18 @@ void VideoSender::SetProfile(rc::StreamProfile profile) {
     if (m_adaptive) {
         ApplyAdaptiveCeilingRiseConfig(cfg, m_adaptiveCeilingFound);
     }
+    if (m_targetQueueMsOverride > 0.0) cfg.targetMs = m_targetQueueMsOverride;
+    m_guard.Configure(cfg);
+}
+
+void VideoSender::SetTargetQueueMsOverride(double targetMs) {
+    std::lock_guard lock(m_guardMutex);
+    m_targetQueueMsOverride = (std::isfinite(targetMs) && targetMs > 0.0) ? targetMs : 0.0;
+    rc::QueueGuardConfig cfg = rc::GuardConfigFor(m_profile);
+    if (m_adaptive) {
+        ApplyAdaptiveCeilingRiseConfig(cfg, m_adaptiveCeilingFound);
+    }
+    if (m_targetQueueMsOverride > 0.0) cfg.targetMs = m_targetQueueMsOverride;
     m_guard.Configure(cfg);
 }
 
@@ -259,9 +274,12 @@ bool VideoSender::Send(const EncodedFrame& frame, const void* metadata, uint16_t
     // T-59: skip WireCeiling accounting when SendFrame rejected early (frameWireBytes == 0)
     // so oversized (>2048 fragments) frames never pollute the overhead window with 0/enc.
     if (paceMode == 3 && capKbps > 0 && frameWireBytes > 0) {
-        rc::WireCeiling::Snapshot snap;
-        if (m_wireCeiling.OnFrame(rc::NowNs(), frameWireBytes, frame.data.size(), capKbps, snap))
-            m_wireCapKbps.store(snap.encoderTargetKbps, std::memory_order_relaxed);
+        std::lock_guard paceLock(pacing->mutex);
+        if (pacing->epoch == paceEpoch && m_pacingMode.load(std::memory_order_relaxed) == 3) {
+            rc::WireCeiling::Snapshot snap;
+            if (m_wireCeiling.OnFrame(rc::NowNs(), frameWireBytes, frame.data.size(), capKbps, snap))
+                m_wireCapKbps.store(snap.encoderTargetKbps, std::memory_order_relaxed);
+        }
     }
 
     const int64_t now = rc::NowNs();
@@ -283,7 +301,10 @@ bool VideoSender::Send(const EncodedFrame& frame, const void* metadata, uint16_t
             // G10.4: the trailing network triad makes the picture complete on one
             // timeline - effective encoder target, queue the headset reports, and
             // measured loss. Leading fields stay byte-for-byte for the log parsers.
-            const uint32_t refused = m_packetizer.SendFailures();
+            const uint32_t refusedTotal = m_packetizer.SendFailures();
+            const uint32_t refusedDelta =
+                refusedTotal >= m_lastLoggedRefused ? (refusedTotal - m_lastLoggedRefused) : refusedTotal;
+            m_lastLoggedRefused = refusedTotal;
             const uint32_t effectiveTarget = TargetBitrateKbps();
             const uint32_t wireCap = m_wireCapKbps.load(std::memory_order_relaxed);
             const double queueMs = m_queueMs.load(std::memory_order_relaxed);
@@ -301,12 +322,17 @@ bool VideoSender::Send(const EncodedFrame& frame, const void* metadata, uint16_t
             // SendFrame it is this frame's own wire time minus its burst duration, so it is
             // positive for 89 % of samples whatever the link is doing.
             const double boundaryDebtMs = double(m_packetizer.LastBoundaryDebtNs()) / 1e6;
-            if (refused) {
-                RC_LOGI("Stream %u throughput: %.1f Mbps actual, %.0f fps, target %u kbps, %u datagrams refused, effective %u kbps, wireCap %u kbps, queue %.0f ms, loss %.1f%%, sendBacklog %.1f ms, overruns %u, boundaryDebt %.1f ms",
-                        m_streamId, m_stats.mbps, m_stats.fps, m_targetKbps.load(), refused,
+            // Log detail (Settings::logLevel): a fixed-period telemetry line, so it is
+            // Debug and the standard tier drops it. The text is untouched - the leading
+            // fields stay byte-for-byte for tools/logpair.py PC_THROUGHPUT and
+            // tools/diagnostics/analyze_dual.py RE_THROUGHPUT, which read a log taken
+            // at the "full" tier.
+            if (refusedDelta) {
+                RC_LOGD("Stream %u throughput: %.1f Mbps actual, %.0f fps, target %u kbps, %u datagrams refused, effective %u kbps, wireCap %u kbps, queue %.0f ms, loss %.1f%%, sendBacklog %.1f ms, overruns %u, boundaryDebt %.1f ms",
+                        m_streamId, m_stats.mbps, m_stats.fps, m_targetKbps.load(), refusedDelta,
                         effectiveTarget, wireCap, queueMs, lossAvg * 100, backlogMs, overruns, boundaryDebtMs);
             } else {
-                RC_LOGI("Stream %u throughput: %.1f Mbps actual, %.0f fps, target %u kbps, effective %u kbps, wireCap %u kbps, queue %.0f ms, loss %.1f%%, sendBacklog %.1f ms, overruns %u, boundaryDebt %.1f ms",
+                RC_LOGD("Stream %u throughput: %.1f Mbps actual, %.0f fps, target %u kbps, effective %u kbps, wireCap %u kbps, queue %.0f ms, loss %.1f%%, sendBacklog %.1f ms, overruns %u, boundaryDebt %.1f ms",
                         m_streamId, m_stats.mbps, m_stats.fps, m_targetKbps.load(),
                         effectiveTarget, wireCap, queueMs, lossAvg * 100, backlogMs, overruns, boundaryDebtMs);
             }
@@ -337,7 +363,8 @@ bool VideoSender::Send(const EncodedFrame& frame, const void* metadata, uint16_t
             else snprintf(decBuf, sizeof(decBuf), "n/a");
             if (m_stats.clientLatencyMs > 0) snprintf(latBuf, sizeof(latBuf), "%.1f", m_stats.clientLatencyMs);
             else snprintf(latBuf, sizeof(latBuf), "n/a");
-            RC_LOGI("Stream %u latency: clientDec %s ms, clientLat %s ms, queue %.1f ms, "
+            // Same 3 s window as the throughput line above, so the same tier applies.
+            RC_LOGD("Stream %u latency: clientDec %s ms, clientLat %s ms, queue %.1f ms, "
                     "profile=%s dipAt %.1f ms cap %u kbps aim %u kbps",
                     m_streamId, decBuf, latBuf, queueMs, profileName, dipAt,
                     m_congestionKbps.load(std::memory_order_relaxed),
@@ -466,9 +493,11 @@ void VideoSender::OnFeedback(const rc::VideoFeedbackPayload& rawFb, int64_t nowO
         if (m_lastBaselineStepNs <= 0 || now > m_lastBaselineStepNs) m_lastBaselineStepNs = now;
         m_queueBaselineMs = StepQueueBaselineMs(m_queueBaselineMs, q, baselineDtSec);
     }
-    const double queueFloor = m_queueBaselineMs < 0 ? 0 : m_queueBaselineMs;
-    // A81 M2: publish the exact value Update() below receives, for the send thread's
-    // latency readout. Record only - the guard's input and law are untouched.
+    // Keep -1 until a real queue sample arrives so StreamGovernor Loop C does not mistake
+    // "no telemetry yet" for a measured 0 ms idle baseline and slash targetQueueMs in half.
+    const double queueFloor = m_queueBaselineMs;
+    // Publish the exact queueFloor Update() receives; consumed by send-thread queue
+    // pacing (QueuePacingScale), VideoSender::Stats() / StreamGovernor, and latency readout.
     m_queueFloorMs.store(queueFloor, std::memory_order_relaxed);
     if (fb.receivedKbps) m_receivedKbps = m_receivedKbps ? m_receivedKbps * 0.7 + fb.receivedKbps * 0.3 : fb.receivedKbps;
     {
@@ -519,7 +548,7 @@ void VideoSender::OnFeedback(const rc::VideoFeedbackPayload& rawFb, int64_t nowO
         // be overwritten by a tick computed from the previous ceiling.
         aim = m_adaptive ? m_maxKbps.load(std::memory_order_relaxed) : m_targetKbps.load(std::memory_order_relaxed);
         brake = rc::LossBrakeStep(m_brake, lossAvg, aim, now);
-        res = m_guard.Update(aim, q, queueFloor, keyframeEpisode, now);
+        res = m_guard.Update(aim, q, queueFloor, keyframeEpisode, now, lossRate);
         if (m_adaptive) {
             const bool guardActive = res.capKbps > 0;
             const bool brakeActive = !brake.released && brake.capKbps > 0;
@@ -597,6 +626,7 @@ VideoSenderStats VideoSender::Stats() {
     VideoSenderStats s = m_stats;
     s.lastFrameNs = m_lastFrameNs.load(std::memory_order_acquire);
     s.lastFeedbackNs = m_lastFeedbackNs.load(std::memory_order_acquire);
+    s.queueFloorMs = m_queueFloorMs.load(std::memory_order_acquire);
     s.lossAvg = m_lossAvg.load(std::memory_order_relaxed);  // PLAN-AUTO-TUNE: the same read the throughput log already makes
     // framesLost stays a monotonic count of this sender's session; the one consumer that
     // shows it as a per-report delta (ClientSession's _tick) subtracts it there, so the

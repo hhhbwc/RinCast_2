@@ -9,6 +9,8 @@ struct DesktopMouseButtonState {
     bool trigger = false;
     bool secondary = false;
     bool stickClick = false;
+    bool stickClickDown = false;
+    float stickClickHeld = 0.f;
     float secondaryHeld = 0.f;  // B or Y, to tell a press from the A+B chord
     bool chord = false;
     bool clickLocked = false;
@@ -73,6 +75,8 @@ inline void ReleaseDesktopMouseButtons(DesktopMouseButtonState& st, SendUpFn&& s
     st.trigger = false;
     st.secondary = false;
     st.stickClick = false;
+    st.stickClickDown = false;
+    st.stickClickHeld = 0.f;
     st.secondaryHeld = 0.f;
     st.chord = false;
     st.clickLocked = false;
@@ -99,6 +103,29 @@ inline void SyncDesktopMouseHands(DesktopMouseButtonState* states[2], int prevMo
         ReleaseDesktopMouseButtons(active, sendUp);
         active.wasHand = nextIsHand;
     }
+}
+
+// Defers controller middle-click (L3/R3) until release so pressing either stick first
+// in an L3+R3 stats chord (or holding R3 to recenter) never leaks an unpaired MIDDLEDOWN
+// to Windows. When longPressSec <= 0, no long-press timeout is applied.
+template <typename EmitClickFn>
+inline void StepDeferredMiddleClick(DesktopMouseButtonState& st, bool pressed, float dt,
+                                    bool suppressed, float longPressSec, EmitClickFn&& emitClick) {
+    if (pressed) {
+        if (suppressed) {
+            st.stickClickDown = false;
+            st.stickClickHeld = 0.f;
+        } else {
+            st.stickClickDown = true;
+            st.stickClickHeld += dt;
+        }
+        return;
+    }
+    if (st.stickClickDown && !suppressed && (longPressSec <= 0.f || st.stickClickHeld < longPressSec)) {
+        emitClick();
+    }
+    st.stickClickDown = false;
+    st.stickClickHeld = 0.f;
 }
 
 struct HandPinchSample {

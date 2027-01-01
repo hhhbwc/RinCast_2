@@ -177,8 +177,11 @@ inline bool ClampHapticPulse(float amplitude, float durationSec, float& outAmp, 
     if (!std::isfinite(amplitude) || !std::isfinite(durationSec) || amplitude <= 0.0f || durationSec <= 0.0f)
         return false;
     outAmp = std::clamp(amplitude, 0.0f, 1.0f);
-    const int rawMs = int(std::lround(double(durationSec) * 1000.0));
-    outMs = std::clamp(rawMs, 12, 1000);
+    // Clamp in floating point before converting: a huge finite duration (FLT_MAX / >= 2147483.7 s)
+    // overflows std::lround -> int and the integer clamp below would pick the shortest pulse (12 ms)
+    // instead of the longest (1000 ms).
+    const double clampedSec = std::clamp(double(durationSec), 0.012, 1.0);
+    outMs = static_cast<int>(std::lround(clampedSec * 1000.0));
     return true;
 }
 

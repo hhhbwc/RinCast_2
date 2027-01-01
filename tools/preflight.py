@@ -23,7 +23,9 @@ def ps(script):
 
 
 def sh(cmd):
-    return subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=120, shell=True)
+    if isinstance(cmd, str):
+        raise TypeError("sh() requires an argument list; shell=True is disallowed")
+    return subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=120, shell=False)
 
 
 def datadir():
@@ -54,8 +56,8 @@ def check_gpu(report):
 
 
 def check_firewall(report):
-    r = sh('netsh advfirewall firewall show rule name=all | findstr /i "RinCast"')
-    rules = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
+    r = sh(["netsh", "advfirewall", "firewall", "show", "rule", "name=all"])
+    rules = [ln.strip() for ln in r.stdout.splitlines() if "rincast" in ln.lower()]
     if rules:
         status, hint = "PASS", f"{len(rules)} firewall rule line(s) mention RinCast"
     else:
@@ -75,7 +77,7 @@ def check_firewall(report):
 
 
 def check_ports(report):
-    r = sh("netstat -ano -p UDP")
+    r = sh(["netstat", "-ano", "-p", "UDP"])
     if r.returncode != 0:
         report.append({"check": "ports", "status": "FAIL",
                        "detail": f"netstat failed with exit {r.returncode}: {r.stderr.strip()[:200]}",
@@ -102,7 +104,12 @@ def check_audio(report):
 
 
 def check_steamvr(report):
-    vrpath = Path(os.environ.get("LOCALAPPDATA", "")) / "openvr/openvrpaths.vrpath"
+    local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+    if not local_app_data:
+        report.append({"check": "steamvr", "status": "WARN", "detail": "LOCALAPPDATA not set; skipped",
+                       "hint": "Set LOCALAPPDATA to check openvrpaths.vrpath"})
+        return
+    vrpath = Path(local_app_data) / "openvr" / "openvrpaths.vrpath"
     if not vrpath.exists():
         report.append({"check": "steamvr", "status": "FAIL", "detail": "openvrpaths.vrpath not found",
                        "hint": "Install SteamVR once so the runtime registers itself"})
@@ -127,7 +134,11 @@ def check_steamvr(report):
 
 
 def check_webview2(report):
-    r = sh('reg query "HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\EdgeUpdate\\Clients\\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" /v pv')
+    r = sh([
+        "reg", "query",
+        r"HKLM\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}",
+        "/v", "pv",
+    ])
     m = re.search(r"pv\s+REG_SZ\s+(\S+)", r.stdout)
     if m:
         report.append({"check": "webview2", "status": "PASS", "detail": f"runtime pv={m[1]}", "hint": ""})
@@ -190,6 +201,14 @@ def selftest():
     assert settings_problems({"vrBitrateMbps": "auto"}) == []  # the Auto sentinel is a string, not range-checked
     counts = summarize([{"status": "PASS"}, {"status": "WARN"}, {"status": "FAIL"}, {"status": "PASS"}])
     assert counts == {"pass": 2, "warn": 1, "fail": 1}, counts
+    old_local = os.environ.pop("LOCALAPPDATA", None)
+    try:
+        steamvr_report = []
+        check_steamvr(steamvr_report)
+        assert steamvr_report and steamvr_report[0]["status"] == "WARN", steamvr_report
+    finally:
+        if old_local is not None:
+            os.environ["LOCALAPPDATA"] = old_local
     print("preflight selftest PASS: settings validation, summary accounting")
     return 0
 

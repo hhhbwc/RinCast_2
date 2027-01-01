@@ -15,15 +15,18 @@ Signature   = "$Windows NT$"
 Class       = MEDIA
 Provider    = %ProviderName%
 ClassGUID   = {4d36e96c-e325-11ce-bfc1-08002be10318}
-DriverVer   = 10/19/2026,1.0.0.0
+; Baseline only: scripts/build-all.ps1 re-stamps DriverVer in the package copy
+; from VERSION plus the last commit that touched pc/audio-driver, so a shipped
+; catalog's date/version always moves when the driver does (audit RC-1).
+DriverVer   = 12/27/2026,2.3.0.0
 CatalogFile = rincastaudio.cat
 PnpLockDown = 1
 
 [SourceDisksNames]
-222 = %DiskName%,"",222
+1 = %DiskName%,,,""
 
 [SourceDisksFiles]
-rincastaudio.sys = 222
+rincastaudio.sys = 1
 
 [SignatureAttributes]
 rincastaudio.sys = SignatureAttributes.DRM
@@ -31,14 +34,17 @@ rincastaudio.sys = SignatureAttributes.DRM
 [SignatureAttributes.DRM]
 DRMLevel = 1300
 
-[SignatureAttributes.PETrust]
-PETrust = true
-
 [Manufacturer]
-%MfgName% = RinCast, NTamd64.10.0...22000, NTamd64
-
-[RinCast.NTamd64.10.0...22000]
-%RinCast.DeviceDesc% = RinCastAudio, ROOT\RinCastAudio
+; One undecorated models section: it matches every x64 Windows 10/11. A second,
+; NTamd64.10.0...22000 decorated section used to sit beside it and installed the
+; byte-identical RinCastAudio section, so it read like a version gate but could
+; never change which driver Setup picked (audit INF-2).
+;
+; Whatever this line offers, the catalog has to cover: Inf2Cat in
+; scripts/build-all.ps1 writes one OS attribute per /os: id, and on a build with
+; no attribute the install fails signature validation with 0xE0000247. When a new
+; Windows build ships, add its id to that /os: list in the same change.
+%MfgName% = RinCast, NTamd64
 
 [RinCast.NTamd64]
 %RinCast.DeviceDesc% = RinCastAudio, ROOT\RinCastAudio
@@ -53,18 +59,25 @@ RinCastAudio.CopyList = 13 ; driver store
 rincastaudio.sys
 
 [RinCastAudio.AddReg]
-HKR,,AssociatedFilters,,"wdmaud,swmidi,redbook"
+; No swmidi and no midi subclass: this driver registers three WaveRT endpoints
+; (render, capture, internal mic feed) and no KSCATEGORY_MIDI pin, so the old
+; entries made legacy winmm callers enumerate a MIDI output with nothing behind it
+; (audit INF-5). "wdmaud,redbook" + "wave,mixer" is a combination Microsoft's own
+; MEDIA-class INFs ship.
+HKR,,AssociatedFilters,,"wdmaud,redbook"
 HKR,,Driver,,rincastaudio.sys
-HKR,Drivers,SubClasses,,"wave,midi,mixer"
+HKR,Drivers,SubClasses,,"wave,mixer"
 HKR,Drivers\wave\wdmaud.drv,Driver,,wdmaud.drv
-HKR,Drivers\midi\wdmaud.drv,Driver,,wdmaud.drv
 HKR,Drivers\mixer\wdmaud.drv,Driver,,wdmaud.drv
 HKR,Drivers\wave\wdmaud.drv,Description,,%RinCast.DeviceDesc%
 HKR,Drivers\mixer\wdmaud.drv,Description,,%RinCast.DeviceDesc%
-HKR,PowerSettings,SingleComponentMultiFxStates,3,1,0,0,0
-HKR,PowerSettings,ConservationIdleTime,3,3,0,0,0
-HKR,PowerSettings,PerformanceIdleTime,3,3,0,0,0
-HKR,PowerSettings,IdlePowerState,3,3,0,0,0
+; Power settings. Flags 3 = FLG_ADDREG_TYPE_BINARY | FLG_ADDREG_OVERWRITEONLY,
+; so each value is a little-endian DWORD stored as REG_BINARY - do not "tidy" it
+; into 0x00010001, that is REG_DWORD and would change the value type (audit INF-8).
+HKR,PowerSettings,SingleComponentMultiFxStates,3,1,0,0,0   ; 1 = single component, multiple Fx states
+HKR,PowerSettings,ConservationIdleTime,3,3,0,0,0           ; 3 seconds idle before D3, on battery
+HKR,PowerSettings,PerformanceIdleTime,3,3,0,0,0            ; 3 seconds idle before D3, on AC
+HKR,PowerSettings,IdlePowerState,3,3,0,0,0                 ; 3 = D3
 
 ; Endpoint names (KSPIN_DESCRIPTOR.Name GUIDs of the topology bridge pins).
 HKLM,%MediaCategories%\%RinCastSpeakerName%,Name,,%RinCastSpeakerNameStr%
@@ -160,8 +173,18 @@ AddReg = RinCastAudio.HW.AddReg
 [RinCastAudio.HW.AddReg]
 ; FILE_DEVICE_SOUND
 HKR,,DeviceType,0x10001,0x0000001D
-; SDDL_DEVOBJ_SYS_ALL_ADM_RWX_WORLD_RWX_RES_RWX
-HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GRGWGX;;;BA)(A;;GRGWGX;;;WD)(A;;GRGWGX;;;RC)"
+; No DeviceCharacteristics/FILE_DEVICE_SECURE_OPEN: it only pays off next to a
+; mandatory-integrity label on Security below, and neither can be validated without
+; installing the driver (audit INF-7, deferred together with INF-1).
+; Device SDDL: SYSTEM/Administrators full control; LocalService (AudioSrv/audiodg),
+; NetworkService and Authenticated Users read+write, so ordinary user processes can
+; still open the endpoint. Deliberately no S:(ML;;...) integrity label yet. An audit
+; proposed S:(ML;;NW;;;LW), but LW resolves to S-1-16-4096 = the *Low* label, which
+; is what an unlabelled object is already treated as, so it would not have blocked a
+; Low-IL opener at all. S:(ML;;NW;;;ME) (S-1-16-8192) would - as would dropping the AU
+; ACE - and both need an install, a Low-IL probe and an exclusive-mode playback test
+; before they can ship (audit INF-1).
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;LS)(A;;GRGW;;;NS)(A;;GRGW;;;AU)"
 
 [RinCastAudio.NT.Wdf]
 KmdfService = RinCastAudio, RinCastAudio_WdfSect

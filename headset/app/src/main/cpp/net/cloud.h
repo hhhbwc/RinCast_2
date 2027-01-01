@@ -72,6 +72,7 @@ class Cloud {
     void RequestLoop();
     void StopLocked();
     void EnqueueRequest(Request request);
+    void PersistCurrentState(bool onlyIfSignedOut = false);
     bool EnsureAccess(bool forceRefresh = false);
     void ClearAccess();
     json Api(const std::string& method, const std::string& path, const json& body, int* status = nullptr,
@@ -80,7 +81,8 @@ class Cloud {
     std::thread m_thread;
     std::thread m_requestThread;
     std::mutex m_lifecycleMutex;
-    std::mutex m_refreshMutex;  // Always acquired before m_mutex.
+    std::mutex m_refreshMutex;  // Always acquired before m_mutex; never nested with m_persistMutex.
+    std::mutex m_persistMutex;  // Always acquired before m_mutex; never held across HTTP or nested with m_refreshMutex.
     std::mutex m_requestMutex;
     std::condition_variable m_requestCv;
     std::deque<Request> m_requests;
@@ -101,6 +103,7 @@ class Cloud {
     int m_pollInterval = 3;
     std::vector<CloudPc> m_pcs;
     std::function<void(const std::string&, const std::string&)> m_persist;
+    bool m_pendingSignOutPersist = false;  // signed-out disk clear still queued on m_requestThread
 };
 
 }  // namespace rv

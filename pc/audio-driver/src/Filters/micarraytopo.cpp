@@ -416,6 +416,7 @@ Return Value:
                         pMAG->KsMicCoord[1].wZCoord = 0;
                         pMAG->KsMicCoord[1].wVerticalAngle = 0;
                         pMAG->KsMicCoord[1].wHorizontalAngle = 0;
+                        PropertyRequest->ValueSize = cbNeeded;
                         ntStatus = STATUS_SUCCESS;
                     }
                 }
@@ -499,8 +500,13 @@ NT status code.
                                 // Return microphone SNR information.
                                 *micSNR = FloatToFixedPoint16_16(MICARRAY_SNR); // convert float dB to fixed point arithmetic
                                 KeRestoreFloatingPointState(&saveData);
+                                PropertyRequest->ValueSize = sizeof(LONG);
+                                ntStatus = STATUS_SUCCESS;
                             }
-                            ntStatus = STATUS_SUCCESS;
+                            else
+                            {
+                                ntStatus = fstatus;
+                            }
                         }
                         else if (PropertyRequest->PropertyItem->Id == KSPROPERTY_AUDIO_MIC_SENSITIVITY2)
                         {
@@ -511,8 +517,13 @@ NT status code.
                                 // Return microphone SNR information.
                                 *micSensitivity2 = FloatToFixedPoint16_16(MICARRAY_SENSITIVITY2); // convert float dB to fixed point arithmetic
                                 KeRestoreFloatingPointState(&saveData);
+                                PropertyRequest->ValueSize = sizeof(LONG);
+                                ntStatus = STATUS_SUCCESS;
                             }
-                            ntStatus = STATUS_SUCCESS;
+                            else
+                            {
+                                ntStatus = fstatus;
+                            }
                         }
                     }
                     else
@@ -605,6 +616,7 @@ Return Value:
                         pDesc->PortConnection = ePortConnIntegratedDevice;
                         pDesc->IsConnected = TRUE;             // This is an integrated device, so it's always "connected"
 
+                        PropertyRequest->ValueSize = cbNeeded;
                         ntStatus = STATUS_SUCCESS;
                     }
                 }
@@ -711,6 +723,7 @@ Return Value:
                         //
                         pDesc->JackCapabilities = 0;
 
+                        PropertyRequest->ValueSize = cbNeeded;
                         ntStatus = STATUS_SUCCESS;
                     }
                 }

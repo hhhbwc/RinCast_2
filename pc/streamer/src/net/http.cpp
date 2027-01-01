@@ -76,6 +76,12 @@ HttpResponse HttpRequest(const std::string& method, const std::string& url, cons
                     break;
                 }
                 if (avail == 0) break;
+                if (res.body.size() >= kMaxHttpBodyBytes) {
+                    // More data than the cap: report a failed read instead of returning a
+                    // silently truncated body under the original 200 status.
+                    readError = true;
+                    break;
+                }
                 const size_t toRead = ClampHttpReadSize(res.body.size(), avail, kMaxHttpBodyBytes);
                 if (toRead == 0) break;
                 std::string chunk(toRead, '\0');
@@ -86,7 +92,6 @@ HttpResponse HttpRequest(const std::string& method, const std::string& url, cons
                 }
                 if (read == 0) break;
                 res.body.append(chunk.data(), read);
-                if (res.body.size() >= kMaxHttpBodyBytes) break;
             }
             if (readError) {
                 res.status = 0;

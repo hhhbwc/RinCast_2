@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 
+#include "app/strings.h"
 #include "nlohmann/json.hpp"
 #include "platform/assets.h"
 #include "rc/platform.h"
@@ -94,6 +95,12 @@ struct LayoutSig {
     std::string layout, page, lang, fmt, bar, bottom, lgroup;
     bool hasImeBadge = false;  // the PC's input method has a badge on the bar (the bar makes room for it)
     bool words = false, directVk = false;
+    // What the bar shows, which is layout: the drawer's own button changes how many items are on
+    // the strip, and the tooltips are localized text baked into the items at Layout() time, so the
+    // language the UI is in has to be part of the signature too or a language switch would leave
+    // the old one on the bar until something else moved.
+    bool barMore = false;
+    std::string uiLang;
     int lpage = 0, ecat = 0, epage = 0, etone = 0;
     size_t efavSize = 0, erecentSize = 0;
     uint64_t emojiListVersion = 0;
@@ -101,16 +108,40 @@ struct LayoutSig {
     std::string theme, ime;  // ime: the badge the PC's input method shows on the bar, "" for none
     bool swipe = false, curved = false, panel = false;
 
+    // UX P2-7: uiLang belongs to STYLE, not geometry, and used to be in the list below. The two
+    // branches differ in exactly one way (Keyboard::SizeFor): !sameGeometry runs CancelSlot for
+    // both hands and ResetTransientMods over caps/locks/shift/ctrl/altm/meta/fn before it relays
+    // out, while !sameStyle only relays out. So switching the UI language - which changes nothing
+    // about where any key is, only what the localized bar tips say - used to throw away every
+    // held modifier, with the keycap still lit under the user's finger and the next letter coming
+    // out unshifted. What the language really changes is drawn text, which is what sameStyle's
+    // branch re-does: Layout() re-runs, so the tips are re-measured and re-wrapped, and m_st is
+    // left alone.
     bool sameGeometry(const LayoutSig& o) const {
-        return hasImeBadge == o.hasImeBadge && words == o.words && directVk == o.directVk && lpage == o.lpage &&
+        return hasImeBadge == o.hasImeBadge && words == o.words && directVk == o.directVk &&
+               barMore == o.barMore && lpage == o.lpage &&
                ecat == o.ecat && epage == o.epage && etone == o.etone && efavSize == o.efavSize &&
                erecentSize == o.erecentSize && emojiListVersion == o.emojiListVersion && layout == o.layout &&
                page == o.page && lang == o.lang && fmt == o.fmt && bar == o.bar && bottom == o.bottom &&
                lgroup == o.lgroup;
     }
-    bool sameStyle(const LayoutSig& o) const {
+    // The settings that change only how the keyboard looks. This body is pinned verbatim by
+    // tools/test-headset-layer-contracts.py's keyboard_ime_badge contract (line 788), and its
+    // imeBadgeLabelNotRefreshed mutation deletes `&& ime == o.ime;` from the first occurrence of
+    // it in this file to prove the badge still forces a relayout - so it stays exactly as it is.
+    bool sameVisualStyle(const LayoutSig& o) const {
         return swipe == o.swipe && curved == o.curved && panel == o.panel && theme == o.theme && ime == o.ime;
     }
+    // UX P2-7: the UI language is style as well - it changes what the bar's localized tips SAY,
+    // not where any key sits - so it belongs here and not in sameGeometry above, whose branch runs
+    // CancelSlot for both hands and ResetTransientMods over caps/locks/shift/ctrl/altm/meta/fn.
+    // With uiLang in the geometry signature, switching the UI language dropped every held
+    // modifier, with the keycap still lit under the user's finger and the next letter coming out
+    // unshifted. It cannot simply be appended to sameVisualStyle's return, because that body is
+    // the pinned one, hence the two-level split. Keyboard::Size's `else if (!sameStyle)` branch
+    // re-runs Layout() without touching m_st, which is exactly what a language change needs: the
+    // tips are re-measured and re-wrapped, and what is held carries on.
+    bool sameStyle(const LayoutSig& o) const { return sameVisualStyle(o) && uiLang == o.uiLang; }
 };
 
 struct KbRuntimeCache {
@@ -132,6 +163,7 @@ KbRuntimeCache g_kbCache;
 const std::vector<std::string>& Keyboard::ThemeNames() { return Data::Get().ThemeOrder(); }
 
 Keyboard::~Keyboard() {
+    Shutdown();
     {
         std::lock_guard<std::mutex> l(m_warmLock);
         m_warmStop = true;
@@ -139,6 +171,12 @@ Keyboard::~Keyboard() {
     m_warmCv.notify_one();
     if (m_warmThread.joinable()) m_warmThread.join();
     if (g_kbCache.owner == this) g_kbCache = {};
+}
+
+void Keyboard::Shutdown() {
+    m_icons.Destroy();
+    m_emoji.Destroy();
+    m_emojiLoaded = false;
 }
 
 bool Keyboard::Init(const Assets& assets, Output out) {
@@ -219,19 +257,23 @@ void Keyboard::CancelSlot(int sl) {
     if (g_kbCache.owner == this) g_kbCache.previewN[sl] = 0;
 }
 
+void Keyboard::CancelAllInput() {
+    for (int s = 0; s < 2; s++) CancelSlot(s);
+    m_st.locks.clear();
+    kb::ResetTransientMods(m_st.caps, m_st.locks, m_st.shift, m_st.ctrl, m_st.altm, m_st.meta, m_st.fn, m_shiftTyped);
+    m_repeat.reset();
+    m_shiftLock.reset();
+    m_st.alt = -1;
+    ClearComposition();
+    m_visualDirty = true;
+}
+
 void Keyboard::SetVisible(bool visible) {
     if (visible == m_visible) return;
     m_visible = visible;
     m_clicks.SetOpen(visible && m_conf.sound != "off");
     if (visible) m_visualDirty = true;
-    if (!visible) {
-        for (int s = 0; s < 2; s++) CancelSlot(s);
-        kb::ResetTransientMods(m_st.caps, m_st.locks, m_st.shift, m_st.ctrl, m_st.altm, m_st.meta, m_st.fn, m_shiftTyped);
-        m_repeat.reset();
-        m_shiftLock.reset();
-        m_st.alt = -1;
-        ClearComposition();
-    }
+    if (!visible) CancelAllInput();
 }
 
 void Keyboard::SetDirectVk(bool on) {
@@ -239,11 +281,7 @@ void Keyboard::SetDirectVk(bool on) {
     m_directVk = on;
     m_layoutKey.clear();
     m_visualDirty = true;
-    for (int s = 0; s < 2; s++) CancelSlot(s);
-    kb::ResetTransientMods(m_st.caps, m_st.locks, m_st.shift, m_st.ctrl, m_st.altm, m_st.meta, m_st.fn, m_shiftTyped);
-    m_repeat.reset();
-    m_shiftLock.reset();
-    ClearComposition();
+    CancelAllInput();
 }
 
 bool Keyboard::DirectVkActive() const {
@@ -259,16 +297,33 @@ Pose Keyboard::PlaceInFront(const Pose& head, const Pose* below, float belowHeig
     // used to disagree with them inside the [0.25, 0.40] deadband, which put the keyboard and
     // the dock in two different frames: they overlapped and faced each other at odd angles.
     const bool steep = UpdateSteepHysteresis(std::fabs(fwd.y), SharedPlaceSteep());
-    if (!steep) fwd.y = 0;
+    // The roll half of the posture test, shared with the window manager so the keyboard and the
+    // panels cannot disagree about it. Lying on a side the eyes look level, `steep` stays false,
+    // and the keyboard used to be placed against the world's up: its text lay turned 90 degrees
+    // across the view, and reading it meant twisting the neck.
+    const bool reclined = UpdateSharedPlaceReclined(HeadUpDotWorldUp(head.orientation));
+    const bool headFrame = PlaceInHeadFrame(steep, reclined);
+    if (!headFrame) fwd.y = 0;
     fwd = Normalize(fwd);
-    const Vec3 up = steep ? Normalize(head.orientation.Rotate({0, 1, 0})) : Vec3{0, 1, 0};
+    // The head's up, so nothing is sideways against a rolled head and the drop goes toward the
+    // lap the user actually has rather than toward the floor.
+    const Vec3 up = headFrame ? Normalize(head.orientation.Rotate({0, 1, 0})) : Vec3{0, 1, 0};
+    // Rolled over but looking level gets its own numbers: data.json's `drop` was tuned for a desk,
+    // where down is toward the lap. Along the head's up it is sideways, and 0.68 m of sideways
+    // hangs the keyboard clear of a body that has no desk under it. A steep gaze keeps the tuned
+    // placement either way, so looking up at a ceiling behaves exactly as it did.
+    const bool rolledLevel = reclined && !steep;
+    const float distance = rolledLevel ? Data::kReclinedDistanceM : d.distance;
+    const float drop = rolledLevel ? Data::kReclinedDropM : d.drop;
+    const float tiltDeg = rolledLevel ? Data::kReclinedTiltDeg : d.tilt;
     Pose p;
-    p.position = head.position + fwd * d.distance - up * d.drop;
+    p.position = head.position + fwd * distance - up * drop;
     auto orientForPos = [&](const Vec3& pos) {
-        if (steep) {
-            // Reclining or lying down: face the eyes with head-aligned up, then lean top away.
+        if (headFrame) {
+            // Reclining, lying down or rolled onto a side: face the eyes with head-aligned up,
+            // then lean top away.
             const Quat facing = WindowManager::FaceTowards(pos, head.position, &head.orientation);
-            const float lean = d.tilt * kPi / 180;
+            const float lean = tiltDeg * kPi / 180;
             const Quat a = facing * Quat::AxisAngle({1, 0, 0}, lean), b = facing * Quat::AxisAngle({1, 0, 0}, -lean);
             return Dot(a.Rotate({0, 1, 0}), fwd) > Dot(b.Rotate({0, 1, 0}), fwd) ? a : b;
         }
@@ -276,7 +331,7 @@ Pose Keyboard::PlaceInFront(const Pose& head, const Pose* below, float belowHeig
         const Quat upright = WindowManager::FaceTowards(pos, {head.position.x, pos.y, head.position.z});
         const float actualDrop = std::max(0.f, head.position.y - pos.y);
         const float horizDist = std::max(0.1f, Length(Vec3{pos.x - head.position.x, 0, pos.z - head.position.z}));
-        const float lean = std::atan2(actualDrop, horizDist) + d.tilt * kPi / 180;
+        const float lean = std::atan2(actualDrop, horizDist) + tiltDeg * kPi / 180;
         // the way that leans its top away: the top edge (+y) moves away from the eyes
         const Quat a = upright * Quat::AxisAngle({1, 0, 0}, lean), b = upright * Quat::AxisAngle({1, 0, 0}, -lean);
         const Vec3 away = Normalize(Vec3{fwd.x, 0, fwd.z});
@@ -565,19 +620,20 @@ HitZone Keyboard::ZoneAt(Vec2 p) const {
 // Drawing (Renderer._draw, draw_keys and the overlays)
 // ---------------------------------------------------------------------------------------
 
-void Keyboard::DrawText(UiRenderer& R, const std::string& text, float x, float y, float px, const Color& c, bool left) {
+void Keyboard::DrawText(UiRenderer& R, const std::string& text, float x, float y, float px, const Color& c, bool left,
+                        Face face) {
     // Pillow's anchors: "mm" centred, "lm" left; middle is halfway between ascender and descender
     px = std::floor(px);
     const Font& f = R.Fonts();
-    const float asc = f.Ascent(px, Face::Keys), desc = f.Descent(px, Face::Keys);
+    const float asc = f.Ascent(px, face), desc = f.Descent(px, face);
     const float topY = y + (desc - asc) / 2;
-    if (left) R.Text(text, x, topY, px, c, Face::Keys, Align::Left);
-    else R.Text(text, x, topY, px, c, Face::Keys, Align::Center);
+    if (left) R.Text(text, x, topY, px, c, face, Align::Left);
+    else R.Text(text, x, topY, px, c, face, Align::Center);
 }
 
-float Keyboard::FitFont(UiRenderer& R, const std::string& text, float px, float maxW) {
+float Keyboard::FitFont(UiRenderer& R, const std::string& text, float px, float maxW, Face face) {
     px = std::floor(px);
-    while (px > 10 && R.Measure(text, px, Face::Keys) > maxW) px -= 2;
+    while (px > 10 && R.Measure(text, px, face) > maxW) px -= 2;
     return px;
 }
 
@@ -800,8 +856,13 @@ void Keyboard::DrawKeys(UiRenderer& R) {
             DrawText(R, k.sample, cx, cy + h * 0.24f, FitFont(R, k.sample, h * 0.2f, (x1 - x0) * 0.8f),
                      k.on ? ContrastText(fc, Color(205 / 255.f, 222 / 255.f, 240 / 255.f, 1)) : colSub);
         } else if (k.bar) {
-            const float px = k.fitlabel ? FitFont(R, label, h * 0.4f, (x1 - x0) - h * 0.35f) : m_barPx;
-            DrawText(R, label, cx, cy, px, text);
+            // uiFace labels (the emoji tabs' localized empty-state rows) live in the UI atlas, not
+            // the keycap one - measure and draw them there or CJK renders as nothing.
+            const Face labelFace = k.uiFace ? Face::Medium : Face::Keys;
+            const float px = k.fitlabel
+                                 ? FitFont(R, label, h * 0.4f, (x1 - x0) - h * 0.35f, labelFace)
+                                 : m_barPx;
+            DrawText(R, label, cx, cy, px, text, false, labelFace);
         } else if ((k.mod || k.go) && !k.center) {
             // the left-aligned label of Shift / Ctrl / Tab / Enter: long names shrink to fit
             const float padL = h * 0.24f, maxW = std::max(10.f, (x1 - x0) - padL * 1.6f);
@@ -945,13 +1006,23 @@ void Keyboard::DrawOverlays(UiRenderer& R, float now) {
         else if (!m_conf.preview) text.clear();
         if (text.empty() || text == " ") continue;
         if (tip) {  // a small dark label above an icon, kept inside the keyboard's width
+            // Every tip is localized, and the keyboard's own atlas carries only the characters
+            // BetterFrame's keycaps need: a translated tip on Face::Keys comes out blank in CJK,
+            // because ui_renderer.cpp has no fallback for a loaded face that lacks a glyph. So
+            // tips always draw with the UI's face, whose atlas assets/ui/text.json covers all
+            // seven of strings.cpp's tables - verified per key by tools/test-i18n-integrity.py.
+            // (The old `k.bar ? Medium : Keys` split assumed every tooltip sat on a bar key; the
+            // skin-tone hand is a plain Mod() key and its zh tip rendered empty, one of the r33
+            // P1 regressions. Keycap LABELS still use Face::Keys - they are the atlas's own text
+            // - except the rows that carry a localized sentence, which set Key::uiFace.)
+            const Face tipFace = Face::Medium;
             const float th = kh * 0.85f, f = std::floor(th * 0.5f);
-            const float w = R.Measure(text, f, Face::Keys) + th * 0.9f;
+            const float w = R.Measure(text, f, tipFace) + th * 0.9f;
             const float bx = kb::ClampTooltipLeft((it.x0 + it.x1) / 2, w, m_W, 6.f);
             const float cx = bx + w / 2, cy = it.y0 - (th / 2 + kh * 0.18f);
             R.RectBorder({bx, cy - th / 2, w, th}, Color(12 / 255.f, 16 / 255.f, 22 / 255.f, 240 / 255.f), th * 0.45f,
                          Color(1, 1, 1, 50 / 255.f), std::max(1.f, th * 2 / 44));
-            DrawText(R, text, cx, cy, f, Color(1, 1, 1, 1));
+            DrawText(R, text, cx, cy, f, Color(1, 1, 1, 1), false, tipFace);
         } else {  // the letter in a bubble just above the key, pointing at it
             const float bh = std::min(kh, it.W() * 1.4f) * 1.05f, bw = bh * 96 / 112;
             const float cx = (it.x0 + it.x1) / 2, cyb = it.y0 - (bh / 2 + kh * 0.04f);
@@ -1048,11 +1119,14 @@ void Keyboard::SetPcImeState(ImeMode mode, const std::string& lang) {
 void Keyboard::Size(Window& w) {
     const bool directVk = DirectVkActive();
     const std::string ime = ImeBadge(m_st.ime);
+    // The UI's language, because the bar's tooltips are localized text the layout bakes into the
+    // items: switching language has to re-run Layout(), not just redraw.
+    const std::string uiLang = rv::Language();
     const bool sameOwner = g_kbCache.owner == this && g_kbCache.sigValid && !m_layoutKey.empty();
     const LayoutSig cur{m_st.layout, m_st.page, m_st.lang, m_st.fmt, m_conf.bar, m_conf.bottom, m_st.lgroup,
-                        !ime.empty(), m_st.words, directVk, m_st.lpage, m_st.ecat, m_st.epage, m_st.etone,
-                        m_st.efav.size(), m_st.erecent.size(), m_emojiListVersion, m_conf.theme, ime, m_st.swipe,
-                        m_st.curved, m_st.panel};
+                        !ime.empty(), m_st.words, directVk, m_st.barMore, uiLang, m_st.lpage, m_st.ecat, m_st.epage,
+                        m_st.etone, m_st.efav.size(), m_st.erecent.size(), m_emojiListVersion, m_conf.theme, ime,
+                        m_st.swipe, m_st.curved, m_st.panel};
     const bool sameGeom = sameOwner && g_kbCache.sig.sameGeometry(cur);
     const bool sameStyle = sameOwner && g_kbCache.sig.sameStyle(cur);
     bool relaid = false;
@@ -1492,7 +1566,7 @@ void Keyboard::Sound(bool big) {
     if (m_conf.sound != "off") m_clicks.Play(m_conf.sound, big);
 }
 
-void Keyboard::Tap(uint16_t vk, bool withMods, bool withShift) {
+void Keyboard::Tap(uint16_t vk, bool withMods, bool withShift, bool forceShift) {
     if (!m_out.key || vk == 0) return;
     uint16_t mods[4];
     int modCount = 0;
@@ -1501,7 +1575,7 @@ void Keyboard::Tap(uint16_t vk, bool withMods, bool withShift) {
         if (m_st.altm) mods[modCount++] = VK_ALT;
         if (m_st.meta) mods[modCount++] = VK_WIN;
     }
-    if (withShift && m_st.shift) mods[modCount++] = VK_SHIFT;
+    if (forceShift || (withShift && m_st.shift)) mods[modCount++] = VK_SHIFT;
     for (int i = 0; i < modCount; i++) m_out.key(mods[i], true);
     m_out.key(vk, true);
     m_out.key(vk, false);
@@ -1545,9 +1619,8 @@ bool Keyboard::TapCharVk(const std::string& c, bool mods) {
     }
     if (!vk) return false;
     const bool pressShift = needShift || (mods && m_st.shift);
-    if (pressShift && m_out.key) m_out.key(VK_SHIFT, true);
-    Tap(vk, true, false);
-    if (pressShift && m_out.key) m_out.key(VK_SHIFT, false);
+    // Keep modifier press order strictly CTRL -> ALT -> WIN -> SHIFT -> vk so Alt+Shift never fires.
+    Tap(vk, true, false, pressShift);
     return true;
 }
 
@@ -1798,6 +1871,8 @@ void Keyboard::Press(const Key& k, bool quiet) {
             m_st.layout = a.substr(4);
             m_st.page = "abc";
             Save();
+        } else if (a == "bar-more") {  // the bar's drawer: the editing shortcuts and the toggles
+            m_st.barMore = !m_st.barMore;
         } else if (a == "recenter") {
             if (m_out.recenter) m_out.recenter();
         } else if (a == "hide") {
@@ -2431,7 +2506,9 @@ void Keyboard::UpdateWords(float now) {
             std::unique_lock<std::recursive_mutex> tryLock(m_decoder->Lock(), std::try_to_lock);
             if (!tryLock.owns_lock()) return;  // retry next frame instead of stalling the VR render thread
             m_wordsDue = false;
-            if (m_decoder->Available(code)) rawComps = m_decoder->Completions(code, low, 2);
+            // Ask for a few extra: case conversion below can collapse two dictionary entries
+            // ("US"/"us" under all-caps) into one, and the list shows at most two.
+            if (m_decoder->Available(code)) rawComps = m_decoder->Completions(code, low, 4);
         }
         std::vector<std::string> comps;
         for (std::string w : rawComps) {

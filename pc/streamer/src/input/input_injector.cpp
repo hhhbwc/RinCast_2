@@ -51,7 +51,59 @@ void FillKeyInput(INPUT& in, unsigned short vk, bool down) {
 }
 
 std::atomic<bool> g_blocked{false};
+std::atomic<uint64_t> g_rxMoves{0};
+std::atomic<uint64_t> g_rxButtons{0};
+std::atomic<uint64_t> g_rxWheels{0};
+std::atomic<uint64_t> g_rxKeys{0};
+std::atomic<uint64_t> g_txBatches{0};
+std::atomic<uint64_t> g_txEvents{0};
+std::atomic<uint64_t> g_txSent{0};
+std::atomic<uint64_t> g_queueDrops{0};
+std::atomic<ULONGLONG> g_lastDiagLogMs{0};
+std::atomic<ULONGLONG> g_lastDropLogMs{0};
+std::atomic<uint64_t> g_lastLoggedActivity{0};
 thread_local bool g_inReleaseAll = false;
+
+void NoteQueueDrop(uint64_t totalDrops, size_t cap) {
+    const ULONGLONG now = GetTickCount64();
+    ULONGLONG prev = g_lastDropLogMs.load(std::memory_order_relaxed);
+    if (prev != 0 && now - prev < 10000) return;
+    if (!g_lastDropLogMs.compare_exchange_strong(prev, now, std::memory_order_relaxed)) return;
+    RC_LOGW("InputInjector: CaptureHost input queue full (%zu); evicted old event(s) (totalDrops=%llu)",
+            cap, static_cast<unsigned long long>(totalDrops));
+}
+
+// Logs a compact 30 s summary strictly when new input activity arrived, so stuck buttons or
+// silent CaptureHost stalls show up in streamer.log without adding noise during VR-only play.
+void MaybeLogInputStats() {
+    const uint64_t moves = g_rxMoves.load(std::memory_order_relaxed);
+    const uint64_t btns = g_rxButtons.load(std::memory_order_relaxed);
+    const uint64_t wheels = g_rxWheels.load(std::memory_order_relaxed);
+    const uint64_t keys = g_rxKeys.load(std::memory_order_relaxed);
+    const uint64_t totalRx = moves + btns + wheels + keys;
+    if (totalRx == 0 || totalRx == g_lastLoggedActivity.load(std::memory_order_relaxed)) return;
+    const ULONGLONG now = GetTickCount64();
+    ULONGLONG prev = g_lastDiagLogMs.load(std::memory_order_relaxed);
+    if (prev != 0 && now - prev < 30000) return;
+    if (!g_lastDiagLogMs.compare_exchange_strong(prev, now, std::memory_order_relaxed)) return;
+    g_lastLoggedActivity.store(totalRx, std::memory_order_relaxed);
+    size_t heldBtns = 0;
+    size_t heldKeys = 0;
+    {
+        std::lock_guard lock(g_mutex);
+        heldBtns = g_buttonsDown.size();
+        heldKeys = g_keysDown.size();
+    }
+    RC_LOGI("InputInjector stats: rx(move=%llu btn=%llu wheel=%llu key=%llu) tx(batches=%llu events=%llu sent=%llu) "
+            "queueDrops=%llu held(btns=%zu keys=%zu)",
+            static_cast<unsigned long long>(moves), static_cast<unsigned long long>(btns),
+            static_cast<unsigned long long>(wheels), static_cast<unsigned long long>(keys),
+            static_cast<unsigned long long>(g_txBatches.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(g_txEvents.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(g_txSent.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(g_queueDrops.load(std::memory_order_relaxed)),
+            heldBtns, heldKeys);
+}
 
 // The one place where "Windows is not taking the headset's input" changes, so the log says when it
 // began, why, and when it was over. The home page card follows the same flag.
@@ -110,15 +162,6 @@ std::vector<INPUT> BuildHeldReleaseBatch() {
     return BuildHeldReleaseBatchLocked();
 }
 
-bool IsReleaseInput(const INPUT& in) {
-    if (in.type == INPUT_KEYBOARD) return (in.ki.dwFlags & KEYEVENTF_KEYUP) != 0;
-    if (in.type == INPUT_MOUSE) {
-        return (in.mi.dwFlags &
-                (MOUSEEVENTF_LEFTUP | MOUSEEVENTF_RIGHTUP | MOUSEEVENTF_MIDDLEUP | MOUSEEVENTF_XUP)) != 0;
-    }
-    return false;
-}
-
 bool IsTargetWindowElevated(const INPUT* inputs, UINT count, bool* outActionable = nullptr);
 
 // Best-effort local SendInput for release events. Appends to outUnsent any events that cannot be
@@ -175,13 +218,24 @@ struct CapturePipeWorker {
     std::wstring pipePath;
     uint8_t nonce[16]{};
     uint32_t expectedServerPid = 0;
+    bool draining = false;
+    bool batchInFlight = false;
     bool stop = false;
     bool workerDone = false;
+    HANDLE stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     std::atomic<bool> connected{false};
     // P1-2: request time in GetTickCount64() ms, 0 = none. Requests older than kStaleSasMs
     // are dropped instead of opening the secure desktop late.
     std::atomic<uint64_t> sendSasRequestedMs{0};
     uint64_t dropped = 0;
+    ULONGLONG lastDistinctReleaseWarnMs = 0;
+
+    ~CapturePipeWorker() {
+        if (stopEvent) {
+            CloseHandle(stopEvent);
+            stopEvent = nullptr;
+        }
+    }
 
     static bool ParseHex16(const std::wstring& hex, uint8_t out[16]) {
         if (hex.size() != 32) return false;
@@ -200,26 +254,72 @@ struct CapturePipeWorker {
         return true;
     }
 
-    static bool WriteAll(HANDLE h, const void* buf, DWORD len) {
-        const auto* p = static_cast<const uint8_t*>(buf);
+    static constexpr DWORD kIoTimeoutMs = 1000;
+
+    static bool TransferAllWithTimeout(HANDLE h, void* buf, DWORD len, bool isWrite, HANDLE stopEv) {
+        HANDLE ioEv = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!ioEv) return false;
+        auto* p = static_cast<uint8_t*>(buf);
+        const ULONGLONG deadline = GetTickCount64() + kIoTimeoutMs;
         DWORD total = 0;
+        bool ok = true;
         while (total < len) {
-            DWORD w = 0;
-            if (!WriteFile(h, p + total, len - total, &w, nullptr) || w == 0) return false;
-            total += w;
+            const ULONGLONG now = GetTickCount64();
+            if (now >= deadline) {
+                SetLastError(ERROR_SEM_TIMEOUT);
+                ok = false;
+                break;
+            }
+            ResetEvent(ioEv);
+            OVERLAPPED ov{};
+            ov.hEvent = ioEv;
+            DWORD chunk = 0;
+            const BOOL issued = isWrite ? WriteFile(h, p + total, len - total, &chunk, &ov)
+                                        : ReadFile(h, p + total, len - total, &chunk, &ov);
+            if (!issued) {
+                const DWORD err = GetLastError();
+                if (err != ERROR_IO_PENDING) {
+                    ok = false;
+                    break;
+                }
+                const ULONGLONG cur = GetTickCount64();
+                const DWORD remain = cur < deadline ? DWORD(deadline - cur) : 0;
+                HANDLE waits[2]{ioEv, stopEv};
+                const DWORD waitCount = stopEv ? 2u : 1u;
+                const DWORD wr = WaitForMultipleObjects(waitCount, waits, FALSE, remain);
+                if (wr != WAIT_OBJECT_0) {
+                    CancelIoEx(h, &ov);
+                    DWORD drained = 0;
+                    // Wait until the kernel releases the stack-allocated OVERLAPPED before returning.
+                    GetOverlappedResult(h, &ov, &drained, TRUE);
+                    SetLastError(wr == WAIT_TIMEOUT ? ERROR_SEM_TIMEOUT
+                                 : wr == WAIT_OBJECT_0 + 1 ? ERROR_OPERATION_ABORTED
+                                                           : ERROR_GEN_FAILURE);
+                    ok = false;
+                    break;
+                }
+                if (!GetOverlappedResult(h, &ov, &chunk, FALSE)) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (chunk == 0) {
+                SetLastError(ERROR_BROKEN_PIPE);
+                ok = false;
+                break;
+            }
+            total += chunk;
         }
-        return true;
+        CloseHandle(ioEv);
+        return ok;
     }
 
-    static bool ReadAll(HANDLE h, void* buf, DWORD len) {
-        auto* p = static_cast<uint8_t*>(buf);
-        DWORD total = 0;
-        while (total < len) {
-            DWORD r = 0;
-            if (!ReadFile(h, p + total, len - total, &r, nullptr) || r == 0) return false;
-            total += r;
-        }
-        return true;
+    static bool WriteAll(HANDLE h, const void* buf, DWORD len, HANDLE stopEv) {
+        return TransferAllWithTimeout(h, const_cast<void*>(buf), len, true, stopEv);
+    }
+
+    static bool ReadAll(HANDLE h, void* buf, DWORD len, HANDLE stopEv) {
+        return TransferAllWithTimeout(h, buf, len, false, stopEv);
     }
 
     static bool IsAbsoluteMoveOnlyInput(const INPUT& in) {
@@ -229,23 +329,71 @@ struct CapturePipeWorker {
                (flags & ~(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)) == 0;
     }
 
-    void EvictOneLocked(bool preferBackOnTie) {
-        if (queue.empty()) return;
+    bool EvictOneLocked(bool /*preferBackOnTie*/) {
+        if (queue.empty()) return false;
+        // 1. Prefer dropping a single absolute pointer move.
         auto it = std::find_if(queue.begin(), queue.end(), [](const QueuedInputBatch& b) {
             return b.inputs.size() == 1 && IsAbsoluteMoveOnlyInput(b.inputs[0]);
         });
-        if (it == queue.end()) {
-            it = std::find_if(queue.begin(), queue.end(),
-                              [](const QueuedInputBatch& b) { return !HasReleaseEvent(b.inputs); });
-        }
         if (it != queue.end()) {
             queue.erase(it);
-        } else if (preferBackOnTie) {
-            queue.pop_back();
-        } else {
-            queue.pop_front();
+            ++dropped;
+            g_queueDrops.fetch_add(1, std::memory_order_relaxed);
+            return true;
         }
-        ++dropped;
+        // 2. Next prefer dropping an oldest batch that carries no release events.
+        it = std::find_if(queue.begin(), queue.end(),
+                          [](const QueuedInputBatch& b) { return !HasReleaseEvent(b.inputs); });
+        if (it != queue.end()) {
+            queue.erase(it);
+            ++dropped;
+            g_queueDrops.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+        // 3. All queued batches contain releases: strip non-releases from the oldest mixed batch.
+        for (auto& b : queue) {
+            const bool hasNonRelease = std::any_of(b.inputs.begin(), b.inputs.end(),
+                                                   [](const INPUT& in) { return !IsReleaseInput(in); });
+            if (!hasNonRelease) continue;
+            std::vector<INPUT> onlyRel;
+            onlyRel.reserve(b.inputs.size());
+            for (const INPUT& in : b.inputs) {
+                if (IsReleaseInput(in)) onlyRel.push_back(in);
+            }
+            if (!onlyRel.empty()) {
+                b.inputs.swap(onlyRel);
+                ++dropped;
+                g_queueDrops.fetch_add(1, std::memory_order_relaxed);
+                return true;
+            }
+        }
+        // 4. Deduplicate identical release events across pure-release batches.
+        std::vector<INPUT> seen;
+        for (auto qbIt = queue.begin(); qbIt != queue.end();) {
+            for (size_t i = 0; i < qbIt->inputs.size();) {
+                const INPUT& cur = qbIt->inputs[i];
+                const bool dup = std::any_of(seen.begin(), seen.end(),
+                                             [&](const INPUT& s) { return SameReleaseInput(s, cur); });
+                if (dup) {
+                    qbIt->inputs.erase(qbIt->inputs.begin() + ptrdiff_t(i));
+                    if (qbIt->inputs.empty()) queue.erase(qbIt);
+                    ++dropped;
+                    g_queueDrops.fetch_add(1, std::memory_order_relaxed);
+                    return true;
+                }
+                seen.push_back(cur);
+                ++i;
+            }
+            ++qbIt;
+        }
+        // 5. Never silently drop a distinct release event; allow the queue to exceed kQueueCap temporarily.
+        const ULONGLONG now = GetTickCount64();
+        if (lastDistinctReleaseWarnMs == 0 || now - lastDistinctReleaseWarnMs >= 10000) {
+            lastDistinctReleaseWarnMs = now;
+            RC_LOGW("InputInjector: CaptureHost queue holds %zu pure distinct release batches; refusing to drop UP events",
+                    queue.size());
+        }
+        return false;
     }
 
     static void RunWorker(std::shared_ptr<CapturePipeWorker> state) {
@@ -266,6 +414,13 @@ struct CapturePipeWorker {
         auto releaseHeldOnDisconnect = [&] {
             if (isStale()) return;
             std::vector<INPUT> rel = BuildHeldReleaseBatch();
+            // Always strip queued non-release events (down/move/wheel) on disconnect even if
+            // held sets are currently empty, so a fast reconnect (<500 ms) cannot replay stale
+            // DOWN events after local releases cleared g_keysDown/g_buttonsDown.
+            {
+                std::lock_guard lock(state->mutex);
+                if (!state->stop) StripNonReleasesInQueue(state->queue);
+            }
             if (rel.empty()) return;
             std::vector<INPUT> unsent;
             TryLocalReleaseInputs(rel, unsent);
@@ -318,15 +473,22 @@ struct CapturePipeWorker {
                     if (!newPipe.empty() && ParseHex16(Widen(j["nonce"].get<std::string>()), newNonce)) {
                         const std::wstring newPath = L"\\\\.\\pipe\\" + newPipe;
                         uint32_t newPid = 0;
-                        if (j.contains("pid") && j["pid"].is_number_unsigned()) newPid = j["pid"].get<uint32_t>();
+                        if (j.contains("pid") && j["pid"].is_number_unsigned()) {
+                            const uint64_t rawPid = j["pid"].get<uint64_t>();
+                            if (rawPid > 0 && rawPid <= UINT32_MAX) newPid = static_cast<uint32_t>(rawPid);
+                        }
                         std::lock_guard lock(state->mutex);
                         if (state->stop) return false;
-                        const bool changed = (newPath != state->pipePath) ||
-                                             (std::memcmp(state->nonce, newNonce, 16) != 0) ||
+                        const bool pipeChanged = newPath != state->pipePath;
+                        const bool nonceChanged = std::memcmp(state->nonce, newNonce, 16) != 0;
+                        const bool changed = pipeChanged || nonceChanged ||
                                              (newPid != 0 && newPid != state->expectedServerPid);
                         state->pipePath = newPath;
                         std::memcpy(state->nonce, newNonce, 16);
-                        state->expectedServerPid = newPid;
+                        // A rotated pipe (or a fresh nonce written by a restarted service) with
+                        // capturePid=0 is the service's initial write; drop the old CaptureHost PID
+                        // instead of validating the new pipe against it.
+                        if (newPid != 0 || pipeChanged || nonceChanged) state->expectedServerPid = newPid;
                         return changed;
                     }
                 }
@@ -392,28 +554,31 @@ struct CapturePipeWorker {
             }
 
             HANDLE h = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
-                                   SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
+                                   FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
             if (h == INVALID_HANDLE_VALUE) {
                 const DWORD err = GetLastError();
                 handleFail("the CaptureHost input pipe is not open", err);
                 return false;
             }
-            if (expectedPidCopy != 0) {
-                ULONG serverPid = 0;
-                if (!GetNamedPipeServerProcessId(h, &serverPid) || serverPid != expectedPidCopy) {
-                    RC_LOGW("InputInjector: unexpected pipe server pid=%lu (expected=%u); rejecting",
-                            serverPid, expectedPidCopy);
-                    CloseHandle(h);
-                    handleFail(nullptr, ERROR_SUCCESS);
-                    return false;
-                }
+            if (expectedPidCopy == 0) {
+                CloseHandle(h);
+                handleFail("CaptureHost PID not yet published", ERROR_SUCCESS);
+                return false;
+            }
+            ULONG serverPid = 0;
+            if (!GetNamedPipeServerProcessId(h, &serverPid) || serverPid != expectedPidCopy) {
+                RC_LOGW("InputInjector: unexpected pipe server pid=%lu (expected=%u); rejecting",
+                        serverPid, expectedPidCopy);
+                CloseHandle(h);
+                handleFail(nullptr, ERROR_SUCCESS);
+                return false;
             }
 
             IpcHandshake hs{kIpcMagic, kOpAuth, {}};
             std::memcpy(hs.nonce, nonceCopy, 16);
             uint32_t authReply = 0;
-            const bool wroteHandshake = WriteAll(h, &hs, sizeof(hs));
-            const bool gotReply = wroteHandshake && ReadAll(h, &authReply, sizeof(authReply));
+            const bool wroteHandshake = WriteAll(h, &hs, sizeof(hs), state->stopEvent);
+            const bool gotReply = wroteHandshake && ReadAll(h, &authReply, sizeof(authReply), state->stopEvent);
             if (!gotReply || authReply != 1) {
                 const DWORD err = GetLastError();
                 CloseHandle(h);
@@ -437,51 +602,38 @@ struct CapturePipeWorker {
             return true;
         };
 
+        uint32_t releaseRetryStreak = 0;
         while (true) {
             // Proactively maintain the privileged CaptureHost connection so clicks/keys into
             // elevated (High IL) apps and Winlogon route through LocalSystem without UIPI drops.
-            if (pipe == INVALID_HANDLE_VALUE && !isStale()) {
+            bool drainingNow = false;
+            {
+                std::lock_guard lock(state->mutex);
+                if (state->stop) break;
+                drainingNow = state->draining;
+            }
+            if (pipe == INVALID_HANDLE_VALUE && !drainingNow) {
                 const ULONGLONG now = GetTickCount64();
                 if (now >= nextConnectMs) {
                     ensureConnected();
-                }
-            }
-            const uint64_t sasRequestedMs = state->sendSasRequestedMs.load(std::memory_order_acquire);
-            if (sasRequestedMs != 0) {
-                if (!SasRequestFresh(sasRequestedMs, GetTickCount64())) {
-                    // P1-2: a Ctrl+Alt+Del queued through a pipe outage must not open the
-                    // secure desktop seconds later, when the user is no longer expecting it.
-                    uint64_t expected = sasRequestedMs;
-                    if (state->sendSasRequestedMs.compare_exchange_strong(expected, 0, std::memory_order_acq_rel)) {
-                        RC_LOGW("InputInjector: Ctrl+Alt+Del request was older than 2 s; dropped");
-                    }
-                } else if (ensureConnected()) {
-                    uint64_t expected = sasRequestedMs;
-                    if (state->sendSasRequestedMs.compare_exchange_strong(expected, 0, std::memory_order_acq_rel)) {
-                        IpcInputHeader sasHdr{kIpcMagic, kOpSendSas, ++seq, 0};
-                        uint32_t sasReply = 0;
-                        if (!WriteAll(pipe, &sasHdr, sizeof(sasHdr)) ||
-                            !ReadAll(pipe, &sasReply, sizeof(sasReply))) {
-                            const DWORD err = GetLastError();
-                            RC_LOGW("InputInjector: Ctrl+Alt+Del was not delivered (the CaptureHost pipe failed, err=%lu)",
-                                    err);
-                            closePipe(true, "the Ctrl+Alt+Del request failed on the pipe");
-                        } else {
-                            RC_LOGI("InputInjector: Ctrl+Alt+Del sent through CaptureHost (reply=%u)", sasReply);
-                        }
-                    }
                 }
             }
 
             std::vector<INPUT> batch;
             uint64_t batchEnqueuedMs = 0;
             bool haveBatchEnqueued = false;
+            bool haveNonReleaseEnqueued = false;
             size_t droppedStale = 0;
             uint64_t oldestDroppedAgeMs = 0;
+            uint64_t sasRequestedMs = 0;
             {
                 std::unique_lock lock(state->mutex);
                 if (state->stop) break;
                 if (pipe == INVALID_HANDLE_VALUE) {
+                    if (state->draining) {
+                        state->doneCv.notify_all();
+                        break;
+                    }
                     // Keeps the flag set only while queued input is still worth sending (fresh,
                     // or a release that never expires); not a change, so not logged: the pipe
                     // closing and reopening were, and a click on an ordinary window in between
@@ -491,52 +643,116 @@ struct CapturePipeWorker {
                     }
                     const ULONGLONG now = GetTickCount64();
                     const ULONGLONG waitMs =
-                        now < nextConnectMs ? std::min<ULONGLONG>(nextConnectMs - now, 250) : 250;
+                        now < nextConnectMs ? std::min<ULONGLONG>(nextConnectMs - now, 250) : 0;
                     // Sleep through reconnect backoff without spinning even when queue is non-empty.
-                    state->cv.wait_for(lock, std::chrono::milliseconds(waitMs), [&] { return state->stop; });
+                    if (waitMs > 0) {
+                        state->cv.wait_for(lock, std::chrono::milliseconds(waitMs),
+                                           [&] { return state->stop || state->draining; });
+                    }
                     if (state->stop) break;
                     continue;
                 } else {
                     state->cv.wait(lock, [&] {
-                        return state->stop || !state->queue.empty() ||
+                        return state->stop || state->draining || !state->queue.empty() ||
                                state->sendSasRequestedMs.load(std::memory_order_acquire) != 0;
                     });
                 }
                 if (state->stop) break;
-                if (state->queue.empty()) continue;
-                // P1-2: drop input that waited in the queue while the pipe was down. Releases
-                // (key-up / mouse-up) never expire; a stale mixed batch keeps only its releases.
-                const ULONGLONG dequeueMs = GetTickCount64();
-                auto takeFresh = [&]() {
-                    QueuedInputBatch queued = std::move(state->queue.front());
-                    state->queue.pop_front();
-                    PrunedInputBatch pruned = PruneStaleBatch(queued, dequeueMs);
-                    if (!pruned.inputs.empty() && !haveBatchEnqueued) {
-                        batchEnqueuedMs = queued.enqueuedMs;
-                        haveBatchEnqueued = true;
+                if (state->queue.empty()) {
+                    if (state->draining) {
+                        state->doneCv.notify_all();
+                        break;
                     }
-                    if (pruned.dropped > 0) {
-                        droppedStale += pruned.dropped;
-                        oldestDroppedAgeMs = std::max(oldestDroppedAgeMs, pruned.oldestDroppedAgeMs);
+                    const uint64_t pendingSasMs = state->sendSasRequestedMs.load(std::memory_order_acquire);
+                    if (pendingSasMs != 0) {
+                        sasRequestedMs = pendingSasMs;
+                    } else {
+                        continue;
                     }
-                    return pruned.inputs;
-                };
-                batch = takeFresh();
-                // Drain consecutive queued batches up to the 64-INPUT IPC limit to cut pipe round-trips.
-                while (!state->queue.empty() && batch.size() + state->queue.front().inputs.size() <= 64) {
-                    std::vector<INPUT> next = takeFresh();
-                    batch.insert(batch.end(), next.begin(), next.end());
+                } else {
+                    // P1-2: drop input that waited in the queue while the pipe was down. Releases
+                    // (key-up / mouse-up) never expire; a stale mixed batch keeps only its releases.
+                    const ULONGLONG dequeueMs = GetTickCount64();
+                    auto takeFresh = [&]() {
+                        QueuedInputBatch queued = std::move(state->queue.front());
+                        state->queue.pop_front();
+                        PrunedInputBatch pruned = PruneStaleBatch(queued, dequeueMs);
+                        if (!pruned.inputs.empty()) {
+                            const bool hasNonRelease =
+                                std::any_of(pruned.inputs.begin(), pruned.inputs.end(),
+                                            [](const INPUT& in) { return !IsReleaseInput(in); });
+                            if (hasNonRelease) {
+                                batchEnqueuedMs = haveNonReleaseEnqueued
+                                                      ? std::min<uint64_t>(batchEnqueuedMs, queued.enqueuedMs)
+                                                      : queued.enqueuedMs;
+                                haveNonReleaseEnqueued = true;
+                                haveBatchEnqueued = true;
+                            } else if (!haveBatchEnqueued) {
+                                batchEnqueuedMs = queued.enqueuedMs;
+                                haveBatchEnqueued = true;
+                            }
+                        }
+                        if (pruned.dropped > 0) {
+                            droppedStale += pruned.dropped;
+                            oldestDroppedAgeMs = std::max(oldestDroppedAgeMs, pruned.oldestDroppedAgeMs);
+                        }
+                        return pruned.inputs;
+                    };
+                    batch = takeFresh();
+                    // Drain consecutive queued batches up to the 64-INPUT IPC limit to cut pipe round-trips.
+                    while (!state->queue.empty() && batch.size() + state->queue.front().inputs.size() <= 64) {
+                        std::vector<INPUT> next = takeFresh();
+                        batch.insert(batch.end(), next.begin(), next.end());
+                    }
+                    if (!batch.empty() && batch.size() <= 64) {
+                        state->batchInFlight = true;
+                    }
                 }
             }
+            if (sasRequestedMs != 0) {
+                if (!SasRequestFresh(sasRequestedMs, GetTickCount64())) {
+                    uint64_t expected = sasRequestedMs;
+                    if (state->sendSasRequestedMs.compare_exchange_strong(expected, 0, std::memory_order_acq_rel)) {
+                        RC_LOGW("InputInjector: Ctrl+Alt+Del request was older than 2 s; dropped");
+                    }
+                } else if (ensureConnected()) {
+                    uint64_t expected = sasRequestedMs;
+                    if (state->sendSasRequestedMs.compare_exchange_strong(expected, 0, std::memory_order_acq_rel)) {
+                        IpcInputHeader sasHdr{kIpcMagic, kOpSendSas, ++seq, 0};
+                        uint32_t sasReply = 0;
+                        if (!WriteAll(pipe, &sasHdr, sizeof(sasHdr), state->stopEvent) ||
+                            !ReadAll(pipe, &sasReply, sizeof(sasReply), state->stopEvent)) {
+                            const DWORD err = GetLastError();
+                            RC_LOGW("InputInjector: Ctrl+Alt+Del was not delivered (the CaptureHost pipe failed, err=%lu)",
+                                    err);
+                            closePipe(true, "the Ctrl+Alt+Del request failed on the pipe");
+                        } else if (sasReply == 0) {
+                            RC_LOGW("InputInjector: CaptureHost reported Ctrl+Alt+Del failed (reply=0)");
+                        } else {
+                            RC_LOGI("InputInjector: Ctrl+Alt+Del sent through CaptureHost (reply=%u)", sasReply);
+                        }
+                    }
+                }
+                continue;
+            }
+            auto finishInFlight = [&] {
+                std::lock_guard lock(state->mutex);
+                state->batchInFlight = false;
+                if (state->draining && state->queue.empty()) state->doneCv.notify_all();
+            };
             if (droppedStale > 0) {
                 RC_LOGI("InputInjector: dropped %zu input events queued while the CaptureHost pipe was down (oldest %llu ms)",
                         droppedStale, static_cast<unsigned long long>(oldestDroppedAgeMs));
             }
-            if (batch.empty() || batch.size() > 64) continue;
+            if (batch.empty() || batch.size() > 64) {
+                finishInFlight();
+                continue;
+            }
             if (!ensureConnected()) {
                 bool stillActive = false;
                 {
                     std::lock_guard lock(state->mutex);
+                    state->batchInFlight = false;
                     stillActive = !state->stop;
                     if (stillActive) {
                         if (state->queue.size() < kQueueCap) {
@@ -548,15 +764,16 @@ struct CapturePipeWorker {
                             ++state->dropped;
                         }
                     }
+                    if (state->draining && state->queue.empty()) state->doneCv.notify_all();
                 }
                 if (stillActive) SetInputBlocked(true, "the CaptureHost pipe went away while input was on its way");
                 continue;
             }
             IpcInputHeader hdr{kIpcMagic, kOpSendInput, ++seq, uint32_t(batch.size())};
             uint32_t sent = 0;
-            if (!WriteAll(pipe, &hdr, sizeof(hdr)) ||
-                !WriteAll(pipe, batch.data(), DWORD(batch.size() * sizeof(INPUT))) ||
-                !ReadAll(pipe, &sent, sizeof(sent))) {
+            if (!WriteAll(pipe, &hdr, sizeof(hdr), state->stopEvent) ||
+                !WriteAll(pipe, batch.data(), DWORD(batch.size() * sizeof(INPUT)), state->stopEvent) ||
+                !ReadAll(pipe, &sent, sizeof(sent), state->stopEvent)) {
                 const DWORD err = GetLastError();
                 // Preserve key-up / mouse-up events from the failed batch (their held state was
                 // already removed before Send(), so BuildHeldReleaseBatch() will not emit them).
@@ -579,21 +796,66 @@ struct CapturePipeWorker {
                         }
                     }
                 }
+                finishInFlight();
                 if (!isStale()) SetInputBlocked(true, "the CaptureHost pipe broke while sending input");
                 continue;
             }
+            if (sent < batch.size()) {
+                std::vector<INPUT> tailUps;
+                for (size_t i = sent; i < batch.size(); ++i) {
+                    if (IsReleaseInput(batch[i])) tailUps.push_back(batch[i]);
+                }
+                if (!tailUps.empty()) {
+                    std::vector<INPUT> remaining;
+                    TryLocalReleaseInputs(tailUps, remaining);
+                    if (!remaining.empty()) {
+                        if (releaseRetryStreak < 10) {
+                            const uint32_t delayMs = std::min<uint32_t>(50u * (releaseRetryStreak + 1u), 250u);
+                            ++releaseRetryStreak;
+                            std::unique_lock lock(state->mutex);
+                            state->cv.wait_for(lock, std::chrono::milliseconds(delayMs),
+                                               [&] { return state->stop || state->draining; });
+                            if (state->stop || state->draining) {
+                                // Shutdown() is draining: hand the unsent releases over instead of
+                                // re-queueing them and blocking the bounded drain window.
+                                state->unsentReleases.insert(state->unsentReleases.end(), remaining.begin(),
+                                                             remaining.end());
+                            } else {
+                                if (state->queue.size() >= kQueueCap) state->EvictOneLocked(true);
+                                state->queue.push_front(QueuedInputBatch{std::move(remaining), GetTickCount64()});
+                            }
+                        } else {
+                            RC_LOGW("InputInjector: %zu release event(s) could not be delivered after %u partial "
+                                    "SendInput retries",
+                                    remaining.size(), releaseRetryStreak);
+                        }
+                    } else {
+                        releaseRetryStreak = 0;
+                    }
+                } else {
+                    releaseRetryStreak = 0;
+                }
+            } else {
+                releaseRetryStreak = 0;
+            }
+            finishInFlight();
             if (!isStale()) {
+                g_txBatches.fetch_add(1, std::memory_order_relaxed);
+                g_txEvents.fetch_add(batch.size(), std::memory_order_relaxed);
+                g_txSent.fetch_add(sent, std::memory_order_relaxed);
                 if (sent < batch.size()) {
                     SetInputBlocked(true, rc::StrFormat("CaptureHost injected only %u of %u input events", sent,
                                                         unsigned(batch.size())).c_str());
                 } else {
                     SetInputBlocked(false, "CaptureHost is injecting input again");
                 }
+                MaybeLogInputStats();
             }
         }
         closePipe(false, "the streamer is stopping");
         {
             std::lock_guard lock(state->mutex);
+            state->batchInFlight = false;
             state->workerDone = true;
         }
         state->doneCv.notify_all();
@@ -602,21 +864,27 @@ struct CapturePipeWorker {
     bool Enqueue(const INPUT* inputs, UINT count) {
         if (!inputs || count == 0 || count > 64) return false;
         const uint64_t enqueuedMs = GetTickCount64();
-        std::lock_guard lock(mutex);
-        if (stop) return false;
-        // Coalesce consecutive absolute move-only events at the tail to avoid flooding the IPC queue.
-        if (count == 1 && IsAbsoluteMoveOnlyInput(inputs[0]) && !queue.empty() &&
-            queue.back().inputs.size() == 1 && IsAbsoluteMoveOnlyInput(queue.back().inputs[0])) {
-            queue.back().inputs[0] = inputs[0];
-            queue.back().enqueuedMs = enqueuedMs;  // the pointer that survived is the newest one
+        bool evicted = false;
+        uint64_t totalDrops = 0;
+        {
+            std::lock_guard lock(mutex);
+            if (stop || draining) return false;
+            // Coalesce consecutive absolute move-only events at the tail to avoid flooding the IPC queue.
+            if (count == 1 && IsAbsoluteMoveOnlyInput(inputs[0]) && !queue.empty() &&
+                queue.back().inputs.size() == 1 && IsAbsoluteMoveOnlyInput(queue.back().inputs[0])) {
+                queue.back().inputs[0] = inputs[0];
+                queue.back().enqueuedMs = enqueuedMs;  // the pointer that survived is the newest one
+                cv.notify_one();
+                return true;
+            }
+            if (queue.size() >= kQueueCap) {
+                evicted = EvictOneLocked(false);
+                if (evicted) totalDrops = g_queueDrops.load(std::memory_order_relaxed);
+            }
+            queue.push_back(QueuedInputBatch{std::vector<INPUT>(inputs, inputs + count), enqueuedMs});
             cv.notify_one();
-            return true;
         }
-        if (queue.size() >= kQueueCap) {
-            EvictOneLocked(false);
-        }
-        queue.push_back(QueuedInputBatch{std::vector<INPUT>(inputs, inputs + count), enqueuedMs});
-        cv.notify_one();
+        if (evicted) NoteQueueDrop(totalDrops, kQueueCap);
         return true;
     }
 };
@@ -641,6 +909,30 @@ struct CapturePipeState {
         return w && w->connected.load(std::memory_order_acquire);
     }
 
+    void StripQueuedNonReleases() {
+        std::shared_ptr<CapturePipeWorker> w;
+        {
+            std::lock_guard lock(activeMutex);
+            w = active;
+        }
+        if (w) {
+            std::lock_guard lock(w->mutex);
+            if (!w->stop) StripNonReleasesInQueue(w->queue);
+        }
+    }
+
+    void StripMatchingQueuedDowns(const INPUT& release) {
+        std::shared_ptr<CapturePipeWorker> w;
+        {
+            std::lock_guard lock(activeMutex);
+            w = active;
+        }
+        if (w) {
+            std::lock_guard lock(w->mutex);
+            if (!w->stop) rcs::input::StripMatchingQueuedDowns(w->queue, release);
+        }
+    }
+
     void RequestSendSas() {
         std::shared_ptr<CapturePipeWorker> w;
         {
@@ -650,7 +942,7 @@ struct CapturePipeState {
         if (w) {
             {
                 std::lock_guard lock(w->mutex);
-                if (w->stop) return;
+                if (w->stop || w->draining) return;
                 const uint64_t nowMs = GetTickCount64();
                 w->sendSasRequestedMs.store(nowMs ? nowMs : 1, std::memory_order_release);
             }
@@ -675,29 +967,36 @@ struct CapturePipeState {
             oldWorker = std::move(active);
             oldThread = std::move(worker);
         }
-        std::vector<INPUT> carryover;
+        // Bounded FIFO drain before stopping: lets queued releases and any in-flight DOWN batch
+        // complete on CaptureHost in order so local fallback never races an in-flight WriteAll(DOWN).
+        if (oldWorker && oldWorker->connected.load(std::memory_order_acquire)) {
+            {
+                std::lock_guard lock(oldWorker->mutex);
+                oldWorker->draining = true;
+            }
+            oldWorker->cv.notify_all();
+            const auto drainDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+            std::unique_lock lock(oldWorker->mutex);
+            oldWorker->doneCv.wait_until(lock, drainDeadline, [&] {
+                return oldWorker->workerDone || !oldWorker->connected.load(std::memory_order_acquire) ||
+                       (oldWorker->queue.empty() && !oldWorker->batchInFlight);
+            });
+        }
         if (oldWorker) {
-            std::vector<INPUT> pendingReleases;
             {
                 std::lock_guard lock(oldWorker->mutex);
                 oldWorker->stop = true;
-                for (const auto& qb : oldWorker->queue) {
-                    for (const INPUT& in : qb.inputs) {
-                        if (IsReleaseInput(in)) pendingReleases.push_back(in);
-                    }
-                }
-                oldWorker->queue.clear();
             }
+            if (oldWorker->stopEvent) SetEvent(oldWorker->stopEvent);
             oldWorker->cv.notify_all();
-            TryLocalReleaseInputs(pendingReleases, carryover);
         }
         if (oldThread.joinable()) {
             bool finished = false;
             if (oldWorker) {
                 const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
                 while (!finished) {
-                    // Re-issue CancelSynchronousIo across wait slices in case the worker entered
-                    // ReadFile/WriteFile right after the first cancellation attempt.
+                    // Re-issue CancelSynchronousIo across wait slices in case the worker is blocked
+                    // inside CreateFileW rather than overlapped ReadFile/WriteFile.
                     CancelSynchronousIo(reinterpret_cast<HANDLE>(oldThread.native_handle()));
                     std::unique_lock lock(oldWorker->mutex);
                     if (oldWorker->workerDone) {
@@ -714,18 +1013,34 @@ struct CapturePipeState {
             }
             if (finished) {
                 oldThread.join();
-                if (oldWorker) {
-                    std::lock_guard lock(oldWorker->mutex);
-                    carryover.insert(carryover.end(), oldWorker->unsentReleases.begin(),
-                                     oldWorker->unsentReleases.end());
-                    oldWorker->unsentReleases.clear();
-                }
             } else {
                 oldThread.detach();
             }
         }
-        if (outCarryoverReleases && !carryover.empty()) {
-            outCarryoverReleases->insert(outCarryoverReleases->end(), carryover.begin(), carryover.end());
+        std::vector<INPUT> carryover;
+        if (oldWorker) {
+            std::vector<INPUT> pendingReleases;
+            {
+                std::lock_guard lock(oldWorker->mutex);
+                for (const auto& qb : oldWorker->queue) {
+                    for (const INPUT& in : qb.inputs) {
+                        if (IsReleaseInput(in)) pendingReleases.push_back(in);
+                    }
+                }
+                oldWorker->queue.clear();
+                pendingReleases.insert(pendingReleases.end(), oldWorker->unsentReleases.begin(),
+                                       oldWorker->unsentReleases.end());
+                oldWorker->unsentReleases.clear();
+            }
+            TryLocalReleaseInputs(pendingReleases, carryover);
+        }
+        if (!carryover.empty()) {
+            if (outCarryoverReleases) {
+                outCarryoverReleases->insert(outCarryoverReleases->end(), carryover.begin(), carryover.end());
+            } else {
+                RC_LOGW("InputInjector: %zu key/mouse release(s) could not be delivered during shutdown",
+                        carryover.size());
+            }
         }
     }
 };
@@ -839,13 +1154,17 @@ bool IsSecureInputDesktopActive() {
     return ok && _wcsicmp(name, L"Default") != 0;
 }
 
-void Send(INPUT* inputs, UINT count) {
+void Send(INPUT* inputs, UINT count, bool* outEnqueuedToPipe = nullptr) {
+    if (outEnqueuedToPipe) *outEnqueuedToPipe = false;
     if (!inputs || count == 0) return;
     // Primary path: when the privileged LocalSystem CaptureHost pipe is connected, route all
     // input through it directly. Medium-IL SendInput returns sent == count even when win32k
     // UIPI silently drops clicks/keys aimed at elevated (High IL / requireAdministrator) apps.
     if (!g_inReleaseAll && g_capturePipe.IsConnected()) {
-        if (EnqueueAllToCapturePipe(inputs, count)) return;
+        if (EnqueueAllToCapturePipe(inputs, count)) {
+            if (outEnqueuedToPipe) *outEnqueuedToPipe = true;
+            return;
+        }
     }
 
     static thread_local ULONGLONG lastCheckMs = 0;
@@ -858,7 +1177,10 @@ void Send(INPUT* inputs, UINT count) {
     bool actionable = false;
     const bool targetElevated = IsTargetWindowElevated(inputs, count, &actionable);
     if (targetElevated && !g_inReleaseAll && g_capturePipe.IsConfigured()) {
-        if (EnqueueAllToCapturePipe(inputs, count)) return;
+        if (EnqueueAllToCapturePipe(inputs, count)) {
+            if (outEnqueuedToPipe) *outEnqueuedToPipe = true;
+            return;
+        }
     }
 
     UINT sent = SendInput(count, inputs, sizeof(INPUT));
@@ -869,7 +1191,10 @@ void Send(INPUT* inputs, UINT count) {
         }
     }
     if (sent < count && !g_inReleaseAll) {
-        if (EnqueueAllToCapturePipe(inputs + sent, count - sent)) return;
+        if (EnqueueAllToCapturePipe(inputs + sent, count - sent)) {
+            if (outEnqueuedToPipe) *outEnqueuedToPipe = true;
+            return;
+        }
     }
     const bool blocked = (sent < count) || targetElevated;
     if (targetElevated && !g_capturePipe.IsConfigured()) {
@@ -905,7 +1230,9 @@ void MoveMouse(const MonitorInfo& monitor, float u, float v) {
     in.mi.dx = dx;
     in.mi.dy = dy;
     in.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+    g_rxMoves.fetch_add(1, std::memory_order_relaxed);
     Send(&in, 1);
+    MaybeLogInputStats();
 }
 
 void MouseButton(int button, bool down) {
@@ -922,12 +1249,20 @@ void MouseButton(int button, bool down) {
             break;
         default: return;
     }
-    std::lock_guard lock(g_mutex);
-    if (down)
-        g_buttonsDown.insert(button);
-    else
-        g_buttonsDown.erase(button);
-    Send(&in, 1);
+    g_rxButtons.fetch_add(1, std::memory_order_relaxed);
+    {
+        std::lock_guard lock(g_mutex);
+        if (down)
+            g_buttonsDown.insert(button);
+        else
+            g_buttonsDown.erase(button);
+        bool enqueuedToPipe = false;
+        Send(&in, 1, &enqueuedToPipe);
+        if (!down && !enqueuedToPipe && g_capturePipe.IsConfigured()) {
+            g_capturePipe.StripMatchingQueuedDowns(in);
+        }
+    }
+    MaybeLogInputStats();
 }
 
 void MouseWheel(float dx, float dy) {
@@ -952,7 +1287,11 @@ void MouseWheel(float dx, float dy) {
             count++;
         }
     }
-    if (count) Send(ins, count);
+    if (count) {
+        g_rxWheels.fetch_add(1, std::memory_order_relaxed);
+        Send(ins, count);
+        MaybeLogInputStats();
+    }
 }
 
 void Key(unsigned short vk, bool down) {
@@ -960,29 +1299,47 @@ void Key(unsigned short vk, bool down) {
     INPUT in{};
     FillKeyInput(in, vk, down);
     bool triggerSas = false;
-    std::lock_guard lock(g_mutex);
-    if (down) {
-        if (vk == VK_DELETE) {
-            const bool ctrl = g_keysDown.count(VK_CONTROL) || g_keysDown.count(VK_LCONTROL) ||
-                              g_keysDown.count(VK_RCONTROL);
-            const bool alt = g_keysDown.count(VK_MENU) || g_keysDown.count(VK_LMENU) ||
-                             g_keysDown.count(VK_RMENU);
-            triggerSas = ctrl && alt;
-        }
-        g_keysDown.insert(vk);
-    } else {
-        g_keysDown.erase(vk);
-    }
-    if (triggerSas) {
-        if (g_capturePipe.IsConfigured()) {
-            RC_LOGI("InputInjector: Ctrl+Alt+Del requested; sending it through CaptureHost");
-            g_capturePipe.RequestSendSas();
+    g_rxKeys.fetch_add(1, std::memory_order_relaxed);
+    {
+        std::lock_guard lock(g_mutex);
+        if (down) {
+            if (vk == VK_DELETE) {
+                const bool ctrl = g_keysDown.count(VK_CONTROL) || g_keysDown.count(VK_LCONTROL) ||
+                                  g_keysDown.count(VK_RCONTROL);
+                const bool alt = g_keysDown.count(VK_MENU) || g_keysDown.count(VK_LMENU) ||
+                                 g_keysDown.count(VK_RMENU);
+                triggerSas = ctrl && alt;
+            }
+            if (triggerSas) {
+                // Release held modifiers/keys before requesting SAS and skip forwarding
+                // KEYDOWN(VK_DELETE) into Winlogon while Ctrl/Alt are held.
+                g_capturePipe.StripQueuedNonReleases();
+                std::vector<INPUT> rel = BuildHeldReleaseBatchLocked();
+                for (size_t off = 0; off < rel.size(); off += 64) {
+                    const UINT n = UINT(std::min<size_t>(64, rel.size() - off));
+                    Send(rel.data() + off, n);
+                }
+                if (g_capturePipe.IsConfigured()) {
+                    RC_LOGI("InputInjector: Ctrl+Alt+Del requested; sending it through CaptureHost");
+                    g_capturePipe.RequestSendSas();
+                } else {
+                    RC_LOGW("InputInjector: Ctrl+Alt+Del cannot be sent: CaptureHost is not available "
+                            "(is RinCastService running?)");
+                }
+            } else {
+                g_keysDown.insert(vk);
+                Send(&in, 1);
+            }
         } else {
-            RC_LOGW("InputInjector: Ctrl+Alt+Del cannot be sent: CaptureHost is not available "
-                    "(is RinCastService running?)");
+            g_keysDown.erase(vk);
+            bool enqueuedToPipe = false;
+            Send(&in, 1, &enqueuedToPipe);
+            if (!enqueuedToPipe && g_capturePipe.IsConfigured()) {
+                g_capturePipe.StripMatchingQueuedDowns(in);
+            }
         }
     }
-    Send(&in, 1);
+    MaybeLogInputStats();
 }
 
 void Text(const std::wstring& text) {
@@ -1054,11 +1411,21 @@ void TogglePcKeyboard() {
 }
 
 void ReleaseAll() {
-    std::lock_guard lock(g_mutex);
-    std::vector<INPUT> rel = BuildHeldReleaseBatchLocked();
-    for (size_t off = 0; off < rel.size(); off += 64) {
-        const UINT n = UINT(std::min<size_t>(64, rel.size() - off));
-        Send(rel.data() + off, n);
+    size_t released = 0;
+    {
+        std::lock_guard lock(g_mutex);
+        // Strip queued non-release events first (preserving g_mutex -> activeMutex -> worker->mutex)
+        // so a pending DOWN cannot replay after local UP events clear held sets.
+        g_capturePipe.StripQueuedNonReleases();
+        std::vector<INPUT> rel = BuildHeldReleaseBatchLocked();
+        released = rel.size();
+        for (size_t off = 0; off < rel.size(); off += 64) {
+            const UINT n = UINT(std::min<size_t>(64, rel.size() - off));
+            Send(rel.data() + off, n);
+        }
+    }
+    if (released > 0) {
+        RC_LOGI("InputInjector: released %zu held key/button event(s) on ReleaseAll", released);
     }
 }
 

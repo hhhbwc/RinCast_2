@@ -38,6 +38,22 @@ inline double EffectiveDecodeBudgetMs(uint32_t maxFpsAtMaxRes, double nominalFps
     return hintBudget > 0.0 ? std::min(hintBudget, fpsBudget) : fpsBudget;
 }
 
+// The decode budget at the rate the stream is actually DELIVERING. At or above
+// `slowShare` (0.85 of nominal - the fill ladder's own "the game is slow" line) the
+// nominal budget stands unchanged, so 1 Hz fps jitter can never loosen it. Below it a
+// frame takes longer than the nominal interval and the budget follows that interval: a
+// decoder that needs 14 ms is judged against the 41.7 ms a 24 fps frame has, not against
+// the 72 Hz nominal 16 ms (it idles two thirds of every frame). Never below the nominal
+// budget - the measured-rate formula can only relax it.
+inline double EffectiveDecodeBudgetAtFps(uint32_t maxFpsAtMaxRes, double nominalFps, double measuredFps,
+                                         double slowShare = 0.85) {
+    const double nominal = EffectiveDecodeBudgetMs(maxFpsAtMaxRes, nominalFps);
+    if (!(std::isfinite(measuredFps) && measuredFps > 0.0 && std::isfinite(nominalFps) && nominalFps > 0.0) ||
+        measuredFps >= nominalFps * slowShare)
+        return nominal;
+    return std::max(nominal, EffectiveDecodeBudgetMs(maxFpsAtMaxRes, measuredFps));
+}
+
 class L7Autoscale {
 public:
     static constexpr int kLevels = 4;

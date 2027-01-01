@@ -1,9 +1,23 @@
+// ASCII ONLY. rc.exe is invoked without a /c <codepage> option, so a non-ASCII byte
+// here would be decoded in the build machine's ANSI code page and land in
+// rincastaudio.sys as mojibake (audit RC-4).
+//
+// The version fields come from ../../../streamer/src/version.h, which both CMake
+// projects stamp from the repo VERSION file - the same header the pc/streamer and
+// pc/installer resources already use - so the .sys FileVersion cannot drift away from
+// a release again. RinCastAudio.inf's DriverVer is stamped the same way by
+// scripts/build-all.ps1 (audit RC-1).
+//
+// ntverp.h is deliberately not included: it only defines the *Windows OS* product
+// version (VER_PRODUCTVERSION and friends), never VER_FILEVERSION, so it supplied
+// nothing here and invited someone to stamp the driver with the OS build number
+// (audit RC-2).
 #include <windows.h>
-#include <ntverp.h>
+#include "../../../streamer/src/version.h"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 1,0,0,0
- PRODUCTVERSION 1,0,0,0
+ FILEVERSION RINCAST_VERSION_MAJOR,RINCAST_VERSION_MINOR,RINCAST_VERSION_PATCH,0
+ PRODUCTVERSION RINCAST_VERSION_MAJOR,RINCAST_VERSION_MINOR,RINCAST_VERSION_PATCH,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS VOS_NT_WINDOWS32
@@ -16,11 +30,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "RinCast"
             VALUE "FileDescription", "RinCast Virtual Audio Driver"
-            VALUE "FileVersion", "1.0.0.0"
+            VALUE "FileVersion", RINCAST_VERSION_STRING
             VALUE "InternalName", "rincastaudio.sys"
+            VALUE "LegalCopyright", "Copyright (C) 2026 RinCast. Portions Copyright (C) Microsoft Corporation (MS-PL)."
             VALUE "OriginalFilename", "rincastaudio.sys"
             VALUE "ProductName", "RinCast"
-            VALUE "ProductVersion", "1.0.0.0"
+            VALUE "ProductVersion", RINCAST_VERSION_STRING
         END
     END
     BLOCK "VarFileInfo"

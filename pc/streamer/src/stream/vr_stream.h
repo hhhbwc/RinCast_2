@@ -13,7 +13,9 @@
 
 #include "../encode/color_convert.h"
 #include "../encode/encoder.h"
+#include "../../../common/high_res_timer.h"
 #include "rc/auto_tune.h"
+#include "rc/fovea_placement.h"
 #include "rc/fovea_qp.h"
 #include "rc/motion_field.h"
 #include "rc/platform.h"
@@ -48,6 +50,12 @@ struct VrStreamConfig {
     bool cappedVbr = true;
     // L17 fill mode (default off): pass through to the encoder; see EncoderConfig.
     bool fillMode = false;
+    // Device tune (rc/device_tune.h): per-frame bit budget in KB for this headset's
+    // decoder, 0 = uncapped. Set by the session from the matched model / SoC row.
+    uint32_t maxFrameKb = 0;
+    // Cached NVENC preset from a prior session's latency-gate step-down (0 = auto).
+    int initialPreset = 0;
+    std::string presetCacheKey;
     bool motionField = false;       // for frame generation on the headset
     // Foveated encoding around where the eyes look (see Foveator): the size each eye is
     // encoded at, 0 = off. eyeWidth x eyeHeight stays the size the headset shows.
@@ -83,8 +91,16 @@ class VrStream {
     void ApplyProfileRung(int rung) {
         rung = rc::ClampProfileId(rung);
         m_liveProfile.store(rung, std::memory_order_relaxed);
-        m_pendingProfile.store(rung, std::memory_order_relaxed);
+        // m_pendingProfile is published from Run() only after encoder->SetProfile(rung) succeeds
+        // (or on fresh encoder init), keeping sender brake line and encoder RC locked in step.
     }
+    // AUTO dynamic governor (rc/stream_governor.h): the session thread publishes the QP
+    // floor override, the rate gate and the queue brake line through these atomics; they
+    // land on the live encoder/sender on the stream threads. 0 / false mean the rung
+    // default applies.
+    void SetQpFloorOverride(uint32_t qpFloor) { m_qpFloorOverride.store(qpFloor, std::memory_order_relaxed); }
+    void SetRateGate(bool open) { m_rateGateOpen.store(open, std::memory_order_relaxed); }
+    void SetQueueTargetOverrideMs(double targetMs) { m_queueTargetOverrideMs.store(targetMs, std::memory_order_relaxed); }
     // The headset left the VR view: nothing is encoded or sent, but the game's frames still
     // count for Running(). Resuming starts with a keyframe.
     void SetPaused(bool paused) {
@@ -92,7 +108,10 @@ class VrStream {
     }
     bool Paused() const { return m_paused; }
     void OnFeedback(const rc::VideoFeedbackPayload& fb) { m_sender.OnFeedback(fb); }
-    // Where the eyes look, as the headset tracked it (foveated encoding).
+    // Where the eyes look: the ClientSession live gaze arbiter's current winner (builtin,
+    // external OSC, or a flags == 0 FallbackCenter payload). flags == 0 does not refresh
+    // m_gazeNs, so PlaceFovea runs its existing hold grace + 200 ms smoothstep recenter to
+    // the lens centre without snapping or rebuilding the stream.
     void SetGaze(const rc::GazePayload& gaze) {
         std::lock_guard lock(m_gazeMutex);
         m_gaze = gaze;
@@ -198,12 +217,13 @@ class VrStream {
     // Waits until the encoder is about to want the next frame (see Run).
     int64_t WaitForEncoder(int64_t convertAvgNs, const std::function<bool()>& pollMotion = {});
     // Wakes Run() to drain finished async motion readbacks for an encoded frame within a tight cap.
-    void WaitForMotionField(uint64_t frameIndex, uint64_t headsetTargetNs);
+    void WaitForMotionField(uint64_t frameIndex, uint64_t headsetTargetNs, double encodeMs);
     // Where frames went, every 10 s while streaming (see Run).
     void LogFrameFlow(int64_t now);
     // Where each eye's full-density square starts for this frame, from the gaze.
     void PlaceFovea(const float fovTan[2][4], uint32_t srcEyeW, uint32_t srcEyeH, uint32_t encEyeW,
                     uint32_t encEyeH, float start[2][2]);
+    void NoteVrEncoderGateTimeout(int64_t nowNs);
 
     rc::Connection* m_connection;
     VrBridgeHost* m_bridge;
@@ -242,6 +262,7 @@ class VrStream {
     // When the encoder started its frame and how long a frame usually takes it: the conversion
     // thread takes the game's next frame just in time for the encoder (see Run).
     std::atomic<int64_t> m_encodeStartNs{0}, m_encodeAvgNs{0};
+    rc::HighResTimer m_holdTimer;
     // Live encoder truth for the stats path (the encoder itself is local to RunEncoder).
     std::atomic<float> m_statQp{-1.0f};
     std::atomic<uint32_t> m_statEncW{0}, m_statEncH{0};
@@ -338,11 +359,18 @@ class VrStream {
     // -1 = no pending change; otherwise the rung for RunSender to set on its own
     // VideoSender (m_guard is not thread-safe). Same writer, different consumer.
     std::atomic<int> m_pendingProfile{-1};
+    // AUTO dynamic governor knobs, published by the session thread and applied on the
+    // stream threads. m_qpFloorOverride 0 = rung default floor; m_rateGateOpen false =
+    // gate closed; m_queueTargetOverrideMs 0 = rung default brake line.
+    std::atomic<uint32_t> m_qpFloorOverride{0};
+    std::atomic<bool> m_rateGateOpen{false};
+    std::atomic<double> m_queueTargetOverrideMs{0.0};
     std::mutex m_gazeMutex;
     rc::GazePayload m_gaze{};
     int64_t m_gazeNs = 0;
 
     rc::OneEuroFilter2D m_foveaFilter[2];
+    rc::FoveaSaccadeGate m_saccadeGate[2];
     float m_alignedEncPx[2][2] = {{-1.f, -1.f}, {-1.f, -1.f}};
     int64_t m_recenterStartNs = 0;
     float m_recenterFrom[2][2] = {};
@@ -350,6 +378,14 @@ class VrStream {
 
     float m_foveaStart[2][2] = {};  // encoding thread only
     bool m_foveaPlaced = false;
+    // Run()-thread-only 10 s diagnostic summary for separating OSC gaze stalls from fovea jumps.
+    int64_t m_foveaDiagWindowNs = 0;
+    int64_t m_foveaDiagMaxAgeMs = 0;
+    uint32_t m_foveaDiagHolds = 0;
+    uint32_t m_foveaDiagRecenters = 0;
+    uint32_t m_foveaDiagSaccades = 0;
+    float m_foveaDiagMaxJumpUv = 0.0f;
+    int m_foveaDiagPrevMode = -1;  // 0=center, 1=track, 2=hold, 3=recenter
     // A18: the motion grid of the frame before - the state of the quantizer's Schmidt
     // hysteresis (rc::ApplyMotionHysteresis reads it as "was this block moving", writes the
     // new values back). Run()'s thread only; empty, i.e. all still, on the first frame and

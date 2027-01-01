@@ -1,5 +1,6 @@
 #include "quest_body.h"
 
+#include <cmath>
 #include <cstring>
 
 #include "rc/platform.h"
@@ -48,6 +49,7 @@ const int kUpperBodyJoints[rc::kBodyTrackerCount] = {
 
 bool QuestBody::Supported(const XrContext& xr) {
     if (!xr.HasExtension(XR_FB_BODY_TRACKING_EXTENSION_NAME)) return false;
+    if (xr.Instance() == XR_NULL_HANDLE || xr.System() == XR_NULL_SYSTEM_ID) return false;
     XrSystemBodyTrackingPropertiesFB body{XR_TYPE_SYSTEM_BODY_TRACKING_PROPERTIES_FB};
     XrSystemProperties props{XR_TYPE_SYSTEM_PROPERTIES};
     props.next = &body;
@@ -62,7 +64,10 @@ void QuestBody::Stop() {
 }
 
 bool QuestBody::Locate(XrContext& xr, XrTime time, rc::BodyTrackingPayload& out) {
+    out = {};
     if (!xr.HasExtension(XR_FB_BODY_TRACKING_EXTENSION_NAME)) return false;
+    if (xr.Instance() == XR_NULL_HANDLE || xr.Session() == XR_NULL_HANDLE || xr.AppSpace() == XR_NULL_HANDLE)
+        return false;
     if (!m_tracker) {
         // Fails until the permission is granted.
         if (m_retryFrames-- > 0) return false;
@@ -121,7 +126,6 @@ bool QuestBody::Locate(XrContext& xr, XrTime time, rc::BodyTrackingPayload& out)
         return false;
     }
     if (!locations.isActive) return false;
-    out = {};
     constexpr XrSpaceLocationFlags kValid = XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT;
     const int* jointMap = m_fullBody ? kFullBodyJoints : kUpperBodyJoints;
     for (int i = 0; i < rc::kBodyTrackerCount; i++) {
@@ -129,15 +133,20 @@ bool QuestBody::Locate(XrContext& xr, XrTime time, rc::BodyTrackingPayload& out)
         if (idx < 0 || uint32_t(idx) >= locations.jointCount) continue;
         const XrBodyJointLocationFB& j = joints[idx];
         if ((j.locationFlags & kValid) != kValid) continue;
+        const XrPosef& pose = j.pose;
+        if (!std::isfinite(pose.orientation.x) || !std::isfinite(pose.orientation.y) ||
+            !std::isfinite(pose.orientation.z) || !std::isfinite(pose.orientation.w) ||
+            !std::isfinite(pose.position.x) || !std::isfinite(pose.position.y) || !std::isfinite(pose.position.z))
+            continue;
         out.validMask |= uint16_t(1u << i);
         rc::Pose& p = out.poses[i];
-        p.orientation[0] = j.pose.orientation.x;
-        p.orientation[1] = j.pose.orientation.y;
-        p.orientation[2] = j.pose.orientation.z;
-        p.orientation[3] = j.pose.orientation.w;
-        p.position[0] = j.pose.position.x;
-        p.position[1] = j.pose.position.y;
-        p.position[2] = j.pose.position.z;
+        p.orientation[0] = pose.orientation.x;
+        p.orientation[1] = pose.orientation.y;
+        p.orientation[2] = pose.orientation.z;
+        p.orientation[3] = pose.orientation.w;
+        p.position[0] = pose.position.x;
+        p.position[1] = pose.position.y;
+        p.position[2] = pose.position.z;
     }
     return out.validMask != 0;
 }

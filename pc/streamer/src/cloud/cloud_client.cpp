@@ -24,10 +24,15 @@ static std::string ErrorMessage(const HttpResponse& r, const char* fallback) {
 
 // ---------------------------------------------------------------------------
 
-std::string CloudClient::BaseUrl() const {
-    std::string url = SettingsStore::Get().Snapshot().cloudUrl;
+// Shared by BaseUrl() and StoreTokens() so the API prefix and trailing-slash trimming cannot drift.
+static std::string NormalizeBaseUrl(const std::string& rawUrl) {
+    std::string url = rawUrl;
     while (!url.empty() && url.back() == '/') url.pop_back();
     return url + "/api/v1";
+}
+
+std::string CloudClient::BaseUrl() const {
+    return NormalizeBaseUrl(SettingsStore::Get().Snapshot().cloudUrl);
 }
 
 bool CloudClient::Start(StreamServer* server) {
@@ -35,6 +40,11 @@ bool CloudClient::Start(StreamServer* server) {
     m_server = server;
     m_server->SetRendezvousHandler(
         [this](const uint8_t* d, size_t n, const rc::NetAddress& from) { HandleRendezvous(d, n, from); });
+    {
+        // Any persisted refresh token loaded at startup belongs to the currently configured server.
+        std::lock_guard lock(m_mutex);
+        m_tokenUrl = BaseUrl();
+    }
     m_running = true;
     m_thread = std::thread([this] { Run(); });
     return true;
@@ -71,26 +81,54 @@ json CloudClient::StatusJson() const {
 }
 
 void CloudClient::Wake() {
+    const std::string curUrl = BaseUrl();
     {
         std::lock_guard lock(m_mutex);
+        const bool urlChanged = (!m_tokenUrl.empty() && m_tokenUrl != curUrl) ||
+                                (!m_registeredUrl.empty() && m_registeredUrl != curUrl);
+        if (urlChanged) {
+            // Never forward the previous server's refresh or bearer token to a newly configured cloudUrl.
+            // Clear the persisted refresh token under m_mutex so Run()/RefreshTokens() cannot read
+            // the old server's token in the window before m_cv.notify_all().
+            SettingsStore::Get().Update([](Settings& s) {
+                s.cloudRefreshTokenProtected.clear();
+                s.cloudUserName.clear();
+                s.cloudEmail.clear();
+            });
+            m_accessToken.clear();
+            m_accessExpiresNs = 0;
+            m_registeredName.clear();
+            m_registeredUrl.clear();
+            m_tokenUrl.clear();
+            m_status = "signed_out";
+            m_lastError = "Account server changed. Please sign in again.";
+        }
         m_registered = false;
     }
     m_cv.notify_all();
 }
 
-void CloudClient::StoreTokens(const json& tokens) {
+bool CloudClient::StoreTokens(const json& tokens, const std::string& issuerUrl) {
+    if (issuerUrl.empty() || BaseUrl() != issuerUrl) return false;  // server switched while the response was in flight
     // A91: every one of these came from the server's login response. A single
     // `"expiresIn": "3600"` used to throw type_error on the UI thread.
     const std::string refresh = StrField(tokens, "refreshToken");
     const json user = ObjectField(tokens, "user");
+    bool urlStillMatches = false;
     SettingsStore::Get().Update([&](Settings& s) {
+        // Re-check the server URL under the settings lock: a switch between the check above
+        // and here must not persist this server's refresh token under the new server.
+        if (NormalizeBaseUrl(s.cloudUrl) != issuerUrl) return;
+        urlStillMatches = true;
         if (!refresh.empty()) s.cloudRefreshTokenProtected = ProtectString(refresh);
         const std::string name = StrField(user, "name");
         const std::string email = StrField(user, "email");
         if (!name.empty()) s.cloudUserName = name;
         if (!email.empty()) s.cloudEmail = email;
     });
+    if (!urlStillMatches) return false;
     std::lock_guard lock(m_mutex);
+    m_tokenUrl = issuerUrl;
     m_accessToken = StrField(tokens, "accessToken");
     // A91: clamp before the 60 s early-refresh margin, then before the nanosecond
     // multiply. An unchecked 1e15-second lifetime overflows int64_t (UB) and a
@@ -98,11 +136,13 @@ void CloudClient::StoreTokens(const json& tokens) {
     const int64_t raw = IntField(tokens, "expiresIn", 3600);
     const int64_t safe = std::max<int64_t>(60, std::min<int64_t>(raw, 31'536'000));  // <= 1 year
     m_accessExpiresNs = rc::NowNs() + (safe - 60) * 1'000'000'000LL;
+    return true;
 }
 
 std::string CloudClient::SignIn(const std::string& email, const std::string& password) {
     const Settings s = SettingsStore::Get().Snapshot();
-    auto r = HttpRequest("POST", BaseUrl() + "/auth/login",
+    const std::string url = BaseUrl();
+    auto r = HttpRequest("POST", url + "/auth/login",
                          json{{"email", email}, {"password", password}, {"deviceKind", "pc"}, {"deviceId", s.serverId},
                               {"deviceName", s.pcName}}
                              .dump(),
@@ -111,17 +151,20 @@ std::string CloudClient::SignIn(const std::string& email, const std::string& pas
     const json tokens = r.Json();
     if (StrField(tokens, "accessToken").empty() || StrField(tokens, "refreshToken").empty())
         return "Unexpected response from the RinCast server.";
+    bool stored = false;
     {
         std::lock_guard refreshLock(m_refreshMutex);
-        StoreTokens(tokens);
+        stored = StoreTokens(tokens, url);
     }
+    if (!stored) return "The server address changed. Please try again.";
     Wake();
     return {};
 }
 
 std::string CloudClient::Register(const std::string& name, const std::string& email, const std::string& password) {
     const Settings s = SettingsStore::Get().Snapshot();
-    auto r = HttpRequest("POST", BaseUrl() + "/auth/register",
+    const std::string url = BaseUrl();
+    auto r = HttpRequest("POST", url + "/auth/register",
                          json{{"name", name}, {"email", email}, {"password", password}, {"deviceKind", "pc"},
                               {"deviceId", s.serverId}, {"deviceName", s.pcName}}
                              .dump(),
@@ -130,10 +173,12 @@ std::string CloudClient::Register(const std::string& name, const std::string& em
     const json tokens = r.Json();
     if (StrField(tokens, "accessToken").empty() || StrField(tokens, "refreshToken").empty())
         return "Unexpected response from the RinCast server.";
+    bool stored = false;
     {
         std::lock_guard refreshLock(m_refreshMutex);
-        StoreTokens(tokens);
+        stored = StoreTokens(tokens, url);
     }
+    if (!stored) return "The server address changed. Please try again.";
     Wake();
     return {};
 }
@@ -187,23 +232,58 @@ bool CloudClient::RefreshTokens(bool force) {
         std::lock_guard lock(m_mutex);
         if (!m_accessToken.empty() && rc::NowNs() < m_accessExpiresNs) return true;
     }
-    const auto refresh = UnprotectString(SettingsStore::Get().Snapshot().cloudRefreshTokenProtected);
-    if (!refresh.has_value()) {
+    const std::string protectedRefresh = SettingsStore::Get().Snapshot().cloudRefreshTokenProtected;
+    {
         std::lock_guard lock(m_mutex);
+        if (!protectedRefresh.empty() && protectedRefresh == m_lastUnreadableRefreshProtected) return false;
+    }
+    const auto refresh = UnprotectString(protectedRefresh);
+    if (!refresh.has_value()) {
+        // Clear the unreadable DPAPI blob so we show the error once instead of retrying every 60 s forever.
+        if (!protectedRefresh.empty()) {
+            bool matched = false;
+            SettingsStore::Get().Update([&](Settings& s) {
+                if (s.cloudRefreshTokenProtected == protectedRefresh) {
+                    s.cloudRefreshTokenProtected.clear();
+                    matched = true;
+                }
+            });
+            // A fresh sign-in or URL switch replaced the token while DPAPI was failing: do not
+            // clobber its in-memory session with the old failure.
+            if (!matched) return false;
+        }
+        std::lock_guard lock(m_mutex);
+        if (!SettingsStore::Get().Snapshot().cloudRefreshTokenProtected.empty()) return false;
+        m_accessToken.clear();
+        m_accessExpiresNs = 0;
+        m_registered = false;
+        m_registeredName.clear();
+        m_lastUnreadableRefreshProtected = protectedRefresh;
         m_status = "error";
         m_lastError = "Your saved session could not be unlocked on this account. Please sign in again.";
         return false;
     }
     if (refresh->empty()) return false;
-    auto r = HttpRequest("POST", BaseUrl() + "/auth/refresh", json{{"refreshToken", *refresh}}.dump(), "", 15000);
+    const std::string url = BaseUrl();
+    if (SettingsStore::Get().Snapshot().cloudRefreshTokenProtected != protectedRefresh) return false;
+    auto r = HttpRequest("POST", url + "/auth/refresh", json{{"refreshToken", *refresh}}.dump(), "", 15000);
     if (r.status == 401) {
+        if (BaseUrl() != url ||
+            SettingsStore::Get().Snapshot().cloudRefreshTokenProtected != protectedRefresh)
+            return false;  // cloudUrl switched or a new sign-in landed while /auth/refresh was in flight
         // Revoked or expired: sign out locally.
-        SettingsStore::Get().Update([](Settings& s) {
-            s.cloudRefreshTokenProtected.clear();
-            s.cloudUserName.clear();
-            s.cloudEmail.clear();
+        bool matched = false;
+        SettingsStore::Get().Update([&](Settings& s) {
+            if (s.cloudRefreshTokenProtected == protectedRefresh) {
+                s.cloudRefreshTokenProtected.clear();
+                s.cloudUserName.clear();
+                s.cloudEmail.clear();
+                matched = true;
+            }
         });
+        if (!matched) return false;  // a new sign-in / server switch replaced the token: keep its session
         std::lock_guard lock(m_mutex);
+        if (!SettingsStore::Get().Snapshot().cloudRefreshTokenProtected.empty()) return false;
         m_accessToken.clear();
         m_accessExpiresNs = 0;
         m_registered = false;
@@ -213,11 +293,17 @@ bool CloudClient::RefreshTokens(bool force) {
         return false;
     }
     if (r.status != 200) {
+        if (BaseUrl() != url ||
+            SettingsStore::Get().Snapshot().cloudRefreshTokenProtected != protectedRefresh)
+            return false;  // stale failure from the previous server must not overwrite the new session
         std::lock_guard lock(m_mutex);
         m_status = "error";
         m_lastError = ErrorMessage(r, "Server error");
         return false;
     }
+    if (BaseUrl() != url ||
+        SettingsStore::Get().Snapshot().cloudRefreshTokenProtected != protectedRefresh)
+        return false;  // cloudUrl switched or a new sign-in landed while /auth/refresh was in flight
     const json tokens = r.Json();
     if (StrField(tokens, "accessToken").empty()) {
         std::lock_guard lock(m_mutex);
@@ -225,8 +311,7 @@ bool CloudClient::RefreshTokens(bool force) {
         m_lastError = "Unexpected response from the RinCast server.";
         return false;
     }
-    StoreTokens(tokens);
-    return true;
+    return StoreTokens(tokens, url);
 }
 
 bool CloudClient::EnsureAccessToken() {
@@ -279,14 +364,16 @@ std::vector<std::string> CloudClient::LocalAddresses() const {
 
 void CloudClient::RegisterPc() {
     const Settings s = SettingsStore::Get().Snapshot();
+    const std::string url = BaseUrl();
     auto r = Api("POST", "/pcs",
                  json{{"id", s.serverId}, {"name", s.pcName}, {"gpu", App::Get().Gpu().name}, {"os", WindowsVersion()},
                       {"version", App::Get().Version()}, {"localAddrs", LocalAddresses()}});
     std::lock_guard lock(m_mutex);
-    if (m_accessToken.empty()) return;  // signed out or unlinked while /pcs was in flight
+    if (m_accessToken.empty() || BaseUrl() != url) return;  // signed out or switched server while /pcs was in flight
     if (r.status == 200) {
         m_registered = true;
         m_registeredName = s.pcName;
+        m_registeredUrl = url;
         m_status = "online";
         m_lastError.clear();
     } else {
@@ -308,6 +395,13 @@ void CloudClient::Run() {
         const Settings s = SettingsStore::Get().Snapshot();
         if (s.cloudRefreshTokenProtected.empty() || !s.allowRemote) {
             m_portMapper.Stop();  // no remote access: no open port on the router
+            {
+                std::lock_guard rvLock(m_rvMutex);
+                m_rvSession.clear();
+                m_rvServers.clear();
+                m_rvPeers.clear();
+                m_rvRegistered = false;
+            }
             backoffMs = 1000;
             std::unique_lock lock(m_mutex);
             if (s.cloudRefreshTokenProtected.empty()) m_status = "signed_out";
@@ -408,7 +502,8 @@ void CloudClient::HandleEvent(const json& ev) {
         return;
     }
     if (type != "connect") return;
-    if (!m_running || SettingsStore::Get().Snapshot().cloudRefreshTokenProtected.empty()) return;
+    const Settings snap = SettingsStore::Get().Snapshot();
+    if (!m_running || snap.cloudRefreshTokenProtected.empty() || !snap.allowRemote) return;
     const std::string sessionId = StrField(data, "sessionId");
     ExpectedCloudSession expected;
     expected.connectSecret = StrField(data, "connectSecret");
@@ -547,27 +642,33 @@ void CloudClient::HandleRendezvous(const uint8_t* data, size_t size, const rc::N
     // `data + 4` without checking the length, so a 1-4 byte packet walked the
     // pointer past the end of the buffer before json::parse ever saw it.
     if (!data || size <= 4) return;
+    std::string expectedSession;
+    {
+        std::lock_guard lock(m_rvMutex);
+        bool fromServer = false;
+        for (const auto& sv : m_rvServers) fromServer |= sv == from;
+        if (!fromServer || m_rvSession.empty()) return;
+        expectedSession = m_rvSession;
+    }
     json j;
     try {
         j = json::parse(reinterpret_cast<const char*>(data) + 4, reinterpret_cast<const char*>(data) + size);
     } catch (...) {
         return;
     }
-    std::lock_guard lock(m_rvMutex);
-    bool fromServer = false;
-    for (const auto& sv : m_rvServers) fromServer |= sv == from;
-    if (!fromServer) return;
     // A91: detached thread, so any throwing field read here is std::terminate.
-    if (StrField(j, "session") != m_rvSession) return;
+    if (StrField(j, "session") != expectedSession) return;
     if (StrField(j, "op") != "registered") return;
     const std::string self = StrFieldOr(j, "self", "?");
-    if (!m_rvRegistered) RC_LOGI("Rendezvous: registered, the server sees us as %s", self.c_str());
-    m_rvRegistered = true;
     std::vector<std::string> list;
     for (const auto& p : ArrayField(j, "peers"))
         if (p.is_string()) list.push_back(p.get<std::string>());
     const std::string peer = StrField(j, "peer");
     if (!peer.empty()) list.push_back(peer);
+    std::lock_guard lock(m_rvMutex);
+    if (m_rvSession != expectedSession) return;
+    if (!m_rvRegistered) RC_LOGI("Rendezvous: registered, the server sees us as %s", self.c_str());
+    m_rvRegistered = true;
     for (const auto& s : list) {
         rc::NetAddress a;
         if (!rc::NetAddress::ParseLiteralEndpoint(s, a) || (a.v6 && !m_server->Socket().DualStack())) continue;

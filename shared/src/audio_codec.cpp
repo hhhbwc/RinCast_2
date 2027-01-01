@@ -111,6 +111,10 @@ bool AudioDecoder::Init(int sampleRate, int channels) {
     m_channels = channels;
     m_dec = opus_decoder_create(sampleRate, channels, &err);
     if (err != OPUS_OK || !m_dec) {
+        if (m_dec) {
+            opus_decoder_destroy(m_dec);
+            m_dec = nullptr;
+        }
         RC_LOGE("opus_decoder_create failed: %d", err);
         return false;
     }
@@ -169,6 +173,7 @@ void JitterBuffer::Configure(int channels, int sampleRate, int targetMs, int max
     m_driftHasPrev = false;
     m_fadeInLeft = 0;
     m_fadeInTotal = 0;
+    m_underruns = 0;
 }
 
 void JitterBuffer::Clear() {
@@ -212,6 +217,10 @@ void JitterBuffer::Push(const int16_t* pcm, int frames) {
         m_size = 0;
         std::memcpy(m_data.data(), pcm + (nFrames - capacity) * ch, capacity * ch * sizeof(int16_t));
         m_size = capacity;
+        // Round 14 P2-4: the whole buffer was replaced with unrelated audio; the drift
+        // interpolator's previous-sample history belongs to the dropped past and must go.
+        m_driftHasPrev = false;
+        m_driftPhase = 0.0;
         if (m_priming && m_size >= size_t(m_target)) m_priming = false;
         return;
     }
@@ -225,6 +234,12 @@ void JitterBuffer::Push(const int16_t* pcm, int frames) {
         const size_t d = std::min(drop, m_size);
         m_read = (m_read + d) % capacity;
         m_size -= d;
+        // Round 14 P2-4: the drop discarded buffered audio, so any interpolated history
+        // from the dropped past must not bleed into the next frame read.
+        if (d > 0) {
+            m_driftHasPrev = false;
+            m_driftPhase = 0.0;
+        }
     }
     size_t write = (m_read + m_size) % capacity;
     for (size_t i = 0; i < nFrames; i++) {
@@ -264,7 +279,9 @@ int JitterBuffer::Pop(int16_t* out, int frames) {
                 m_priming = true;
                 // Audio arrived too late for this buffer: hold more from now on.
                 if (m_started) {
-                    m_target = std::min(m_target + m_sampleRate / 50, m_max / 2);
+                    // Round 14 P1-6: the growth cap must never pull the target BELOW the
+                    // configured floor (SetTargetMs can raise m_minTarget above m_max/2).
+                    m_target = std::min(m_target + m_sampleRate / 50, std::max(m_minTarget, m_max / 2));
                     m_calmSinceNs = NowNs();
                 }
                 break;
@@ -336,7 +353,8 @@ int JitterBuffer::Pop(int16_t* out, int frames) {
             m_driftHasPrev = false;
             // Audio arrived too late for this buffer: hold more from now on.
             if (m_started) {
-                m_target = std::min(m_target + m_sampleRate / 50, m_max / 2);
+                // Round 14 P1-6: see the legacy path - the cap must not drop below the floor.
+                m_target = std::min(m_target + m_sampleRate / 50, std::max(m_minTarget, m_max / 2));
                 m_calmSinceNs = NowNs();
             }
             break;

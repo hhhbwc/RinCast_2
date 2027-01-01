@@ -42,9 +42,9 @@ class MeterNeedle {
     // peak: 0..1, the loudest sample since the last step. dtNs: time since the last step.
     // Returns the level as a fraction of the meter, 0 (floor) to 1 (full scale).
     float Step(float peak, float dtNs) {
-        const float top = std::isfinite(peak) && peak > 0.f
-                              ? std::max(kMeterFloorDb, 20.f * std::log10(peak))
-                              : kMeterFloorDb;
+        // A meter is full scale at 1.0: anything louder reads as full, not above the top.
+        const float full = std::isfinite(peak) ? std::min(peak, 1.f) : 0.f;
+        const float top = full > 0.f ? std::max(kMeterFloorDb, 20.f * std::log10(full)) : kMeterFloorDb;
         const float dt = std::isfinite(dtNs) && dtNs > 0.f ? std::min(dtNs, 1'000'000'000.f) : 0.f;
         if (top >= m_db) {
             m_db = top;

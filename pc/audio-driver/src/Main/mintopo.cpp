@@ -393,6 +393,7 @@ Return Value:
                         pMI->Count = 1;
 
                         RtlCopyMemory(pDesc, JackDescriptions[nPinId], sizeof(KSJACK_DESCRIPTION));
+                        PropertyRequest->ValueSize = cbNeeded;
                         ntStatus = STATUS_SUCCESS;
                     }
                 }
@@ -505,6 +506,7 @@ Return Value:
                         // 0x00000002 - JACKDESC2_DYNAMIC_FORMAT_CHANGE_CAPABILITY 
                         //
                         pDesc->JackCapabilities = JackCapabilities;
+                        PropertyRequest->ValueSize = cbNeeded;
 
                         ntStatus = STATUS_SUCCESS;
                     }

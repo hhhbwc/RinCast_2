@@ -19,7 +19,8 @@ class ColorConverter {
     ColorConverter& operator=(ColorConverter&& other);
 
     // Creates the YUV target (NV12 or P010) of the given size.
-    bool Init(ID3D11Device* device, UINT width, UINT height, bool tenBit, bool isStereo = false);
+    bool Init(ID3D11Device* device, UINT width, UINT height, bool tenBit, bool isStereo = false,
+              bool chromaLeftAligned = false);
     // Converts `rgb` (any size; scaled to fit) into the YUV target.
     bool Convert(ID3D11DeviceContext* ctx, ID3D11Texture2D* rgb);
     // Releases cached input SRVs without recreating the YUV output texture.
@@ -45,6 +46,8 @@ class ColorConverter {
     bool m_inputIsHdrFloat = false;
     UINT m_width = 0, m_height = 0;
     bool m_tenBit = false;
+    bool m_isStereo = false;
+    bool m_chromaLeftAligned = false;
 };
 
 }  // namespace rcs

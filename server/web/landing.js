@@ -11,19 +11,36 @@ fetch("/api/v1/info")
   .then((r) => (r.ok ? r.json() : {}))
   .then((info) => {
     const foot = document.getElementById("footLinks");
+    // Only absolute http(s) operator links become href values (R11 D11-01).
+    const safeHref = (u) => {
+      try {
+        const raw = String(u ?? "").trim();
+        if (!/^https?:\/\//i.test(raw)) return "";
+        const x = new URL(raw);
+        return x.protocol === "http:" || x.protocol === "https:" ? x.href : "";
+      } catch { return ""; }
+    };
     const link = (text, href) => {
       const a = document.createElement("a");
       a.textContent = text;
       a.href = href;
       foot.append(a);
     };
-    if (info.privacyUrl) link("Privacy", info.privacyUrl);
-    if (info.imprintUrl) link("Legal notice", info.imprintUrl);
-    if (info.downloadUrl) {
+    const privacy = safeHref(info.privacyUrl);
+    const imprint = safeHref(info.imprintUrl);
+    const download = safeHref(info.downloadUrl);
+    if (privacy) link("Privacy", privacy);
+    if (imprint) link("Legal notice", imprint);
+    if (download) {
       document.getElementById("notYet").hidden = true;
-      document.querySelectorAll("[data-download]").forEach((a) => (a.href = info.downloadUrl));
-      if (/github\.com/.test(info.downloadUrl)) {
-        const repo = info.downloadUrl.replace(/\/releases.*$/, "");
+      document.querySelectorAll("[data-download]").forEach((a) => (a.href = download));
+      let isGithub = false;
+      try {
+        const host = new URL(download).hostname.toLowerCase();
+        isGithub = host === "github.com" || host.endsWith(".github.com");
+      } catch {}
+      if (isGithub) {
+        const repo = download.replace(/\/releases.*$/, "");
         const nav = document.getElementById("navSource");
         nav.href = repo;
         nav.hidden = false;

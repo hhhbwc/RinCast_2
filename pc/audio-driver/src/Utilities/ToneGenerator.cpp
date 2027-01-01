@@ -117,7 +117,7 @@ VOID ToneGenerator::InitNewFrame
             BYTE *dataBuffer = Frame;
             long val = ConvertToLong(sinValue);
             val = val >> 8;
-            RtlCopyMemory(dataBuffer, &val, 3);
+            RtlCopyMemory(dataBuffer + (i * 3), &val, 3);
         }
         else if (m_BitsPerSample == 32)
         {
@@ -162,6 +162,11 @@ void ToneGenerator::GenerateSine
     {
         goto ZeroBuffer;
     }
+
+    if (m_FrameSize == 0 || m_PartialFrame == NULL)
+    {
+        goto ZeroBuffer;
+    }
     
     status = KeSaveFloatingPointState(&saveData);
     if (!NT_SUCCESS(status))
@@ -184,7 +189,7 @@ void ToneGenerator::GenerateSine
         RtlZeroMemory(m_PartialFrame + offset, copyBytes);
         length -= copyBytes;
         buffer += copyBytes;
-        m_PartialFrameBytes = 0;
+        m_PartialFrameBytes -= (DWORD)copyBytes;
     }
     
     IF_TRUE_JUMP(length == 0, Done);
@@ -237,9 +242,25 @@ NTSTATUS ToneGenerator::Init
     //
     // This sample supports PCM formats only. 
     //
+    if (WfExt == NULL)
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+
     if ((WfExt->Format.wFormatTag != WAVE_FORMAT_PCM &&
         !(WfExt->Format.wFormatTag == WAVE_FORMAT_EXTENSIBLE &&
           IsEqualGUIDAligned(WfExt->SubFormat, KSDATAFORMAT_SUBTYPE_PCM))))
+    {
+        status = STATUS_NOT_SUPPORTED;
+    }
+    IF_FAILED_JUMP(status, Done);
+
+    if ((WfExt->Format.nSamplesPerSec == 0) ||
+        (WfExt->Format.nChannels == 0) ||
+        ((WfExt->Format.wBitsPerSample != 8) &&
+         (WfExt->Format.wBitsPerSample != 16) &&
+         (WfExt->Format.wBitsPerSample != 24) &&
+         (WfExt->Format.wBitsPerSample != 32)))
     {
         status = STATUS_NOT_SUPPORTED;
     }
@@ -275,6 +296,13 @@ NTSTATUS ToneGenerator::Init
     // 
     // Allocate a buffer to hold a partial frame.
     //
+    if (m_PartialFrame)
+    {
+        ExFreePoolWithTag(m_PartialFrame, SIMPLEAUDIOSAMPLE_POOLTAG);
+        m_PartialFrame = NULL;
+        m_PartialFrameBytes = 0;
+    }
+
     m_PartialFrame = (BYTE*)ExAllocatePool2(
                                     POOL_FLAG_NON_PAGED,
                                     m_FrameSize,

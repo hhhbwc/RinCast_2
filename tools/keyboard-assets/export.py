@@ -89,9 +89,21 @@ data = {
     "vi_vowels": I._VI_VOWELS,
     "defaults": {k: O.DEFAULTS[k] for k in ("pitch_minimal", "pitch_full", "pitch_advanced", "scale", "distance", "drop", "tilt")},
 }
+# RinCast opens the keyboard closer and higher than BetterFrame does (its scale 0.6 / distance
+# 0.72 / tilt 15): at 0.72 m and 43 degrees below the eye line the keys were small and far down,
+# so the keyboard had to be dragged into place before it could be typed on. kb_layout.h's
+# k*Default fallbacks mirror these four. They are overridden here, in the generator, rather than
+# edited into the output afterwards, so re-running this file cannot silently move the keyboard.
+data["defaults"].update({"scale": 0.78, "distance": 1.05, "drop": 0.68, "tilt": 6})
 note(data["kana_rows"]); note(data["flick"]); note(data["dakuten"]); note(data["small"]); note(data["flick_mod"])
 note(data["romaji"]); note(data["ja_punct"]); note(data["ko_shift"]); note(data["romaji_hint"]); note(data["types"])
 note(data["fn"]); note(data["iso_keys"]); note(data["top_fill"]); note(data["formats"])
+# The Vietnamese tables are characters too, not just data: without these two the horn
+# vowels (U+01A0/01A1/01AF/01B0) and their NFC tone forms never reach CHARS, so the
+# upper/lower/base/alpha sweeps below miss them, data.json's chars.* have no entry for
+# them, and assetbaker bakes no glyph. vi_tones' whole uppercase half was dead data and
+# Data::Upper("o with horn") returned its input unchanged.
+note(data["vi_vowels"]); note(data["vi_tones"])
 note(list("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 !\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~…‹›€£¥₩"))
 note(["Esc", "Delete", "Tab", "Caps", "Shift", "Enter", ".?123", "Fn", "Ctrl", "Start", "Alt", "ABC", "#+=", "123",
       "PrtSc", "ScrLk", "Pause", "Num", "Ins", "Home", "PgUp", "Del", "End", "PgDn", "Emoji you use show up here",

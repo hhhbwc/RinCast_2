@@ -348,6 +348,29 @@ void Platform::Speak(const std::string& text) {
     env->DeleteLocalRef(cls);
 }
 
+void Platform::OpenUrl(const std::string& url) {
+    if (url.compare(0, 8, "https://") != 0) return;
+    JniScope scope;
+    JNIEnv* env = scope.env();
+    if (!env || !g_activity) return;
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    jclass cls = env->GetObjectClass(g_activity);
+    if (!cls) return;
+    jmethodID m = env->GetMethodID(cls, "openUrl", "(Ljava/lang/String;)V");
+    if (!m) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        env->DeleteLocalRef(cls);
+        return;
+    }
+    jstring s = FromUtf8(env, url);
+    if (s) {
+        env->CallVoidMethod(g_activity, m, s);
+        env->DeleteLocalRef(s);
+    }
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    env->DeleteLocalRef(cls);
+}
+
 HttpResult Platform::Http(const std::string& method, const std::string& url, const std::string& body,
                           const std::string& bearer, int timeoutMs) {
     JniScope scope;
@@ -415,6 +438,32 @@ HttpResult Platform::Http(const std::string& method, const std::string& url, con
     r.status = std::atoi(raw.substr(0, nl).c_str());
     r.body = nl == std::string::npos ? "" : raw.substr(nl + 1);
     return r;
+}
+
+void Platform::CancelHttp() {
+    JniScope scope;
+    JNIEnv* env = scope.env();
+    if (!env || !g_activity) return;
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    jclass cls = env->GetObjectClass(g_activity);
+    if (!cls) return;
+    jmethodID m = env->GetMethodID(cls, "cancelHttpRequests", "()V");
+    if (m) env->CallVoidMethod(g_activity, m);
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    env->DeleteLocalRef(cls);
+}
+
+void Platform::ResetHttpCancel() {
+    JniScope scope;
+    JNIEnv* env = scope.env();
+    if (!env || !g_activity) return;
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    jclass cls = env->GetObjectClass(g_activity);
+    if (!cls) return;
+    jmethodID m = env->GetMethodID(cls, "resetHttpCancel", "()V");
+    if (m) env->CallVoidMethod(g_activity, m);
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    env->DeleteLocalRef(cls);
 }
 
 }  // namespace rv

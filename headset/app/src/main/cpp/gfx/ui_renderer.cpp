@@ -140,6 +140,23 @@ bool Font::Load(Assets& assets) {
     return true;
 }
 
+void Font::Shutdown() {
+    auto releaseTex = [](Texture& t) {
+        if (t.id) {
+            glDeleteTextures(1, &t.id);
+            t.id = 0;
+        }
+        t.width = 0;
+        t.height = 0;
+    };
+    releaseTex(m_text);
+    releaseTex(m_icons);
+    releaseTex(m_keys);
+    for (int f = 0; f < 3; f++) m_glyphs[f].clear();
+    for (int f = 0; f < 2; f++) m_kerning[f].clear();
+    m_iconMap.clear();
+}
+
 const GlyphInfo* Font::Glyph(uint32_t cp, Face face) const {
     if (face == Face::Keys && m_glyphs[2].empty()) face = Face::Medium;
     const int fi = int(face);
@@ -311,6 +328,22 @@ bool UiRenderer::Init(Assets& assets) {
     glBindVertexArray(0);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
     return true;
+}
+
+void UiRenderer::Shutdown() {
+    m_font.Shutdown();
+    if (m_vao) {
+        glDeleteVertexArrays(1, &m_vao);
+        m_vao = 0;
+    }
+    if (m_vbo) {
+        glDeleteBuffers(1, &m_vbo);
+        m_vbo = 0;
+    }
+    m_vertices.clear();
+    m_clips.clear();
+    m_texture = 0;
+    m_program.Reset();
 }
 
 void UiRenderer::Begin(int width, int height, float scale) {

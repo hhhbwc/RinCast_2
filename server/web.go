@@ -17,9 +17,11 @@ func webHandler() http.Handler {
 	files := http.FileServer(http.FS(sub))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := strings.TrimPrefix(r.URL.Path, "/")
+		// r33 P3: only serve regular files. http.FileServer happily renders a
+		// directory listing for an embedded subdirectory, so a directory path must
+		// fall through to the SPA/landing page instead.
 		if path != "" {
-			if f, err := sub.Open(path); err == nil {
-				f.Close()
+			if info, err := fs.Stat(sub, path); err == nil && !info.IsDir() {
 				files.ServeHTTP(w, r)
 				return
 			}

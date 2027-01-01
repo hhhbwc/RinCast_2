@@ -97,7 +97,8 @@ def main():
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     exe = find_assetbaker(repo_root, args.assetbaker)
     if not exe or not os.path.isfile(exe):
-        print(f"ERROR: assetbaker executable not found (pass --assetbaker <path>). Checked under {repo_root}", file=sys.stderr)
+        print(f"SKIP: assetbaker executable not found (pass --assetbaker <path>). Checked under {repo_root}")
+        sys.stdout.flush()
         sys.exit(2)
 
     with tempfile.TemporaryDirectory(prefix="assetbaker_charset_test_") as tmp:

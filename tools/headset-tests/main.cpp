@@ -21,11 +21,14 @@
 #include <fstream>
 #include <limits>
 #include <mutex>
+#include <random>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "app/background_sleep_logic.h"
+#include "app/reconnect_policy.h"
+#include "app/update_check_logic.h"
 #include "app/monitor_layout_logic.h"
 #include "app/settings.h"
 #include "input/desktop_mouse_logic.h"
@@ -35,6 +38,7 @@
 #include "xr/hand_switch_policy.h"
 #include "xr/xr_session_logic.h"
 #include "media/decoder_watchdog.h"
+#include "media/decoder_watchdog_resume.h"
 #include "media/device_caps_logic.h"
 #include "media/android_api_compat.h"
 #include "app/strings.h"
@@ -56,6 +60,7 @@
 #include "rc/video_transport.h"
 #include "xr/thumbstick_deadzone.h"
 #include "xr/pico_legacy_pose.h"
+#include "app/log_policy.h"
 
 namespace {
 
@@ -92,6 +97,8 @@ namespace rv {
 
 std::string Platform::DeviceId() { return "headset-test"; }
 std::string Platform::DeviceModel() { return "Headset Test"; }
+void Platform::CancelHttp() {}
+void Platform::ResetHttpCancel() {}
 
 HttpResult Platform::Http(const std::string& method, const std::string& url, const std::string&, const std::string&,
                           int) {
@@ -363,6 +370,11 @@ void TestPicoLegacyPoseMath() {
     CHECK(std::fabs(hAmp - 1.0f) < 1e-5f && hMs == 12);
     CHECK(pl::ClampHapticPulse(0.5f, 5.0f, hAmp, hMs));
     CHECK(std::fabs(hAmp - 0.5f) < 1e-5f && hMs == 1000);
+    // Huge finite durations clamp to the longest pulse, not overflow to 12 ms.
+    CHECK(pl::ClampHapticPulse(0.5f, 3e6f, hAmp, hMs));
+    CHECK(hMs == 1000);
+    CHECK(pl::ClampHapticPulse(0.5f, std::numeric_limits<float>::max(), hAmp, hMs));
+    CHECK(hMs == 1000);
 
     // Linear velocity finite-difference & bounds.
     const rv::Vec3 lv = pl::ComputeLinearVelocity({0.f, 0.f, 0.f}, {0.1f, -0.2f, 0.f}, 20'000'000LL);
@@ -1393,6 +1405,35 @@ void TestDesktopMouseAndKeyboardLogic() {
         rv::SyncDesktopMouseHands(ptrs, 1, -1, false, sendUp);
         CHECK(released.empty());
         CHECK(!hs[1].trigger);
+
+        // Deferred middle-click on both L3 (longPressSec=0) and R3 (longPressSec=0.6):
+        // press never emits early, chord/recenter suppresses, exit clears without stray UP.
+        int middleClicks = 0;
+        rv::DesktopMouseButtonState ms{};
+        rv::StepDeferredMiddleClick(ms, true, 0.016f, false, 0.f, [&] { ++middleClicks; });
+        CHECK(ms.stickClickDown && middleClicks == 0);
+        rv::StepDeferredMiddleClick(ms, false, 0.016f, false, 0.f, [&] { ++middleClicks; });
+        CHECK(!ms.stickClickDown && ms.stickClickHeld == 0.f && middleClicks == 1);
+
+        // L3 pressed first, then R3 completes L3+R3 chord -> suppressed, 0 clicks.
+        rv::StepDeferredMiddleClick(ms, true, 0.016f, false, 0.f, [&] { ++middleClicks; });
+        rv::StepDeferredMiddleClick(ms, true, 0.016f, true, 0.f, [&] { ++middleClicks; });
+        rv::StepDeferredMiddleClick(ms, false, 0.016f, true, 0.f, [&] { ++middleClicks; });
+        CHECK(!ms.stickClickDown && middleClicks == 1);
+
+        // L3 held while exiting Desktop mode clears stickClickDown with no stray UP.
+        released.clear();
+        rv::StepDeferredMiddleClick(ms, true, 0.016f, false, 0.f, [&] { ++middleClicks; });
+        rv::ReleaseDesktopMouseButtons(ms, sendUp);
+        CHECK(!ms.stickClickDown && ms.stickClickHeld == 0.f && released.empty());
+
+        // R3 short tap emits once; R3 long press (>= 0.6 s) emits zero.
+        rv::StepDeferredMiddleClick(ms, true, 0.2f, false, 0.6f, [&] { ++middleClicks; });
+        rv::StepDeferredMiddleClick(ms, false, 0.016f, false, 0.6f, [&] { ++middleClicks; });
+        CHECK(middleClicks == 2);
+        rv::StepDeferredMiddleClick(ms, true, 0.65f, false, 0.6f, [&] { ++middleClicks; });
+        rv::StepDeferredMiddleClick(ms, false, 0.016f, false, 0.6f, [&] { ++middleClicks; });
+        CHECK(middleClicks == 2);
     }
 
     // 2. Hand aim invalidation clears residual pinch values so clicks cannot stick.
@@ -1497,7 +1538,10 @@ void TestDesktopMouseAndKeyboardLogic() {
         ime.lang = "ko";
         CHECK(rv::kb::ImeBadge(ime) == "KO");
         ime.lang = "";
-        CHECK(rv::kb::ImeBadge(ime) == "KO");
+        CHECK(rv::kb::ImeBadge(ime).empty());  // native without a known language: no badge, not "KO"
+        ime.lang = "vi";
+        CHECK(rv::kb::ImeBadge(ime).empty());
+        ime.lang.clear();
         ime.mode = rv::kb::ImeMode::Unknown;
         CHECK(rv::kb::ImeBadge(ime).empty());
         ime.mode = rv::kb::ImeMode::Alphanumeric;  // a plain layout: letters, no language
@@ -2428,6 +2472,83 @@ void TestMonitorLayoutNonOverlap() {
         CHECK(rv::ResolveMonitorArcOverlap(triYaws, triW, triD, 0.10f, 0, triH, triY));
         CHECK((triYaws[2] - triYaws[0]) * kDegToRad > (triW[0] * 0.5f + triW[2] * 0.5f) / 1.35f);
     }
+    // 4. Mixed-set locked-mask resolution (LayoutMonitors path): locked monitors never move,
+    // even when they deliberately overlap each other or when a new screen sorts beside a non-anchor
+    // remembered screen (Round-3 Chain A F1: X1/X2/N2/B4 regressions).
+    {
+        // 4a. F1/X1 minimal repro: id0 MEM (-20, d=1.20, w=0.60), id1 MEM (+40, d=0.80, w=1.60),
+        // id2 NEW (0, d=1.51, w=1.53). Both remembered screens stay bit-identical; id2 clears both.
+        std::vector<float> yaws = {-20.f, 40.f, 0.f};
+        const std::vector<float> widths = {0.60f, 1.60f, 1.53f};
+        const std::vector<float> dists = {1.20f, 0.80f, 1.51f};
+        const std::vector<float> heights = {0.60f * 0.5625f / 1.20f, 1.60f * 0.5625f / 0.80f,
+                                            1.53f * 0.5625f / 1.51f};
+        const std::vector<float> yCenters = {0.f, 0.f, 0.06f / 1.51f};
+        const std::vector<bool> locked = {true, true, false};
+        CHECK(rv::ResolveMonitorArcOverlap(yaws, widths, dists, 0.10f, 0, heights, yCenters, true, locked));
+        CHECK(yaws[0] == -20.f && yaws[1] == 40.f);
+        CHECK(yaws[2] >= -175.f && yaws[2] <= 175.f);
+        CHECK(yaws[2] < -67.f);  // left of id0 (-20 - need ~47.58)
+        // Idempotent: second call is a pure no-op.
+        CHECK(!rv::ResolveMonitorArcOverlap(yaws, widths, dists, 0.10f, 0, heights, yCenters, true, locked));
+
+        // 4b. X2 mirror: wide remembered LEFT of anchor (-40), new screen at 0 -> moves RIGHT of anchor.
+        std::vector<float> mYaws = {20.f, -40.f, 0.f};
+        CHECK(rv::ResolveMonitorArcOverlap(mYaws, widths, dists, 0.10f, 0, heights, yCenters, true, locked));
+        CHECK(mYaws[0] == 20.f && mYaws[1] == -40.f);
+        CHECK(mYaws[2] > 67.f);
+        CHECK(!rv::ResolveMonitorArcOverlap(mYaws, widths, dists, 0.10f, 0, heights, yCenters, true, locked));
+
+        // 4c. Deliberate mem-mem overlap with unlocked screen already clear: pure no-op (returns false).
+        std::vector<float> ovYaws = {-10.f, 10.f, -150.f};
+        const std::vector<float> ovW = {1.6f, 1.6f, 1.0f};
+        const std::vector<float> ovD = {1.4f, 1.4f, 1.5f};
+        const std::vector<float> ovH = {0.9f / 1.4f, 0.9f / 1.4f, 0.56f / 1.5f};
+        const std::vector<float> ovYC = {0.f, 0.f, 0.f};
+        CHECK(!rv::ResolveMonitorArcOverlap(ovYaws, ovW, ovD, 0.10f, 0, ovH, ovYC, true, locked));
+        CHECK(ovYaws[0] == -10.f && ovYaws[1] == 10.f && ovYaws[2] == -150.f);
+
+        // 4d. All-locked set is always a no-op even when overlapping.
+        const std::vector<bool> allLocked = {true, true, true};
+        CHECK(!rv::ResolveMonitorArcOverlap(ovYaws, ovW, ovD, 0.10f, 0, ovH, ovYC, true, allLocked));
+        CHECK(ovYaws[0] == -10.f && ovYaws[1] == 10.f && ovYaws[2] == -150.f);
+
+        // 4e. Clamped boundary exclusion (B4#1 / N2): forbidden interval extending past +175 deg must
+        // NOT leave a fake legal point at +175.0 deg.
+        std::vector<float> b4Y = {85.0f, 60.9f, 121.8f, 175.0f};
+        const std::vector<float> b4W = {1.45f, 1.53f, 1.53f, 0.86f};
+        const std::vector<float> b4D = {1.10f, 1.51f, 1.51f, 1.51f};
+        const std::vector<float> b4H = {0.81f / 1.10f, 0.86f / 1.51f, 0.86f / 1.51f, 1.53f / 1.51f};
+        const std::vector<float> b4YC = {0.71f / 1.10f, 0.06f / 1.51f, 0.06f / 1.51f, 0.06f / 1.51f};
+        const std::vector<bool> b4Lk = {true, false, false, false};
+        CHECK(rv::ResolveMonitorArcOverlap(b4Y, b4W, b4D, 0.10f, 0, b4H, b4YC, true, b4Lk));
+        CHECK(b4Y[0] == 85.0f);
+        // Every pair involving an unlocked screen must clear its angular separation (with circular wrap).
+        auto circDiff = [](float a, float b) {
+            const float d = std::fmod(std::fabs(a - b), 360.f);
+            return d > 180.f ? (360.f - d) : d;
+        };
+        for (size_t i = 0; i < b4Y.size(); ++i) {
+            for (size_t j = i + 1; j < b4Y.size(); ++j) {
+                const float need = (0.5f * (b4W[i] / b4D[i] + b4W[j] / b4D[j]) +
+                                    0.10f / (0.5f * (b4D[i] + b4D[j]))) *
+                                   (180.f / 3.14159265358979323846f);
+                CHECK(circDiff(b4Y[i], b4Y[j]) >= need - 1e-2f);
+            }
+        }
+        CHECK(!rv::ResolveMonitorArcOverlap(b4Y, b4W, b4D, 0.10f, 0, b4H, b4YC, true, b4Lk));
+
+        // 4f. Unfixable giant remembered screen (span > 180 deg) never moves and unlocked moves away.
+        std::vector<float> giantY = {0.f, 20.f};
+        const std::vector<float> giantW = {3.5f, 1.53f};
+        const std::vector<float> giantD = {0.35f, 1.51f};
+        const std::vector<float> giantH = {3.5f * 0.5625f / 0.35f, 1.53f * 0.5625f / 1.51f};
+        const std::vector<float> giantYC = {0.f, 0.04f};
+        const std::vector<bool> giantLk = {true, false};
+        CHECK(rv::ResolveMonitorArcOverlap(giantY, giantW, giantD, 0.10f, 0, giantH, giantYC, true, giantLk));
+        CHECK(giantY[0] == 0.f);
+        CHECK(std::fabs(giantY[1]) >= 174.f);
+    }
     std::printf("monitor multi-window non-overlap layout, relayout & resize-separation policy: ok\n");
 }
 
@@ -3105,7 +3226,7 @@ void TestPicoHandControllerSwitchContracts() {
                 t += 100'000'000LL;
                 d = st.Evaluate(makeHand(t, true), cfg);
                 CHECK(!d.useHand);
-                CHECK(d.suppressHandProfile);
+                CHECK(d.holdController && !d.suppressHandProfile);
             }
             // Controller profile returns: instant 0 ms recovery.
             t += 100'000'000LL;
@@ -3136,19 +3257,19 @@ void TestPicoHandControllerSwitchContracts() {
         hand.poseActiveOrValid = true;
         hand.handJointsActive = true;
 
-        // Still inside 2.0 s controller idle grace: suppressed.
+        // Still inside 2.0 s controller idle grace: suppressed (the controller is held, not gone).
         hand.nowNs = t + 1'900'000'000LL;
         HandSwitchDecision d = st.Evaluate(hand, cfg);
-        CHECK(!d.useHand && d.suppressHandProfile);
+        CHECK(!d.useHand && d.holdController && !d.suppressHandProfile);
 
         // Past 2.0 s grace: dwell starts, still suppressed until 1.5 s continuous dwell.
         hand.nowNs = t + 2'000'000'000LL;
         d = st.Evaluate(hand, cfg);
-        CHECK(!d.useHand && d.suppressHandProfile);
+        CHECK(!d.useHand && d.holdController && !d.suppressHandProfile);
 
         hand.nowNs = t + 3'400'000'000LL;
         d = st.Evaluate(hand, cfg);
-        CHECK(!d.useHand && d.suppressHandProfile);
+        CHECK(!d.useHand && d.holdController && !d.suppressHandProfile);
 
         // At 2.0 s + 1.5 s = 3.5 s: enters hand mode cleanly (UI menu pinch works).
         hand.nowNs = t + 3'500'000'000LL;
@@ -3259,9 +3380,20 @@ void TestPicoHandControllerSwitchContracts() {
         CHECK(st.Evaluate(hand, cfg).useHand);
         HandSwitchNote note = rv::DescribeHandSwitchChange(st, true, false, hand);
         CHECK(!note.enteredHand && !note.leftHand);
+        // Tracking lost: hand mode outlives it for handLostHoldNs, and only then is that the news.
         hand.handJointsActive = false;
         hand.nowNs = 2'000'000'000LL;
-        st.Evaluate(hand, cfg);
+        HandSwitchDecision d = st.Evaluate(hand, cfg);
+        CHECK(d.useHand && d.handLost && !d.suppressHandProfile);
+        CHECK(st.inHandMode);
+        note = rv::DescribeHandSwitchChange(st, true, false, hand);
+        CHECK(!note.leftHand && !note.enteredHand);
+        hand.nowNs = 2'500'000'000LL;
+        d = st.Evaluate(hand, cfg);
+        CHECK(d.useHand && d.handLost);
+        hand.nowNs = 2'600'000'000LL;
+        d = st.Evaluate(hand, cfg);
+        CHECK(!d.useHand && !st.inHandMode);
         note = rv::DescribeHandSwitchChange(st, true, false, hand);
         CHECK(note.leftHand && !note.enteredHand && !note.flapped);
         CHECK(std::string(note.leftBecause) == "hand tracking lost the hand");
@@ -3276,6 +3408,205 @@ void TestPicoHandControllerSwitchContracts() {
         hand.nowNs = 3'500'000'000LL;
         st.Evaluate(hand, cfg);
         CHECK(std::string(rv::HandModeLeftBecause(hand, st)) == "a controller is held in that hand");
+    }
+
+    // 6. Hand tracking blinking out while it is the input.
+    {
+        HandSwitchState st;
+        HandSwitchConfig cfg;
+        int64_t t = 10'000'000'000LL;
+        HandSwitchSample ctrl{};
+        ctrl.nowNs = t;
+        ctrl.explicitControllerProfile = true;
+        ctrl.isControllerProfile = true;
+        ctrl.poseActiveOrValid = true;
+        ctrl.controllerMoved = true;
+        CHECK(!st.Evaluate(ctrl, cfg).useHand);
+        HandSwitchSample hand{};
+        hand.isHandProfile = true;
+        hand.poseActiveOrValid = true;
+        hand.handJointsActive = true;
+        // The controller put down and the hand raised into view from the start: 2.0 s grace,
+        // then a 1.5 s dwell, so the hand is the input at t + 3.5 s.
+        HandSwitchDecision d{};
+        for (int64_t now = t + 100'000'000LL; now <= t + 3'500'000'000LL; now += 100'000'000LL) {
+            hand.nowNs = now;
+            d = st.Evaluate(hand, cfg);
+        }
+        CHECK(d.useHand && !d.handLost);
+
+        // (a) A dropout under handLostHoldNs doesn't end hand mode: still the hand (no joints),
+        // and back at once when the joints return - no dwell, so no device switch on the PC.
+        hand.handJointsActive = false;
+        hand.nowNs = t + 3'600'000'000LL;
+        d = st.Evaluate(hand, cfg);
+        CHECK(d.useHand && d.handLost && !d.suppressHandProfile && st.inHandMode);
+        hand.handJointsActive = true;
+        hand.nowNs = t + 3'700'000'000LL;
+        d = st.Evaluate(hand, cfg);
+        CHECK(d.useHand && !d.handLost);
+        // The hold is measured from the latest loss: joints seen again restart it.
+        hand.handJointsActive = false;
+        hand.nowNs = t + 3'800'000'000LL;
+        CHECK(st.Evaluate(hand, cfg).handLost);
+        hand.nowNs = t + 4'399'000'000LL;  // 599 ms out
+        d = st.Evaluate(hand, cfg);
+        CHECK(d.useHand && d.handLost && st.inHandMode);
+        hand.handJointsActive = true;
+        hand.nowNs = t + 4'450'000'000LL;
+        d = st.Evaluate(hand, cfg);
+        CHECK(d.useHand && !d.handLost);
+
+        // (b) Past the hold hand mode ends for that reason. A hand back within
+        // handReenterWindowNs needs only the short dwell.
+        hand.handJointsActive = false;
+        hand.nowNs = t + 5'000'000'000LL;
+        CHECK(st.Evaluate(hand, cfg).handLost);
+        hand.nowNs = t + 5'600'000'000LL;
+        d = st.Evaluate(hand, cfg);
+        CHECK(!d.useHand && !d.handLost && !st.inHandMode);
+        CHECK(d.releaseController && !d.holdController);
+        CHECK(std::string(rv::HandModeLeftBecause(hand, st)) == "hand tracking lost the hand");
+        hand.handJointsActive = true;
+        hand.nowNs = t + 6'600'000'000LL;  // back 1.0 s later
+        CHECK(!st.Evaluate(hand, cfg).useHand);
+        hand.nowNs = t + 6'990'000'000LL;
+        CHECK(!st.Evaluate(hand, cfg).useHand);
+        hand.nowNs = t + 7'000'000'000LL;
+        CHECK(st.Evaluate(hand, cfg).useHand);  // 0.4 s, not 1.5 s
+
+        // Back outside the window: the full dwell again.
+        hand.handJointsActive = false;
+        hand.nowNs = t + 8'000'000'000LL;
+        CHECK(st.Evaluate(hand, cfg).handLost);
+        hand.nowNs = t + 8'600'000'000LL;
+        CHECK(!st.Evaluate(hand, cfg).useHand);
+        hand.handJointsActive = true;
+        hand.nowNs = t + 11'600'000'000LL;  // 3.0 s later
+        CHECK(!st.Evaluate(hand, cfg).useHand);
+        hand.nowNs = t + 12'500'000'000LL;
+        CHECK(!st.Evaluate(hand, cfg).useHand);
+        hand.nowNs = t + 13'100'000'000LL;
+        CHECK(st.Evaluate(hand, cfg).useHand);  // 1.5 s
+
+        // A controller seen while the hand is gone makes the next hand a new hand: no quick return.
+        HandSwitchState st2;
+        ctrl.nowNs = t;
+        CHECK(!st2.Evaluate(ctrl, cfg).useHand);
+        hand.handJointsActive = true;
+        for (int64_t now = t + 100'000'000LL; now <= t + 3'500'000'000LL; now += 100'000'000LL) {
+            hand.nowNs = now;
+            d = st2.Evaluate(hand, cfg);
+        }
+        CHECK(d.useHand);
+        hand.handJointsActive = false;
+        hand.nowNs = t + 5'000'000'000LL;
+        CHECK(st2.Evaluate(hand, cfg).handLost);
+        hand.nowNs = t + 5'600'000'000LL;  // hand mode ended at t + 5.6 s
+        CHECK(!st2.Evaluate(hand, cfg).useHand);
+        ctrl.nowNs = t + 5'800'000'000LL;  // the controller, tracked 0.2 s later
+        CHECK(!st2.Evaluate(ctrl, cfg).useHand);
+        hand.handJointsActive = true;
+        hand.nowNs = t + 6'600'000'000LL;  // the hand 1.0 s after hand mode ended: the controller's grace holds
+        CHECK(!st2.Evaluate(hand, cfg).useHand);
+        hand.nowNs = t + 7'800'000'000LL;  // controller + 2.0 s: the grace ends, the dwell starts
+        CHECK(!st2.Evaluate(hand, cfg).useHand);
+        hand.nowNs = t + 9'100'000'000LL;  // + 1.3 s: not yet (a quick return would be long gone)
+        CHECK(!st2.Evaluate(hand, cfg).useHand);
+        hand.nowNs = t + 9'300'000'000LL;  // + 1.5 s: in
+        CHECK(st2.Evaluate(hand, cfg).useHand);
+
+        // (c) The packet for a hand riding out a dropout: still the hand (kCtrlHandTracked),
+        // never the controller's last pose. With joints, or without the hold, as it always was.
+        const VrHandPacketPolicy pHeld = DecideVrHandPacket(true, true, true, true, false, false, true);
+        CHECK(pHeld.emitHandTracked && pHeld.handLost && !pHeld.holdLastController && pHeld.sendGameInput);
+        const VrHandPacketPolicy pHeldOverlay = DecideVrHandPacket(true, true, true, true, false, true, true);
+        CHECK(pHeldOverlay.emitHandTracked && pHeldOverlay.handLost && !pHeldOverlay.sendGameInput);
+        const VrHandPacketPolicy pHeldDesktop = DecideVrHandPacket(true, true, true, false, false, false, true);
+        CHECK(!pHeldDesktop.emitHandTracked && pHeldDesktop.holdLastController && !pHeldDesktop.handLost);
+        const VrHandPacketPolicy pHeldOff = DecideVrHandPacket(true, true, false, true, false, false, true);
+        CHECK(!pHeldOff.emitHandTracked && pHeldOff.holdLastController);
+        const VrHandPacketPolicy pHeldIdle = DecideVrHandPacket(false, true, true, true, false, false, true);
+        CHECK(!pHeldIdle.emitHandTracked && pHeldIdle.holdLastController);
+        const VrHandPacketPolicy pHeldNoJoints = DecideVrHandPacket(true, true, true, true, false, false);
+        CHECK(!pHeldNoJoints.emitHandTracked && pHeldNoJoints.holdLastController && !pHeldNoJoints.handLost);
+        const VrHandPacketPolicy pHeldLocated = DecideVrHandPacket(true, true, true, true, true, false, true);
+        CHECK(pHeldLocated.emitHandTracked && !pHeldLocated.handLost && !pHeldLocated.holdLastController);
+        const VrHandPacketPolicy pReleased = DecideVrHandPacket(false, false, true, true, false, false, false, true);
+        CHECK(pReleased.releaseController && !pReleased.holdLastController && !pReleased.emitHandTracked);
+    }
+
+    // 7. PICO keeps hand_interaction_ext on a hand that is still holding its controller:
+    // every frame must hold the last good controller (never suppress it to inactive), for as
+    // long as the profile stays; a real bare hand (joints tracked) still takes over normally.
+    {
+        HandSwitchState st;
+        HandSwitchConfig cfg;
+        int64_t t = 20'000'000'000LL;
+        HandSwitchSample ctrl{};
+        ctrl.nowNs = t;
+        ctrl.explicitControllerProfile = true;
+        ctrl.isControllerProfile = true;
+        ctrl.poseActiveOrValid = true;
+        ctrl.controllerMoved = true;
+        CHECK(!st.Evaluate(ctrl, cfg).useHand);
+
+        HandSwitchSample hand{};
+        hand.isHandProfile = true;
+        hand.handJointsActive = false;
+        bool heldAll = true;
+        for (int frame = 1; frame <= 3600; ++frame) {  // 60 s at 60 fps
+            hand.nowNs = t + int64_t(frame) * 16'666'667LL;
+            const HandSwitchDecision d = st.Evaluate(hand, cfg);
+            if (d.useHand || !d.holdController || d.suppressHandProfile) heldAll = false;
+        }
+        CHECK(heldAll && !st.inHandMode);
+
+        // In the same session a genuinely bare hand (joints tracked) takes over after the usual
+        // grace + dwell: holding the controller does not lock the hand out.
+        hand.handJointsActive = true;
+        int64_t inAtNs = 0;
+        for (int64_t now = t + 61'000'000'000LL; now < t + 70'000'000'000LL; now += 100'000'000LL) {
+            hand.nowNs = now;
+            if (st.Evaluate(hand, cfg).useHand) { inAtNs = now; break; }
+        }
+        CHECK(inAtNs != 0);
+    }
+
+    // 8. Once a real hand-mode session times out without joints, staying on the hand profile for
+    // seconds must not turn into an infinite frozen-controller replay. It remains explicitly
+    // released until a controller or tracked hand becomes available.
+    {
+        HandSwitchState st;
+        HandSwitchConfig cfg;
+        int64_t t = 30'000'000'000LL;
+        HandSwitchSample ctrl{};
+        ctrl.nowNs = t;
+        ctrl.explicitControllerProfile = true;
+        ctrl.isControllerProfile = true;
+        ctrl.poseActiveOrValid = true;
+        CHECK(!st.Evaluate(ctrl, cfg).useHand);
+
+        HandSwitchSample hand{};
+        hand.isHandProfile = true;
+        hand.handJointsActive = true;
+        HandSwitchDecision d{};
+        for (int64_t now = t + 2'000'000'000LL; now <= t + 3'500'000'000LL; now += 100'000'000LL) {
+            hand.nowNs = now;
+            d = st.Evaluate(hand, cfg);
+        }
+        CHECK(d.useHand);
+        hand.handJointsActive = false;
+        hand.nowNs = t + 3'600'000'000LL;
+        CHECK(st.Evaluate(hand, cfg).handLost);
+        hand.nowNs = t + 4'200'000'000LL;
+        d = st.Evaluate(hand, cfg);
+        CHECK(d.releaseController && !d.holdController && !d.useHand);
+        for (int64_t now = t + 4'300'000'000LL; now <= t + 24'000'000'000LL; now += 100'000'000LL) {
+            hand.nowNs = now;
+            d = st.Evaluate(hand, cfg);
+            CHECK(d.releaseController && !d.holdController && !d.useHand);
+        }
     }
 
     std::printf("PICO 4 hand/controller switch & handsInGames gating contracts: ok\n");
@@ -3538,6 +3869,7 @@ void TestDecoderStallWatchdogDecision() {
         s.pictures = 3;
         s.polled = 10;
         s.readable = 0;
+        s.firstPollNs = SEC;
         s.nowNs = 10 * SEC;
         const auto v = DecideDecoderStall(s);
         CHECK(v.stall == DecoderStall::NotReadable);
@@ -3545,8 +3877,33 @@ void TestDecoderStallWatchdogDecision() {
         s.readable = 1;                 // hand-over works after all
         s.lastReadableNs = s.nowNs;
         CHECK(DecideDecoderStall(s).stall == DecoderStall::None);
-        s.lastReadableNs = 6 * SEC;     // reader stopped 4 s ago while frames still arrive
+        // Reader stopped 4 s ago while frames still arrive: a picture came out of the codec
+        // after the last readable one, 3.95 s ago.
+        s.lastReadableNs = 6 * SEC;
+        s.unreadableSinceNs = 6050 * (SEC / 1000);
+        s.lastProgressNs = 9500 * (SEC / 1000);
         CHECK(DecideDecoderStall(s).stall == DecoderStall::NotReadable);
+        // Idle gap > 3 s then the first new frame: fedNs is fresh but the codec has not output a
+        // picture after the old readable timestamp yet, so the watchdog must stay quiet.
+        s.unreadableSinceNs = 0;
+        CHECK(DecideDecoderStall(s).stall == DecoderStall::None);
+        // Same with a stale anchor left from before the gap: the codec's last output is older
+        // than 3 s as well, so there is no fresh output to judge yet.
+        s.unreadableSinceNs = 6050 * (SEC / 1000);
+        s.lastProgressNs = 6050 * (SEC / 1000);
+        CHECK(DecideDecoderStall(s).stall == DecoderStall::None);
+        // Once new pictures come out and still cannot be read, the clock runs from that output.
+        s.unreadableSinceNs = 9950 * (SEC / 1000);
+        s.lastProgressNs = 12900 * (SEC / 1000);
+        s.fedNs = 12900 * (SEC / 1000);
+        s.nowNs = 12950 * (SEC / 1000) - 1;
+        CHECK(DecideDecoderStall(s).stall == DecoderStall::None);
+        s.nowNs = 12950 * (SEC / 1000);
+        CHECK(DecideDecoderStall(s).stall == DecoderStall::NotReadable);
+        s.nowNs = 10 * SEC;
+        s.fedNs = 9500 * (SEC / 1000);
+        s.unreadableSinceNs = 6050 * (SEC / 1000);
+        s.lastProgressNs = 9500 * (SEC / 1000);
         // Mode 2 -> 3 / onPause regression: modeTime must not leak into elapsedMs once resumed.
         s.configuredNs = 9 * SEC;       // resume anchor resets clock
         CHECK(DecideDecoderStall(s).stall == DecoderStall::None);
@@ -3556,6 +3913,19 @@ void TestDecoderStallWatchdogDecision() {
         CHECK(DecideDecoderStall(s).stall == DecoderStall::None);
         s.polled = 10;
         s.fedNs = 6500 * (SEC / 1000);  // last feed 3.5 s ago: paused, not broken
+        CHECK(DecideDecoderStall(s).stall == DecoderStall::None);
+        // First Latch() after a long non-polling stretch: pictures came out before it started,
+        // so the deadline runs from that first poll, not from configure.
+        s.readable = 0;
+        s.polled = 1;
+        s.fedNs = 9500 * (SEC / 1000);
+        s.firstPollNs = 9600 * (SEC / 1000);
+        CHECK(DecideDecoderStall(s).stall == DecoderStall::None);
+        // polled > 0 without a firstPollNs stamp is not enough to judge (defensive: the caller
+        // publishes the stamp before the count).
+        s.firstPollNs = 0;
+        s.nowNs = 20 * SEC;
+        s.fedNs = 19990 * (SEC / 1000);
         CHECK(DecideDecoderStall(s).stall == DecoderStall::None);
     }
 
@@ -3580,6 +3950,29 @@ void TestDecoderStallWatchdogDecision() {
     CHECK(std::strlen(DecoderStallReason(DecoderStall::NoProgress)) > 0);
     CHECK(std::strlen(DecoderStallReason(DecoderStall::NotReadable)) > 0);
     CHECK(std::strstr(DecoderStallReason(DecoderStall::NoFirstPicture), "picture") != nullptr);
+
+    // Resume-aware watchdog clamps queuedSinceNs and lastProgressNs to resumedNs so pause time
+    // never counts toward NoProgress after the 2 s resume grace window expires.
+    {
+        constexpr int64_t kS = 1'000'000'000LL;
+        DecoderStallState rs;
+        rs.configuredNs = 1 * kS;
+        rs.queuedSinceNs = 2 * kS;
+        rs.lastProgressNs = 2 * kS;
+        rs.lastReadableNs = 2 * kS;
+        rs.pictures = 10;
+        rs.fedNs = 2 * kS;
+        rs.nowNs = 30 * kS;
+        CHECK(DecideDecoderStallWithResume(rs, true, 0).stall == DecoderStall::None);
+        const int64_t resumedNs = 30 * kS;
+        rs.nowNs = resumedNs + 1 * kS;  // inside 2 s grace
+        CHECK(DecideDecoderStallWithResume(rs, false, resumedNs).stall == DecoderStall::None);
+        rs.nowNs = resumedNs + kDecoderResumeGraceNs + 100'000'000LL;  // 2.1 s after resume -> 2.1 s >= 2.0 s
+        CHECK(DecideDecoderStallWithResume(rs, false, resumedNs).stall == DecoderStall::NoProgress);
+        // With a shorter grace (e.g. 500 ms), 1.5 s after resume must still be healthy (not counting 28 s pause).
+        rs.nowNs = resumedNs + 1'500'000'000LL;
+        CHECK(DecideDecoderStallWithResume(rs, false, resumedNs, 500'000'000LL).stall == DecoderStall::None);
+    }
     std::printf("decoder stall watchdog decision (6 branch groups, deadline boundaries): ok\n");
 }
 
@@ -3696,13 +4089,13 @@ void TestVrDeviceRecognitionAndDecodeProfiles() {
     const auto p4pro = DecodeProfileFor(VrDevice::Pico4Pro);
     CHECK(p4pro.fpsHintAtMaxRes == 45 && p4pro.denyAv1);
     const auto q1 = DecodeProfileFor(VrDevice::Quest1);
-    CHECK(q1.fpsHintAtMaxRes == 60 && q1.panelMaxFps == 90);
+    CHECK(q1.fpsHintAtMaxRes == 60 && q1.panelMaxFps == 72);
     CHECK(q1.denyAv1 && q1.denyHevc10 && q1.legacyOmx);
     CHECK(q1.ceilingWidth == 4096 && q1.ceilingHeight == 2160);
     CHECK(q1.fallbackWidth == 4096 && q1.fallbackHeight == 2160);
     CHECK(std::strcmp(q1.name, "Quest 1") == 0);
     const auto neo2 = DecodeProfileFor(VrDevice::PicoNeo2);
-    CHECK(neo2.fpsHintAtMaxRes == 60 && neo2.denyAv1 && neo2.denyHevc10 && neo2.legacyOmx);
+    CHECK(neo2.fpsHintAtMaxRes == 60 && neo2.panelMaxFps == 75 && neo2.denyAv1 && neo2.denyHevc10 && neo2.legacyOmx);
     CHECK(neo2.ceilingWidth == 4096 && neo2.ceilingHeight == 2304);
     CHECK(neo2.fallbackWidth == 4096 && neo2.fallbackHeight == 2304);
     CHECK(neo2.confidence == 2);  // measured from the Neo 2 vendor media_codecs.xml
@@ -3716,7 +4109,7 @@ void TestVrDeviceRecognitionAndDecodeProfiles() {
     const auto neo3 = DecodeProfileFor(VrDevice::PicoNeo3);
     const auto focus3 = DecodeProfileFor(VrDevice::HtcFocus3);
     CHECK(q2.denyAv1 && !q2.denyHevc10 && !q2.legacyOmx && q2.fpsHintAtMaxRes == 0);
-    CHECK(qpro.denyAv1 && qpro.fpsHintAtMaxRes == 0);  // XR2 Gen 1 derivative per the published spec
+    CHECK(qpro.denyAv1 && qpro.panelMaxFps == 90 && qpro.fpsHintAtMaxRes == 0);  // XR2 Gen 1 derivative per the published spec
     CHECK(neo3.denyAv1 && neo3.panelMaxFps == 90 && neo3.fpsHintAtMaxRes == 0);
     CHECK(focus3.denyAv1 && focus3.panelMaxFps == 90 && focus3.fpsHintAtMaxRes == 0);
     CHECK(std::strcmp(VrDeviceName(VrDevice::HtcFocus3), "Vive Focus 3") == 0);
@@ -3736,13 +4129,71 @@ void TestVrDeviceRecognitionAndDecodeProfiles() {
     CHECK(ClampFpsHint(60, 0) == 60);
     // Table self-consistency (the review's requirement): no shipped hint exceeds its own panel rate.
     const VrDevice all[] = {
-        VrDevice::Unknown, VrDevice::Quest1,   VrDevice::Quest2,   VrDevice::Quest3,   VrDevice::Quest3S,
-        VrDevice::QuestPro, VrDevice::PicoNeo2, VrDevice::PicoNeo3, VrDevice::Pico4,    VrDevice::Pico4Pro,
-        VrDevice::Pico4Ultra, VrDevice::HtcFocus3,
+        VrDevice::Unknown,    VrDevice::Quest1,   VrDevice::Quest2,   VrDevice::Quest3,
+        VrDevice::Quest3S,    VrDevice::QuestPro, VrDevice::PicoNeo2, VrDevice::PicoNeo3,
+        VrDevice::Pico4,      VrDevice::Pico4Enterprise, VrDevice::Pico4Pro, VrDevice::Pico4Ultra,
+        VrDevice::HtcFocus3,
     };
     for (const VrDevice v : all) {
         const auto prof = DecodeProfileFor(v);
         CHECK(ClampFpsHint(prof.fpsHintAtMaxRes, prof.panelMaxFps) == prof.fpsHintAtMaxRes);
+    }
+
+    // --- Phase 2 Track A: Pico4Enterprise parity + negatives + InferAndroidDecoderStack + ApplyDeviceDecodeVeto.
+    CHECK(RecognizeVrDevice("PICO 4 Enterprise", "", "") == VrDevice::Pico4Enterprise);
+    CHECK(RecognizeVrDevice("A8110-E", "", "") == VrDevice::Pico4Enterprise);
+    CHECK(RecognizeVrDevice("PICO 4 Enterprise", "", "") != VrDevice::Pico4);
+    CHECK(RecognizeVrDevice("A8110-E", "", "") != VrDevice::Pico4Pro);
+    CHECK(RecognizeVrDevice("PICO 4 Ultra Enterprise", "", "") == VrDevice::Pico4Ultra);
+    CHECK(std::strcmp(VrDeviceName(VrDevice::Pico4Enterprise), "PICO 4 Enterprise") == 0);
+    {
+        const auto p4ent = DecodeProfileFor(VrDevice::Pico4Enterprise);
+        CHECK(p4ent.denyAv1 && !p4ent.denyHevc10 && !p4ent.legacyOmx && p4ent.confidence == 0 &&
+              p4ent.fpsHintAtMaxRes == 45);
+    }
+    CHECK(RecognizeVrDevice("PICO Space Pro", "", "") == VrDevice::Unknown);
+    CHECK(std::strcmp(InferAndroidDecoderStack(0, false), "unknown") == 0);
+    CHECK(std::strcmp(InferAndroidDecoderStack(-1, false), "unknown") == 0);
+    CHECK(std::strcmp(InferAndroidDecoderStack(0, true), "legacy-omx") == 0);
+    CHECK(std::strcmp(InferAndroidDecoderStack(27, false), "legacy-omx") == 0);
+    CHECK(std::strcmp(InferAndroidDecoderStack(29, false), "legacy-omx") == 0);
+    CHECK(std::strcmp(InferAndroidDecoderStack(30, false), "codec2") == 0);
+    CHECK(std::strcmp(InferAndroidDecoderStack(34, false), "codec2") == 0);
+    CHECK(std::strcmp(InferAndroidDecoderStack(34, true), "legacy-omx") == 0);
+
+    // Layer 3 veto: XR2 Gen 1 (Quest 2 / PICO 4) falsely probing av1=true is hard-vetoed by denyAv1.
+    {
+        bool h264 = true, hevc = true, hevc10 = true, av1 = true, av110 = true;
+        int w = 8192, h = 4096;
+        ApplyDeviceDecodeVeto(DecodeProfileFor(VrDevice::Quest2), h264, hevc, hevc10, av1, av110, w, h);
+        CHECK(h264 && hevc && hevc10 && !av1 && !av110 && w == 8192 && h == 4096);
+    }
+    {
+        bool h264 = true, hevc = true, hevc10 = true, av1 = true, av110 = true;
+        int w = 8192, h = 4096;
+        ApplyDeviceDecodeVeto(DecodeProfileFor(VrDevice::Pico4), h264, hevc, hevc10, av1, av110, w, h);
+        CHECK(h264 && hevc && hevc10 && !av1 && !av110 && w == 8192 && h == 4096);
+    }
+    // Ceiling clamp + denyHevc10 (Quest 1).
+    {
+        bool h264 = true, hevc = true, hevc10 = true, av1 = true, av110 = true;
+        int w = 8192, h = 4096;
+        ApplyDeviceDecodeVeto(DecodeProfileFor(VrDevice::Quest1), h264, hevc, hevc10, av1, av110, w, h);
+        CHECK(!hevc10 && !av1 && !av110 && w == 4096 && h == 2160);
+    }
+    // <= 0 fallback to fallbackWidth/fallbackHeight.
+    {
+        bool h264 = true, hevc = true, hevc10 = false, av1 = false, av110 = false;
+        int w = 0, h = -10;
+        ApplyDeviceDecodeVeto(DecodeProfileFor(VrDevice::Unknown), h264, hevc, hevc10, av1, av110, w, h);
+        CHECK(w == 4096 && h == 2304);
+    }
+    // av110 implies av1 when denyAv1 == false (Quest 3).
+    {
+        bool h264 = true, hevc = true, hevc10 = true, av1 = false, av110 = true;
+        int w = 8192, h = 4096;
+        ApplyDeviceDecodeVeto(DecodeProfileFor(VrDevice::Quest3), h264, hevc, hevc10, av1, av110, w, h);
+        CHECK(av1 && av110 && hevc10 && w == 8192 && h == 4096);
     }
     std::printf("VR device recognition precedence + decode profile table: ok\n");
 }
@@ -3783,6 +4234,1266 @@ void TestAndroidApiCompatPredicates() {
     std::printf("android api-level / 32-bit ABI / legacy media stack predicates: ok\n");
 }
 
+// PC takeover of the headset file log ("log.control"): the pure decision logic in
+// app/log_policy.h - three level positions, clamping, and the legacy defaults an
+// old PC (which never sends the message) leaves in place.
+void TestLogPolicyThresholds() {
+    using rc::LogLevel;
+    // Defaults = the pre-log.control behavior: record everything at full level.
+    CHECK(rv::kDefaultLogRecord == true);
+    CHECK(rv::kDefaultLogLevel == 2);
+    // Clamp: 0..2 pass through; anything else falls back to 1 (standard).
+    CHECK(rv::ClampLogLevel(0) == 0);
+    CHECK(rv::ClampLogLevel(1) == 1);
+    CHECK(rv::ClampLogLevel(2) == 2);
+    CHECK(rv::ClampLogLevel(-1) == 1);
+    CHECK(rv::ClampLogLevel(3) == 1);
+    CHECK(rv::ClampLogLevel(99) == 1);
+    // Level 0 (brief): Warn and Error only.
+    CHECK(!rv::ShouldWriteLogLine(0, LogLevel::Debug));
+    CHECK(!rv::ShouldWriteLogLine(0, LogLevel::Info));
+    CHECK(rv::ShouldWriteLogLine(0, LogLevel::Warn));
+    CHECK(rv::ShouldWriteLogLine(0, LogLevel::Error));
+    // Level 1 (standard): Info and above, Debug dropped.
+    CHECK(!rv::ShouldWriteLogLine(1, LogLevel::Debug));
+    CHECK(rv::ShouldWriteLogLine(1, LogLevel::Info));
+    CHECK(rv::ShouldWriteLogLine(1, LogLevel::Warn));
+    CHECK(rv::ShouldWriteLogLine(1, LogLevel::Error));
+    // Level 2 (full): everything, including Debug - today's behavior.
+    CHECK(rv::ShouldWriteLogLine(2, LogLevel::Debug));
+    CHECK(rv::ShouldWriteLogLine(2, LogLevel::Info));
+    CHECK(rv::ShouldWriteLogLine(2, LogLevel::Warn));
+    CHECK(rv::ShouldWriteLogLine(2, LogLevel::Error));
+    // Unclamped garbage behaves like standard (1), never like full (2).
+    CHECK(!rv::ShouldWriteLogLine(7, LogLevel::Debug));
+    CHECK(rv::ShouldWriteLogLine(7, LogLevel::Info));
+    CHECK(!rv::ShouldWriteLogLine(-3, LogLevel::Debug));
+    CHECK(rv::ShouldWriteLogLine(-3, LogLevel::Error));
+
+    // Log audit round 3 P1-1: rv::ResolveLogControl now owns the whole "log.control" parse
+    // decision, extracted from App::HandleControl's kLogControl branch so the message SHAPES
+    // can be asserted here instead of being re-read out of that branch. 18 shapes: 10 for the level
+    // field (missing, 3 clean integers 0/1/2, 2 out-of-range integers 7/-3, and wrong type in four
+    // ways: string/null/bool/float), 6 for the record field (absent, 2 clean values false/true, and
+    // wrong type in three ways: string/int/null), both fields wrong at once, and the empty object.
+    // Each row asserts the record and level that get applied AND both malformed flags, because the
+    // flags are what makes the caller warn instead of logging a plain confirmation - a wrong value
+    // with a missing flag is a silent guess.
+    //
+    // The arguments are the flag tuple app.cpp derives from the json (hasRecord, recordIsBool,
+    // recordValue, inForceRecord, hasLevel, levelIsInt, levelValue); `what` names the message the
+    // tuple came from. In tools/test-pc-runtime-contracts.py, check_log_verbosity_wiring_headset
+    // checks that "rv::ResolveLogControl(" appears in headset/app/src/main/cpp/app/app.cpp, while
+    // the full-text mutation anchor for "log_verbosity:headset_logcontrol_parse_inlined_again" (plus
+    // its stale-needle guard) pins the rv::ResolveLogControl(...) call expression
+    // (app.cpp:2841-2843), not the preceding JSON derivation lines (2834-2840).
+    struct LcShape {
+        const char* what;
+        bool hasRecord, recordIsBool, recordValue, inForce;
+        bool hasLevel, levelIsInt;
+        int levelValue;
+        bool wantRecord;
+        int wantLevel;
+        bool wantRecordMalformed, wantLevelMalformed;
+    };
+    const LcShape shapes[] = {
+        // --- the level field, record clean and true throughout ---------------
+        {"{\"record\":true}",                true,  true,  true,  true,  false, false, 0,  true,  2, false, false},
+        {"{\"record\":true,\"level\":0}",    true,  true,  true,  true,  true,  true,  0,  true,  0, false, false},
+        {"{\"record\":true,\"level\":1}",    true,  true,  true,  true,  true,  true,  1,  true,  1, false, false},
+        {"{\"record\":true,\"level\":2}",    true,  true,  true,  true,  true,  true,  2,  true,  2, false, false},
+        {"{\"record\":true,\"level\":7}",    true,  true,  true,  true,  true,  true,  7,  true,  1, false, false},
+        {"{\"record\":true,\"level\":-3}",   true,  true,  true,  true,  true,  true,  -3, true,  1, false, false},
+        {"{\"record\":true,\"level\":\"full\"}", true, true, true, true,  true,  false, 0,  true,  1, false, true},
+        {"{\"record\":true,\"level\":null}", true,  true,  true,  true,  true,  false, 0,  true,  1, false, true},
+        {"{\"record\":true,\"level\":true}", true,  true,  true,  true,  true,  false, 0,  true,  1, false, true},
+        {"{\"record\":true,\"level\":2.0}",  true,  true,  true,  true,  true,  false, 0,  true,  1, false, true},
+        // --- the record field, level clean at 1 throughout -------------------
+        {"{\"level\":1}",                    false, false, false, true,  true,  true,  1,  true,  1, false, false},
+        {"{\"record\":false,\"level\":1}",   true,  true,  false, true,  true,  true,  1,  false, 1, false, false},
+        {"{\"record\":true,\"level\":1}",    true,  true,  true,  false, true,  true,  1,  true,  1, false, false},
+        {"{\"record\":\"no\",\"level\":1}",  true,  false, false, true,  true,  true,  1,  true,  1, true,  false},
+        {"{\"record\":0,\"level\":1}",       true,  false, false, true,  true,  true,  1,  true,  1, true,  false},
+        {"{\"record\":null,\"level\":1}",    true,  false, false, true,  true,  true,  1,  true,  1, true,  false},
+        // --- both wrong, and the empty object --------------------------------
+        {"{\"record\":\"x\",\"level\":\"y\"}", true, false, false, true,  true,  false, 0,  true,  1, true,  true},
+        {"{}",                               false, false, false, true,  false, false, 0,  true,  2, false, false},
+    };
+    for (const LcShape& s : shapes) {
+        const rv::LogControlRequest r =
+            rv::ResolveLogControl(s.hasRecord, s.recordIsBool, s.recordValue, s.inForce, s.hasLevel,
+                                  s.levelIsInt, s.levelValue);
+        std::printf("  %-38s record=%d level=%d recordMalformed=%d levelMalformed=%d\n", s.what,
+                    int(r.record), r.level, int(r.recordMalformed), int(r.levelMalformed));
+        CHECK(r.record == s.wantRecord);
+        CHECK(r.level == s.wantLevel);
+        CHECK(r.recordMalformed == s.wantRecordMalformed);
+        CHECK(r.levelMalformed == s.wantLevelMalformed);
+        // whatever comes out is always a level ShouldWriteLogLine can be handed
+        CHECK(r.level >= 0 && r.level <= 2);
+    }
+    CHECK(sizeof(shapes) / sizeof(shapes[0]) == 18);
+    // A malformed "record" keeps the value IN FORCE, not the legacy default - so the same shape has
+    // to be driven from the other in-force value or the assertion above passes for the wrong reason
+    // (inForce == kDefaultLogRecord == true in most of the rows).
+    {
+        const rv::LogControlRequest r =
+            rv::ResolveLogControl(true, false, false, /*inForce=*/false, true, true, 0);
+        CHECK(r.record == false);
+        CHECK(r.level == 0);
+        CHECK(r.recordMalformed && !r.levelMalformed);
+        // a malformed record with the level field absent entirely: level falls back to the default
+        const rv::LogControlRequest r2 =
+            rv::ResolveLogControl(true, false, false, /*inForce=*/false, false, false, 0);
+        CHECK(r2.record == false);
+        CHECK(r2.level == rv::kDefaultLogLevel);
+        CHECK(r2.recordMalformed && !r2.levelMalformed);
+        // and the mirror: a clean record=false with a malformed level keeps record and takes 1
+        const rv::LogControlRequest r3 =
+            rv::ResolveLogControl(true, true, false, /*inForce=*/true, true, false, 99);
+        CHECK(r3.record == false);
+        CHECK(r3.level == 1);
+        CHECK(!r3.recordMalformed && r3.levelMalformed);
+        // the applied level is the CLAMPED one, so a dirty integer never reaches ShouldWriteLogLine
+        // unclamped: level 7 applied as 1 drops Debug, which is the whole point of clamping, and
+        // r.level == 0 (brief) drops it too.
+        CHECK(!rv::ShouldWriteLogLine(r.level, LogLevel::Debug));
+        CHECK(!rv::ShouldWriteLogLine(rv::ResolveLogControl(false, false, false, true, true, true, 7).level,
+                                      LogLevel::Debug));
+        // a malformed level is never applied as 2 = full, whatever was in force before
+        CHECK(rv::ResolveLogControl(false, false, false, true, true, false, 2).level != 2);
+        CHECK(rv::ResolveLogControl(true, true, true, true, true, false, 2).level == 1);
+    }
+    std::printf("log policy thresholds (log.control): ok, incl. the 18-shape ResolveLogControl matrix\n");
+}
+
+}  // namespace
+
+// ---- appended block: keyboard summon logic (UX R1-B) ----------------------------------
+// The include sits with the block so this tail append stays contiguous instead of editing
+// the shared include list above.
+#include "app/keyboard_summon_logic.h"
+#include "app/desktop_layout_logic.h"
+#include "ui/posture_logic.h"
+#include "ui/window_detent_logic.h"
+
+namespace {
+
+rv::Quat UxRollAboutZ(float deg) { return rv::Quat::AxisAngle({0, 0, 1}, deg * rv::kPi / 180.f); }
+rv::Quat UxPitchAboutX(float deg) { return rv::Quat::AxisAngle({1, 0, 0}, deg * rv::kPi / 180.f); }
+rv::Quat UxYawAboutY(float deg) { return rv::Quat::AxisAngle({0, 1, 0}, deg * rv::kPi / 180.f); }
+
+rv::DesktopVec3 UxDv(const rv::Vec3& v) { return {v.x, v.y, v.z}; }
+
+rv::DesktopHeadFrame UxFrameOf(const rv::Pose& head, bool headFrame) {
+    rv::DesktopHeadFrame f;
+    f.position = UxDv(head.position);
+    f.forward = UxDv(head.Forward());
+    f.up = UxDv(head.Up());
+    f.headFrame = headFrame;
+    return f;
+}
+
+// VERBATIM copy of the POSITION half of WindowManager::PlaceInFront (ui/window.cpp:157-176), with
+// the two shared hysteresis reads replaced by an explicit `headFrame` so the copy is a pure
+// function of its arguments. ui/window.h cannot be included here (it pulls in GL), and linking
+// window.cpp would pull in the whole renderer, so the function app.cpp restores with is copied
+// instead - everything else (the flatten, the normalize, the AxisAngle, the two legs) unchanged.
+// If PlaceInFront's position math ever changes, this copy has to change with it.
+rv::Vec3 UxPlaceInFrontPos(const rv::Pose& head, float distance, float yawOffsetDeg, float heightOffset,
+                           bool headFrame) {
+    rv::Vec3 fwd = head.Forward();
+    if (!headFrame) fwd.y = 0;
+    fwd = rv::Normalize(fwd);
+    const rv::Vec3 up = headFrame ? head.orientation.Rotate({0, 1, 0}) : rv::Vec3{0, 1, 0};
+    const rv::Quat yaw = rv::Quat::AxisAngle(up, -yawOffsetDeg * rv::kPi / 180.f);
+    const rv::Vec3 dir = yaw.Rotate(fwd);
+    return head.position + dir * distance + up * heightOffset;
+}
+
+
+// Where a summoned keyboard goes: gaze first, the remembered pose as the fallback
+// (app/keyboard_summon_logic.h, used by App::PlaceOrRestoreKeyboard). Lying on your side
+// and pressing X used to drop the keyboard on the pose dragged there while sitting,
+// however far off the gaze that was.
+//
+// UX P2-5: the test is ANISOTROPIC. The offset to the remembered pose is split over the head's
+// own right/up/forward axes and each plane is limited separately - 45 deg sideways, 25 deg up or
+// down, 2.5 m. The single 45 deg cone this replaced could not tell the two directions apart, and
+// they are not equally reachable: 0.4 m below the eyes at 0.8 m forward is 26.6 deg, under the
+// desk edge and out of the hands' way, while 26.6 deg to the side is perfectly reachable. The old
+// rule restored the first and relocated the second - exactly backwards. Both limits are paper
+// values that need a real-headset calibration; the vertical one especially (see the header).
+void TestKeyboardSummonLogic() {
+    using rv::KeyboardSummonReason;
+    // Thresholds: 45 deg and 25 deg stored as cosines, and 2.5 m.
+    CHECK(std::fabs(rv::kSummonViewAngleCosThreshold - std::cos(rv::kPi * 0.25f)) < 1e-6f);
+    CHECK(rv::kSummonViewAngleDeg == 45.f);
+    CHECK(std::fabs(rv::kSummonViewElevCosThreshold - std::cos(25.f * rv::kPi / 180.f)) < 1e-6f);
+    CHECK(rv::kSummonViewElevDeg == 25.f);
+    CHECK(rv::kSummonViewMaxDistM == 2.5f);
+    CHECK(rv::kSummonViewElevDeg < rv::kSummonViewAngleDeg);  // down is tighter than sideways
+
+    // Eye height 1.6 m, looking horizontally along -Z, head upright: right = +X, up = +Y.
+    const float hx = 0.f, hy = 1.6f, hz = 0.f;
+    const rv::KeyboardSummonFrame upright{hx, hy, hz, 0.f, 0.f, -1.f, 1.f, 0.f, 0.f, 0.f, 1.f, 0.f};
+    auto summon = [&](float kx, float ky, float kz) {
+        return rv::ShouldSummonKeyboardInFrontOfView(upright, kx, ky, kz);
+    };
+    auto reason = [&](float kx, float ky, float kz) { return rv::ClassifyKeyboardSummon(upright, kx, ky, kz); };
+    // A remembered pose at `deg` off the gaze in the horizontal plane, `dist` metres out.
+    auto horiz = [&](float deg, float dist) {
+        const float r = deg * rv::kPi / 180.f;
+        return rv::Vec3{hx + dist * std::sin(r), hy, hz - dist * std::cos(r)};
+    };
+    // ... and the same in the vertical plane (negative deg = below the gaze).
+    auto vert = [&](float deg, float dist) {
+        const float r = deg * rv::kPi / 180.f;
+        return rv::Vec3{hx, hy + dist * std::sin(r), hz - dist * std::cos(r)};
+    };
+
+    // Straight ahead, level and close: the remembered pose is restored.
+    CHECK(!summon(hx, hy, hz - 0.8f));
+    CHECK(reason(hx, hy, hz - 0.8f) == KeyboardSummonReason::kInView);
+    // A small drop stays inside the 25 deg vertical limit: 0.2 m down at 0.9 m forward = 12.5 deg.
+    CHECK(!summon(hx, hy - 0.2f, hz - 0.9f));
+    // 90 deg to the side, and straight behind: placed in front of the eyes.
+    CHECK(summon(hx + 1.0f, hy, hz));
+    CHECK(reason(hx + 1.0f, hy, hz) == KeyboardSummonReason::kOffView);
+    CHECK(summon(hx, hy, hz + 1.5f));
+
+    // HORIZONTAL boundary: 44 restores, exactly 45 restores (the boundary sits on the
+    // no-relocation side), 46 does not - so the flip really is at 45.
+    {
+        const rv::Vec3 p43 = horiz(43.f, 1.f), p44 = horiz(44.f, 1.f), p45 = horiz(45.f, 1.f);
+        const rv::Vec3 p46 = horiz(46.f, 1.f), p47 = horiz(47.f, 1.f);
+        CHECK(!summon(p43.x, p43.y, p43.z));
+        CHECK(!summon(p44.x, p44.y, p44.z));
+        CHECK(!summon(p45.x, p45.y, p45.z));
+        CHECK(summon(p46.x, p46.y, p46.z));
+        CHECK(summon(p47.x, p47.y, p47.z));
+        CHECK(reason(p46.x, p46.y, p46.z) == KeyboardSummonReason::kOffView);
+        CHECK(reason(p44.x, p44.y, p44.z) == KeyboardSummonReason::kInView);
+        // and mirrored to the other side
+        const rv::Vec3 n45 = horiz(-45.f, 1.f), n46 = horiz(-46.f, 1.f);
+        CHECK(!summon(n45.x, n45.y, n45.z));
+        CHECK(summon(n46.x, n46.y, n46.z));
+    }
+    // VERTICAL boundary: 24 restores, exactly 25 restores, 26 does not - up and down alike.
+    {
+        const rv::Vec3 u24 = vert(24.f, 1.f), u25 = vert(25.f, 1.f), u26 = vert(26.f, 1.f);
+        CHECK(!summon(u24.x, u24.y, u24.z));
+        CHECK(!summon(u25.x, u25.y, u25.z));
+        CHECK(summon(u26.x, u26.y, u26.z));
+        CHECK(reason(u26.x, u26.y, u26.z) == KeyboardSummonReason::kOffView);
+        const rv::Vec3 d24 = vert(-24.f, 1.f), d25 = vert(-25.f, 1.f), d26 = vert(-26.f, 1.f);
+        CHECK(!summon(d24.x, d24.y, d24.z));
+        CHECK(!summon(d25.x, d25.y, d25.z));
+        CHECK(summon(d26.x, d26.y, d26.z));
+        CHECK(reason(d26.x, d26.y, d26.z) == KeyboardSummonReason::kOffView);
+    }
+    // The anisotropy itself: one and the same 30 deg offset restores sideways and relocates down.
+    {
+        const rv::Vec3 side = horiz(30.f, 1.f), down = vert(-30.f, 1.f), upv = vert(30.f, 1.f);
+        CHECK(!summon(side.x, side.y, side.z));
+        CHECK(summon(down.x, down.y, down.z));
+        CHECK(summon(upv.x, upv.y, upv.z));
+        CHECK(reason(side.x, side.y, side.z) == KeyboardSummonReason::kInView);
+        CHECK(reason(down.x, down.y, down.z) == KeyboardSummonReason::kOffView);
+    }
+    // The exact case the audit named: 0.4 m below the eyes at 0.8 m forward = 26.57 deg down.
+    // The old symmetric cone restored it; the new rule relocates it. Its sideways mirror, at the
+    // same 26.57 deg, still restores.
+    {
+        CHECK(summon(hx, hy - 0.4f, hz - 0.8f));
+        CHECK(reason(hx, hy - 0.4f, hz - 0.8f) == KeyboardSummonReason::kOffView);
+        CHECK(!summon(hx + 0.4f, hy, hz - 0.8f));
+        CHECK(summon(hx, hy + 0.4f, hz - 0.8f));            // up is limited exactly like down
+    }
+
+    // Distance: 2.4 m restores, 2.5 m exactly restores, 2.6 m does not - and the reason is the
+    // distance, not the angle (it is straight ahead).
+    CHECK(!summon(hx, hy, hz - 2.4f));
+    CHECK(!summon(hx, hy, hz - 2.5f));
+    CHECK(summon(hx, hy, hz - 2.6f));
+    CHECK(reason(hx, hy, hz - 2.6f) == KeyboardSummonReason::kTooFar);
+    // The distance is the straight line, so a pose below the head counts it too.
+    CHECK(summon(hx, hy - 1.8f, hz - 1.8f));
+    CHECK(reason(hx, hy - 1.8f, hz - 1.8f) == KeyboardSummonReason::kTooFar);
+    // Far and off-view reports the cheaper distance test first, and still relocates.
+    CHECK(reason(hx + 4.f, hy, hz) == KeyboardSummonReason::kTooFar);
+
+    // A non-unit gaze, or non-unit right/up, must answer exactly like the normalized frame.
+    for (const float scale : {0.001f, 0.5f, 3.7f, 1000.f}) {
+        const rv::KeyboardSummonFrame scaled{hx, hy, hz, 0.f, 0.f, -scale, scale, 0.f, 0.f, 0.f, scale, 0.f};
+        CHECK(rv::ClassifyKeyboardSummon(scaled, hx, hy - 0.4f, hz - 0.8f) == reason(hx, hy - 0.4f, hz - 0.8f));
+        CHECK(rv::ClassifyKeyboardSummon(scaled, hx + 1.0f, hy, hz) == reason(hx + 1.0f, hy, hz));
+        CHECK(rv::ClassifyKeyboardSummon(scaled, hx, hy, hz - 1.0f) == reason(hx, hy, hz - 1.0f));
+    }
+    // Degenerate and non-finite input never reads as "in view": place in front instead of writing
+    // a NaN pose into the window. Every one of the four vectors is checked, because the split now
+    // needs all three axes and not just the gaze.
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    CHECK(summon(hx, hy, hz));  // the remembered pose is on the head itself
+    CHECK(reason(hx, hy, hz) == KeyboardSummonReason::kBadInput);
+    {
+        const rv::KeyboardSummonFrame noView{hx, hy, hz, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f, 0.f};
+        CHECK(rv::ClassifyKeyboardSummon(noView, hx, hy, hz - 1.f) == KeyboardSummonReason::kBadInput);
+        CHECK(rv::ShouldSummonKeyboardInFrontOfView(noView, hx, hy, hz - 1.f));
+        const rv::KeyboardSummonFrame noRight{hx, hy, hz, 0.f, 0.f, -1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f};
+        CHECK(rv::ClassifyKeyboardSummon(noRight, hx, hy, hz - 1.f) == KeyboardSummonReason::kBadInput);
+        CHECK(rv::ShouldSummonKeyboardInFrontOfView(noRight, hx, hy, hz - 1.f));
+        const rv::KeyboardSummonFrame noUp{hx, hy, hz, 0.f, 0.f, -1.f, 1.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        CHECK(rv::ClassifyKeyboardSummon(noUp, hx, hy, hz - 1.f) == KeyboardSummonReason::kBadInput);
+        CHECK(rv::ShouldSummonKeyboardInFrontOfView(noUp, hx, hy, hz - 1.f));
+    }
+    CHECK(rv::ShouldSummonKeyboardInFrontOfView({nan, hy, hz, 0.f, 0.f, -1.f, 1.f, 0.f, 0.f, 0.f, 1.f, 0.f}, hx, hy,
+                                                 hz - 1.f));
+    CHECK(rv::ShouldSummonKeyboardInFrontOfView({hx, hy, hz, nan, 0.f, -1.f, 1.f, 0.f, 0.f, 0.f, 1.f, 0.f}, hx, hy,
+                                                 hz - 1.f));
+    CHECK(rv::ShouldSummonKeyboardInFrontOfView({hx, hy, hz, 0.f, 0.f, -1.f, nan, 0.f, 0.f, 0.f, 1.f, 0.f}, hx, hy,
+                                                 hz - 1.f));
+    CHECK(rv::ShouldSummonKeyboardInFrontOfView({hx, hy, hz, 0.f, 0.f, -1.f, 1.f, 0.f, 0.f, 0.f, inf, 0.f}, hx, hy,
+                                                 hz - 1.f));
+    CHECK(rv::ShouldSummonKeyboardInFrontOfView(upright, nan, hy, hz - 1.f));
+    CHECK(rv::ShouldSummonKeyboardInFrontOfView(upright, -inf, hy, hz - 1.f));
+    // Straight up or straight down out of a level gaze has no forward component at all, so both
+    // planar cosines are NaN-or-negative: relocate, and never read it as "in view".
+    CHECK(summon(hx, hy + 1.8f, hz));
+    CHECK(reason(hx, hy + 1.8f, hz) != KeyboardSummonReason::kInView);
+    CHECK(summon(hx, hy - 1.8f, hz));
+
+    // A rolled head: the axes are the head's own, so "down" follows the roll. Lying on a side
+    // (head rolled 90 deg about Z, gaze still level along -Z) turns the world's -Y into the head's
+    // +X, so what was below the eyes is now a SIDEWAYS offset and gets the wide 45 deg limit. This
+    // is the posture the whole rule exists for.
+    {
+        const rv::Pose head{UxRollAboutZ(90.f), rv::Vec3{0.f, 0.4f, 0.f}};
+        const rv::Vec3 fw = head.Forward(), rt = head.Right(), up = head.Up();
+        const rv::KeyboardSummonFrame rolled{head.position.x, head.position.y, head.position.z,
+                                             fw.x,            fw.y,            fw.z,
+                                             rt.x,            rt.y,            rt.z,
+                                             up.x,            up.y,            up.z};
+        const float d = 0.9f;
+        auto at = [&](float alongUp) {
+            return rv::Vec3{head.position.x + fw.x * d + up.x * alongUp,
+                            head.position.y + fw.y * d + up.y * alongUp,
+                            head.position.z + fw.z * d + up.z * alongUp};
+        };
+        const rv::Vec3 in12 = at(0.2f);   // 12.5 deg off the head's up -> inside 25 deg
+        const rv::Vec3 out29 = at(0.5f);  // 29.1 deg -> outside it
+        CHECK(rv::ClassifyKeyboardSummon(rolled, in12.x, in12.y, in12.z) == KeyboardSummonReason::kInView);
+        CHECK(rv::ClassifyKeyboardSummon(rolled, out29.x, out29.y, out29.z) == KeyboardSummonReason::kOffView);
+        // and 40 deg along the head's RIGHT is still inside the wide horizontal limit
+        const rv::Vec3 side40{head.position.x + fw.x * d + rt.x * d * 0.84f,
+                              head.position.y + fw.y * d + rt.y * d * 0.84f,
+                              head.position.z + fw.z * d + rt.z * d * 0.84f};
+        CHECK(rv::ClassifyKeyboardSummon(rolled, side40.x, side40.y, side40.z) == KeyboardSummonReason::kInView);
+    }
+
+    // The postures behind the report. Sitting at the desk with the keyboard where it was dragged:
+    // restored. Lying on the bed with that same pose across the room: in front.
+    CHECK(!rv::ShouldSummonKeyboardInFrontOfView(upright, 0.f, 1.5f, -0.9f));
+    // A head pitched 36.9 deg down (forward (0,-0.6,-0.8), up (0,0.8,-0.6), right (1,0,0) - an
+    // orthonormal triple) with that pose 3.4 m away: the distance test fires.
+    CHECK(rv::ShouldSummonKeyboardInFrontOfView(
+        {0.f, 0.4f, 0.f, 0.f, -0.6f, -0.8f, 1.f, 0.f, 0.f, 0.f, 0.8f, -0.6f}, 2.5f, 1.1f, -2.2f));
+    CHECK(rv::ClassifyKeyboardSummon({0.f, 0.4f, 0.f, 0.f, -0.6f, -0.8f, 1.f, 0.f, 0.f, 0.f, 0.8f, -0.6f}, 2.5f,
+                                     1.1f, -2.2f) == KeyboardSummonReason::kTooFar);
+    // A remembered pose inside all three limits stays put even while lying down - reaching that
+    // one is App::PullKeyboardToView's job, not this rule's.
+    CHECK(!rv::ShouldSummonKeyboardInFrontOfView({0.f, 0.4f, 0.f, 0.f, 0.f, -1.f, 1.f, 0.f, 0.f, 0.f, 1.f, 0.f}, 0.f,
+                                                 1.1f, -2.2f));
+
+    // App::ToggleWindow re-places a visible keyboard instead of hiding it past ~56.6 deg off the
+    // gaze (Dot < 0.55), and its comment claims this rule then always agrees. With one cone that
+    // was the trivial "45 < 56". It is not any more, so the nesting is re-derived and swept here:
+    // both limits are missed only while |right| <= tan(45)*fwd AND |up| <= tan(25)*fwd, so
+    // sin^2(theta) <= cos^2(theta) * (1 + tan^2(25)) and theta <= atan(sqrt(1 + tan^2(25 deg)))
+    // = 47.8 deg. Past that at least one limit is necessarily exceeded.
+    {
+        const float thetaLimitDeg = std::atan(std::sqrt(1.f + std::tan(25.f * rv::kPi / 180.f) *
+                                                            std::tan(25.f * rv::kPi / 180.f))) *
+                                    180.f / rv::kPi;
+        std::printf("summon/ToggleWindow nesting: both limits can be missed up to %.2f deg; the gate is "
+                    "acos(0.55) = %.2f deg\n",
+                    thetaLimitDeg, std::acos(0.55f) * 180.f / rv::kPi);
+        CHECK(thetaLimitDeg < 48.f);
+        CHECK(std::acos(0.55f) * 180.f / rv::kPi > thetaLimitDeg + 5.f);
+        int checked = 0, disagreed = 0;
+        for (float theta = 56.7f; theta <= 180.f; theta += 0.5f) {
+            for (float phi = 0.f; phi < 360.f; phi += 5.f) {
+                const float t = theta * rv::kPi / 180.f, p = phi * rv::kPi / 180.f;
+                // a unit offset at `theta` off the gaze, split over the horizontal/vertical planes
+                const rv::Vec3 off{std::sin(t) * std::cos(p), std::sin(t) * std::sin(p), -std::cos(t)};
+                const float dist = 1.5f;  // inside the 2.5 m limit, so only the angles can fire
+                const rv::Vec3 kb{hx + off.x * dist, hy + off.y * dist, hz + off.z * dist};
+                // the gate's own test, on the direction
+                if (rv::Dot(rv::Normalize(kb - rv::Vec3{hx, hy, hz}), rv::Vec3{0.f, 0.f, -1.f}) >= 0.55f) continue;
+                ++checked;
+                if (reason(kb.x, kb.y, kb.z) == KeyboardSummonReason::kInView) ++disagreed;
+            }
+        }
+        std::printf("summon/ToggleWindow nesting: %d gated directions, %d the summon rule would have restored\n",
+                    checked, disagreed);
+        CHECK(checked > 100);
+        CHECK(disagreed == 0);
+    }
+
+    // A dense sweep: no impossible enum value anywhere in a 6 m cube, and the decision is radially
+    // monotone - once an offset relocates, scaling it further out never restores it.
+    {
+        int bad = 0, samples = 0, flips = 0;
+        for (float x = -3.f; x <= 3.f; x += 0.25f) {
+            for (float y = -1.5f; y <= 3.5f; y += 0.25f) {
+                for (float z = -3.f; z <= 3.f; z += 0.25f) {
+                    const KeyboardSummonReason r = reason(x, hy + y, z);
+                    ++samples;
+                    if (r != KeyboardSummonReason::kInView && r != KeyboardSummonReason::kBadInput &&
+                        r != KeyboardSummonReason::kTooFar && r != KeyboardSummonReason::kOffView)
+                        ++bad;
+                    if (r == KeyboardSummonReason::kOffView) {
+                        const float k = 1.6f;
+                        if (reason(hx + (x - hx) * k, hy + y * k, hz + (z - hz) * k) == KeyboardSummonReason::kInView)
+                            ++flips;
+                    }
+                }
+            }
+        }
+        std::printf("summon sweep: %d samples, %d impossible enum values, %d non-monotone relocations\n", samples, bad,
+                    flips);
+        CHECK(samples > 10000);
+        CHECK(bad == 0);
+        CHECK(flips == 0);
+    }
+
+    // The reason names go into the log line, so they are part of the contract.
+    CHECK(std::string(rv::KeyboardSummonReasonName(KeyboardSummonReason::kInView)) == "in-view");
+    CHECK(std::string(rv::KeyboardSummonReasonName(KeyboardSummonReason::kBadInput)) == "bad-input");
+    CHECK(std::string(rv::KeyboardSummonReasonName(KeyboardSummonReason::kTooFar)) == "too-far");
+    CHECK(std::string(rv::KeyboardSummonReasonName(KeyboardSummonReason::kOffView)) == "off-view");
+    CHECK(std::string(rv::KeyboardSummonReasonName(static_cast<KeyboardSummonReason>(9))) == "unknown");
+    std::printf("keyboard summon gaze-first logic (45 deg sideways / 25 deg up-down / 2.5 m): ok\n");
+}
+
+// FIX-2: RebuildDesktopLayoutPosition must agree with the repository's own PlaceInFront, and
+// CaptureDesktopLayoutFromPoses must be its exact inverse - a world pose taken apart into the
+// head-relative triple and put back together has to land where it started. The world pose this
+// replaced could not do that: it restored the screen wherever the room had put it.
+void TestDesktopLayoutHeadRelativeRoundTrip() {
+    // (a) layout -> position, against the copied PlaceInFront.
+    {
+        float worst = 0.f;
+        int compared = 0;
+        const float dists[] = {0.35f, 0.6f, 1.35f, 2.4f, 4.0f, 8.0f};
+        const float yaws[] = {-180.f, -122.f, -61.85f, 0.f, 12.f, 45.f, 90.f, 179.9f};
+        const float heights[] = {-0.8f, -0.3f, 0.f, 0.04f, 0.15f, 0.9f, 1.5f};
+        for (const float rollDeg : {-90.f, -55.f, -20.f, 0.f, 17.f, 41.f, 90.f, 140.f}) {
+            for (const float pitchDeg : {-80.f, -35.f, -5.f, 0.f, 9.f, 44.f, 80.f}) {
+                for (const float yawHead : {0.f, 37.f, -122.f, 180.f}) {
+                    for (const bool headFrame : {false, true}) {
+                        const rv::Pose head{UxYawAboutY(yawHead) * UxRollAboutZ(rollDeg) * UxPitchAboutX(pitchDeg),
+                                            rv::Vec3{0.3f, 1.6f, -0.7f}};
+                        const rv::DesktopHeadFrame f = UxFrameOf(head, headFrame);
+                        for (const float d : dists) {
+                            for (const float y : yaws) {
+                                for (const float h : heights) {
+                                    rv::DesktopWindowLayout l;
+                                    l.yawDeg = y;
+                                    l.distM = d;
+                                    l.heightOffM = h;
+                                    const rv::Vec3 want = UxPlaceInFrontPos(head, d, y, h, headFrame);
+                                    const rv::DesktopVec3 got = rv::RebuildDesktopLayoutPosition(f, l);
+                                    worst = std::max(worst, std::max({std::fabs(got.x - want.x),
+                                                                      std::fabs(got.y - want.y),
+                                                                      std::fabs(got.z - want.z)}));
+                                    ++compared;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        std::printf("desktop layout: %d rebuilds vs the repo's PlaceInFront, worst %.3g m\n", compared, worst);
+        CHECK(compared > 100000);
+        CHECK(worst < 1e-4f);
+    }
+    // (b) position -> layout -> position, the round trip the settings file depends on.
+    {
+        float worst = 0.f;
+        int compared = 0;
+        const rv::Vec3 wins[] = {{0.f, 1.7f, -1.5f},    {1.2f, 1.4f, -1.1f}, {-0.9f, 2.0f, -2.2f},
+                                 {0.4f, 2.3f, -1.9f},    {2.5f, 0.9f, 0.6f},  {-3.1f, 1.2f, 2.4f},
+                                 {0.1f, 1.6f, 1.9f},     {0.f, 3.4f, -0.4f},  {0.f, 0.2f, -1.0f},
+                                 {6.0f, 1.6f, -6.0f},    {-0.35f, 1.25f, -0.9f}};
+        for (const float rollDeg : {-90.f, -55.f, -20.f, 0.f, 17.f, 41.f, 90.f, 140.f}) {
+            for (const float pitchDeg : {-80.f, -35.f, -5.f, 0.f, 9.f, 44.f, 80.f}) {
+                for (const float yawHead : {0.f, 37.f, -122.f, 180.f}) {
+                    for (const float hy : {0.f, 0.4f, 1.6f, 1.75f}) {
+                        for (const bool headFrame : {false, true}) {
+                            const rv::Pose head{
+                                UxYawAboutY(yawHead) * UxRollAboutZ(rollDeg) * UxPitchAboutX(pitchDeg),
+                                rv::Vec3{0.3f, hy, -0.7f}};
+                            const rv::DesktopHeadFrame f = UxFrameOf(head, headFrame);
+                            for (const rv::Vec3& w : wins) {
+                                const rv::DesktopWindowLayout cap =
+                                    rv::CaptureDesktopLayoutFromPoses(3, f, UxDv(w), 1.53f, 3.02f, 0.1f);
+                                if (!rv::DesktopWindowLayoutUsable(cap)) continue;  // outside the drag envelope
+                                // No Sanitize here: it is a bounds clamp, not an identity, so an
+                                // offset outside [-0.8, 1.5] m legitimately moves. Exactness is a
+                                // property of the capture/rebuild pair; the clamp is tested below.
+                                const rv::DesktopVec3 back = rv::RebuildDesktopLayoutPosition(f, cap);
+                                worst = std::max(worst, std::max({std::fabs(back.x - w.x), std::fabs(back.y - w.y),
+                                                                  std::fabs(back.z - w.z)}));
+                                ++compared;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        std::printf("desktop layout: %d capture/rebuild round trips, worst %.3g m\n", compared, worst);
+        CHECK(compared > 2000);
+        CHECK(worst < 1e-4f);
+    }
+    // (c) one named case, spelled out, so a failure says which quantity moved.
+    {
+        const rv::Pose head{UxYawAboutY(0.f), rv::Vec3{0.f, 1.6f, 0.f}};
+        const rv::DesktopHeadFrame f = UxFrameOf(head, false);
+        const rv::Vec3 w{1.2f, 1.75f, -1.5f};
+        const rv::DesktopWindowLayout c = rv::CaptureDesktopLayoutFromPoses(0, f, UxDv(w), 1.53f, 0.f, 0.f);
+        CHECK(std::fabs(c.yawDeg - std::atan2(1.2f, 1.5f) * 180.f / rv::kPi) < 1e-3f);
+        CHECK(std::fabs(c.distM - std::hypot(1.2f, 1.5f)) < 1e-5f);
+        CHECK(std::fabs(c.heightOffM - 0.15f) < 1e-6f);
+        const rv::DesktopVec3 back = rv::RebuildDesktopLayoutPosition(f, c);
+        CHECK(std::fabs(back.x - w.x) < 1e-4f);
+        CHECK(std::fabs(back.y - w.y) < 1e-4f);
+        CHECK(std::fabs(back.z - w.z) < 1e-4f);
+        // distM is the component PERPENDICULAR to up, not the straight-line head distance:
+        // PlaceInFront adds the two as orthogonal legs, so storing the hypotenuse would push
+        // every restored screen further away by its own height offset.
+        CHECK(std::fabs(c.distM - rv::Length(w - head.position)) > 1e-3f);
+        CHECK(c.distM < rv::Length(w - head.position));
+    }
+    // (d) degenerate input yields an unusable entry, never a NaN.
+    {
+        const rv::DesktopHeadFrame bad;  // all-zero axes
+        const rv::DesktopWindowLayout c =
+            rv::CaptureDesktopLayoutFromPoses(1, bad, {0.f, 1.6f, -1.5f}, 1.f, 0.f, 0.f);
+        CHECK(!rv::DesktopWindowLayoutUsable(c));
+        CHECK(c.distM == 0.f);
+        const rv::DesktopVec3 r = rv::RebuildDesktopLayoutPosition(bad, c);
+        CHECK(std::isfinite(r.x) && std::isfinite(r.y) && std::isfinite(r.z));
+        rv::DesktopHeadFrame f;
+        f.forward = {0.f, 0.f, -1.f};
+        f.up = {0.f, 1.f, 0.f};
+        const rv::DesktopWindowLayout onAxis = rv::CaptureDesktopLayoutFromPoses(1, f, {0.f, 2.f, 0.f}, 1.f, 0.f, 0.f);
+        CHECK(!rv::DesktopWindowLayoutUsable(onAxis));  // no horizontal direction -> no yaw
+        const rv::DesktopWindowLayout nanWin =
+            rv::CaptureDesktopLayoutFromPoses(1, f, {0.f, std::numeric_limits<float>::quiet_NaN(), -1.5f}, 1.f, 0.f, 0.f);
+        CHECK(!rv::DesktopWindowLayoutUsable(nanWin));
+    }
+    std::printf("desktop layout head-relative capture/rebuild round trip: ok\n");
+}
+
+// FIX-2 / review T4: the stored shape. Rewritten for the head-relative schema - the world-pose
+// version of this test asserted a position and a quaternion that no longer exist.
+void TestDesktopLayoutJsonSchema() {
+    using nlohmann::json;
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    CHECK(rv::kDesktopLayoutMaxEntries == 16);
+    CHECK(rv::kDesktopLayoutDistMinM == 0.35f && rv::kDesktopLayoutDistMaxM == 15.f);
+    CHECK(rv::kDesktopLayoutHeightMinM == -0.8f && rv::kDesktopLayoutHeightMaxM == 1.5f);
+    CHECK(rv::kDesktopLayoutWidthMinM == 0.35f && rv::kDesktopLayoutWidthMaxM == 6.f);
+    CHECK(rv::kDesktopLayoutCurveMaxM == 20.f && rv::kDesktopLayoutRollLimit == 1.4f);
+    CHECK(rv::kDesktopLayoutYawLimitDeg == 180.f);
+    // The bounds are the live window's own, so a saved arrangement cannot come back somewhere the
+    // drag could never have put it: ui/window.h's minWidthM/maxWidthM and ui/window.cpp's 0.35-15 m
+    // drag clamp.
+    CHECK(rv::kDesktopLayoutWidthMinM == 0.35f && rv::kDesktopLayoutWidthMaxM == 6.f);
+
+    rv::DesktopWindowLayout a;
+    a.streamId = 1;
+    a.yawDeg = -38.5f;
+    a.distM = 1.51f;
+    a.heightOffM = 0.15f;
+    a.widthM = 1.53f;
+    a.curveRadius = 3.02f;
+    a.roll = 0.1f;
+    rv::DesktopWindowLayout b = a;
+    b.streamId = 2;
+    b.yawDeg = 61.85f;
+    b.distM = 2.4f;
+    b.heightOffM = -0.3f;
+    b.widthM = 0.9f;
+
+    // exact round trip, and the world-pose keys are gone
+    const json j = rv::DesktopLayoutsToJson({a, b});
+    CHECK(j.is_array() && j.size() == 2);
+    for (const char* key : {"id", "yaw", "dist", "hOff", "width", "curve", "roll"}) CHECK(j[0].contains(key));
+    CHECK(!j[0].contains("pos") && !j[0].contains("quat"));
+    const auto back = rv::DesktopLayoutsFromJson(j);
+    CHECK(back.size() == 2);
+    CHECK(back[0] == a);
+    CHECK(back[1] == b);
+    CHECK(rv::DesktopLayoutsToJson(back) == j);
+
+    // A wide/cinema screen pushed to the new far bounds has to survive the settings round trip:
+    // under the old 8 m / 5 m caps a 12.0 m / 5.8 m entry was silently dropped by
+    // DesktopWindowLayoutUsable on reconnect instead of coming back where the user left it.
+    {
+        rv::DesktopWindowLayout cinema;
+        cinema.streamId = 3;
+        cinema.yawDeg = 12.f;
+        cinema.distM = 12.0f;
+        cinema.heightOffM = 0.15f;
+        cinema.widthM = 5.8f;
+        cinema.curveRadius = 3.02f;
+        cinema.roll = 0.1f;
+        CHECK(rv::DesktopWindowLayoutUsable(cinema));
+        const json jFar = rv::DesktopLayoutsToJson({cinema});
+        const auto backFar = rv::DesktopLayoutsFromJson(jFar);
+        CHECK(backFar.size() == 1);
+        CHECK(backFar[0] == cinema);
+        CHECK(rv::DesktopLayoutsToJson(backFar) == jFar);
+    }
+
+    // An entry written by the OLD schema (pos/quat, no dist) is dropped, not resurrected: the
+    // feature never shipped with those keys, so there is nothing to migrate.
+    {
+        json old = json::array();
+        json e;
+        e["id"] = 1;
+        e["pos"] = json::array({0.2f, 1.3f, -1.6f});
+        e["quat"] = json::array({0.f, 0.f, 0.f, 1.f});
+        e["width"] = 1.53f;
+        e["curve"] = 3.02f;
+        e["roll"] = 0.1f;
+        old.push_back(e);
+        CHECK(rv::DesktopLayoutsFromJson(old).empty());
+        json mixed = old;
+        mixed.push_back(rv::DesktopLayoutsToJson({b})[0]);
+        const auto mv = rv::DesktopLayoutsFromJson(mixed);
+        CHECK(mv.size() == 1 && mv[0].streamId == 2);
+    }
+    // duplicates: the FIRST wins, order preserved
+    {
+        rv::DesktopWindowLayout dup = a;
+        dup.widthM = 4.5f;
+        const auto v = rv::DesktopLayoutsFromJson(rv::DesktopLayoutsToJson({a, dup, b}));
+        CHECK(v.size() == 2);
+        CHECK(v[0].widthM == a.widthM);
+        CHECK(v[1].streamId == 2);
+    }
+    // the 16-entry cap
+    {
+        std::vector<rv::DesktopWindowLayout> many;
+        for (int i = 0; i < 40; i++) {
+            rv::DesktopWindowLayout e = a;
+            e.streamId = i;
+            many.push_back(e);
+        }
+        const auto v = rv::DesktopLayoutsFromJson(rv::DesktopLayoutsToJson(many));
+        CHECK(v.size() == size_t(rv::kDesktopLayoutMaxEntries));
+        CHECK(v.front().streamId == 0 && v.back().streamId == rv::kDesktopLayoutMaxEntries - 1);
+    }
+    // unusable entries are dropped, not clamped
+    {
+        std::vector<rv::DesktopWindowLayout> all{a, b};
+        auto reject = [&](const char* what, void (*mutate)(rv::DesktopWindowLayout&)) {
+            rv::DesktopWindowLayout x = a;
+            mutate(x);
+            if (rv::DesktopWindowLayoutUsable(x)) std::printf("FAIL: %s was still usable\n", what);
+            CHECK(!rv::DesktopWindowLayoutUsable(x));
+            all.push_back(x);
+        };
+        reject("id 256", [](rv::DesktopWindowLayout& x) { x.streamId = 256; });
+        reject("id -1", [](rv::DesktopWindowLayout& x) { x.streamId = -1; });
+        reject("dist 15.01", [](rv::DesktopWindowLayout& x) { x.distM = rv::kDesktopLayoutDistMaxM + 0.01f; });
+        reject("dist 0.34", [](rv::DesktopWindowLayout& x) { x.distM = 0.34f; });
+        reject("dist 0 (the old schema)", [](rv::DesktopWindowLayout& x) { x.distM = 0.f; });
+        reject("dist NaN", [](rv::DesktopWindowLayout& x) { x.distM = std::numeric_limits<float>::quiet_NaN(); });
+        reject("yaw NaN", [](rv::DesktopWindowLayout& x) { x.yawDeg = std::numeric_limits<float>::quiet_NaN(); });
+        reject("hOff NaN", [](rv::DesktopWindowLayout& x) { x.heightOffM = std::numeric_limits<float>::quiet_NaN(); });
+        reject("width 0.34", [](rv::DesktopWindowLayout& x) { x.widthM = 0.34f; });
+        reject("width 6.01", [](rv::DesktopWindowLayout& x) { x.widthM = rv::kDesktopLayoutWidthMaxM + 0.01f; });
+        reject("curve NaN", [](rv::DesktopWindowLayout& x) { x.curveRadius = std::numeric_limits<float>::quiet_NaN(); });
+        reject("roll +inf", [](rv::DesktopWindowLayout& x) { x.roll = std::numeric_limits<float>::infinity(); });
+        const auto v = rv::DesktopLayoutsFromJson(rv::DesktopLayoutsToJson(all));
+        CHECK(v.size() == 2);
+        CHECK(v[0].streamId == 1 && v[1].streamId == 2);
+        CHECK(rv::SanitizeDesktopWindowLayout(all[2]) == rv::DesktopWindowLayout{});
+    }
+    // both ends of every interval are usable
+    {
+        rv::DesktopWindowLayout lo = a;
+        lo.distM = 0.35f;
+        lo.heightOffM = -0.8f;
+        lo.widthM = 0.35f;
+        lo.yawDeg = -180.f;
+        CHECK(rv::DesktopWindowLayoutUsable(lo));
+        rv::DesktopWindowLayout hi = a;
+        hi.distM = rv::kDesktopLayoutDistMaxM;
+        hi.heightOffM = 1.5f;
+        hi.widthM = rv::kDesktopLayoutWidthMaxM;
+        hi.yawDeg = 180.f;
+        CHECK(rv::DesktopWindowLayoutUsable(hi));
+    }
+    // sanitize clamps yaw / height / curve / roll, and is the identity inside the bounds
+    {
+        rv::DesktopWindowLayout q = a;
+        q.yawDeg = 540.f;
+        q.heightOffM = 9.f;
+        q.curveRadius = 100.f;
+        q.roll = 9.f;
+        const rv::DesktopWindowLayout s = rv::SanitizeDesktopWindowLayout(q);
+        CHECK(s.yawDeg == rv::kDesktopLayoutYawLimitDeg);
+        CHECK(s.heightOffM == rv::kDesktopLayoutHeightMaxM);
+        CHECK(s.curveRadius == rv::kDesktopLayoutCurveMaxM);
+        CHECK(s.roll == rv::kDesktopLayoutRollLimit);
+        rv::DesktopWindowLayout n = a;
+        n.streamId = 2;  // a distinct id: a duplicate would be dropped, not round-tripped
+        n.yawDeg = -540.f;
+        n.heightOffM = -9.f;
+        n.curveRadius = -3.f;
+        n.roll = -9.f;
+        const rv::DesktopWindowLayout s2 = rv::SanitizeDesktopWindowLayout(n);
+        CHECK(s2.yawDeg == -rv::kDesktopLayoutYawLimitDeg);
+        CHECK(s2.heightOffM == rv::kDesktopLayoutHeightMinM);
+        CHECK(s2.curveRadius == 0.f);
+        CHECK(s2.roll == -rv::kDesktopLayoutRollLimit);
+        CHECK(rv::SanitizeDesktopWindowLayout(a) == a);
+        CHECK(rv::SanitizeDesktopWindowLayout(b) == b);
+        // the sanitized form survives the round trip unchanged
+        const auto v = rv::DesktopLayoutsFromJson(rv::DesktopLayoutsToJson({s, s2}));
+        CHECK(v.size() == 2 && v[0] == s && v[1] == s2);
+        (void)nan;
+    }
+    // hostile JSON shapes must not throw and must not produce entries
+    {
+        CHECK(rv::DesktopLayoutsFromJson(json()).empty());
+        CHECK(rv::DesktopLayoutsFromJson(json::object()).empty());
+        CHECK(rv::DesktopLayoutsFromJson(json(42)).empty());
+        CHECK(rv::DesktopLayoutsFromJson(json("nope")).empty());
+        CHECK(rv::DesktopLayoutsFromJson(json::array({1, 2, 3})).empty());
+        CHECK(rv::DesktopLayoutsFromJson(json::array({json::object()})).empty());
+        CHECK(rv::DesktopLayoutsFromJson(json::array({{{"id", 1}}})).empty());  // dist defaults to 0
+        CHECK(rv::DesktopLayoutsFromJson(json::array({{{"id", "one"}}})).empty());
+        CHECK(rv::DesktopLayoutsFromJson(json::array({{{"id", 1.5}}})).empty());
+        CHECK(rv::DesktopLayoutsFromJson(json::array({{{"id", 1}, {"dist", "x"}, {"width", 1.f}}})).empty());
+        const auto ok = rv::DesktopLayoutsFromJson(
+            json::array({{{"id", 3}, {"dist", 1.5f}, {"width", 1.f}, {"yaw", "no"}, {"hOff", json()}}}));
+        CHECK(ok.size() == 1);
+        CHECK(ok[0].yawDeg == 0.f && ok[0].heightOffM == 0.f);
+    }
+    // Round-3 P2-F: the sanitize step is WIRED into the reader, not merely available next to it.
+    // An entry DesktopWindowLayoutUsable accepts (id in range, dist and width inside their
+    // intervals, every field finite) but whose other four fields are out of bounds has to come back
+    // CLAMPED, and the two fields Usable already vouched for have to come back untouched - they are
+    // the reject-not-clamp pair, so a value outside them means the whole entry was dropped instead.
+    // Deleting the `SanitizeDesktopWindowLayout(l)` call from DesktopLayoutsFromJson turns this
+    // block red; proven on a shadow include dir, not on the repo
+    // (.patchwork/ux_fix3/redproof.sh, mutations C1-C5).
+    {
+        const json wild =
+            json::array({{{"id", 1}, {"yaw", 720}, {"dist", 1.5f}, {"hOff", 9},
+                          {"width", 1.5f}, {"curve", 1e9}, {"roll", 9}}});
+        const auto v = rv::DesktopLayoutsFromJson(wild);
+        CHECK(v.size() == 1);
+        CHECK(v[0].streamId == 1);
+        CHECK(v[0].yawDeg == rv::kDesktopLayoutYawLimitDeg);     // 720 -> 180
+        CHECK(v[0].heightOffM == rv::kDesktopLayoutHeightMaxM);  // 9 -> 1.5
+        CHECK(v[0].curveRadius == rv::kDesktopLayoutCurveMaxM);  // 1e9 -> 20
+        CHECK(v[0].roll == rv::kDesktopLayoutRollLimit);         // 9 -> 1.4
+        CHECK(v[0].distM == 1.5f);                               // passed through, never clamped
+        CHECK(v[0].widthM == 1.5f);                              // passed through, never clamped
+        // the negative end of the same four; curve has no negative bound, it flattens to 0
+        const auto vn = rv::DesktopLayoutsFromJson(
+            json::array({{{"id", 2}, {"yaw", -720}, {"dist", 1.5f}, {"hOff", -9},
+                          {"width", 1.5f}, {"curve", -3}, {"roll", -9}}}));
+        CHECK(vn.size() == 1);
+        CHECK(vn[0].yawDeg == -rv::kDesktopLayoutYawLimitDeg);
+        CHECK(vn[0].heightOffM == rv::kDesktopLayoutHeightMinM);
+        CHECK(vn[0].curveRadius == 0.f);
+        CHECK(vn[0].roll == -rv::kDesktopLayoutRollLimit);
+        CHECK(vn[0].distM == 1.5f && vn[0].widthM == 1.5f);
+        // the two reject-not-clamp fields: out of bounds means the entry is gone, so the sanitize
+        // step never sees it and no clamped value comes back either
+        CHECK(rv::DesktopLayoutsFromJson(json::array({{{"id", 3}, {"yaw", 720}, {"dist", 0.1f},
+                                                       {"width", 1.5f}}})).empty());
+        CHECK(rv::DesktopLayoutsFromJson(json::array({{{"id", 4}, {"yaw", 720}, {"dist", 1.5f},
+                                                       {"width", 9.f}}})).empty());
+        // a wild entry beside a clean one: only the wild one is rewritten, and the round trip of
+        // the clamped form is stable (ToJson -> FromJson is now the identity on it)
+        const auto vb = rv::DesktopLayoutsFromJson(json::array({wild[0], rv::DesktopLayoutsToJson({b})[0]}));
+        CHECK(vb.size() == 2);
+        CHECK(vb[0].yawDeg == rv::kDesktopLayoutYawLimitDeg);
+        CHECK(vb[1] == b);
+        CHECK(rv::DesktopLayoutsFromJson(rv::DesktopLayoutsToJson(vb)) == vb);
+    }
+    std::printf("desktop layout JSON schema (head-relative): ok\n");
+}
+
+// Review T2: the reclined hysteresis, and the idempotence FIX-1 depends on.
+void TestPostureReclinedHysteresis() {
+    using rv::ReclinedState;
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    CHECK(std::fabs(rv::kReclinedEnterDot - std::cos(55.f * rv::kPi / 180.f)) < 1e-6f);
+    CHECK(std::fabs(rv::kReclinedExitDot - std::cos(45.f * rv::kPi / 180.f)) < 1e-6f);
+    CHECK(rv::kReclinedEnterDot < rv::kReclinedExitDot);  // the deadband is the right way round
+
+    ReclinedState s;
+    for (int i = 0; i < 100; i++) s = rv::UpdateReclinedHysteresis(1.f, s);
+    CHECK(!s.reclined);                       // upright never reclines
+    s = rv::UpdateReclinedHysteresis(0.f, s); // a 90 deg roll enters
+    CHECK(s.reclined);
+    // both thresholds are strict, so the boundary keeps the state you came in with
+    ReclinedState u;
+    u = rv::UpdateReclinedHysteresis(rv::kReclinedEnterDot, u);
+    CHECK(!u.reclined);
+    u = rv::UpdateReclinedHysteresis(rv::kReclinedEnterDot - 1e-7f, u);
+    CHECK(u.reclined);
+    ReclinedState r;
+    r.reclined = true;
+    r = rv::UpdateReclinedHysteresis(rv::kReclinedExitDot, r);
+    CHECK(r.reclined);
+    r = rv::UpdateReclinedHysteresis(rv::kReclinedExitDot + 1e-7f, r);
+    CHECK(!r.reclined);
+    // the whole deadband holds whichever state you arrived in
+    for (float d = rv::kReclinedEnterDot; d <= rv::kReclinedExitDot + 1e-6f; d += 0.001f) {
+        ReclinedState a2;
+        a2 = rv::UpdateReclinedHysteresis(d, a2);
+        CHECK(!a2.reclined);
+        ReclinedState b2;
+        b2.reclined = true;
+        b2 = rv::UpdateReclinedHysteresis(d, b2);
+        CHECK(b2.reclined);
+    }
+    // IDEMPOTENCE for one sample: the property that lets Recenter and ChoosePanelYawDeg feed the
+    // shared state before reading it (FIX-1) without disturbing WindowManager::Update's own
+    // per-frame feed. Feeding the same head twice cannot move the decision.
+    for (const float d : {-1.f, -0.2f, 0.f, 0.3f, 0.5735f, 0.5736f, 0.6f, 0.7071f, 0.7072f, 0.9f, 1.f}) {
+        for (const bool start : {false, true}) {
+            ReclinedState x;
+            x.reclined = start;
+            x = rv::UpdateReclinedHysteresis(d, x);
+            const bool first = x.reclined;
+            for (int i = 0; i < 8; i++) {
+                x = rv::UpdateReclinedHysteresis(d, x);
+                CHECK(x.reclined == first);
+            }
+        }
+    }
+    // NaN and +-inf cannot corrupt the state
+    for (const float start : {0.f, 1.f}) {
+        ReclinedState z;
+        z.reclined = start > 0.5f;
+        const bool before = z.reclined;
+        z = rv::UpdateReclinedHysteresis(nan, z);
+        CHECK(z.reclined == before);
+        z = rv::UpdateReclinedHysteresis(std::numeric_limits<float>::infinity(), z);
+        CHECK(!z.reclined);  // +inf behaves like a very large dot = upright
+        z = rv::UpdateReclinedHysteresis(-std::numeric_limits<float>::infinity(), z);
+        CHECK(z.reclined);   // -inf behaves like upside down
+    }
+    // the frame decision itself
+    CHECK(!rv::PlaceInHeadFrame(false, false));
+    CHECK(rv::PlaceInHeadFrame(true, false));
+    CHECK(rv::PlaceInHeadFrame(false, true));
+    CHECK(rv::PlaceInHeadFrame(true, true));
+    std::printf("posture reclined hysteresis (55 deg enter / 45 deg exit, idempotent): ok\n");
+}
+
+// Review T3: the drag detent grids.
+void TestWindowDetentGrids() {
+    CHECK(rv::kDetentDistanceStepM == 0.25f);
+    CHECK(rv::kDetentWidthStepM == 0.5f);
+    CHECK(rv::DetentIndex(1.00f, 0.25f) == 4);
+    CHECK(rv::DetentIndex(0.99f, 0.25f) == 3);
+    CHECK(rv::DetentIndex(0.f, 0.25f) == 0);
+    CHECK(rv::DetentIndex(-0.01f, 0.25f) == -1);
+    CHECK(rv::DetentIndex(-0.25f, 0.25f) == -1);
+    CHECK(rv::DetentIndex(-0.26f, 0.25f) == -2);
+    // unusable input -> 0, never a trap
+    CHECK(rv::DetentIndex(1.f, 0.f) == 0);
+    CHECK(rv::DetentIndex(1.f, -1.f) == 0);
+    CHECK(rv::DetentIndex(std::numeric_limits<float>::quiet_NaN(), 0.25f) == 0);
+    CHECK(rv::DetentIndex(std::numeric_limits<float>::infinity(), 0.25f) == 0);
+    CHECK(rv::DetentIndex(1e30f, 1e-30f) == 0);  // a huge ratio is guarded
+    long guard = 0;
+    CHECK(!rv::DetentCrossed(1e30f, 1e-30f, guard));
+    CHECK(!rv::DetentCrossed(1.f, 0.f, guard));
+    CHECK(!rv::DetentCrossed(std::numeric_limits<float>::quiet_NaN(), 0.25f, guard));
+    // one pulse per line, and one pulse for a jump over several
+    long idx = rv::DetentIndex(0.30f, 0.25f);
+    CHECK(idx == 1);
+    CHECK(!rv::DetentCrossed(0.31f, 0.25f, idx));
+    CHECK(rv::DetentCrossed(0.51f, 0.25f, idx));  // crossed line 2
+    CHECK(!rv::DetentCrossed(0.52f, 0.25f, idx));
+    CHECK(rv::DetentCrossed(3.0f, 0.25f, idx));   // jumped many lines -> one pulse
+    CHECK(idx == 12);
+    CHECK(rv::DetentCrossed(2.9f, 0.25f, idx));   // back across a line pulses again
+    CHECK(idx == 11);
+    for (int i = 0; i < 100; i++) CHECK(!rv::DetentCrossed(2.9f, 0.25f, idx));  // sitting still never pulses
+    // Hysteresis: a value hovering on a grid line must not buzz between two pulses. The one-line
+    // transition carries a <0.04-line band; a value oscillating just either side of 0.5 m stays
+    // put, and a clean move back below the band still crosses back to line 1.
+    {
+        long h = rv::DetentIndex(0.30f, 0.25f);  // line 1
+        CHECK(rv::DetentCrossed(0.51f, 0.25f, h));
+        CHECK(h == 2);
+        int buzz = 0;
+        for (int i = 0; i < 60; i++) {
+            const float v = (i & 1) ? 0.502f : 0.498f;  // straddle 0.5 m inside the band
+            if (rv::DetentCrossed(v, 0.25f, h)) ++buzz;
+        }
+        CHECK(buzz == 0);
+        CHECK(rv::DetentCrossed(0.40f, 0.25f, h));
+        CHECK(h == 1);
+    }
+    // window.cpp moves the distance at up to 1.6 m/s: at 90 Hz on a 0.25 m grid that is a pulse
+    // every ~14 frames, so ~6 a second - steps you can feel, not a buzz.
+    {
+        long d = rv::DetentIndex(0.35f, 0.25f);
+        int pulses = 0;
+        float v = 0.35f;
+        for (int frame = 0; frame < 90; frame++) {
+            v += 1.6f / 90.f;
+            if (rv::DetentCrossed(v, rv::kDetentDistanceStepM, d)) ++pulses;
+        }
+        std::printf("detent: %d distance pulses in 1 s at full deflection (expect ~6)\n", pulses);
+        CHECK(pulses >= 5 && pulses <= 7);
+    }
+    // the resize path is exponential: widthM *= exp(resize*dt*1.1), so 1 s at full stick from
+    // 1.0 m reaches 1.0*exp(1.1) = 3.0 m, i.e. four lines of the 0.5 m grid.
+    {
+        long w = rv::DetentIndex(1.0f, 0.5f);
+        int pulses = 0;
+        float width = 1.0f;
+        for (int frame = 0; frame < 90; frame++) {
+            width *= std::exp(1.f * (1.f / 90.f) * 1.1f);
+            if (rv::DetentCrossed(width, rv::kDetentWidthStepM, w)) ++pulses;
+        }
+        std::printf("detent: %d width pulses in 1 s at full stick from 1.0 m (final %.2f m)\n", pulses, width);
+        CHECK(pulses >= 3 && pulses <= 5);
+        CHECK(std::fabs(width - 3.0f) < 0.02f);
+    }
+    // T2.6: hysteresis band edges at 0.505 / 0.495 m (0.25 m grid). 0.495 stays inside line 1;
+    // 0.505 clears the 0.02-line upper band and crosses to line 2.
+    {
+        long e = rv::DetentIndex(0.30f, 0.25f);  // line 1
+        CHECK(e == 1);
+        CHECK(!rv::DetentCrossed(0.495f, 0.25f, e));  // still line 1, below the band
+        CHECK(e == 1);
+        CHECK(rv::DetentCrossed(0.505f, 0.25f, e));   // clears the upper band edge -> line 2
+        CHECK(e == 2);
+    }
+    // T2.6: the negative side crosses negative notches the same way (downward then back up).
+    {
+        long n = rv::DetentIndex(-0.30f, 0.25f);  // floor(-1.2) = -2
+        CHECK(n == -2);
+        CHECK(!rv::DetentCrossed(-0.26f, 0.25f, n));  // q = -1.04, still line -2
+        CHECK(rv::DetentCrossed(-0.24f, 0.25f, n));   // q = -0.96, up to line -1
+        CHECK(n == -1);
+        CHECK(rv::DetentCrossed(-0.51f, 0.25f, n));   // q = -2.04, a multi-line jump to -3
+        CHECK(n == -3);
+    }
+    // T2.6: a jump over several lines pulses once, no matter how many notches were skipped.
+    {
+        long j = rv::DetentIndex(0.30f, 0.25f);  // line 1
+        CHECK(rv::DetentCrossed(1.50f, 0.25f, j));  // lines 1 -> 6, five notches skipped
+        CHECK(j == 6);
+    }
+    // T2.6: extremes outside the representable long range are guarded; no cast or subtraction.
+    {
+        long x = 0;
+        CHECK(rv::DetentIndex(1e30f, 1.f) == 0);
+        CHECK(rv::DetentIndex(-1e30f, 1.f) == 0);
+        CHECK(!rv::DetentCrossed(1e30f, 1.f, x));
+        CHECK(!rv::DetentCrossed(-1e30f, 1.f, x));
+        CHECK(x == 0);
+    }
+    std::printf("window detent grids (0.25 m / 0.5 m): ok\n");
+}
+
+// r33 T0.1/T1.2: the "reset layout" button runs App::ResetDesktopLayout(), whose arc fallback is
+// ApplyDesktopArcSlot. The P2 it fixes: the else branch kept a dragged roll (and "reset layout"
+// cleared the memory entry that used to carry it back), so reset screens came back tilted.
+void TestDesktopResetArcSlot() {
+    // A tilted, curved window falling back to the arc comes back level with the arc width, and
+    // the curve follows the global curvature exactly as LayoutMonitors used to compute it.
+    const rv::DesktopWindowPoseState tilted{1.8f, 4.2f, 0.7f};
+    const rv::DesktopWindowPoseState flat = rv::ApplyDesktopArcSlot(tilted, 1.53f, 0.f, 1.51f);
+    CHECK(flat.roll == 0.f);
+    CHECK(flat.widthM == 1.53f);
+    CHECK(flat.curveRadius == 0.f);
+    const rv::DesktopWindowPoseState curved = rv::ApplyDesktopArcSlot(tilted, 1.24f, 0.6f, 1.5f);
+    CHECK(std::fabs(curved.curveRadius - 2.5f) < 1e-4f);
+    CHECK(curved.roll == 0.f);
+    CHECK(std::fabs(curved.widthM - 1.24f) < 1e-6f);
+    CHECK(rv::ApplyDesktopArcSlot(tilted, 1.f, 0.02f, 2.f).curveRadius == 0.f);  // the >0.02f gate
+    // After the reset the monitors sit at the 1.51 m default, so a panel that used to float at
+    // 1.60 m must end up clearly in front of them - the clearance PullPanelsInFrontOfMonitors uses.
+    CHECK(rv::PanelDistanceInFrontOfMonitor(1.60f, 1.51f, 0.25f) < 1.51f - 0.02f);
+    std::printf("desktop reset arc slot: ok\n");
+}
+
+void TestHandSwitchPolicyRandomizedProperties() {
+    using rv::HandSwitchConfig;
+    using rv::HandSwitchDecision;
+    using rv::HandSwitchSample;
+    using rv::HandSwitchState;
+
+    constexpr uint32_t kSeed = 20260101u;
+    constexpr int kFrames = 200'000;
+
+    std::mt19937 rng(kSeed);
+    HandSwitchState st;
+    HandSwitchConfig cfg;
+
+    int64_t nowNs = 1'000'000'000LL;
+    bool prevEverSeen = false;
+    bool prevFlapDetected = false;
+    int64_t prevActivityNs = 0;
+
+    auto report = [&](int frameNo, const char* what, const HandSwitchSample& s, const HandSwitchDecision& d) {
+        std::printf("FAIL TestHandSwitchPolicyRandomizedProperties seed=%u frame=%d: %s\n", kSeed, frameNo, what);
+        std::printf("  sample: nowNs=%lld explicitCtrl=%d isCtrlProfile=%d isHandProfile=%d poseActive=%d "
+                    "controllerInput=%d controllerMoved=%d held=%d simultaneous=%d handJointsActive=%d\n",
+                    (long long)s.nowNs, static_cast<int>(s.explicitControllerProfile),
+                    static_cast<int>(s.isControllerProfile), static_cast<int>(s.isHandProfile),
+                    static_cast<int>(s.poseActiveOrValid), static_cast<int>(s.controllerInput),
+                    static_cast<int>(s.controllerMoved), static_cast<int>(s.held),
+                    static_cast<int>(s.simultaneous), static_cast<int>(s.handJointsActive));
+        std::printf("  decision: useHand=%d suppressHandProfile=%d handLost=%d holdController=%d | "
+                    "state: inHandMode=%d controllerEverSeen=%d flapDetected=%d\n",
+                    static_cast<int>(d.useHand), static_cast<int>(d.suppressHandProfile),
+                    static_cast<int>(d.handLost), static_cast<int>(d.holdController),
+                    static_cast<int>(st.inHandMode), static_cast<int>(st.controllerEverSeen),
+                    static_cast<int>(st.flapDetected));
+        ++g_failures;
+    };
+
+    for (int frame = 0; frame < kFrames; ++frame) {
+        // Monotonic clock: 5 ms .. 50 ms frame interval.
+        nowNs += 5'000'000LL + static_cast<int64_t>(rng() % 46'000'000u);
+
+        HandSwitchSample s{};
+        s.nowNs = nowNs;
+        // Independent fair random bits: this intentionally also hits contradictory profile
+        // combinations (e.g. both controller and hand flags set); invariants below only assert
+        // what Evaluate itself guarantees, so no mutex assumption is made.
+        s.explicitControllerProfile = (rng() & 1u) != 0;
+        s.isControllerProfile = (rng() & 1u) != 0;
+        s.isHandProfile = (rng() & 1u) != 0;
+        s.poseActiveOrValid = (rng() & 1u) != 0;
+        s.controllerInput = (rng() & 1u) != 0;
+        s.controllerMoved = (rng() & 1u) != 0;
+        s.held = (rng() & 1u) != 0;
+        s.simultaneous = (rng() & 1u) != 0;
+        s.handJointsActive = (rng() & 1u) != 0;
+
+        const HandSwitchDecision d = st.Evaluate(s, cfg);
+
+        // I1: useHand and suppressHandProfile are never both true. suppressHandProfile is only
+        // ever returned as the raw isHandProfile flag on the non-hand exits; every useHand exit
+        // pairs it with suppress=false.
+        if (d.useHand && d.suppressHandProfile) report(frame, "useHand && suppressHandProfile", s, d);
+
+        // I2: holdController requires a hand profile and a previously-seen controller; all three
+        // holdController exits gate on isHandProfile && controllerEverSeen.
+        if (d.holdController && (!s.isHandProfile || !st.controllerEverSeen))
+            report(frame, "holdController without hand profile or ever-seen controller", s, d);
+
+        // I3: holding the last controller never co-occurs with emitting the hand.
+        if (d.holdController && d.useHand) report(frame, "holdController && useHand", s, d);
+
+        // I4: handLost only while still in hand mode with no live joints (the dropout ride-out
+        // exit, inside the inHandMode branch of the !handJointsActive block).
+        if (d.handLost && !st.inHandMode) report(frame, "handLost outside hand mode", s, d);
+        if (d.handLost && s.handJointsActive) report(frame, "handLost with active joints", s, d);
+
+        // I5: handLost always means the hand is still emitted this frame.
+        if (d.handLost && !d.useHand) report(frame, "handLost without useHand", s, d);
+
+        // I6: a useHand decision always lands in hand mode after Evaluate.
+        if (d.useHand && !st.inHandMode) report(frame, "useHand outside hand mode", s, d);
+
+        // I7: without live joints, an emitted hand must be riding out the dropout as handLost.
+        if (d.useHand && !s.handJointsActive && !d.handLost)
+            report(frame, "useHand without joints but not handLost", s, d);
+
+        // I8: suppressHandProfile is only ever the current sample's hand profile flag.
+        if (d.suppressHandProfile && !s.isHandProfile) report(frame, "suppressHandProfile without hand profile", s, d);
+
+        // I9: one-way state flags never clear without Reset(); the activity stamp never moves
+        // backwards on the monotonic clock.
+        if (prevEverSeen && !st.controllerEverSeen) report(frame, "controllerEverSeen cleared", s, d);
+        if (prevFlapDetected && !st.flapDetected) report(frame, "flapDetected cleared", s, d);
+        if (st.lastControllerActivityNs < prevActivityNs) report(frame, "controller activity stamp moved back", s, d);
+
+        prevEverSeen = st.controllerEverSeen;
+        prevFlapDetected = st.flapDetected;
+        prevActivityNs = st.lastControllerActivityNs;
+    }
+
+    std::printf("hand_switch_policy randomized properties (%d frames): ok\n", kFrames);
+}
+
+
+void TestReconnectPolicy() {
+    using namespace rc;
+    // Window covers multiple full handshakes on BOTH LAN (15 s timeout) and remote (25 s timeout).
+    CHECK(kReconnectWindowSec >= 2 * 25.f + kReconnectRetryIntervalSec);
+    CHECK(kReconnectWindowSec >= 3 * 15.f + 2 * kReconnectRetryIntervalSec);
+
+    // 1. First retry after a drop is due on the very next tick (no 1 s dead wait).
+    float retryUntil = 0, lastRetry = 0;
+    int attempt = 0;
+    ReconnectStartWindow(100.f, retryUntil, lastRetry, attempt);
+    CHECK(retryUntil == 100.f + kReconnectWindowSec);
+    CHECK(attempt == 0);
+    CHECK(ReconnectWindowOpen(retryUntil, 100.f));
+    CHECK(ReconnectActive(retryUntil, 100.f, false));
+    // Next frame at 90 Hz (~11 ms later): retry #1 must fire (legacy `m_time - 3.f` failed here).
+    CHECK(ReconnectShouldAttempt(retryUntil, lastRetry, 100.f + 1.f / 90.f));
+    CHECK(ReconnectShouldAttempt(retryUntil, lastRetry, 100.f));
+
+    // 2. Spacing between attempts counts from attempt START; a 15 s timeout is due at once.
+    lastRetry = 100.05f;
+    attempt = 1;
+    CHECK(!ReconnectShouldAttempt(retryUntil, lastRetry, 104.f));
+    CHECK(ReconnectShouldAttempt(retryUntil, lastRetry, 104.05f));
+    CHECK(ReconnectShouldAttempt(retryUntil, lastRetry, 115.05f));
+
+    // 3. Window boundary is strict; clock rollback is treated as due (monotonic reset safety).
+    CHECK(!ReconnectWindowOpen(160.f, 160.f));
+    CHECK(!ReconnectShouldAttempt(160.f, 156.f, 160.f));
+    CHECK(ReconnectShouldAttempt(160.f, 500.f, 10.f));
+
+    // 4. Full LAN timeline with 15 s timeouts: 4 attempts start inside the 60 s window
+    //    (t~0, 15, 30, 45), and ReconnectActive never drops mid-attempt.
+    ReconnectStartWindow(0.f, retryUntil, lastRetry, attempt);
+    bool inAttempt = false, autoConnecting = false;
+    float attemptStartedAt = 0.f, simNow = 0.f;
+    bool everInactiveDuringAttempt = false;
+    int attemptsStarted = 0;
+    for (int step = 0; step < 16500; ++step) {
+        simNow = 0.01f * float(step);
+        if (inAttempt && simNow - attemptStartedAt >= 15.f) {
+            inAttempt = false;
+            autoConnecting = false;
+        }
+        if (!inAttempt && ReconnectShouldAttempt(retryUntil, lastRetry, simNow)) {
+            lastRetry = simNow;
+            ++attempt;
+            ++attemptsStarted;
+            inAttempt = true;
+            autoConnecting = true;
+            attemptStartedAt = simNow;
+        }
+        if (inAttempt && !ReconnectActive(retryUntil, simNow, autoConnecting))
+            everInactiveDuringAttempt = true;
+    }
+    CHECK(attemptsStarted == 4);
+    CHECK(!everInactiveDuringAttempt);
+
+    // 4b. Attempt started inside the window (t=58) that finishes at t=62 (past the 60 s
+    //     deadline) still reports ReconnectActive while in Mode::Connecting, so a late
+    //     success on a desktop drop does NOT trigger autoLaunchSteamVr and the UI does
+    //     not flip to "Couldn't connect" at t=60.
+    retryUntil = 60.f;
+    lastRetry = 58.f;
+    autoConnecting = true;
+    const float tLate = 62.f;
+    CHECK(!ReconnectWindowOpen(retryUntil, tLate));
+    CHECK(!ReconnectShouldAttempt(retryUntil, lastRetry, tLate));
+    CHECK(ReconnectActive(retryUntil, tLate, autoConnecting && true /* Mode::Connecting */));
+    // Same autoConnecting flag outside Mode::Connecting (App ANDs with m_mode) is inert.
+    CHECK(!ReconnectActive(retryUntil, tLate, false));
+    // Late success path in UpdateMode clears both: reconnect state ends cleanly.
+    retryUntil = 0.f;
+    autoConnecting = false;
+    CHECK(!ReconnectActive(retryUntil, tLate, autoConnecting));
+
+    // 5. Remote timeline (25 s timeout): 3 attempts start (t~0, 25, 50), unlike the legacy
+    //    20 s window where attempt #1 outlived Reconnecting() at t=20 s and never got a retry.
+    ReconnectStartWindow(0.f, retryUntil, lastRetry, attempt);
+    int remoteAttempts = 0;
+    bool inRemoteAttempt = false;
+    float remoteAttemptStart = 0.f;
+    for (int step = 0; step < 60000; ++step) {
+        simNow = 0.01f * float(step);
+        if (inRemoteAttempt && simNow - remoteAttemptStart >= 25.f) inRemoteAttempt = false;
+        if (!inRemoteAttempt && ReconnectShouldAttempt(retryUntil, lastRetry, simNow)) {
+            lastRetry = simNow;
+            remoteAttempts++;
+            inRemoteAttempt = true;
+            remoteAttemptStart = simNow;
+        }
+    }
+    CHECK(remoteAttempts == 3);
+    // Proof the legacy 20 s window failed this remote case: window=20 closes before 25 s timeout.
+    CHECK(!ReconnectActive(20.f, 21.f, false /* legacy had no in-flight state */));
+
+    // 6. Cancel / Dismiss stops both window retries and in-flight auto-reconnect status.
+    ReconnectStartWindow(10.f, retryUntil, lastRetry, attempt);
+    autoConnecting = true;
+    CHECK(ReconnectActive(retryUntil, 10.f, autoConnecting));
+    ReconnectCancel(retryUntil, autoConnecting);
+    CHECK(retryUntil == 0.f && !autoConnecting);
+    CHECK(!ReconnectActive(retryUntil, 10.f, autoConnecting));
+    CHECK(!ReconnectShouldAttempt(retryUntil, lastRetry, 10.f));
+
+    std::printf("reconnect_policy timing and in-flight lifecycle: ok\n");
+}
+
+void TestUpdateCheckContracts() {
+    using namespace rv::update;
+    CHECK(std::string(kLatestReleaseApi) == "https://api.github.com/repos/hhhbwc/RinCast_2/releases/latest");
+    CHECK(!IsNewerVersion("2.4.2", "2.4.2"));
+    CHECK(!IsNewerVersion("v2.4.2", "2.4.1"));
+    CHECK(IsNewerVersion("2.4.2", "v2.4.3"));
+    CHECK(IsNewerVersion("2.4.2", "2.5.0"));
+    CHECK(IsNewerVersion("2.4.2", "3.0.0"));
+    CHECK(IsNewerVersion("2.3.9", "2.4.0"));
+    CHECK(IsNewerVersion("2.4", "2.4.1"));
+    CHECK(!IsNewerVersion("2.4.2", "2.4.2-rc1"));
+    CHECK(!IsNewerVersion("2.4.2", "not-a-version"));
+    CHECK(!IsNewerVersion("bad", "2.4.3"));
+
+    std::vector<uint32_t> parts;
+    CHECK(ParseVersion("v2.4.2", parts) && parts.size() == 3 && parts[0] == 2 && parts[1] == 4 && parts[2] == 2);
+    CHECK(!ParseVersion("", parts));
+    CHECK(!ParseVersion("2.x.1", parts));
+    CHECK(!ParseVersion("2..1", parts));
+
+    CHECK(ValidReleaseUrl("https://github.com/hhhbwc/RinCast_2/releases/tag/v2.4.3"));
+    CHECK(!ValidReleaseUrl("http://github.com/hhhbwc/RinCast_2/releases/tag/v2.4.3"));
+    CHECK(!ValidReleaseUrl("https://evil.example/releases"));
+    CHECK(!ValidReleaseUrl("https://github.com/a b"));
+
+    ReleaseInfo info;
+    const std::string api =
+        R"({"tag_name":"v2.4.3","html_url":"https://github.com/hhhbwc/RinCast_2/releases/tag/v2.4.3","draft":false})";
+    CHECK(ParseLatestRelease(api, info));
+    CHECK(info.tag == "v2.4.3");
+    CHECK(info.url == "https://github.com/hhhbwc/RinCast_2/releases/tag/v2.4.3");
+    CHECK(IsNewerVersion("2.4.2", info.tag));
+
+    CHECK(!ParseLatestRelease(R"({"tag_name":"v2.4.3"})", info));
+    CHECK(!ParseLatestRelease(R"({"html_url":"https://github.com/hhhbwc/RinCast_2/releases/tag/v2.4.3"})", info));
+    CHECK(!ParseLatestRelease(R"({"tag_name":"bad","html_url":"https://github.com/hhhbwc/RinCast_2/releases/tag/v2.4.3"})", info));
+    CHECK(!ParseLatestRelease(
+        R"({"tag_name":"v2.4.3","html_url":"https://evil.example/x"})", info));
+    CHECK(!ParseLatestRelease(
+        R"({"tag_name":"v2.4.3","html_url":"https://github.com/hhhbwc/RinCast_2/releases/tag/v2.4.3\n"})", info));
+
+    std::printf("update_check_logic version compare and GitHub release parsing: ok\n");
+}
+
 }  // namespace
 
 int main() {
@@ -3815,12 +5526,22 @@ int main() {
     TestLatencyAndQualityRegressions();
     TestPicoDesktopInputAndRayContracts();
     TestPicoHandControllerSwitchContracts();
+    TestHandSwitchPolicyRandomizedProperties();
     TestTextWrapAndWindowHitLogic();
     TestWindowRedrawLogic();
     TestDecoderStallWatchdogDecision();
     TestSwapchainWaitPolicy();
     TestVrDeviceRecognitionAndDecodeProfiles();
     TestAndroidApiCompatPredicates();
+    TestLogPolicyThresholds();
+    TestKeyboardSummonLogic();
+    TestDesktopLayoutHeadRelativeRoundTrip();
+    TestDesktopLayoutJsonSchema();
+    TestPostureReclinedHysteresis();
+    TestWindowDetentGrids();
+    TestDesktopResetArcSlot();
+    TestReconnectPolicy();
+    TestUpdateCheckContracts();
     if (g_failures) {
         std::printf("FAILED: %d check(s)\n", g_failures);
         return 1;

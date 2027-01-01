@@ -4,6 +4,7 @@
 #include <charconv>
 #include <cstdint>
 #include <filesystem>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -65,6 +66,7 @@ class GameLibrary {
     std::vector<uint8_t> Image(const std::string& id);
 
    private:
+    mutable std::mutex m_mutex;
     std::vector<Game> m_cache;
 };
 

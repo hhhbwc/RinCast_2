@@ -5,6 +5,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <map>
 #include <optional>
 #include <set>
@@ -33,6 +34,10 @@ struct Key {
     bool mod = false, go = false, center = false, spacer = false, tall = false, altkey = false, emoji = false,
          bar = false, on = false, off = false, rec = false, wide = false, fitlabel = false, ghost = false, fav = false,
          isFlick = false;
+    // A key whose label is a localized SENTENCE, not keycap text: it must draw with the UI face
+    // (assets/ui/text.json, full CJK) instead of the keyboard's own atlas, which has no fallback.
+    // Only the emoji tabs' empty-state rows set it - everything else stays on Face::Keys by design.
+    bool uiFace = false;
 };
 using Row = std::vector<Key>;
 
@@ -62,6 +67,11 @@ struct State {
     std::string layout = "minimal", page = "abc", lang = "en-US", fmt = "default", bottomrow = "default", barpos = "top";
     bool shift = false, caps = false, mic = false, ctrl = false, altm = false, fn = false, meta = false, numlock = true;
     bool swipe = false, words = false, curved = true, panel = true, esearch = false;
+    // The top bar's drawer: the five editing shortcuts, the clipboard history and the four toggles
+    // sit behind the bar's "..." button, so the bar itself stays short enough to take in at a
+    // glance. Runtime only - unlike kb::Config it is not saved, so the bar comes back the same way
+    // every time the keyboard is summoned.
+    bool barMore = false;
     int alt = -1;
     int ecat = 1, epage = 0, etone = -1;
     std::string lgroup;  // the language picker: a language with more than one keyboard, open
@@ -105,7 +115,7 @@ class Data {
                              const std::string& fmt, const State& st) const;
     float UnitsFor(const std::string& layout, const std::string& langCode, const std::string& fmt, const State& st) const;
     Row BarItems(const State& st) const;
-    int EmojiPages() const { return m_emojiPages; }
+    int EmojiPages() const { return m_emojiPages.load(std::memory_order_relaxed); }
     static constexpr int kLangCols = 6, kLangRows = 4;  // the language picker: 24 languages a page
     bool CanReformat(const std::string& code) const { return Language(code).reformat; }
 
@@ -145,17 +155,42 @@ class Data {
     std::string WithTone(const std::string& e, int tone) const;
     static constexpr int kFavTab = 98;
 
-    // BetterFrame's sizes and where it opens
-    std::array<float, 2> pitchMinimal{0.084f, 0.064f}, pitchFull{0.072f, 0.062f}, pitchAdvanced{0.066f, 0.058f};
+    // BetterFrame's sizes and where it opens. The k*Default values are the only copy of the
+    // numbers: the members below start at them and Data::Load's clearAll() puts them back, so a
+    // data.json that fails half-way through cannot leave the singleton with mutated scalars.
+    static constexpr std::array<float, 2> kPitchMinimalDefault{0.084f, 0.064f},
+        kPitchFullDefault{0.072f, 0.062f}, kPitchAdvancedDefault{0.066f, 0.058f};
+    std::array<float, 2> pitchMinimal = kPitchMinimalDefault, pitchFull = kPitchFullDefault,
+                         pitchAdvanced = kPitchAdvancedDefault;
     // Closer and higher than before (0.72 / 0.68 / 15): at 0.72 m and 43 degrees below the eye
     // line the keys were small and far down, so the keyboard had to be dragged into place before
-    // it could be typed on. Keyboard::PlaceInFront pushes it further down only as far as it must
-    // to stay clear of the dock, so these are the "nothing above it" values.
+    // it could be typed on. 0.78 then made the widest (advanced) layout 1.2 m across, so the
+    // default was pulled back to 0.5 (about 0.78 m at its widest) - hand resizing still overrides
+    // it through the resize corner. Keyboard::PlaceInFront pushes it further down only as far as
+    // it must to stay clear of the dock, so these are the "nothing above it" values.
     // Only the fallback: Data::Load overwrites all four from assets/keyboard/data.json
     // "defaults", so that file has to be changed for a new placement to reach the headset.
-    float scale = 0.78f, distance = 1.05f, drop = 0.68f, tilt = 6;
+    static constexpr float kScaleDefault = 0.5f, kDistanceDefault = 1.05f, kDropDefault = 0.68f, kTiltDefault = 6;
+    float scale = kScaleDefault, distance = kDistanceDefault, drop = kDropDefault, tilt = kTiltDefault;
+
+    // Where the keyboard goes for a head rolled far from upright while the gaze stays level -
+    // lying on a side (ui/posture_logic.h). The three numbers above assume a desk: `drop` is an
+    // offset toward the lap, which in the world frame is straight down. In the head's own frame it
+    // is sideways, so 0.68 m hangs the keyboard off to one side of a body with no desk under it,
+    // 1.05 m out. These put it closer, only slightly off the gaze line (0.30 m at 0.95 m is about
+    // 17 degrees, against 33 upright), and leaned further back so the keys still face the eyes at
+    // that shallower angle.
+    //
+    // Not in data.json, unlike the four above: that file is regenerated from BetterFrame by
+    // tools/keyboard-assets/build.sh, which wipes the directory first, and the generator's
+    // "defaults" block only carries the keys BetterFrame itself has. A hand-added key here would
+    // silently vanish at the next bake.
+    static constexpr float kReclinedDistanceM = 0.95f;
+    static constexpr float kReclinedDropM = 0.30f;
+    static constexpr float kReclinedTiltDeg = 12.f;
 
    private:
+    bool LoadImpl(const Assets& assets);  // Load() holds the lock, this does the parsing
     static std::string Find(const std::map<std::string, std::string>& m, const std::string& k) {
         auto it = m.find(k);
         return it == m.end() ? std::string() : it->second;
@@ -191,10 +226,14 @@ class Data {
     std::vector<std::string> m_themeOrder;
     std::vector<EmojiCat> m_emojiCats;
     std::map<std::string, std::vector<std::string>> m_toned;
-    mutable int m_emojiPages = 1;
+    // Written by EmojiRows(), which is const and runs on whichever thread lays the keyboard out;
+    // read by EmojiPages() from the draw path. Atomic so the two cannot tear.
+    mutable std::atomic<int> m_emojiPages{1};
 };
 
-// UTF-8 helpers: a string as its characters (code points), and how many there are.
+// UTF-8 helpers: a string as its characters (code points), and how many there are. Both step
+// through the same sequence lengths, so Length(s) == Chars(s).size() always -- including on
+// malformed input, where a lone continuation byte is one character to both of them.
 std::vector<std::string> Chars(const std::string& s);
 size_t Length(const std::string& s);
 

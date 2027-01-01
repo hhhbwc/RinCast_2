@@ -19,7 +19,7 @@ struct Config {
     std::string hold = "repeat";      // repeat | shift
     std::string sound = "deep";       // deep (Original) | light | off
     bool tips = true, preview = true, words = false, swipe = false, curved = true, panel = true;
-    float scale = 0.6f;               // set by the resize corner
+    float scale = 0.5f;               // set by the resize corner
     int tone = -1;
     std::vector<std::string> recent, fav;
 

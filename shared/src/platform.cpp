@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -58,12 +59,30 @@ void RandomBytes(void* out, size_t size) {
     // A51: the return value used to be discarded. On failure the caller's buffer stayed
     // uninitialized and that stack memory became a session key or a nonce. There is no
     // safe fallback for "the OS would not give me randomness", so fail loudly instead.
-    if (!BCRYPT_SUCCESS(BCryptGenRandom(nullptr, static_cast<PUCHAR>(out), static_cast<ULONG>(size),
-                                        BCRYPT_USE_SYSTEM_PREFERRED_RNG))) {
-        std::abort();
+    // BCryptGenRandom takes a ULONG length: feed it in chunks so a size that is a multiple
+    // of 2^32 cannot truncate to 0 and leave the buffer untouched.
+    auto* p = static_cast<PUCHAR>(out);
+    size_t remaining = size;
+    while (remaining > 0) {
+        const ULONG chunk = remaining > size_t((std::numeric_limits<ULONG>::max)())
+                                ? (std::numeric_limits<ULONG>::max)()
+                                : static_cast<ULONG>(remaining);
+        if (!BCRYPT_SUCCESS(BCryptGenRandom(nullptr, p, chunk, BCRYPT_USE_SYSTEM_PREFERRED_RNG))) {
+            std::abort();
+        }
+        p += chunk;
+        remaining -= chunk;
     }
 #else
-    static int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    // Retry EINTR on the first open: ART posts signals in this process, and a single
+    // interrupted open() used to cache -1 forever and abort the whole app.
+    static int fd = [] {
+        int f;
+        do {
+            f = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+        } while (f < 0 && errno == EINTR);
+        return f;
+    }();
     // A51: with fd == -1 read() fails forever and the old `n <= 0 -> continue` spun at 100%
     // CPU, hanging the handshake instead of reporting anything. A zero-length read is the
     // same trap, so treat both as fatal rather than looping.
@@ -152,6 +171,7 @@ std::string HexEncode(const void* data, size_t size) {
 }
 
 bool HexDecode(const std::string& hex, void* out, size_t size) {
+    if (size > (std::numeric_limits<size_t>::max)() / 2) return false;
     if (hex.size() != size * 2) return false;
     auto nibble = [](char c) -> int {
         if (c >= '0' && c <= '9') return c - '0';
@@ -159,12 +179,13 @@ bool HexDecode(const std::string& hex, void* out, size_t size) {
         if (c >= 'A' && c <= 'F') return c - 'A' + 10;
         return -1;
     };
+    // Validate the whole string first: a rejected input must not leave a half-written buffer.
+    for (size_t i = 0; i < size; i++) {
+        if (nibble(hex[i * 2]) < 0 || nibble(hex[i * 2 + 1]) < 0) return false;
+    }
     auto* p = static_cast<uint8_t*>(out);
     for (size_t i = 0; i < size; i++) {
-        const int hi = nibble(hex[i * 2]);
-        const int lo = nibble(hex[i * 2 + 1]);
-        if (hi < 0 || lo < 0) return false;
-        p[i] = uint8_t(hi << 4 | lo);
+        p[i] = uint8_t(nibble(hex[i * 2]) << 4 | nibble(hex[i * 2 + 1]));
     }
     return true;
 }

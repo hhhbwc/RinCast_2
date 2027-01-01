@@ -42,4 +42,9 @@ std::string WelcomeProof(const std::string& connectSecret, const crypto::Key& se
 std::string SessionContext(const std::string& clientNonce, const std::string& serverNonce,
                            const std::string& connectSecret);
 
+// True when a nonce can be joined into SessionContext() safely: SessionContext joins the
+// fields with '|', so a nonce containing '|' (or control bytes, or an absurd length) would
+// make the context ambiguous. Nonces come off the wire; reject them before deriving keys.
+bool SessionNonceSafe(const std::string& nonce);
+
 }  // namespace rc

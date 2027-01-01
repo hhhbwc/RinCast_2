@@ -14,7 +14,10 @@ namespace rc {
 
 class AudioEncoder {
    public:
+    AudioEncoder() = default;
     ~AudioEncoder();
+    AudioEncoder(const AudioEncoder&) = delete;
+    AudioEncoder& operator=(const AudioEncoder&) = delete;
     bool Init(int sampleRate, int channels, int bitrate, bool lowDelay);
     // `pcm` holds frameSamples * channels interleaved int16. Returns encoded size or <0.
     int Encode(const int16_t* pcm, int frameSamples, uint8_t* out, int capacity);
@@ -27,7 +30,10 @@ class AudioEncoder {
 
 class AudioDecoder {
    public:
+    AudioDecoder() = default;
     ~AudioDecoder();
+    AudioDecoder(const AudioDecoder&) = delete;
+    AudioDecoder& operator=(const AudioDecoder&) = delete;
     bool Init(int sampleRate, int channels);
     // Returns decoded samples per channel, or <0 on error. Pass data=nullptr for PLC.
     int Decode(const uint8_t* data, int size, int16_t* pcm, int maxFrameSamples);
@@ -59,7 +65,8 @@ class JitterBuffer {
         std::lock_guard<std::mutex> lock(m_mutex);
         m_underrunFade = on;
         // Not on the very first start: a session must begin exactly as it always did.
-        if (on && !m_started) {
+        // Turning the fade off also drops any unfinished ramp so re-enabling starts clean.
+        if (!on || !m_started) {
             m_fadeInLeft = 0;
             m_fadeInTotal = 0;
         }

@@ -45,12 +45,45 @@ inline size_t VideoFrameWireBytesFromCounts(size_t fragPayload, size_t totalPayl
            nParity * (sizeof(VideoParityHeader) + fragPayload);
 }
 
+// P0-2: the ceiling on `totalPayload + fragPayload - 1` would wrap for totalPayload near
+// SIZE_MAX and yield count == 0 (bypassing the fragment-limit check downstream). Divide
+// instead of adding: quotient plus a remainder term can never overflow.
+inline size_t VideoFragmentCountFor(size_t fragPayload, size_t totalPayload) {
+    if (fragPayload == 0) return size_t(~0);
+    return totalPayload / fragPayload + (totalPayload % fragPayload != 0 ? size_t(1) : size_t(0));
+}
+
 inline size_t VideoFrameWireBytes(size_t fragPayload, size_t totalPayload, int fecPercent) {
     if (fragPayload == 0 || totalPayload == 0) return 0;
-    const size_t count = (totalPayload + fragPayload - 1) / fragPayload;
+    // Round 15 P2: `perParity` below is sizeof(VideoParityHeader) + fragPayload, which wraps
+    // to 0 once fragPayload > SIZE_MAX - 16, and the `nParity > (SIZE_MAX - dataWire) /
+    // perParity` guard performs that division unconditionally - even when nParity == 0
+    // (count == 1), so the wrap is a SIGFPE and not a harmless zero.
+    //
+    // Reachability: no current caller can pass such a fragPayload. Every call site derives it
+    // from Connection::MaxPayload(), which is bounded by kMaxDatagram (see
+    // pc/streamer/src/stream/video_sender.h:61 and VideoPacketizer::SendFrame, which also
+    // rejects maxPayload <= max(sizeof(VideoFragmentHeader), sizeof(VideoParityHeader)) up
+    // front); the remaining callers are test constants. So the guard is defence in depth, not
+    // a live-bug fix - but this function's contract is already "return 0 to reject", and the
+    // alternative (proving the bound at every future call site) is not enforceable here.
+    //
+    // No wire impact: VideoFrameWireBytes is a pure size/billing computation. It is not a wire
+    // type, is not memcpy'd into a datagram, and takes no part in protocol v3 serialisation.
+    if (fragPayload > size_t(~0) - sizeof(VideoParityHeader)) return 0;
+    const size_t count = VideoFragmentCountFor(fragPayload, totalPayload);
+    if (count == 0 || count > size_t(~0) / sizeof(VideoParityHeader)) return 0;
     const size_t group = VideoFecGroupSize(fecPercent);
     const size_t nParity = VideoParityFragmentCount(count, group);
-    return VideoFrameWireBytesFromCounts(fragPayload, totalPayload, count, nParity);
+    // A count that large cannot be a real frame; the per-splitter max-fragment gate is
+    // kMaxFragmentsPerFrame and reports the rejection at the send site.
+    if (count > kMaxFragmentsPerFrame || nParity > kMaxFragmentsPerFrame) return 0;
+    const size_t perData = sizeof(VideoFragmentHeader);
+    if (count > (size_t(~0) - totalPayload) / perData) return 0;
+    const size_t dataWire = totalPayload + count * perData;
+    const size_t perParity = sizeof(VideoParityHeader) + fragPayload;
+    if (nParity > (size_t(~0) - dataWire) / perParity) return 0;
+    return dataWire + nParity * perParity;
 }
 
 class VideoPacketizer {
@@ -67,6 +100,10 @@ class VideoPacketizer {
     // 100 / fecPct, so a concurrent SetFecPercent(0) can never turn the divide
     // into a SIGFPE (and the old plain int was a C++ data race).
     void SetFecPercent(int fecPercent) { m_fecPercent.store(fecPercent, std::memory_order_relaxed); }
+    // How a frame with several FEC groups is put on the wire. On (the default): datagrams are
+    // dealt across the groups, so datagrams adjacent on the wire never share one; see
+    // SendFrame. Off: data fragments in index order, each group's parity right behind it.
+    void SetFecInterleave(bool on) { m_fecInterleave.store(on, std::memory_order_relaxed); }
     // Two roles. Legacy clock (frame budget 0): spreads the datagrams at this rate
     // instead of sending them in one burst, which shallow queues (Wi-Fi, the internet)
     // drop. Token-bucket burst mode (frame budget > 0): the AVERAGE ceiling the mode
@@ -192,7 +229,9 @@ class VideoPacketizer {
     void* m_paceTimer = nullptr;
     void* m_stopEvent = nullptr;
     std::vector<uint8_t> m_frame;
-    std::vector<uint8_t> m_parity;
+    // One XOR accumulator per FEC group of the frame being sent (none while FEC is off).
+    std::vector<std::vector<uint8_t>> m_groupParity;
+    std::atomic<bool> m_fecInterleave{true};
     std::atomic<uint32_t> m_sendFailures{0};
     int64_t m_lastSendFailLogNs = 0;
     bool m_lastPartialSend = false;
@@ -241,7 +280,7 @@ class VideoReassembler {
 
     // Returns and resets the accumulated statistics.
     ReassemblyStats TakeStats();
-    uint32_t LastCompleteFrame() const { return m_lastComplete; }
+    uint32_t LastCompleteFrame() const { return m_lastComplete.load(std::memory_order_acquire); }
     void Reset();
 
    private:
@@ -249,6 +288,9 @@ class VideoReassembler {
         uint8_t streamId = 0;
         VideoCodec codec = VideoCodec::HEVC;
         uint8_t flags = 0;
+        // codec/flags are only populated by the first data fragment; a parity-first
+        // assembly leaves this false until a data fragment arrives.
+        bool dataMetaKnown = false;
         uint16_t fragmentCount = 0;
         uint8_t fecGroupSize = 0;
         uint32_t frameSize = 0;
@@ -256,7 +298,16 @@ class VideoReassembler {
         // previously ignored on receive) - used to reject tail-length underflow.
         uint16_t lastFragmentSize = 0;
         size_t fragmentPayload = 0;  // bytes per full fragment
-        std::vector<std::vector<uint8_t>> fragments;
+        size_t bytesReceived = 0;
+        bool geometryInvalid = false;
+        // P0-3: when the tail's len conflicts with the computed tail offset, the pending
+        // tail was cleared but present[last] stayed set and the buffer tail is zero. The
+        // frame can never complete from these bytes, so TryComplete drops it explicitly.
+        bool tailGeometryAbandoned = false;
+        bool nonUniform = false;           // fallback only if non-last fragments differ in size
+        std::vector<uint8_t> buf;          // single contiguous frame buffer allocated once per frame
+        std::vector<uint8_t> tailScratch;  // holds last fragment if it arrives before fragmentPayload is known
+        std::vector<std::vector<uint8_t>> fragments;  // unused on the uniform wire fast path
         std::vector<bool> present;
         std::map<uint16_t, std::vector<uint8_t>> parity;  // groupIndex -> xor data
         uint16_t received = 0;
@@ -267,16 +318,19 @@ class VideoReassembler {
     // A45 §1.1: the caller's unique_lock is passed in so the handler call unlocks /
     // relocks THROUGH the lock object. A null or throwing handler can no longer skip
     // the relock and leave the outer unique_lock to double-unlock on destruction (UB).
-    void TryComplete(uint32_t frameIndex, std::unique_lock<std::mutex>& lock);
+    void TryComplete(std::map<uint32_t, Assembly>::iterator it, std::unique_lock<std::mutex>& lock);
     // A45 §1.6: a single loss watermark - every frameIndex is counted lost at most
     // once, whether it was dropped by Expire, evicted by TryComplete, or seen as a gap.
     void MarkLost(uint32_t frameIndex, uint16_t fragmentCount = 0, uint16_t received = 0);
-    // A45 §1.5: caller holds m_mutex; evicts the oldest pending frame when full.
-    void EnsurePendingCapacity(uint32_t frameIndex);
+    // Single lower_bound lookup + oldest-frame eviction when full (caller holds m_mutex).
+    // `created` (optional) reports whether a new entry was emplaced, so a caller whose
+    // fragment is then rejected can roll the empty entry back (P1-3).
+    std::map<uint32_t, Assembly>::iterator FindOrCreateAssembly(uint32_t frameIndex, bool* created = nullptr);
+    static void PlacePendingTail(Assembly& a);
 
     FrameHandler m_handler;
     std::map<uint32_t, Assembly> m_pending;
-    uint32_t m_lastComplete = 0;
+    std::atomic<uint32_t> m_lastComplete{0};
     bool m_hasComplete = false;
     uint32_t m_lastCountedFrame = 0;
     bool m_hasCountedFrame = false;

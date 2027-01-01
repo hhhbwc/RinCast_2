@@ -59,6 +59,15 @@ struct Settings {
     bool requireApproval = true;   // ask before a new headset may connect locally
     bool desktopInput = true;      // headsets may use the mouse and keyboard on the desktop
     bool recordLogs = true;        // write streamer.log and synced headset logs to logs/
+    // How much the diagnostic logs carry: 0 = minimal (warnings, errors and the session
+    // milestones), 1 = standard (the default: everything but the per-second telemetry),
+    // 2 = full (what the builds before this did, per-second telemetry included). A
+    // PC-local key - deliberately NOT in kSessionSyncedKeys, so it never consumes a
+    // synced-settings revision and the headset cannot adopt it. The PC applies it to its
+    // own file sink and pushes it to the headset as rc::msg::kLogControl so the relayed
+    // headset log is filtered to the same tier. See util_log_filter.h for what each
+    // tier keeps, and why the minimal one needs a milestone whitelist.
+    int logLevel = 1;
     std::vector<TrustedDevice> trustedDevices;
 
     // Video
@@ -146,6 +155,18 @@ struct Settings {
     std::string audioDevices = "auto";  // auto | rincast | steam | system
 
     // VR
+    // One OSC eye-tracking source (r32 engine: Subscribe to a PaperTracker-style peer or a
+    // passive fixed-port Listen, arbitrated by priority). Nested inside Settings on purpose:
+    // the settings-sync harness compiles only TrustedDevice and Settings from this header.
+    struct OscEyeSource {
+        std::string kind = "subscribe";        // "subscribe" | "listen"
+        std::string address = "127.0.0.1";    // Listen: local bind IPv4 literal; Subscribe: local loopback (127.0.0.1) only
+        uint16_t port = 9945;
+        int priority = 0;                      // smaller wins; ties broken by config order
+        bool enabled = true;
+    };
+    // Empty list keeps the legacy behavior: a single Subscribe to 127.0.0.1:externalEyeOscPort.
+    std::vector<OscEyeSource> oscEyeSources;
     std::string openxrRuntime = "steamvr";  // rincast | steamvr (what we make active while streaming)
     bool autoRegisterSteamVrDriver = true;
     int externalEyeOscPort = 9945;
@@ -155,6 +176,12 @@ struct Settings {
     float externalEyeOffsetY = 0.0f;  // [-20.0, 20.0] degrees
     float externalEyeGainX = 1.0f;    // [0.2, 3.0] scale multiplier
     float externalEyeGainY = 1.0f;    // [0.2, 3.0] scale multiplier
+
+    // Playspace (PC-local Space Drag / Space Turn; never synced over network)
+    bool playspaceEnabled = false;
+    std::string playspaceModifier = "ctrl+alt";  // "ctrl+alt" | "ctrl+shift" | "alt+shift"
+    float playspaceMoveSpeed = 1.5f;             // m/s (0.1 .. 10.0)
+    float playspaceTurnSpeed = 90.0f;            // deg/s (15 .. 360)
 
     // Cloud
     std::string cloudUrl = "https://rincast.com";

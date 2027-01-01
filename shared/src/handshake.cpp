@@ -15,7 +15,9 @@ std::vector<uint8_t> BuildHandshake(const HandshakePacket& packet) {
     header.sessionId = packet.sessionId;
     header.sequence = 0;
 
-    const bool hasKey = packet.type != PacketType::Reject;
+    // Only Hello and Welcome carry a public key; ParseHandshake() rejects every other
+    // non-Reject type (including Punch), so BuildHandshake() must not emit a key for them.
+    const bool hasKey = packet.type == PacketType::Hello || packet.type == PacketType::Welcome;
     std::vector<uint8_t> out(sizeof(header) + (hasKey ? 32 : 0) + packet.json.size());
     std::memcpy(out.data(), &header, sizeof(header));
     size_t offset = sizeof(header);
@@ -74,6 +76,14 @@ std::string WelcomeProof(const std::string& connectSecret, const crypto::Key& se
 std::string SessionContext(const std::string& clientNonce, const std::string& serverNonce,
                            const std::string& connectSecret) {
     return clientNonce + "|" + serverNonce + "|" + connectSecret;
+}
+
+bool SessionNonceSafe(const std::string& nonce) {
+    if (nonce.size() > 128) return false;
+    for (unsigned char c : nonce) {
+        if (c == '|' || c < 0x20 || c == 0x7F) return false;
+    }
+    return true;
 }
 
 }  // namespace rc

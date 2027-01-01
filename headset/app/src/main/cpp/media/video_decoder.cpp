@@ -164,22 +164,20 @@ DecoderCaps VideoDecoder::Capabilities() {
     // block on an XR2 Gen 1 / XR1 part is an alias for a software decoder, and 10-bit HEVC on the
     // OMX generation smears instead of decoding. Denying is also the conservative direction for the
     // PC: it falls back to 8-bit HEVC/H.264, which every one of these machines decodes.
-    if (prof.denyHevc10 && caps.hevc10) {
+    const bool hadHevc10 = caps.hevc10;
+    const bool hadAv1 = caps.av1;
+    const bool hadAv110 = caps.av110;
+    const bool hadEmptySize = (caps.maxWidth <= 0 || caps.maxHeight <= 0);
+    ApplyDeviceDecodeVeto(prof, caps.h264, caps.hevc, caps.hevc10, caps.av1, caps.av110, caps.maxWidth,
+                          caps.maxHeight);
+    if (prof.denyHevc10 && hadHevc10) {
         RC_LOGI("%s: 10-bit HEVC denied by the device table (probe said yes)", prof.name);
-        caps.hevc10 = false;
     }
-    if (prof.denyAv1 && (caps.av1 || caps.av110)) {
-        RC_LOGI("%s: AV1 denied by the device table (probe said av1=%d av110=%d)", prof.name, int(caps.av1),
-                int(caps.av110));
-        caps.av1 = caps.av110 = false;
+    if (prof.denyAv1 && (hadAv1 || hadAv110)) {
+        RC_LOGI("%s: AV1 denied by the device table (probe said av1=%d av110=%d)", prof.name, int(hadAv1),
+                int(hadAv110));
     }
-    if (caps.av110 && !caps.av1) caps.av1 = true;  // a 10-bit AV1 block decodes 8-bit AV1 too
-    // Verified ceilings, enforced even against a generous probe (Quest 1, Neo 2).
-    if (prof.ceilingWidth > 0) caps.maxWidth = std::min(caps.maxWidth, prof.ceilingWidth);
-    if (prof.ceilingHeight > 0) caps.maxHeight = std::min(caps.maxHeight, prof.ceilingHeight);
-    if (caps.maxWidth <= 0 || caps.maxHeight <= 0) {
-        caps.maxWidth = prof.fallbackWidth;
-        caps.maxHeight = prof.fallbackHeight;
+    if (hadEmptySize) {
         RC_LOGW("%s: probe reported an empty decode size; using %dx%d", prof.name, caps.maxWidth, caps.maxHeight);
     }
 
@@ -192,6 +190,14 @@ DecoderCaps VideoDecoder::Capabilities() {
     // unnamed part may be a legacy-OMX machine - see the comment on that row.
     // A hint above the panel rate would be a table error, so it is clamped rather than trusted.
     caps.maxFpsAtMaxRes = ClampFpsHint(prof.fpsHintAtMaxRes, prof.panelMaxFps);
+
+    const std::string sdkProp = Prop("ro.build.version.sdk");
+    const std::string abiProp = Prop("ro.product.cpu.abilist");
+    caps.androidSdk = rc::android_compat::ParseApiLevel(sdkProp.c_str());
+    const bool legacyStack =
+        prof.legacyOmx ||
+        rc::android_compat::LegacyMediaStackLikely(sdkProp.c_str(), abiProp.c_str(), __ANDROID_API__, 29);
+    caps.decoderStack = InferAndroidDecoderStack(caps.androidSdk, legacyStack);
 
     RC_LOGI("Decoder caps [%s, source confidence %d%s]: h264=%d hevc=%d hevc10=%d av1=%d av110=%d, %dx%d, "
             "%d fps at max res",
@@ -302,6 +308,8 @@ void VideoDecoder::Shutdown() {
         m_polled.store(0, std::memory_order_relaxed);
         m_readable.store(0, std::memory_order_relaxed);
         m_lastReadableNs.store(0, std::memory_order_relaxed);
+        m_firstPollNs.store(0, std::memory_order_relaxed);
+        m_unreadableSinceNs.store(0, std::memory_order_relaxed);
     }
     const bool hasGlContext = (eglGetCurrentContext() != EGL_NO_CONTEXT);
     if (hasGlContext && (m_image || !m_retired.empty())) glFinish();
@@ -335,8 +343,8 @@ bool VideoDecoder::Configure(const std::vector<uint8_t>& keyframe) {
     std::string selectedComp;
     std::string selectedKeys;
     int selectedTier = -1;
-    const char* selectedLabel = "unknown";
-    auto tryConfigure = [&](int tier) -> bool {
+    std::string selectedLabel = "unknown";
+    auto tryConfigure = [&](int tier, int peel) -> bool {
         if (m_codecHandle) {
             AMediaCodec_stop(m_codecHandle);
             AMediaCodec_delete(m_codecHandle);
@@ -391,10 +399,11 @@ bool VideoDecoder::Configure(const std::vector<uint8_t>& keyframe) {
                 rc::android_compat::LegacyMediaStackLikely(sdkProp, abiListProp, __ANDROID_API__, 29);
         const bool isLegacyOmx = (compLower.rfind("omx.", 0) == 0) || (compName.empty() && legacyMediaStack);
         const bool isSoftware = IsSoftwareDecoderName(compName.c_str());
-        const char* attemptLabel = tier == 0 ? "optimized" : (tier == 1 ? "std-low-latency" : "safe-fallback");
+        const std::string attemptLabel =
+            tier == 0 ? ("optimized-peel-" + std::to_string(peel)) : (tier == 1 ? "std-low-latency" : "safe-fallback");
 
         RC_LOGI("Decoder component: %s (tier=%d, attempt: %s, board: %s, qcom:%d mtk:%d rk:%d omx:%d sw:%d)",
-                compName.c_str(), tier, attemptLabel, boardLower.c_str(),
+                compName.c_str(), tier, attemptLabel.c_str(), boardLower.c_str(),
                 isQualcomm, isMediatek, isRockchip, isLegacyOmx, isSoftware);
         {
             std::lock_guard lock(m_mutex);
@@ -418,8 +427,10 @@ bool VideoDecoder::Configure(const std::vector<uint8_t>& keyframe) {
         AMediaFormat_setInt32(fmt, "color-transfer", 3);  // COLOR_TRANSFER_SDR_VIDEO
 
         const int64_t rawInputSize = static_cast<int64_t>(m_width) * m_height / 2;
+        // Protocol allows up to 2048 * 1352 (~2.77 MB) per frame; keep the floor above it (4 MB)
+        // so lower-res/foveated decoders do not drop valid IDRs as oversized input buffers.
         const int32_t clampedInputSize =
-            static_cast<int32_t>(std::clamp<int64_t>(rawInputSize, 2 * 1024 * 1024, 16 * 1024 * 1024));
+            static_cast<int32_t>(std::clamp<int64_t>(rawInputSize, 4 * 1024 * 1024, 16 * 1024 * 1024));
         AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_MAX_INPUT_SIZE, clampedInputSize);
         std::string keysApplied = "max-input-size=" + std::to_string(clampedInputSize);
         auto addKey = [&](const std::string& kv) {
@@ -450,13 +461,29 @@ bool VideoDecoder::Configure(const std::vector<uint8_t>& keyframe) {
                 addKey("operating-rate=" + std::to_string(opRate));
             }
 
-            if (tier == 0 && isQualcomm && !s_compatPlain) {
-                AMediaFormat_setInt32(fmt, "vendor.qti-ext-dec-low-latency.enable", 1);
-                AMediaFormat_setInt32(fmt, "vendor.rtc-ext-dec-low-latency.enable", 1);
-                AMediaFormat_setInt32(fmt, "vendor.qti-ext-dec-picture-order.enable", 1);
-                AMediaFormat_setInt32(fmt, "vendor.qti-ext-dec-info-misr.disable", 1);
-                AMediaFormat_setInt32(fmt, "vendor.qti-ext-dec-instant-decode.enable", 1);
-                addKey("qti-vendor-ll=1");
+            if (tier == 0 && isQualcomm && !isLegacyOmx && !s_compatPlain) {
+                // vendor.qti-ext-dec-* are Codec2/QTI extension keys; Legacy OMX Qualcomm
+                // decoders do not recognize them and may fail init; they use the operating-rate branch above.
+                // NOTE (r33 audit, per Moonlight MediaCodecHelper.java):
+                // vendor.rtc-ext-dec-low-latency.enable is an Exynos H.264 extension key, NOT a
+                // Qualcomm XR2 key - it must not be set on this branch; add a dedicated Exynos branch
+                // only if Exynos support is introduced later.
+                // Moonlight tryNumber-style peel: peel 0 keeps every QTI vendor key; peel 1 drops the
+                // instant-decode / info-misr keys; peel 2 keeps only the picture-order key; peel 3
+                // sends no vendor key at all (standard low-latency / operating-rate / priority only).
+                if (peel <= 2) {
+                    AMediaFormat_setInt32(fmt, "vendor.qti-ext-dec-picture-order.enable", 1);
+                    addKey("qti-picture-order=1");
+                }
+                if (peel <= 1) {
+                    AMediaFormat_setInt32(fmt, "vendor.qti-ext-dec-low-latency.enable", 1);
+                    addKey("qti-vendor-ll=1");
+                }
+                if (peel == 0) {
+                    AMediaFormat_setInt32(fmt, "vendor.qti-ext-dec-info-misr.disable", 1);
+                    AMediaFormat_setInt32(fmt, "vendor.qti-ext-dec-instant-decode.enable", 1);
+                    addKey("qti-info-misr=0,qti-instant-decode=1");
+                }
                 // Do NOT enable error-correction.conceal: on frame/slice error it renders smeared
                 // blocks and poisons DPB instead of letting clean IDR recovery happen.
             }
@@ -483,7 +510,7 @@ bool VideoDecoder::Configure(const std::vector<uint8_t>& keyframe) {
         if (st != AMEDIA_OK || started != AMEDIA_OK) {
             RC_LOGW("Decoder %s %dx%d: %s failed (component=%s, tier=%d/%s, st=%d, started=%d, keys=[%s])",
                     Mime(m_codec), m_width, m_height, st != AMEDIA_OK ? "configure" : "start",
-                    compName.empty() ? "unknown" : compName.c_str(), tier, attemptLabel, int(st), int(started),
+                    compName.empty() ? "unknown" : compName.c_str(), tier, attemptLabel.c_str(), int(st), int(started),
                     keysApplied.c_str());
             AMediaCodec_delete(m_codecHandle);
             m_codecHandle = nullptr;
@@ -497,18 +524,30 @@ bool VideoDecoder::Configure(const std::vector<uint8_t>& keyframe) {
     };
 
     bool ok = false;
-    for (int tier = 0; tier <= 2 && !ok; ++tier) {
-        if (tier > 0) {
-            RC_LOGW("Decoder %s %dx%d: Tier %d failed, falling back to Tier %d", Mime(m_codec), m_width, m_height,
-                    tier - 1, tier);
+    const int startTier = std::clamp(m_minTier, 0, 2);
+    for (int tier = startTier; tier <= 2 && !ok; ++tier) {
+        // Moonlight tryNumber-style peel: Tier 0 first tries the full vendor key set, then strips the
+        // vendor keys one group at a time instead of dropping the whole component to Tier 1 when one
+        // key is refused. Peel 0..3 apply to Tier 0; tiers 1/2 keep a single attempt each.
+        const int peelCount = (tier == 0) ? 4 : 1;
+        for (int peel = 0; peel < peelCount && !ok; ++peel) {
+            if (peel > 0) {
+                RC_LOGW("Decoder %s %dx%d: Tier %d peel %d failed, trying next attempt", Mime(m_codec), m_width,
+                        m_height, tier, peel);
+            }
+            ok = tryConfigure(tier, peel);
         }
-        ok = tryConfigure(tier);
+        if (!ok && tier < 2) {
+            RC_LOGW("Decoder %s %dx%d: Tier %d failed, falling back to Tier %d", Mime(m_codec), m_width, m_height,
+                    tier, tier + 1);
+        }
     }
     if (!ok) {
-        RC_LOGE("Decoder %s %dx%d: all 3 configuration tiers (0/1/2) failed", Mime(m_codec), m_width, m_height);
+        RC_LOGE("Decoder %s %dx%d: configuration tiers (%d..2) failed", Mime(m_codec), m_width, m_height, startTier);
         m_failed = true;
         return false;
     }
+    m_selectedTier.store(selectedTier, std::memory_order_relaxed);
     m_consecutiveInputStalls = 0;
     m_pendingSinceNs.store(0, std::memory_order_relaxed);
     // ROUND32 H1: the watchdog deadlines run from this configure, and its counters describe this
@@ -521,11 +560,13 @@ bool VideoDecoder::Configure(const std::vector<uint8_t>& keyframe) {
     m_polled.store(0, std::memory_order_relaxed);
     m_readable.store(0, std::memory_order_relaxed);
     m_lastReadableNs.store(0, std::memory_order_relaxed);
+    m_firstPollNs.store(0, std::memory_order_relaxed);
+    m_unreadableSinceNs.store(0, std::memory_order_relaxed);
     m_configured = true;
     m_failed = false;  // a later keyframe got it going after all
     m_outputThread = std::thread([this] { OutputLoop(); });
     RC_LOGI("Decoder %s %dx%d started (component=%s, tier=%d/%s, keys=[%s], readerImages=%d)", Mime(m_codec), m_width,
-            m_height, selectedComp.c_str(), selectedTier, selectedLabel, selectedKeys.c_str(), m_readerMaxImages);
+            m_height, selectedComp.c_str(), selectedTier, selectedLabel.c_str(), selectedKeys.c_str(), m_readerMaxImages);
     return true;
 }
 
@@ -635,14 +676,22 @@ void VideoDecoder::InputLoop() {
         int64_t firstFedExpected = 0;
         m_firstFedNs.compare_exchange_strong(firstFedExpected, queuedNs, std::memory_order_relaxed);
         const uint32_t prevQueued = m_lastQueued.load(std::memory_order_relaxed);
-        const bool frameIndexRewound = (prevQueued != 0 && p.frameIndex <= prevQueued);
+        const bool frameIndexRewound = (prevQueued != 0 && int32_t(p.frameIndex - prevQueued) <= 0);
         {
             std::lock_guard lock(m_statsMutex);
             if (frameIndexRewound) {
                 m_inputTimes.clear();
                 m_pendingSinceNs.store(0, std::memory_order_relaxed);
+                // A rewound frame index starts a fresh generation: the decode-time averages must not
+                // keep summing frames from the previous generation (a reconnect/rebuild would skew
+                // them). Reset the sums and their counts together, mirroring the Shutdown reset.
+                m_decodeMsSum = 0;
+                m_decodeCount = 0;
+                m_exclDecodeMsSum = 0;
+                m_exclDecodeCount = 0;
             }
-            m_inputTimes[int64_t(p.frameIndex)] = queuedNs;
+            const uint32_t ahead = uint32_t(m_inputTimes.size());
+            m_inputTimes[int64_t(p.frameIndex)] = {queuedNs, ahead};
             while (m_inputTimes.size() > 64) m_inputTimes.erase(m_inputTimes.begin());
             int64_t expected = 0;
             m_pendingSinceNs.compare_exchange_strong(expected, queuedNs, std::memory_order_relaxed);
@@ -669,15 +718,19 @@ void VideoDecoder::OutputLoop() {
                 const int64_t decodedKey = int64_t(info.presentationTimeUs);
                 auto it = m_inputTimes.find(decodedKey);
                 if (it != m_inputTimes.end()) {
-                    frameDecodeMs = rc::NsToMs(now - it->second);
+                    frameDecodeMs = rc::NsToMs(now - it->second.queuedNs);
                     m_decodeMsSum += frameDecodeMs;
                     m_decodeMsMax = std::max(m_decodeMsMax, frameDecodeMs);
                     m_decodeCount++;
+                    if (it->second.ahead == 0) {
+                        m_exclDecodeMsSum += frameDecodeMs;
+                        m_exclDecodeCount++;
+                    }
                     m_inputTimes.erase(m_inputTimes.begin(), std::next(it));
                 } else if (info.size != 0 && !m_inputTimes.empty() && decodedKey <= m_inputTimes.rbegin()->first) {
                     m_inputTimes.erase(m_inputTimes.begin(), m_inputTimes.upper_bound(decodedKey));
                 }
-                m_pendingSinceNs.store(m_inputTimes.empty() ? 0 : m_inputTimes.begin()->second,
+                m_pendingSinceNs.store(m_inputTimes.empty() ? 0 : m_inputTimes.begin()->second.queuedNs,
                                        std::memory_order_relaxed);
             }
             // R3: the per-frame cost feeds the diagnostics quantiles (outside the stats lock).
@@ -689,7 +742,19 @@ void VideoDecoder::OutputLoop() {
             }
             if (info.size != 0) {
                 lastOutputNs = now;
-                m_progressNs.store(now, std::memory_order_relaxed);
+                const int64_t prevProgress = m_progressNs.exchange(now, std::memory_order_relaxed);
+                // First picture after the last readable one starts the NotReadable clock; a pause
+                // in the codec's output (idle/paused stream) restarts it on the next picture. A
+                // picture from before an idle gap says nothing about the hand-over after it. A
+                // successful Latch() clears the clock again (store-release / acquire in the stall check).
+                if (m_lastReadableNs.load(std::memory_order_acquire) > 0) {
+                    const int64_t anchor = m_unreadableSinceNs.load(std::memory_order_relaxed);
+                    const bool outputGap =
+                        prevProgress == 0 || now < prevProgress || now - prevProgress > kDecoderOutputGapNs;
+                    if (anchor == 0 || outputGap) {
+                        m_unreadableSinceNs.store(now, std::memory_order_release);
+                    }
+                }
                 std::lock_guard lock(m_heldMutex);
                 m_held.push_back(size_t(index));
                 // ROUND32 H1: only a buffer that carries a picture counts as an output. An empty or
@@ -705,9 +770,9 @@ void VideoDecoder::OutputLoop() {
                     AMediaCodec_releaseOutputBuffer(m_codecHandle, size_t(index), false);
                 if (releaseStatus != AMEDIA_OK) {
                     Fail("releaseOutputBuffer failed",
-                         rc::StrFormat("status=%d index=%lld pts=%llu size=%zu flags=%u render=0", int(releaseStatus),
+                         rc::StrFormat("status=%d index=%lld pts=%llu size=%d flags=%u render=0", int(releaseStatus),
                                        static_cast<long long>(index),
-                                       static_cast<unsigned long long>(info.presentationTimeUs), info.size,
+                                       static_cast<unsigned long long>(info.presentationTimeUs), int(info.size),
                                        uint32_t(info.flags))
                              .c_str());
                     break;
@@ -722,17 +787,7 @@ void VideoDecoder::OutputLoop() {
                 RC_LOGI("Decoder output format: %s", formatText ? formatText : "?");
                 AMediaFormat_delete(f);
             }
-        } else if (index == AMEDIACODEC_INFO_TRY_AGAIN_LATER) {
-            const int64_t pendingSince = m_pendingSinceNs.load(std::memory_order_relaxed);
-            const int64_t stallBase = lastOutputNs > 0 ? std::max(pendingSince, lastOutputNs) : pendingSince;
-            if (pendingSince > 0 && (now - stallBase) > kDecoderNoProgressNs) {
-                Fail(DecoderStallReason(DecoderStall::NoProgress),
-                     rc::StrFormat("queuedFrame=%u decoded=%u pendingMs=%lld", m_lastQueued.load(), m_decoded.load(),
-                                   static_cast<long long>(rc::NsToMs(now - pendingSince)))
-                         .c_str());
-                break;
-            }
-        } else if (index != AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED) {
+        } else if (index != AMEDIACODEC_INFO_TRY_AGAIN_LATER && index != AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED) {
             Fail("dequeueOutputBuffer returned an error",
                  rc::StrFormat("status=%lld queuedFrame=%u", static_cast<long long>(index), m_lastQueued.load()).c_str());
             break;
@@ -748,41 +803,6 @@ void VideoDecoder::OutputLoop() {
         HandOver();
         if (Failed()) break;
     }
-}
-
-void VideoDecoder::SetWatchdogSuspended(bool suspended) {
-    const bool was = m_watchdogSuspended.exchange(suspended, std::memory_order_acq_rel);
-    if (was && !suspended) m_watchdogResumedNs.store(rc::NowNs(), std::memory_order_release);
-}
-
-// The counters, the pure verdict (media/decoder_watchdog.h) and Fail(). Bounded deadlines only; no
-// wall-clock read or lock when nothing is wrong beyond the one this loop already took.
-void VideoDecoder::CheckDecoderStall(int64_t nowNs) {
-    DecoderStallState s;
-    s.nowNs = nowNs;
-    s.configuredNs = m_configuredNs.load(std::memory_order_relaxed);
-    s.fedNs = m_fedNs.load(std::memory_order_relaxed);
-    s.queuedSinceNs = m_pendingSinceNs.load(std::memory_order_relaxed);
-    s.lastProgressNs = m_progressNs.load(std::memory_order_relaxed);
-    s.pictures = m_decoded.load(std::memory_order_relaxed);
-    s.polled = m_polled.load(std::memory_order_relaxed);
-    s.readable = m_readable.load(std::memory_order_relaxed);
-    s.firstPictureNs = m_firstPictureNs.load(std::memory_order_relaxed);
-    s.lastReadableNs = m_lastReadableNs.load(std::memory_order_relaxed);
-    s.firstFedNs = m_firstFedNs.load(std::memory_order_relaxed);
-    const DecoderStallVerdict v = DecideDecoderStallWithResume(
-        s, m_watchdogSuspended.load(std::memory_order_acquire),
-        m_watchdogResumedNs.load(std::memory_order_acquire));
-    if (v.stall == DecoderStall::None) return;
-    // m_failed is what App::RecoverFailedDecoders() waits for: codec/bitrate/10-bit downgrade,
-    // decoder rebuild and a keyframe request. Without this the first-frame case had no path out.
-    Fail(DecoderStallReason(v.stall),
-         rc::StrFormat("stall=%d elapsedMs=%lld codec=%s %dx%d queuedFrame=%u pictures=%u polled=%u readable=%u "
-                       "pendingMs=%lld",
-                       int(v.stall), static_cast<long long>(rc::NsToMs(v.elapsedNs)), CodecName(m_codec), m_width,
-                       m_height, m_lastQueued.load(), s.pictures, s.polled, s.readable,
-                       static_cast<long long>(s.queuedSinceNs > 0 ? rc::NsToMs(nowNs - s.queuedSinceNs) : 0))
-             .c_str());
 }
 
 // Decoded pictures go to the image reader one at a time, in order, each once the one before
@@ -871,6 +891,12 @@ bool VideoDecoder::Latch(DecodedFrameInfo& out) {
                     RC_LOGW("VideoDecoder: glFinish before image reclaim at queue limit (retired=%zu, maxImages=%d)",
                             m_retired.size(), m_readerMaxImages);
                 }
+                // glFinish kept by default (r33 audit evaluation, conservative): this branch fires
+                // only at the reader's queue limit, after the GLsync fence wait above already
+                // signaled or timed out. Replacing the finish with another bounded client-wait would
+                // still block the GL thread, and a two-slot drop-old retire needs its own buffer-pool
+                // rework; finishing here conservatively prevents the decoder overwriting a CTU row
+                // the shader is still sampling. Revisit in r34 if the fence path proves sufficient.
                 glFinish();
             }
             ReleaseImage(front.image, front.egl, front.fence);
@@ -880,7 +906,13 @@ bool VideoDecoder::Latch(DecodedFrameInfo& out) {
     drainRetired(true);
     // ROUND32 H1: the watchdog only judges "pictures never reached the reader" while somebody is
     // actually asking for frames, so count the polls here rather than assume a display loop.
-    m_polled.fetch_add(1, std::memory_order_relaxed);
+    // Timestamp first, then publish the count: a reader that sees polled > 0 must also see
+    // firstPollNs (paired with the acquire load in CheckDecoderStall).
+    {
+        int64_t noPollYet = 0;
+        m_firstPollNs.compare_exchange_strong(noPollYet, rc::NowNs(), std::memory_order_relaxed);
+    }
+    m_polled.fetch_add(1, std::memory_order_release);
     AImage* image = nullptr;
     const media_status_t acquireStatus = AImageReader_acquireLatestImage(m_reader, &image);
     if (acquireStatus != AMEDIA_OK) {
@@ -995,7 +1027,7 @@ bool VideoDecoder::Latch(DecodedFrameInfo& out) {
         AImage_delete(image);
         return false;
     }
-    glBindTexture(GL_TEXTURE_EXTERNAL_OES, m_texture);
+    glBindTexture(GL_TEXTURE_EXTERNAL_OES, Texture());
     pImageTargetTexture(GL_TEXTURE_EXTERNAL_OES, egl);
     const auto geometry = Geometry();
     if (geometry.width != int(desc.width) || geometry.height != int(desc.height) ||
@@ -1006,8 +1038,11 @@ bool VideoDecoder::Latch(DecodedFrameInfo& out) {
     PublishTextureGeometry(Texture(), int(desc.width), int(desc.height), nextCrop);
     // Count a picture as readable only after the EGL import succeeded. An acquire that
     // later fails import must not disarm the NotReadable watchdog.
+    // Order: timestamp, clear the unreadable anchor, then publish readable (release) so a stall
+    // check that sees readable > 0 also sees the cleared anchor.
     m_lastReadableNs.store(rc::NowNs(), std::memory_order_relaxed);
-    m_readable.fetch_add(1, std::memory_order_relaxed);
+    m_unreadableSinceNs.store(0, std::memory_order_release);
+    m_readable.fetch_add(1, std::memory_order_release);
 
     // Keep previously bound images alive until the GPU has finished sampling them.
     // On Adreno / QCOM OMX (UBWC 10-bit), returning an AImage before GPU reads complete
@@ -1027,7 +1062,6 @@ bool VideoDecoder::Latch(DecodedFrameInfo& out) {
     if (m_retired.size() > 1) drainRetired(false);
     m_image = image;
     m_eglImage = egl;
-
     int64_t ts = 0;
     const media_status_t timestampStatus = AImage_getTimestamp(image, &ts);
     const int64_t pts = ts / 1000;

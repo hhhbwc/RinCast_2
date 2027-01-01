@@ -64,6 +64,7 @@ std::optional<fs::path> SteamVrPath() {
 }
 
 bool IsRunning() { return IsProcessRunning(L"vrserver.exe") || IsProcessRunning(L"vrmonitor.exe"); }
+bool IsCompositorRunning() { return IsProcessRunning(L"vrcompositor.exe"); }
 
 static fs::path OpenVrPathsFile();
 static bool ReadJsonFile(const fs::path& path, json& out);

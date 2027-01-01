@@ -121,12 +121,12 @@ protected:
     ULONG                       m_ulHostCaptureToneFrequency;
     // If abs(m_dwHostCaptureToneAmplitude) + abs(m_dwHostCaptureToneDCValue) > 100
     // m_dwHostCaptureToneDCValue will be compensated to make the sum equal to 100
-    DWORD                       m_dwHostCaptureToneAmplitude;   // must be between -100 to 100
-    DWORD                       m_dwLoopbackCaptureToneAmplitude; // must be between -100 to 100
-    DWORD                       m_dwHostCaptureToneDCOffset;   // must be between -100 to 100
-    DWORD                       m_dwLoopbackCaptureToneDCOffset; // must be between -100 to 100
-    DWORD                       m_dwHostCaptureToneInitialPhase;   // must be between -31416 to 31416
-    DWORD                       m_dwLoopbackCaptureToneInitialPhase; // must be between -31416 to 31416
+    LONG                        m_dwHostCaptureToneAmplitude;   // must be between -100 to 100
+    LONG                        m_dwLoopbackCaptureToneAmplitude; // must be between -100 to 100
+    LONG                        m_dwHostCaptureToneDCOffset;   // must be between -100 to 100
+    LONG                        m_dwLoopbackCaptureToneDCOffset; // must be between -100 to 100
+    LONG                        m_dwHostCaptureToneInitialPhase;   // must be between -31416 to 31416
+    LONG                        m_dwLoopbackCaptureToneInitialPhase; // must be between -31416 to 31416
     // Member variable as config params for tone generator
 
 public:

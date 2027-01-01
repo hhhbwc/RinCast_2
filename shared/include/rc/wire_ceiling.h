@@ -62,7 +62,10 @@ public:
         m_window.push_back({nowNs, wireBytes, encodedBytes});
         m_sumWire += wireBytes;
         m_sumEnc += encodedBytes;
-        while (!m_window.empty() && nowNs - m_window.front().ns >= kWindowNs) {
+        // A backward clock step leaves every entry "in the future"; evict rather than
+        // keep them forever (which would grow the window and inflate the breach count).
+        while (!m_window.empty() &&
+               (nowNs < m_window.front().ns || nowNs - m_window.front().ns >= kWindowNs)) {
             m_sumWire -= m_window.front().wire;
             m_sumEnc -= m_window.front().encoded;
             m_window.pop_front();
@@ -85,9 +88,11 @@ public:
         }
         out.encoderTargetKbps = m_target;
         // Hysteresis: a target that wobbles by a percent reconfigured the encoder
-        // ten times a second and made the peak worse (D-026).
-        const uint32_t band = std::max<uint32_t>(1000, wireCeilingKbps / 50);
-        if (std::abs(int(candidate) - int(m_target)) >= int(band)) {
+        // ten times a second and made the peak worse (D-026). 2% of the ceiling,
+        // with a 1 kbps floor so a tiny ceiling can still publish.
+        const uint32_t band = std::max<uint32_t>(1, wireCeilingKbps / 50);
+        const uint32_t diff = candidate > m_target ? candidate - m_target : m_target - candidate;
+        if (diff >= band) {
             m_target = candidate;
             out.encoderTargetKbps = m_target;
             out.targetChanged = true;

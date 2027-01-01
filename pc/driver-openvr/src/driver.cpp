@@ -27,8 +27,10 @@
 #include <vector>
 
 #include "hand_poses.h"
+#include "high_res_timer.h"
 #include "layer_reproj.h"
 #include "openvr/openvr_driver.h"
+#include "playspace_math.h"
 #include "vr_bridge.h"
 #include "driver_timing.h"
 
@@ -101,14 +103,27 @@ void CopySharedTextureName(wchar_t (&dst)[DstN], const wchar_t (&src)[SrcN]) {
     dst[kCopy] = L'\0';
 }
 
-// Sleep coarsely until spinMarginNs before targetNs (avoiding Sleep(0) and Windows
-// 1 ms timer overshoot), then spin with YieldProcessor() for sub-millisecond wakeup.
+// High-resolution waitable timer up to 0.3 ms before targetNs, then a short spin tail.
+// Falls back to the coarse Sleep + spin path if high-resolution timers are unavailable.
+// spinMarginNs is retained for fallback callers; per-thread handles cannot cancel each other.
 void SleepUntilNs(int64_t targetNs, int64_t spinMarginNs, const std::atomic<bool>* running = nullptr) {
-    const int64_t now = rcvr::QpcNowNs();
-    const int64_t coarse = targetNs - spinMarginNs;
-    if (coarse > now) {
-        const int64_t sleepMs = (coarse - now) / 1'000'000;
-        if (sleepMs > 0) Sleep(DWORD(sleepMs));
+    static thread_local rc::HighResTimer timer;
+    constexpr int64_t kTailSpinNs = 300'000;
+    if (timer.Valid()) {
+        while (!running || running->load(std::memory_order_acquire)) {
+            const int64_t rem = targetNs - rcvr::QpcNowNs();
+            if (rem <= kTailSpinNs) break;
+            if (!timer.ArmRelativeNs(rem - kTailSpinNs)) break;
+            const DWORD timeoutMs = DWORD(rem / 1'000'000) + 2u;
+            WaitForSingleObject(timer.Handle(), timeoutMs);
+        }
+    } else {
+        const int64_t now = rcvr::QpcNowNs();
+        const int64_t coarse = targetNs - spinMarginNs;
+        if (coarse > now) {
+            const int64_t sleepMs = (coarse - now) / 1'000'000;
+            if (sleepMs > 0) Sleep(DWORD(sleepMs));
+        }
     }
     while ((!running || running->load(std::memory_order_acquire)) && rcvr::QpcNowNs() < targetNs) {
         YieldProcessor();
@@ -193,6 +208,26 @@ Quat FromEuler(double pitchDeg, double yawDeg, double rollDeg) {
     return Mul(Mul(qy, qx), qz);
 }
 
+// One place for the scalar sanitising this driver used to hand-write six times (Controller::Update,
+// UpdateControllerSkeleton, HandDevice::Update). NaN/Inf and anything outside [lo,hi] fall back to
+// the nearest in-range value - the fallback is 0 clamped into the range rather than a bare 0, so a
+// future range such as [0.1,1] cannot be handed an out-of-range value by a NaN. RinCastModule.cs
+// already had exactly this shape; the C++ side now matches.
+inline float ClampScalar(float v, float lo = 0.f, float hi = 1.f) {
+    if (lo > hi) std::swap(lo, hi);
+    const float fallback = std::min(std::max(0.f, lo), hi);
+    return std::isfinite(v) ? std::min(std::max(v, lo), hi) : fallback;
+}
+
+// Physical ceilings for what SteamVR extrapolates from. Everything else this driver forwards is
+// range-checked; velocity was the one thing that only got a NaN test, so a finite but absurd sample
+// from the headset (1e6 m/s) went straight through and threw a hand or the head across the room.
+constexpr double kMaxLinearVelocity = 30.0;   // m/s
+constexpr double kMaxAngularVelocity = 40.0;  // rad/s
+inline double ClampVelocity(double v, double limit) {
+    return (std::isfinite(v) && std::fabs(v) <= limit) ? v : 0.0;
+}
+
 vr::DriverPose_t MakePose(const rcvr::BridgePose& p, bool valid, bool connected, double timeOffset, bool withVelocity,
                           const Quat* localRot = nullptr, const double* localPos = nullptr) {
     vr::DriverPose_t pose{};
@@ -224,8 +259,8 @@ vr::DriverPose_t MakePose(const rcvr::BridgePose& p, bool valid, bool connected,
     pose.qRotation = {q.w, q.x, q.y, q.z};
     for (int i = 0; i < 3; i++) {
         pose.vecPosition[i] = pos[i];
-        pose.vecVelocity[i] = (withVelocity && std::isfinite(p.linearVelocity[i])) ? p.linearVelocity[i] : 0;
-        pose.vecAngularVelocity[i] = (withVelocity && std::isfinite(p.angularVelocity[i])) ? p.angularVelocity[i] : 0;
+        pose.vecVelocity[i] = withVelocity ? ClampVelocity(p.linearVelocity[i], kMaxLinearVelocity) : 0;
+        pose.vecAngularVelocity[i] = withVelocity ? ClampVelocity(p.angularVelocity[i], kMaxAngularVelocity) : 0;
     }
     pose.poseTimeOffset = std::isfinite(timeOffset) ? timeOffset : 0.0;
     pose.poseIsValid = valid;
@@ -239,13 +274,24 @@ vr::DriverPose_t MakePose(const rcvr::BridgePose& p, bool valid, bool connected,
 // ---------------------------------------------------------------------------
 // Shared state between devices
 // ---------------------------------------------------------------------------
+struct PlayspaceHistoryEntry {
+    uint64_t sequence = 0;
+    float pivot[3]{};
+    rcvr::PlayspaceOffset playspace{};
+};
+
 struct Shared {
     rcvr::BridgeClient bridge;
     std::mutex mutex;
-    rcvr::TrackingSnapshot frameTracking{};  // newest tracking handed to SteamVR
+    rcvr::TrackingSnapshot frameTracking{};  // newest tracking handed to SteamVR (with playspace applied)
     // The last poses handed to SteamVR: a submitted frame says which head pose it was
     // rendered with, and is matched against these to find its tracking sample.
     std::deque<rcvr::TrackingSnapshot> history;
+    // Parallel playspace history keyed by tracking sequence so Present() can invert
+    // the playspace offset back into raw headset space for headset ATW.
+    std::deque<PlayspaceHistoryEntry> playspaceHistory;
+    rcvr::PlayspaceOffset latestPlayspace{};
+    float latestPivot[3]{};
     bool haveTracking = false;
 };
 Shared* g_shared = nullptr;
@@ -294,8 +340,18 @@ ModelNames NamesFor(const std::string& model) {
 void ToBones(const rcvr::HandSnapshot& h, vr::VRBoneTransform_t* bones) {
     for (int i = 0; i < rcvr::kHandBones; i++) {
         const auto& b = h.bones[i];
-        bones[i].position = {b.position[0], b.position[1], b.position[2], 1};
-        bones[i].orientation = {b.orientation[3], b.orientation[0], b.orientation[1], b.orientation[2]};
+        const float px = std::isfinite(b.position[0]) ? b.position[0] : 0.f;
+        const float py = std::isfinite(b.position[1]) ? b.position[1] : 0.f;
+        const float pz = std::isfinite(b.position[2]) ? b.position[2] : 0.f;
+        bones[i].position = {px, py, pz, 1};
+        const float qw = b.orientation[3], qx = b.orientation[0], qy = b.orientation[1], qz = b.orientation[2];
+        const float lenSq = qw * qw + qx * qx + qy * qy + qz * qz;
+        if (std::isfinite(lenSq) && lenSq > 1e-12f) {
+            const float inv = 1.f / std::sqrt(lenSq);
+            bones[i].orientation = {qw * inv, qx * inv, qy * inv, qz * inv};
+        } else {
+            bones[i].orientation = {1.f, 0.f, 0.f, 0.f};
+        }
     }
     bones[0] = {{0, 0, 0, 1}, {1, 0, 0, 0}};
 }
@@ -398,10 +454,13 @@ class Controller : public vr::ITrackedDeviceServerDriver {
     vr::VRInputComponentHandle_t HapticHandle() const { return m_haptic; }
 
     void Update(const rcvr::TrackingSnapshot& t, const rcvr::HandSnapshot* tracked, bool headsetConnected, double timeOffset,
+                const float pivot[3], const rcvr::PlayspaceOffset& playspace, bool playspaceMoving,
                 bool holdConnectedDuringTransientHand = false) {
         const uint32_t id = m_id.load(std::memory_order_acquire);
         if (id == vr::k_unTrackedDeviceIndexInvalid) return;
         const auto& s = t.controllers[m_hand];
+        static const RigidPose toOculus[2] = {GripToOculus(0), GripToOculus(1)};
+        const RigidPose& l = toOculus[m_hand];
         // Suppress transient or skeletonless kCtrlHandTracked bursts without disconnecting
         // the physical controller (disconnecting would let SteamVR hijack bindings to rincast_hand).
         if (holdConnectedDuringTransientHand && headsetConnected) {
@@ -409,12 +468,17 @@ class Controller : public vr::ITrackedDeviceServerDriver {
             vr::DriverPose_t heldPose;
             {
                 std::lock_guard lock(m_poseMutex);
-                m_lastPose.vecVelocity[0] = m_lastPose.vecVelocity[1] = m_lastPose.vecVelocity[2] = 0.0;
-                m_lastPose.vecAngularVelocity[0] = m_lastPose.vecAngularVelocity[1] = m_lastPose.vecAngularVelocity[2] = 0.0;
-                m_lastPose.poseTimeOffset = 0.0;
+                rcvr::BridgePose rawHeld = m_lastRawPose;
+                rcvr::ApplyPlayspaceOffset(rawHeld, pivot, playspace, true);
+                m_lastPose = MakePose(rawHeld, m_lastValid, true, 0.0, false, &l.q, l.t);
                 heldPose = m_lastPose;
             }
             vr::VRServerDriverHost()->TrackedDevicePoseUpdated(id, heldPose, sizeof(heldPose));
+            // The headset sends neutral buttons/trigger during a hand-tracking transition. Without
+            // pushing those neutrals here, m_cachedInputs and the synthetic skeleton stay at the
+            // last pressed value for the whole hold window - a brief chicken claw + dead buttons
+            // on every PICO profile oscillation. Pose stays connected; only inputs go neutral.
+            NeutralizeInputs();
             return;
         }
         // While the hand is tracked instead, the hand's own device stands in (VRChat's advice
@@ -423,11 +487,13 @@ class Controller : public vr::ITrackedDeviceServerDriver {
         const bool valid = connected && (s.flags & 2);
         if (!connected && m_hasPushedPose && !m_lastConnected) return;
         // OpenXR grip pose -> SteamVR Oculus Touch "raw" pose.
-        static const RigidPose toOculus[2] = {GripToOculus(0), GripToOculus(1)};
-        const RigidPose& l = toOculus[m_hand];
-        const vr::DriverPose_t pose = MakePose(s.pose, valid, connected, timeOffset, true, &l.q, l.t);
+        rcvr::BridgePose ctrlPose = s.pose;
+        rcvr::ApplyPlayspaceOffset(ctrlPose, pivot, playspace, playspaceMoving);
+        const vr::DriverPose_t pose = MakePose(ctrlPose, valid, connected, timeOffset, !playspaceMoving, &l.q, l.t);
         {
             std::lock_guard lock(m_poseMutex);
+            m_lastRawPose = s.pose;
+            m_lastValid = valid;
             m_lastPose = pose;
         }
         vr::VRServerDriverHost()->TrackedDevicePoseUpdated(id, pose, sizeof(pose));
@@ -441,31 +507,15 @@ class Controller : public vr::ITrackedDeviceServerDriver {
                 in->UpdateBooleanComponent(h, v, 0);
             }
         };
-        auto setScalar = [&](vr::VRInputComponentHandle_t h, float& cache, float v) {
+        auto setScalar = [&](vr::VRInputComponentHandle_t h, float& cache, float v, float lo = 0.f, float hi = 1.f) {
+            v = ClampScalar(v, lo, hi);
             if (!m_inputsInitialized || cache != v) {
                 cache = v;
                 in->UpdateScalarComponent(h, v, 0);
             }
         };
         if (!connected) {
-            setBool(m_system, m_cachedInputs.system, false);
-            setBool(m_systemTouch, m_cachedInputs.systemTouch, false);
-            setBool(m_btn1, m_cachedInputs.btn1, false);
-            setBool(m_btn1Touch, m_cachedInputs.btn1Touch, false);
-            setBool(m_btn2, m_cachedInputs.btn2, false);
-            setBool(m_btn2Touch, m_cachedInputs.btn2Touch, false);
-            setScalar(m_trigger, m_cachedInputs.trigger, 0.f);
-            setBool(m_triggerClick, m_cachedInputs.triggerClick, false);
-            setBool(m_triggerTouch, m_cachedInputs.triggerTouch, false);
-            setScalar(m_grip, m_cachedInputs.grip, 0.f);
-            setBool(m_gripClick, m_cachedInputs.gripClick, false);
-            setBool(m_gripTouch, m_cachedInputs.gripTouch, false);
-            setScalar(m_stickX, m_cachedInputs.stickX, 0.f);
-            setScalar(m_stickY, m_cachedInputs.stickY, 0.f);
-            setBool(m_stickClick, m_cachedInputs.stickClick, false);
-            setBool(m_stickTouch, m_cachedInputs.stickTouch, false);
-            setBool(m_thumbrest, m_cachedInputs.thumbrest, false);
-            m_inputsInitialized = true;
+            NeutralizeInputs();
             return;
         }
         const uint32_t b = s.buttons;
@@ -477,14 +527,16 @@ class Controller : public vr::ITrackedDeviceServerDriver {
         setBool(m_btn1Touch, m_cachedInputs.btn1Touch, bit(left ? 1u << 18 : 1u << 16));
         setBool(m_btn2, m_cachedInputs.btn2, bit(left ? 1u << 3 : 1u << 1));
         setBool(m_btn2Touch, m_cachedInputs.btn2Touch, bit(left ? 1u << 19 : 1u << 17));
-        setScalar(m_trigger, m_cachedInputs.trigger, s.trigger);
-        setBool(m_triggerClick, m_cachedInputs.triggerClick, s.trigger > 0.85f);
-        setBool(m_triggerTouch, m_cachedInputs.triggerTouch, bit(1u << 21) || s.trigger > 0.05f);
-        setScalar(m_grip, m_cachedInputs.grip, s.grip);
-        setBool(m_gripClick, m_cachedInputs.gripClick, s.grip > 0.85f);
-        setBool(m_gripTouch, m_cachedInputs.gripTouch, s.grip > 0.1f);
-        setScalar(m_stickX, m_cachedInputs.stickX, s.thumbstick[0]);
-        setScalar(m_stickY, m_cachedInputs.stickY, s.thumbstick[1]);
+        const float trigger = ClampScalar(s.trigger);
+        const float grip = ClampScalar(s.grip);
+        setScalar(m_trigger, m_cachedInputs.trigger, trigger);
+        setBool(m_triggerClick, m_cachedInputs.triggerClick, trigger > 0.85f);
+        setBool(m_triggerTouch, m_cachedInputs.triggerTouch, bit(1u << 21) || trigger > 0.05f);
+        setScalar(m_grip, m_cachedInputs.grip, grip);
+        setBool(m_gripClick, m_cachedInputs.gripClick, grip > 0.85f);
+        setBool(m_gripTouch, m_cachedInputs.gripTouch, grip > 0.1f);
+        setScalar(m_stickX, m_cachedInputs.stickX, s.thumbstick[0], -1.f, 1.f);
+        setScalar(m_stickY, m_cachedInputs.stickY, s.thumbstick[1], -1.f, 1.f);
         setBool(m_stickClick, m_cachedInputs.stickClick, bit(1u << 6));
         setBool(m_stickTouch, m_cachedInputs.stickTouch, bit(1u << 20) || bit(1u << 6));
         setBool(m_thumbrest, m_cachedInputs.thumbrest, bit(1u << 22));
@@ -493,7 +545,71 @@ class Controller : public vr::ITrackedDeviceServerDriver {
         else UpdateControllerSkeleton(s);
     }
 
+    // The tracking stream stalled while the streamer is still alive, so Update() never runs:
+    // SteamVR keeps extrapolating the last pose (the controller flies off, its dashboard ray
+    // vanishes) and every input stays at its last value. Push a zero-velocity pose to stop the
+    // extrapolation, then release every input and the skeleton to neutral through the normal
+    // disconnected path; the next good sample resumes updates.
+    void ReleaseStalled() {
+        if (!m_hasPushedPose || !m_lastConnected) return;
+        vr::DriverPose_t held;
+        {
+            std::lock_guard lock(m_poseMutex);
+            for (int i = 0; i < 3; i++) {
+                m_lastPose.vecVelocity[i] = 0.0;
+                m_lastPose.vecAngularVelocity[i] = 0.0;
+            }
+            m_lastPose.poseTimeOffset = 0.0;
+            held = m_lastPose;
+        }
+        vr::VRServerDriverHost()->TrackedDevicePoseUpdated(m_id.load(std::memory_order_acquire), held, sizeof(held));
+        m_cachedInputs = {};
+        m_inputsInitialized = false;
+        const rcvr::TrackingSnapshot neutral{};
+        const rcvr::PlayspaceOffset noPs{};
+        const float noPivot[3] = {0.f, 0.f, 0.f};
+        Update(neutral, nullptr, false, 0.0, noPivot, noPs, false);
+    }
+
    private:
+    // Shared by the disconnected path and the transient hand hold: pushes every input component
+    // to neutral and releases the synthetic skeleton so no button or finger pose can stay frozen
+    // across a hand/controller switch or a stream stall.
+    void NeutralizeInputs() {
+        auto* in = vr::VRDriverInput();
+        auto setBool = [&](vr::VRInputComponentHandle_t h, bool& cache) {
+            if (!m_inputsInitialized || cache) {
+                cache = false;
+                in->UpdateBooleanComponent(h, false, 0);
+            }
+        };
+        auto setScalar = [&](vr::VRInputComponentHandle_t h, float& cache) {
+            if (!m_inputsInitialized || cache != 0.f) {
+                cache = 0.f;
+                in->UpdateScalarComponent(h, 0.f, 0);
+            }
+        };
+        setBool(m_system, m_cachedInputs.system);
+        setBool(m_systemTouch, m_cachedInputs.systemTouch);
+        setBool(m_btn1, m_cachedInputs.btn1);
+        setBool(m_btn1Touch, m_cachedInputs.btn1Touch);
+        setBool(m_btn2, m_cachedInputs.btn2);
+        setBool(m_btn2Touch, m_cachedInputs.btn2Touch);
+        setScalar(m_trigger, m_cachedInputs.trigger);
+        setBool(m_triggerClick, m_cachedInputs.triggerClick);
+        setBool(m_triggerTouch, m_cachedInputs.triggerTouch);
+        setScalar(m_grip, m_cachedInputs.grip);
+        setBool(m_gripClick, m_cachedInputs.gripClick);
+        setBool(m_gripTouch, m_cachedInputs.gripTouch);
+        setScalar(m_stickX, m_cachedInputs.stickX);
+        setScalar(m_stickY, m_cachedInputs.stickY);
+        setBool(m_stickClick, m_cachedInputs.stickClick);
+        setBool(m_stickTouch, m_cachedInputs.stickTouch);
+        setBool(m_thumbrest, m_cachedInputs.thumbrest);
+        m_inputsInitialized = true;
+        UpdateControllerSkeleton({});
+    }
+
     void Publish(const vr::VRBoneTransform_t* withController, const vr::VRBoneTransform_t* withoutController) {
         auto* in = vr::VRDriverInput();
         in->UpdateSkeletonComponent(m_skeleton, vr::VRSkeletalMotionRange_WithController, withController, rcvr::kHandBones);
@@ -511,12 +627,17 @@ class Controller : public vr::ITrackedDeviceServerDriver {
     }
 
     // The fingers the controller can feel: thumb on a surface, index on the trigger, the rest on the grip.
-    void UpdateControllerSkeleton(const rcvr::BridgeController& s) {
+    void UpdateControllerSkeleton(const rcvr::BridgeController& raw) {
+        // Two clamped locals instead of copying the whole 88-byte BridgeController per controller
+        // per frame just to clamp two floats: HeldPose only ever reads trigger and grip, and buttons
+        // is read straight from raw. Same shape Controller::Update already used.
+        const float trigger = ClampScalar(raw.trigger);
+        const float grip = ClampScalar(raw.grip);
         constexpr uint32_t kThumb = (1u << 16) | (1u << 17) | (1u << 18) | (1u << 19) | (1u << 20) | (1u << 22);
-        const bool thumb = (s.buttons & kThumb) != 0, index = (s.buttons & (1u << 21)) != 0 || s.trigger > 0;
+        const bool thumb = (raw.buttons & kThumb) != 0, index = (raw.buttons & (1u << 21)) != 0 || trigger > 0;
         const bool unchanged = m_skelInitialized && !m_skelWasTracked && m_lastThumb == thumb && m_lastIndex == index &&
-                               m_thumbProgress == 0.f && m_indexProgress == 0.f && s.trigger == m_lastSkelTrigger &&
-                               s.grip == m_lastSkelGrip;
+                               m_thumbProgress == 0.f && m_indexProgress == 0.f && trigger == m_lastSkelTrigger &&
+                               grip == m_lastSkelGrip;
         if (unchanged) return;
         auto advance = [](bool& last, bool current, float& progress) {
             progress = last == current ? 0 : progress + 1.f / 15;
@@ -528,16 +649,19 @@ class Controller : public vr::ITrackedDeviceServerDriver {
         advance(m_lastThumb, thumb, m_thumbProgress);
         advance(m_lastIndex, index, m_indexProgress);
         vr::VRBoneTransform_t with[rcvr::kHandBones], without[rcvr::kHandBones];
-        HeldPose(true, s, thumb, index, with);
-        HeldPose(false, s, thumb, index, without);
+        HeldPose(true, trigger, grip, thumb, index, with);
+        HeldPose(false, trigger, grip, thumb, index, without);
         Publish(with, without);
-        m_lastSkelTrigger = s.trigger;
-        m_lastSkelGrip = s.grip;
+        m_lastSkelTrigger = trigger;
+        m_lastSkelGrip = grip;
         m_skelInitialized = true;
         m_skelWasTracked = false;
     }
 
-    void HeldPose(bool withController, const rcvr::BridgeController& s, bool thumb, bool index, vr::VRBoneTransform_t* out) const {
+    // trigger and grip arrive already clamped by UpdateControllerSkeleton, which is what keeps the
+    // BlendBones weights inside [0,1] below.
+    void HeldPose(bool withController, float trigger, float grip, bool thumb, bool index,
+                  vr::VRBoneTransform_t* out) const {
         const bool left = m_hand == 0;
         vr::VRBoneTransform_t a[rcvr::kHandBones], b[rcvr::kHandBones];
         out[0] = {{0, 0, 0, 1}, {1, 0, 0, 0}};
@@ -546,19 +670,19 @@ class Controller : public vr::ITrackedDeviceServerDriver {
         hand_poses::GetThumbBoneTransform(withController, left, m_lastThumb, a);
         hand_poses::GetThumbBoneTransform(withController, left, thumb, b);
         for (int i = 2; i < 6; i++) out[i] = BlendBones(a[i], b[i], m_thumbProgress);
-        if (s.trigger > 0) {
+        if (trigger > 0) {
             hand_poses::GetTriggerBoneTransform(withController, left, true, 0, a);
             hand_poses::GetTriggerBoneTransform(withController, left, true, 1, b);
-            for (int i = 6; i < rcvr::kHandBones; i++) out[i] = BlendBones(a[i], b[i], s.trigger);
+            for (int i = 6; i < rcvr::kHandBones; i++) out[i] = BlendBones(a[i], b[i], trigger);
         } else {
             hand_poses::GetTriggerBoneTransform(withController, left, m_lastIndex, 0, a);
             hand_poses::GetTriggerBoneTransform(withController, left, index, 0, b);
             for (int i = 6; i < rcvr::kHandBones; i++) out[i] = BlendBones(a[i], b[i], m_indexProgress);
         }
-        if (s.grip > 0) {
+        if (grip > 0) {
             hand_poses::GetGripClickBoneTransform(withController, left, b);
-            for (int i = 11; i < 26; i++) out[i] = BlendBones(out[i], b[i], s.grip);
-            for (int i = 28; i < rcvr::kHandBones; i++) out[i] = BlendBones(out[i], b[i], s.grip);
+            for (int i = 11; i < 26; i++) out[i] = BlendBones(out[i], b[i], grip);
+            for (int i = 28; i < rcvr::kHandBones; i++) out[i] = BlendBones(out[i], b[i], grip);
         }
     }
 
@@ -579,6 +703,8 @@ class Controller : public vr::ITrackedDeviceServerDriver {
         m_triggerClick{}, m_triggerTouch{}, m_trigger{}, m_gripClick{}, m_gripTouch{}, m_grip{}, m_stickX{},
         m_stickY{}, m_stickClick{}, m_stickTouch{}, m_thumbrest{}, m_haptic{}, m_skeleton{};
     CachedInputs m_cachedInputs{};
+    rcvr::BridgePose m_lastRawPose{};
+    bool m_lastValid = false;
     bool m_hasPushedPose = false, m_lastConnected = false, m_inputsInitialized = false;
     bool m_lastThumb = false, m_lastIndex = false, m_skelInitialized = false, m_skelWasTracked = false;
     float m_thumbProgress = 0, m_indexProgress = 0, m_lastSkelTrigger = 0.f, m_lastSkelGrip = 0.f;
@@ -649,8 +775,10 @@ class HandDevice : public vr::ITrackedDeviceServerDriver {
         return m_lastPose;
     }
 
+    vr::VRInputComponentHandle_t HapticHandle() const { return m_haptic; }
+
     void Update(const rcvr::TrackingSnapshot& t, const rcvr::HandSnapshot* bones, bool headsetConnected, double timeOffset,
-                bool allowHandMode = true) {
+                const float pivot[3], const rcvr::PlayspaceOffset& playspace, bool allowHandMode = true) {
         const uint32_t id = m_id.load(std::memory_order_acquire);
         if (id == vr::k_unTrackedDeviceIndexInvalid) return;
         const auto& s = t.controllers[m_hand];
@@ -658,7 +786,9 @@ class HandDevice : public vr::ITrackedDeviceServerDriver {
         const bool valid = connected && (s.flags & 2);
         if (!connected && m_hasPushedPose && !m_lastConnected) return;
         // The pose is already where a controller in that hand would be: see rc::HandDevicePose.
-        const vr::DriverPose_t pose = MakePose(s.pose, valid, connected, timeOffset, false);
+        rcvr::BridgePose handPose = s.pose;
+        rcvr::ApplyPlayspaceOffset(handPose, pivot, playspace, true);
+        const vr::DriverPose_t pose = MakePose(handPose, valid, connected, timeOffset, false);
         {
             std::lock_guard lock(m_poseMutex);
             m_lastPose = pose;
@@ -674,7 +804,10 @@ class HandDevice : public vr::ITrackedDeviceServerDriver {
                 in->UpdateBooleanComponent(h, v, 0);
             }
         };
-        auto setScalar = [&](vr::VRInputComponentHandle_t h, float& cache, float v) {
+        auto setScalar = [&](vr::VRInputComponentHandle_t h, float& cache, float v, float lo = 0.f, float hi = 1.f) {
+            // Same clamp as the Controller's setScalar: two near-identical lambdas that behave
+            // differently is how the next "fixed one, missed one" happens.
+            v = ClampScalar(v, lo, hi);
             if (!m_inputsInitialized || cache != v) {
                 cache = v;
                 in->UpdateScalarComponent(h, v, 0);
@@ -687,23 +820,79 @@ class HandDevice : public vr::ITrackedDeviceServerDriver {
             setScalar(m_grip, m_cachedInputs.grip, 0.f);
             setBool(m_gripClick, m_cachedInputs.gripClick, false);
             m_inputsInitialized = true;
+            // Same release as the Controller: a hand cut off mid-pinch must not leave the
+            // skeleton frozen around it.
+            PublishOpenHand();
             return;
         }
         setBool(m_system, m_cachedInputs.system, m_hand == 0 && (s.buttons & (1u << 4)));
-        setScalar(m_trigger, m_cachedInputs.trigger, s.trigger);
-        setBool(m_triggerClick, m_cachedInputs.triggerClick, s.trigger > 0.85f);
-        setScalar(m_grip, m_cachedInputs.grip, s.grip);
-        setBool(m_gripClick, m_cachedInputs.gripClick, s.grip > 0.85f);
-        m_inputsInitialized = true;
-        if (bones) {
-            vr::VRBoneTransform_t b[rcvr::kHandBones];
-            ToBones(*bones, b);
-            in->UpdateSkeletonComponent(m_skeleton, vr::VRSkeletalMotionRange_WithController, b, rcvr::kHandBones);
-            in->UpdateSkeletonComponent(m_skeleton, vr::VRSkeletalMotionRange_WithoutController, b, rcvr::kHandBones);
+        if (!bones) {
+            // The hand-bone stream has stalled (packets >200 ms old) while kCtrlHandTracked
+            // still says the hand is the input. Holding the last tracked skeleton froze
+            // VRChat's hand in whatever pinch it was in when the stream died - the "chicken
+            // claw" - with every gesture dead, and the stale synthesized pinch kept the
+            // trigger held. Release the synthesized inputs and publish the open-hand pose;
+            // the next good packet takes over from there.
+            setScalar(m_trigger, m_cachedInputs.trigger, 0.f);
+            setBool(m_triggerClick, m_cachedInputs.triggerClick, false);
+            setScalar(m_grip, m_cachedInputs.grip, 0.f);
+            setBool(m_gripClick, m_cachedInputs.gripClick, false);
+            m_inputsInitialized = true;
+            PublishOpenHand();
+            return;
         }
+        const float trigger = ClampScalar(s.trigger);
+        const float grip = ClampScalar(s.grip);
+        setScalar(m_trigger, m_cachedInputs.trigger, trigger);
+        setBool(m_triggerClick, m_cachedInputs.triggerClick, trigger > 0.85f);
+        setScalar(m_grip, m_cachedInputs.grip, grip);
+        setBool(m_gripClick, m_cachedInputs.gripClick, grip > 0.85f);
+        m_inputsInitialized = true;
+        vr::VRBoneTransform_t b[rcvr::kHandBones];
+        ToBones(*bones, b);
+        in->UpdateSkeletonComponent(m_skeleton, vr::VRSkeletalMotionRange_WithController, b, rcvr::kHandBones);
+        in->UpdateSkeletonComponent(m_skeleton, vr::VRSkeletalMotionRange_WithoutController, b, rcvr::kHandBones);
+    }
+
+    // See Controller::ReleaseStalled: same stall release for the hand device.
+    void ReleaseStalled() {
+        if (!m_hasPushedPose || !m_lastConnected) return;
+        vr::DriverPose_t held;
+        {
+            std::lock_guard lock(m_poseMutex);
+            for (int i = 0; i < 3; i++) {
+                m_lastPose.vecVelocity[i] = 0.0;
+                m_lastPose.vecAngularVelocity[i] = 0.0;
+            }
+            m_lastPose.poseTimeOffset = 0.0;
+            held = m_lastPose;
+        }
+        vr::VRServerDriverHost()->TrackedDevicePoseUpdated(m_id.load(std::memory_order_acquire), held, sizeof(held));
+        m_cachedInputs = {};
+        m_inputsInitialized = false;
+        const rcvr::TrackingSnapshot neutral{};
+        const rcvr::PlayspaceOffset noPs{};
+        const float noPivot[3] = {0.f, 0.f, 0.f};
+        Update(neutral, nullptr, false, 0.0, noPivot, noPs, false);
     }
 
    private:
+    // The open-hand variant of the Touch poses hand_poses ships (no thumb touch, no trigger
+    // touch, no click). Not a resting hand, but unambiguously not a pinch, which is what a
+    // stalled bone stream must stop looking like.
+    void PublishOpenHand() {
+        const bool left = m_hand == 0;
+        vr::VRBoneTransform_t open[rcvr::kHandBones];
+        open[0] = {{0, 0, 0, 1}, {1, 0, 0, 0}};
+        open[1] = left ? vr::VRBoneTransform_t{{-0.034038f, 0.036503f, 0.164722f, 1}, {-0.055147f, -0.078608f, -0.920279f, 0.379296f}}
+                       : vr::VRBoneTransform_t{{0.034038f, 0.036503f, 0.164722f, 1}, {-0.055147f, -0.078608f, 0.920279f, -0.379296f}};
+        hand_poses::GetThumbBoneTransform(false, left, false, open);
+        hand_poses::GetTriggerBoneTransform(false, left, false, 0, open);
+        auto* in = vr::VRDriverInput();
+        in->UpdateSkeletonComponent(m_skeleton, vr::VRSkeletalMotionRange_WithController, open, rcvr::kHandBones);
+        in->UpdateSkeletonComponent(m_skeleton, vr::VRSkeletalMotionRange_WithoutController, open, rcvr::kHandBones);
+    }
+
     struct CachedInputs {
         bool system = false, triggerClick = false, gripClick = false;
         float trigger = 0.f, grip = 0.f;
@@ -819,8 +1008,10 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
             public vr::IVRDriverDirectModeComponent {
    public:
     explicit Hmd(const rcvr::DisplayConfig& cfg) : m_cfg(cfg) {
-        m_serial = cfg.headsetSerial[0] ? std::string("RINCAST-") + std::string(cfg.headsetSerial).substr(0, 12)
-                                        : "RINCAST-HMD";
+        m_cfg.headsetModel[sizeof(m_cfg.headsetModel) - 1] = '\0';
+        m_cfg.headsetSerial[sizeof(m_cfg.headsetSerial) - 1] = '\0';
+        m_serial = m_cfg.headsetSerial[0] ? std::string("RINCAST-") + std::string(m_cfg.headsetSerial).substr(0, 12)
+                                          : "RINCAST-HMD";
         m_cfg.refreshRate = rcvr::SanitizeRefreshRate(cfg.refreshRate, 72.f);
         m_vsyncPeriodNs = rcvr::VsyncPeriodNsFromHz(m_cfg.refreshRate, 72.f);  // ROUND18 L4 fallback
         m_vsyncEpochNs = rcvr::QpcNowNs();
@@ -979,9 +1170,10 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
         if (c.eyeWidth && (c.eyeWidth != old.eyeWidth || c.eyeHeight != old.eyeHeight)) {
             Log("WARN: SteamVR keeps its render resolution until it is restarted - the headset now asks "
                 "for %ux%u per eye but this driver is still registered at %ux%u (streamer's renderEye %ux%u, "
-                "model '%s' was '%s'). Restart SteamVR for the new size to take effect.",
+                "model '%.*s' was '%.*s'). Restart SteamVR for the new size to take effect.",
                 c.eyeWidth, c.eyeHeight, old.eyeWidth, old.eyeHeight, c.renderEyeWidth, c.renderEyeHeight,
-                c.headsetModel, old.headsetModel);
+                static_cast<int>(sizeof(c.headsetModel)), c.headsetModel,
+                static_cast<int>(sizeof(old.headsetModel)), old.headsetModel);
         }
     }
     vr::DistortionCoordinates_t ComputeDistortion(vr::EVREye, float u, float v) override {
@@ -1230,11 +1422,17 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
             return;  // the guard: dst -> sync -> slot
         }
         std::deque<rcvr::TrackingSnapshot> historyCopy;
+        std::deque<PlayspaceHistoryEntry> playspaceHistoryCopy;
         rcvr::TrackingSnapshot fallbackTracking;
+        rcvr::PlayspaceOffset fallbackPlayspace{};
+        float fallbackPivot[3]{};
         {
             std::lock_guard lock(g_shared->mutex);
             historyCopy = g_shared->history;
+            playspaceHistoryCopy = g_shared->playspaceHistory;
             fallbackTracking = g_shared->frameTracking;
+            fallbackPlayspace = g_shared->latestPlayspace;
+            std::memcpy(fallbackPivot, g_shared->latestPivot, sizeof(fallbackPivot));
         }
         const rcvr::LayerSelectionResult target =
             rcvr::SelectCompositeTargetLayer(validLayers, historyCopy, fallbackTracking);
@@ -1243,16 +1441,25 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
         // real render matrix), which is correct but invisible without a line here. LogEvery5s
         // keys on the string pointer, so these have to stay literals.
         if (!target.trackingMatched) {
+            // Read once: headsetConnected is a volatile LONG the streamer writes.
+            const LONG headsetConnected = s->headsetConnected;
             static int64_t lastMismatchLogNs = 0;
             static uint32_t mismatchCount = 0;
             mismatchCount++;
             const int64_t nowNs = rcvr::QpcNowNs();
-            if (!lastMismatchLogNs || nowNs - lastMismatchLogNs >= 5'000'000'000LL) {
+            // Never silent. Gating this whole block on headsetConnected != 0 hid exactly the window
+            // it was written for: during a reconnect or a headset switch the streamer reports 0
+            // while SteamVR keeps presenting frames, and those mismatches are the most interesting
+            // ones. It also froze mismatchCount, so the "%u times" reported after reconnecting
+            // spanned a gap nothing had counted. Throttle instead - 12x slower while disconnected,
+            // so a headset left off for hours still cannot fill vrserver.txt.
+            const int64_t intervalNs = headsetConnected != 0 ? 5'000'000'000LL : 60'000'000'000LL;
+            if (!lastMismatchLogNs || nowNs - lastMismatchLogNs >= intervalNs) {
                 const auto& latestHist = !historyCopy.empty() ? historyCopy.back() : fallbackTracking;
                 Log("Frame sent without a tracking sequence: no sample explains the base layer pose "
-                    "(%u times; score=%.4f, rigid=%d, identity=%d, layer=%zu/%zu, history=%zu, "
+                    "(%u times; headsetConnected=%ld, score=%.4f, rigid=%d, identity=%d, layer=%zu/%zu, history=%zu, "
                     "pos=%.2f,%.2f,%.2f, histSeq=%llu, histValid=%d, histPos=%.2f,%.2f,%.2f)",
-                    mismatchCount, target.matchScore, target.renderPoseValid ? 1 : 0,
+                    mismatchCount, headsetConnected, target.matchScore, target.renderPoseValid ? 1 : 0,
                     rcvr::IsIdentityLayerPose(target.targetPose) ? 1 : 0, target.targetIdx, layers.size(),
                     historyCopy.size(), target.targetPose.m[0][3], target.targetPose.m[1][3],
                     target.targetPose.m[2][3], static_cast<unsigned long long>(latestHist.sequence),
@@ -1371,7 +1578,22 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
         fs.trackingSequence = target.targetTracking.sequence;
         fs.headsetTargetNs = target.targetTracking.headsetTargetNs;
         fs.submitPcNs = rcvr::QpcNowNs();
-        fs.renderPose = target.renderPose;
+        // Convert the offset SteamVR render pose back into raw headset space so the
+        // unmodified headset ATW reprojects against the true physical head pose.
+        rcvr::PlayspaceOffset framePs = fallbackPlayspace;
+        float framePivot[3] = {fallbackPivot[0], fallbackPivot[1], fallbackPivot[2]};
+        if (target.trackingMatched && target.targetTracking.sequence != 0) {
+            for (auto it = playspaceHistoryCopy.rbegin(); it != playspaceHistoryCopy.rend(); ++it) {
+                if (it->sequence == target.targetTracking.sequence) {
+                    framePs = it->playspace;
+                    std::memcpy(framePivot, it->pivot, sizeof(framePivot));
+                    break;
+                }
+            }
+        }
+        rcvr::BridgePose rawRenderPose = target.renderPose;
+        rcvr::RemovePlayspaceOffset(rawRenderPose, framePivot, framePs);
+        fs.renderPose = rawRenderPose;
         std::memcpy(fs.fovTan, fovTan, sizeof(fs.fovTan));
         s->producerKind = LONG(rcvr::ProducerKind::SteamVR);
         s->producerPid = LONG(GetCurrentProcessId());
@@ -1457,7 +1679,8 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
         return m_vsyncEpochNs;
     }
 
-    void Update(const rcvr::TrackingSnapshot& t, bool headsetConnected, double timeOffset) {
+    void Update(const rcvr::TrackingSnapshot& t, bool headsetConnected, double timeOffset,
+                const float pivot[3], const rcvr::PlayspaceOffset& playspace) {
         const uint32_t id = m_id.load(std::memory_order_acquire);
         if (id == vr::k_unTrackedDeviceIndexInvalid) return;
         const bool valid = headsetConnected && (t.flags & 1);
@@ -1466,7 +1689,9 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
         // it would extrapolate a second time, and the headset would place the image for
         // a different pose than it was rendered with (swimming / zooming while moving).
         (void)timeOffset;
-        const vr::DriverPose_t pose = MakePose(t.hmd, valid, true, 0.0, false);
+        rcvr::BridgePose hmdPose = t.hmd;
+        rcvr::ApplyPlayspaceOffset(hmdPose, pivot, playspace, true);
+        const vr::DriverPose_t pose = MakePose(hmdPose, valid, true, 0.0, false);
         {
             std::lock_guard lock(m_poseMutex);
             m_lastPose = pose;
@@ -2032,10 +2257,13 @@ class BodyTrackerDevice : public vr::ITrackedDeviceServerDriver {
         return m_lastPose;
     }
 
-    void Update(const rcvr::BridgePose& pose, bool valid) {
+    void Update(const rcvr::BridgePose& pose, bool valid, const float pivot[3],
+                const rcvr::PlayspaceOffset& playspace) {
         const uint32_t id = m_id.load(std::memory_order_acquire);
         if (id == vr::k_unTrackedDeviceIndexInvalid) return;
-        const vr::DriverPose_t nextPose = MakePose(pose, valid, valid, 0.0, false);
+        rcvr::BridgePose trackerPose = pose;
+        rcvr::ApplyPlayspaceOffset(trackerPose, pivot, playspace, true);
+        const vr::DriverPose_t nextPose = MakePose(trackerPose, valid, valid, 0.0, false);
         {
             std::lock_guard lock(m_poseMutex);
             m_lastPose = nextPose;
@@ -2107,6 +2335,8 @@ class Provider : public vr::IServerTrackedDeviceProvider {
                 for (int i = 0; i < 2; i++) {
                     if (m_controllers[i] && h.componentHandle == m_controllers[i]->HapticHandle())
                         g_shared->bridge.PushHaptic(uint32_t(i), h.fDurationSeconds, h.fFrequency, h.fAmplitude);
+                    else if (m_hands[i] && h.componentHandle == m_hands[i]->HapticHandle())
+                        g_shared->bridge.PushHaptic(uint32_t(i), h.fDurationSeconds, h.fFrequency, h.fAmplitude);
                 }
             }
         }
@@ -2138,8 +2368,10 @@ class Provider : public vr::IServerTrackedDeviceProvider {
         rcvr::Shared* s = g_shared->bridge.shared();
         const LONG gen = ReadSharedLong(s->configGeneration);
         MemoryBarrier();
-        const rcvr::DisplayConfig cfg = s->config;
+        rcvr::DisplayConfig cfg = s->config;
         MemoryBarrier();
+        cfg.headsetModel[sizeof(cfg.headsetModel) - 1] = '\0';
+        cfg.headsetSerial[sizeof(cfg.headsetSerial) - 1] = '\0';
         if (ReadSharedLong(s->configGeneration) != gen ||
             !rcvr::IsValidLiveDisplayConfig(cfg.eyeWidth, cfg.eyeHeight, cfg.refreshRate, cfg.ipd, &cfg.fovTan[0][0])) {
             return;  // never saw a valid headset configuration yet
@@ -2177,7 +2409,8 @@ class Provider : public vr::IServerTrackedDeviceProvider {
         }
     }
 
-    void UpdateBodyTrackers(const rcvr::Shared* s, bool connected) {
+    void UpdateBodyTrackers(const rcvr::Shared* s, bool connected, const float pivot[3],
+                            const rcvr::PlayspaceOffset& playspace) {
         rcvr::BodySnapshot b;
         if (!rcvr::ReadBody(s, b)) return;
         // Turned off on the headset, or the headset left VR: the trackers go offline.
@@ -2185,7 +2418,7 @@ class Provider : public vr::IServerTrackedDeviceProvider {
         for (int i = 0; i < rcvr::kBodyTrackers; i++) {
             if (!m_trackerAdded[i].load(std::memory_order_acquire)) continue;
             const bool valid = fresh && (b.validMask & (1u << i));
-            if (valid || m_trackerWasValid[i]) m_trackers[i]->Update(b.poses[i], valid);
+            if (valid || m_trackerWasValid[i]) m_trackers[i]->Update(b.poses[i], valid, pivot, playspace);
             m_trackerWasValid[i] = valid;
         }
     }
@@ -2194,8 +2427,16 @@ class Provider : public vr::IServerTrackedDeviceProvider {
     // and remembers which sample that frame will be rendered with.
     void TrackingLoop() {
         int64_t lastPushed = 0, lastVsync = 0;
+        // When the newest sample arrived and whether the stall release has already run: the
+        // streamer can stay alive while its tracking flow dries up, and then neither the
+        // new-sample branch nor the disconnected branch below ever fires again.
+        int64_t lastSampleNs = 0;
+        bool stallReleased = false;
         LONG configGeneration = -1;
         rcvr::TrackingSnapshot previous{};
+        rcvr::PlayspaceLatch playspaceLatch{};
+        rcvr::PlayspaceOffset prevPlayspace{};
+        float lastRawHmdPos[3]{0.f, 0.f, 0.f};
         int jumpLogs = 0;
         int64_t lastFrameReportNs = rcvr::QpcNowNs();
         int64_t lastPoseReportNs = lastFrameReportNs;
@@ -2212,8 +2453,10 @@ class Provider : public vr::IServerTrackedDeviceProvider {
             rcvr::Shared* s = g_shared->bridge.shared();
             if (const LONG gen = ReadSharedLong(s->configGeneration); gen != configGeneration) {
                 MemoryBarrier();
-                const rcvr::DisplayConfig cfg = s->config;
+                rcvr::DisplayConfig cfg = s->config;
                 MemoryBarrier();
+                cfg.headsetModel[sizeof(cfg.headsetModel) - 1] = '\0';
+                cfg.headsetSerial[sizeof(cfg.headsetSerial) - 1] = '\0';
                 if (ReadSharedLong(s->configGeneration) == gen &&
                     rcvr::IsValidLiveDisplayConfig(cfg.eyeWidth, cfg.eyeHeight, cfg.refreshRate, cfg.ipd,
                                                    &cfg.fovTan[0][0])) {
@@ -2232,10 +2475,23 @@ class Provider : public vr::IServerTrackedDeviceProvider {
 
             rcvr::TrackingSnapshot t;
             const bool have = rcvr::ReadTracking(s, t);
-            const bool connected = s->headsetConnected != 0 && g_shared->bridge.StreamerAlive();
+            const bool streamerAlive = g_shared->bridge.StreamerAlive();
+            const bool connected = s->headsetConnected != 0 && streamerAlive;
+            rcvr::PlayspaceOffset sampledPlayspace{};
+            const bool readPsOk = streamerAlive && rcvr::ReadPlayspace(s, sampledPlayspace);
+            const rcvr::PlayspaceOffset playspace = playspaceLatch.Update(streamerAlive, readPsOk, sampledPlayspace);
+            const bool playspaceMoving = !rcvr::PlayspaceOffsetNearEqual(playspace, prevPlayspace);
+            prevPlayspace = playspace;
+            if (have && (t.flags & 1u)) {
+                lastRawHmdPos[0] = t.hmd.position[0];
+                lastRawHmdPos[1] = t.hmd.position[1];
+                lastRawHmdPos[2] = t.hmd.position[2];
+            }
             if (connected && have && t.sequence == uint64_t(lastPushed)) poseRepeats++;
             if (have && t.sequence != uint64_t(lastPushed)) {
                 lastPushed = int64_t(t.sequence);
+                lastSampleNs = rcvr::QpcNowNs();
+                stallReleased = false;
                 // How long this sample waited here for the vsync: time the headset could have
                 // sampled later by, had it known when SteamVR takes it.
                 const double waitedMs = double(rcvr::QpcNowNs() - t.receivedPcNs) / 1e6;
@@ -2269,21 +2525,34 @@ class Provider : public vr::IServerTrackedDeviceProvider {
                 // plus 2 ms (90 Hz: 26 ms, 72 Hz: 28 ms).
                 const int64_t steamVrPredicts = nextVsync + 2 * period + 2'000'000;
                 const double clamped = std::clamp(double(steamVrPredicts - rcvr::QpcNowNs()) / 1e9, 0.0, 0.1);
+                rcvr::TrackingSnapshot tOffset = t;
+                rcvr::ApplyPlayspaceOffset(tOffset.hmd, lastRawHmdPos, playspace, true);
                 {
                     std::lock_guard lock(g_shared->mutex);
-                    g_shared->frameTracking = t;
-                    g_shared->history.push_back(t);
+                    g_shared->frameTracking = tOffset;
+                    g_shared->history.push_back(tOffset);
                     while (g_shared->history.size() > 32) g_shared->history.pop_front();
+                    g_shared->playspaceHistory.push_back(
+                        {tOffset.sequence, {lastRawHmdPos[0], lastRawHmdPos[1], lastRawHmdPos[2]}, playspace});
+                    while (g_shared->playspaceHistory.size() > 32) g_shared->playspaceHistory.pop_front();
+                    g_shared->latestPlayspace = playspace;
+                    std::memcpy(g_shared->latestPivot, lastRawHmdPos, sizeof(g_shared->latestPivot));
                 }
-                m_hmd->Update(t, connected, clamped);
+                m_hmd->Update(t, connected, clamped, lastRawHmdPos, playspace);
                 static constexpr int64_t kHandModeEnterNs = 350'000'000LL;
+                // The headset keeps a hand the input for 0.6 s after its tracking blinks out
+                // (kCtrlHandTracked stays set, no bones come). Outlast that here, or the hand
+                // device drops for those few frames and SteamVR rebinds every app, both ways.
+                static constexpr int64_t kHandBoneHoldNs = 1'000'000'000LL;
                 const int64_t sampleNowNs = rcvr::QpcNowNs();
                 for (int i = 0; i < 2; i++) {
                     if (!m_controllers[i]) continue;
                     // Bones from a hand the headset still sees; otherwise the controller's own.
                     rcvr::HandSnapshot hand;
-                    const bool tracked = rcvr::ReadHand(s, i, hand) &&
-                                         sampleNowNs - hand.receivedPcNs < 200'000'000LL;
+                    const bool handRead = rcvr::ReadHand(s, i, hand);
+                    const int64_t handAgeNs =
+                        handRead ? sampleNowNs - hand.receivedPcNs : (int64_t(1) << 62);
+                    const bool tracked = handRead && handAgeNs < 200'000'000LL;
                     const uint32_t flags = t.controllers[i].flags;
                     const bool rawConnected = connected && (flags & 1u) != 0;
                     const bool rawHandFlag = rawConnected && (flags & 4u) != 0;
@@ -2300,25 +2569,55 @@ class Provider : public vr::IServerTrackedDeviceProvider {
                                 m_handModeActive[i] = true;
                             }
                         }
+                    } else if (rawHandFlag && m_handModeActive[i] && handAgeNs < kHandBoneHoldNs) {
+                        // Hand mode, and still the hand, but its bones stopped a moment ago: ride
+                        // it out. HandDevice::Update takes the boneless path (open hand, nothing
+                        // pressed) and the hand stays up in place of the controller.
                     } else {
                         m_handModeActive[i] = false;
                         m_handCandidateSinceNs[i] = 0;
                     }
-                    const bool holdController = rawHandFlag && !m_handModeActive[i];
-                    m_controllers[i]->Update(t, tracked ? &hand : nullptr, connected, clamped, holdController);
-                    if (m_hands[i]) m_hands[i]->Update(t, tracked ? &hand : nullptr, connected, clamped, m_handModeActive[i]);
+                    // Hold the controller only while the hand's bones are actually flowing (the
+                    // candidate window before the hand takes over). Holding on a lingering flag
+                    // with dead bones freezes this device's skeleton and inputs indefinitely -
+                    // the stuck "chicken claw" with dead buttons.
+                    const bool holdController = rawHandFlag && tracked && !m_handModeActive[i];
+                    m_controllers[i]->Update(t, tracked ? &hand : nullptr, connected, clamped, lastRawHmdPos, playspace,
+                                             playspaceMoving, holdController);
+                    if (m_hands[i])
+                        m_hands[i]->Update(t, tracked ? &hand : nullptr, connected, clamped, lastRawHmdPos, playspace,
+                                           m_handModeActive[i]);
                 }
             } else if (!connected && have) {
-                m_hmd->Update(t, false, 0);
+                // Nothing is tracking while the headset is offline: push neutral poses in raw
+                // space (no playspace offset), matching ReleaseStalled's release paths.
+                const rcvr::PlayspaceOffset noPs{};
+                static const float kNoPivot[3] = {0.f, 0.f, 0.f};
+                m_hmd->Update(t, false, 0, kNoPivot, noPs);
                 for (int i = 0; i < 2; i++) {
                     m_controllerEverConnected[i] = false;
                     m_handModeActive[i] = false;
                     m_handCandidateSinceNs[i] = 0;
-                    if (m_controllers[i]) m_controllers[i]->Update(t, nullptr, false, 0);
-                    if (m_hands[i]) m_hands[i]->Update(t, nullptr, false, 0, false);
+                    if (m_controllers[i])
+                        m_controllers[i]->Update(t, nullptr, false, 0, kNoPivot, noPs, false);
+                    if (m_hands[i]) m_hands[i]->Update(t, nullptr, false, 0, kNoPivot, noPs, false);
                 }
+            } else if (connected && lastSampleNs != 0 && !stallReleased &&
+                       rcvr::QpcNowNs() - lastSampleNs > 200'000'000LL) {
+                // The stream stalled but the streamer is still alive: neither branch above runs,
+                // so SteamVR keeps extrapolating the last pose (controllers fly off, dashboard
+                // rays vanish) and every input stays at its last value - the frozen "chicken
+                // claw" with dead buttons. Release everything once; the next good sample
+                // resumes normal updates.
+                stallReleased = true;
+                for (int i = 0; i < 2; i++) {
+                    if (m_controllers[i]) m_controllers[i]->ReleaseStalled();
+                    if (m_hands[i]) m_hands[i]->ReleaseStalled();
+                }
+                Log("Tracking stalled for %.1f s: released frozen controller inputs",
+                    double(rcvr::QpcNowNs() - lastSampleNs) / 1e9);
             }
-            UpdateBodyTrackers(s, connected);
+            UpdateBodyTrackers(s, connected, lastRawHmdPos, playspace);
             // While a headset is connected but no picture reaches the streamer, say every 10 s how
             // far SteamVR got: no textures, no layers, no presents, or frames dropped on the way.
             if (connected && rcvr::QpcNowNs() - lastFrameReportNs > 10'000'000'000LL) {
@@ -2342,7 +2641,7 @@ class Provider : public vr::IServerTrackedDeviceProvider {
                 poseWaits = poseRepeats = 0;
             }
             // Direct mode: SteamVR paces its frames by these.
-            while (m_running.load(std::memory_order_acquire) && rcvr::QpcNowNs() < nextVsync) YieldProcessor();
+            SleepUntilNs(nextVsync, 300'000, &m_running);
             if (!m_running.load(std::memory_order_acquire)) break;
             vr::VRServerDriverHost()->VsyncEvent(0.0);
             InterlockedExchange64(&s->producerHeartbeatNs, rcvr::QpcNowNs());

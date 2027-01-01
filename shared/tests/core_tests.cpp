@@ -52,6 +52,7 @@
 #include "rc/fps_ladder.h"
 #include "rc/loss_brake.h"
 #include "rc/autoscale.h"
+#include "rc/device_tune.h"
 #include "rc/auto_tune.h"
 #include "rc/percentile.h"
 #include "rc/link_policy.h"
@@ -67,6 +68,7 @@
 #include "rc/fovea_placement.h"
 #include "rc/fovea_qp.h"
 #include "rc/stream_profile.h"
+#include "rc/stream_governor.h"
 #include "rc/video_transport.h"
 #include "rc/wire_ceiling.h"
 // A84b §2 (TASK-A84b): the settings-file migration predicate. It is here because
@@ -270,6 +272,22 @@ static void TestHandshakeHardening() {
     punch.flags = kFlagNone;
     CHECK(IsHandshakeDatagram(reinterpret_cast<const uint8_t*>(&punch), sizeof(punch)));
 
+    // SessionContext() joins the nonces with '|'; a separator or control byte inside a nonce
+    // would make the KDF context ambiguous, so those nonces are rejected at the call sites.
+    CHECK(SessionNonceSafe("abc123"));
+    CHECK(!SessionNonceSafe("a|b"));
+    CHECK(!SessionNonceSafe("a\nb"));
+    CHECK(!SessionNonceSafe(std::string(129, 'a')));
+
+    // BuildHandshake() must not append a key for Punch (ParseHandshake rejects Punch).
+    HandshakePacket punchPacket;
+    punchPacket.type = PacketType::Punch;
+    punchPacket.json = "{}";
+    const auto punchPacketBytes = BuildHandshake(punchPacket);
+    CHECK(punchPacketBytes.size() == sizeof(PacketHeader) + 2);
+    HandshakePacket punchParsed;
+    CHECK(!ParseHandshake(punchPacketBytes.data(), punchPacketBytes.size(), punchParsed));
+
     std::printf("handshake hardening OK: low-order defense + frozen KDF vector + parse isolation + version gate\n");
 }
 
@@ -430,13 +448,42 @@ static void TestDiscoveryHardening() {
         const auto wire = DiscoveryWire(DiscoveryType::Probe, body);
         CHECK(!ParseProbe(wire.data(), wire.size(), p));
     }
-    // Numbers convert leniently rather than throwing (nlohmann semantics, not a crash):
-    // pin the behaviour so a future library bump that starts rejecting them is noticed.
+    // Numeric fields are validated strictly: a negative/out-of-range integer or a fractional
+    // value used to wrap or truncate into a plausible number ({"nonce":-1} -> 0xFFFFFFFF,
+    // {"nonce":1.5} -> 1, {"port":4294967297} -> 1) and must now be rejected.
     {
-        const auto wire = DiscoveryWire(DiscoveryType::Probe, R"({"nonce":-1})");
-        CHECK(ParseProbe(wire.data(), wire.size(), p) && p.nonce == 0xFFFFFFFFu);  // wraps, no throw
-        const auto frac = DiscoveryWire(DiscoveryType::Probe, R"({"nonce":1.5})");
-        CHECK(ParseProbe(frac.data(), frac.size(), p) && p.nonce == 1u);  // truncates, no throw
+        const auto neg = DiscoveryWire(DiscoveryType::Probe, R"({"deviceId":"d","nonce":-1})");
+        CHECK(!ParseProbe(neg.data(), neg.size(), p));
+        const auto frac = DiscoveryWire(DiscoveryType::Probe, R"({"deviceId":"d","nonce":1.5})");
+        CHECK(!ParseProbe(frac.data(), frac.size(), p));
+        const auto bigNonce = DiscoveryWire(DiscoveryType::Probe, R"({"deviceId":"d","nonce":4294967296})");
+        CHECK(!ParseProbe(bigNonce.data(), bigNonce.size(), p));
+        const auto okProbe = DiscoveryWire(DiscoveryType::Probe, R"({"deviceId":"d","nonce":7})");
+        CHECK(ParseProbe(okProbe.data(), okProbe.size(), p) && p.nonce == 7 && p.deviceId == "d");
+        const auto wrapPort = DiscoveryWire(DiscoveryType::Announce, R"({"serverId":"x","port":4294967297})");
+        CHECK(!ParseAnnounce(wrapPort.data(), wrapPort.size(), a));
+        const auto fracPort = DiscoveryWire(DiscoveryType::Announce, R"({"serverId":"x","port":9943.9})");
+        CHECK(!ParseAnnounce(fracPort.data(), fracPort.size(), a));
+    }
+    // Probe deviceId must be non-empty and control-free; display fields have control bytes
+    // stripped before they reach logs or the UI.
+    {
+        const auto emptyId = DiscoveryWire(DiscoveryType::Probe, R"({"deviceId":"","deviceName":"x"})");
+        CHECK(!ParseProbe(emptyId.data(), emptyId.size(), p));
+        const auto ctrlId = DiscoveryWire(DiscoveryType::Probe, R"({"deviceId":"d\u0007","deviceName":"x"})");
+        CHECK(!ParseProbe(ctrlId.data(), ctrlId.size(), p));
+        const auto ctrlName = DiscoveryWire(DiscoveryType::Probe, R"({"deviceId":"d","deviceName":"a\nb\u001bc"})");
+        CHECK(ParseProbe(ctrlName.data(), ctrlName.size(), p) && p.deviceName == "abc");
+    }
+    // Oversized bodies and deeply nested JSON are rejected before parsing (stack guard).
+    {
+        const auto deep = DiscoveryWire(DiscoveryType::Probe, std::string(2000, '['));
+        CHECK(!ParseProbe(deep.data(), deep.size(), p));
+        const auto deepObj = DiscoveryWire(DiscoveryType::Probe, R"({"deviceId":"d","x":{"y":{"z":1}}})");
+        CHECK(!ParseProbe(deepObj.data(), deepObj.size(), p));
+        const auto large = DiscoveryWire(DiscoveryType::Announce,
+                                         std::string(R"({"serverId":"x","name":")") + std::string(5000, 'a') + "\"}");
+        CHECK(!ParseAnnounce(large.data(), large.size(), a));
     }
     for (const char* body : {R"({"serverId":"x","busy":1})", R"({"serverId":"x","port":70000})",
                              R"({"serverId":"x","port":-5})", R"({"serverId":42})",
@@ -562,6 +609,109 @@ static void TestAudio() {
     CHECK(enc.Encode(pcm.data(), -10, packet, sizeof(packet)) < 0);
     AudioEncoder uninitEnc;
     CHECK(uninitEnc.Encode(pcm.data(), 480, packet, sizeof(packet)) < 0);
+
+    // Round 14 P1-6: an underrun must never LOWER the target below its floor. Configure
+    // with target == max then raise the floor above max/2 via SetTargetMs; the growth cap
+    // is max(floor, max/2), so the target stays at the floor instead of being pulled down.
+    {
+        JitterBuffer j2;
+        // Configured floor 80 ms is above max/2 (50 ms). An underrun used to compute
+        // min(target + 20, m_max/2) = 50 ms, i.e. it TRUNCATED the target below the floor.
+        j2.Configure(2, 48000, 80, 100);
+        const int ch = 2;
+        std::vector<int16_t> fill(size_t(4800) * ch, 0);  // 100 ms >= target: un-primes
+        std::vector<int16_t> o2(size_t(4800) * ch, 0);
+        CHECK(j2.TargetMs() == 80);
+        j2.Push(fill.data(), 4800);
+        // Round 15: this first Pop does NOT reach the underrun branch, so asserting on it
+        // alone was a false positive. Push(4800) is a plain append (capacity is 2 * m_max =
+        // 9600), and the legacy hold rule (i % 100 == 50 && m_size < target/2 = 1920) fires
+        // 19 times, at i = 2950, 3050 ... 4750: 4800 outputs consume only 4781 buffered
+        // frames, m_size ends at 19 and the loop never sees m_size == 0. m_target was never
+        // touched, so `TargetMs() >= 80` held with audio_codec.cpp:284 reverted too.
+        CHECK(j2.Pop(o2.data(), 4800) == 4800);
+        CHECK(j2.BufferedFrames() == 19);  // the 19 legacy holds: no underrun happened yet
+        CHECK(j2.UnderrunCount() == 0);
+        // Drain the remaining 19 frames. i = 19 hits m_size == 0 with m_started already
+        // true, which is the ONLY path that runs the growth cap at audio_codec.cpp:284:
+        //   fixed:    min(3840 + 960, max(m_minTarget 3840, m_max/2 2400)) = 3840 -> 80 ms
+        //   reverted: min(3840 + 960, m_max/2 2400)                        = 2400 -> 50 ms
+        CHECK(j2.Pop(o2.data(), 4800) == 19);
+        CHECK(j2.UnderrunCount() == 1);  // proves the underrun branch really executed
+        CHECK(j2.TargetMs() == 80);      // exact: clamped AT the floor, never below it
+    }
+    // Round 14 P2-4: an overflow drop - and a whole-buffer overwrite - discard buffered
+    // audio, so the drift interpolator's previous-sample history AND fractional read phase
+    // belong to the dropped past and must be cleared (audio_codec.cpp:222-223 and 239-242).
+    //
+    // Round 15: the original version of this test was a false positive. It pushed twice
+    // with no Pop in between, so m_driftHasPrev was still at its Configure() value (false)
+    // and m_driftPhase still 0.0: the reset cleared state that was already initial. On top
+    // of that the audio was a constant 10000 and Catmull-Rom at t == 0 returns y1 exactly,
+    // so a stale y0 could not have changed the output even if there had been one. The
+    // 2880-frame pushes also never reached the nFrames >= capacity overwrite branch.
+    //
+    // The version below first drives the smooth path long enough to build a REAL history,
+    // then discards that audio and checks the first frame read back.
+    //
+    // Why frame 0 is the discriminator: after a correct reset m_driftPhase == 0.0, so the
+    // interpolated value is ((a0*0 + a1)*0 + a2)*0 + y1 == y1 EXACTLY - bit-for-bit the new
+    // audio, independent of y0 and of any floating-point detail. With the reset reverted the
+    // phase is still ~0.2525 and y0 is a stale ramp sample ~37000 counts away, which moves
+    // frame 0 to 22302 instead of 20000. Later frames cannot tell the two apart: frame 0's
+    // phase wrap re-seeds m_driftPrev from the new audio.
+    {
+        constexpr int kCh = 2;
+        // 2450 outputs leave m_driftPhase at ~0.2525 (the phase advances by ratio-1 = 0.005
+        // per output frame once the slew has saturated). Anything in ~[2410, 2490] puts the
+        // phase in the high-sensitivity part of the cubic; 2450 is the middle of that window.
+        constexpr int kWarmFrames = 2450;
+        constexpr int16_t kNewValue = 20000;
+        // Configure(2, 48000, 20, 200): m_target 960, m_max 9600, capacity 9600, deadband
+        // 160. 5000 buffered frames sit 4040 above target - far outside the deadband - so
+        // wantedRatio saturates at 1 + kMaxSlew and the read phase creeps forward.
+        std::vector<int16_t> rampA(size_t(5000) * kCh);
+        for (size_t f = 0; f < 5000; f++) {
+            const int16_t v = int16_t(-20000 + int(f) * 3);  // distinct, and far from kNewValue
+            rampA[f * kCh] = rampA[f * kCh + 1] = v;
+        }
+        std::vector<int16_t> flatB(size_t(9600) * kCh, kNewValue);
+        std::vector<int16_t> warm(size_t(kWarmFrames) * kCh, 0);
+        std::vector<int16_t> out8(size_t(8) * kCh, 0);
+
+        // (a) overflow-drop branch: m_size + nFrames > m_max, so Push discards the oldest.
+        {
+            JitterBuffer j3;
+            j3.Configure(2, 48000, 20, 200);
+            j3.SetDriftSmooth(true);
+            j3.Push(rampA.data(), 5000);
+            CHECK(j3.Pop(warm.data(), kWarmFrames) == kWarmFrames);
+            // The history must have been built by real playback, not by an underrun reset.
+            CHECK(j3.UnderrunCount() == 0);
+            CHECK(j3.BufferedFrames() == 2544);
+            j3.Push(flatB.data(), 8000);  // 2544 + 8000 > 9600: all 2544 buffered frames go
+            CHECK(j3.BufferedFrames() == 8000);
+            out8.assign(size_t(8) * kCh, int16_t(-1));  // sentinel: Pop must fill every slot
+            CHECK(j3.Pop(out8.data(), 8) == 8);
+            CHECK(out8[0] == kNewValue && out8[1] == kNewValue);
+        }
+        // (b) whole-buffer-overwrite branch: nFrames >= capacity replaces everything at once
+        // (audio_codec.cpp:215-225). Same stale-history hazard, different code path - and the
+        // one the old 2880-frame test never reached.
+        {
+            JitterBuffer j4;
+            j4.Configure(2, 48000, 20, 200);
+            j4.SetDriftSmooth(true);
+            j4.Push(rampA.data(), 5000);
+            CHECK(j4.Pop(warm.data(), kWarmFrames) == kWarmFrames);
+            CHECK(j4.UnderrunCount() == 0);
+            j4.Push(flatB.data(), 9600);  // nFrames == capacity -> whole-buffer overwrite
+            CHECK(j4.BufferedFrames() == 9600);
+            out8.assign(size_t(8) * kCh, int16_t(-1));
+            CHECK(j4.Pop(out8.data(), 8) == 8);
+            CHECK(out8[0] == kNewValue && out8[1] == kNewValue);
+        }
+    }
 }
 
 // Reordering: parity first must not lose the frame's flags; pacing spreads a frame out.
@@ -677,6 +827,37 @@ struct LoopbackPair {
     DropPlan drop2, drop3;
     std::atomic<int> dropped{0};
 
+    // A run of consecutive DATA datagrams of one frame, counted as they arrive (the wire
+    // order): a Wi-Fi burst. Set before the frame goes out, like the plans above. from/to
+    // are inclusive positions, -1 = nothing to drop.
+    struct WireDropPlan {
+        std::atomic<uint32_t> frame{0};
+        std::atomic<int> from{-1};
+        std::atomic<int> to{-1};
+    };
+    WireDropPlan wireDrop;
+    std::atomic<uint32_t> wireSeenFrame{0};
+    std::atomic<int> wireSeen{0};
+    std::atomic<int> wireDropped{0};
+    // The order one frame's datagrams arrive in: fragment indices, -1 for a parity packet.
+    std::atomic<uint32_t> orderFrame{0};
+    std::vector<int> order;
+
+    // Arms the wire-order recorder and the wire-position drop for the next frame sent.
+    void TrackWire(uint32_t frame, int dropFrom = -1, int dropTo = -1) {
+        {
+            std::lock_guard lock(mutex);
+            order.clear();
+        }
+        orderFrame = frame;
+        wireSeenFrame = frame;
+        wireSeen = 0;
+        wireDropped = 0;
+        wireDrop.frame = frame;
+        wireDrop.from = dropFrom;
+        wireDrop.to = dropTo;
+    }
+
     bool Open(size_t maxDatagram = kMaxDatagramLan) {
         if (!tx.Open(0) || !rx.Open(0)) return false;
         tx.SetBuffers(8 << 20, 1 << 20);
@@ -709,8 +890,28 @@ struct LoopbackPair {
                     dropped.fetch_add(1, std::memory_order_relaxed);
                     return;
                 }
+                // Wire position: the k-th data datagram of the tracked frame, dropped or not alike.
+                if (frame == wireSeenFrame.load()) {
+                    const int k = wireSeen.fetch_add(1, std::memory_order_relaxed);
+                    {
+                        std::lock_guard lock(mutex);
+                        order.push_back(frag);
+                    }
+                    if (frame == wireDrop.frame.load() && k >= wireDrop.from.load() && k <= wireDrop.to.load()) {
+                        wireDropped.fetch_add(1, std::memory_order_relaxed);
+                        return;
+                    }
+                }
                 reasm->HandleFragment(d, n);
             } else if (t == PacketType::VideoParity) {
+                if (n >= sizeof(VideoParityHeader)) {
+                    VideoParityHeader ph;
+                    std::memcpy(&ph, d, sizeof(ph));
+                    if (ph.frameIndex == orderFrame.load()) {
+                        std::lock_guard lock(mutex);
+                        order.push_back(-1);
+                    }
+                }
                 reasm->HandleParity(d, n);
             }
         });
@@ -1187,6 +1388,148 @@ static void TestFecDeterministic() {
     CHECK(got3 == 0);                        // 双丢恢复不了
     CHECK(p.reasm->Expire(NowNs(), 10'000'000));  // 走超时 => 请求关键帧的现有路径
     p.Stop();
+}
+
+// A frame with several FEC groups is dealt across them on the wire, so a run of lost
+// datagrams takes one member from each group at most, and parity brings every one back. In
+// index order the same run takes them all from one group and the frame is lost.
+static void TestFecInterleavedBursts() {
+    LoopbackPair p;
+    CHECK(p.Open());
+    if (!p.sendConn) return;
+    p.Start();
+    VideoPacketizer pkt(p.sendConn.get());
+    pkt.SetFecPercent(5);  // 每组 20 个分片
+    const size_t fragPayload = p.sendConn->MaxPayload() - sizeof(VideoFragmentHeader);
+    const DesktopFrameMetadata meta{};
+    const size_t prefix = 2 + sizeof(meta);
+    std::vector<uint8_t> data(fragPayload * 110);
+    for (size_t i = 0; i < data.size(); i++) data[i] = uint8_t((i * 7 + 3) * 13);
+    const auto frameBytes = [&](size_t count, size_t shortTail) {
+        return (count - 1) * fragPayload + (fragPayload - shortTail) - prefix;
+    };
+    // Arms the wire tracker (dropping data datagrams `dropFrom`..`dropTo` of the frame, by
+    // wire position), sends one frame of `count` fragments whose last is `shortTail` bytes
+    // shorter than the rest, lets it land, and reports what the wire carried: the data
+    // fragments in arrival order, and at which datagram positions the parity packets came.
+    auto sendTracked = [&](uint32_t index, size_t count, size_t shortTail, int dropFrom, int dropTo) {
+        p.TrackWire(index, dropFrom, dropTo);
+        p.reasm->TakeStats();
+        const size_t wire = pkt.SendFrame(1, VideoCodec::HEVC, 0, index, &meta, sizeof(meta), data.data(),
+                                          frameBytes(count, shortTail), nullptr);
+        CHECK(wire > 0);
+        p.Drain(150);
+        std::pair<std::vector<int>, std::vector<size_t>> got;
+        std::lock_guard lock(p.mutex);
+        for (size_t k = 0; k < p.order.size(); k++) {
+            if (p.order[k] < 0) got.second.push_back(k);
+            else got.first.push_back(p.order[k]);
+        }
+        return got;
+    };
+    // The frame came out whole and byte for byte what went in.
+    auto delivered = [&](uint32_t index, size_t bytes) {
+        std::lock_guard lock(p.mutex);
+        for (const auto& f : p.frames) {
+            if (f.frameIndex != index) continue;
+            return f.bitstream.size() == bytes && std::memcmp(f.bitstream.data(), data.data(), bytes) == 0;
+        }
+        return false;
+    };
+
+    // 1. Five full groups (100 fragments), nothing lost: dealt in rows of five - 0, 20, 40,
+    //    60, 80, then 1, 21, ... - and the five parity packets follow all of the data.
+    {
+        const auto [idx, parityAt] = sendTracked(1, 100, 0, -1, -1);
+        CHECK(idx.size() == 100 && parityAt.size() == 5 && parityAt.front() == 100);
+        for (size_t k = 0; k < idx.size(); k++) CHECK(size_t(idx[k]) == (k % 5) * 20 + k / 5);
+        CHECK(delivered(1, frameBytes(100, 0)));
+    }
+    // 2. The same frame with a run of five datagrams lost on the wire: one member from each
+    //    of the five groups, all five repaired, the frame whole.
+    {
+        const auto [idx, parityAt] = sendTracked(2, 100, 0, 10, 14);
+        CHECK(idx[10] == 2 && idx[11] == 22 && idx[14] == 82);
+        CHECK(p.wireDropped == 5 && p.reasm->TakeStats().fragmentsRecovered == 5);
+        CHECK(delivered(2, frameBytes(100, 0)));
+    }
+    // 3. A run of six: the sixth is a second member of a group that already lost one, and
+    //    one parity repairs one. The frame is lost.
+    {
+        const auto [idx, parityAt] = sendTracked(3, 100, 0, 15, 20);
+        CHECK(idx[15] == 3 && idx[19] == 83 && idx[20] == 4);
+        CHECK(p.wireDropped == 6 && p.reasm->TakeStats().fragmentsRecovered == 4);
+        CHECK(!delivered(3, frameBytes(100, 0)));
+    }
+    // 4. 101 fragments: five full groups and one fragment over. It has no parity of its own
+    //    and goes last, behind the groups; the groups' own members still come back.
+    {
+        const auto [idx, parityAt] = sendTracked(4, 101, 0, 0, 4);
+        CHECK(idx.size() == 101 && parityAt.size() == 5 && parityAt.front() == 101);
+        CHECK(idx[99] == 99 && idx[100] == 100);
+        CHECK(p.wireDropped == 5 && p.reasm->TakeStats().fragmentsRecovered == 5);  // 0, 20, 40, 60, 80
+        CHECK(delivered(4, frameBytes(101, 0)));
+    }
+    // 4b. Small groups, the same shape: 13 fragments at 25% are three groups of four and a
+    //     lone one behind them. Every fragment goes out exactly once.
+    {
+        pkt.SetFecPercent(25);
+        const auto [idx, parityAt] = sendTracked(5, 13, 0, 0, 2);
+        CHECK(idx.size() == 13 && parityAt.size() == 3 && parityAt.front() == 13);
+        CHECK(idx[0] == 0 && idx[1] == 4 && idx[3] == 1 && idx[11] == 11 && idx[12] == 12);
+        CHECK(p.wireDropped == 3 && p.reasm->TakeStats().fragmentsRecovered == 3);  // 0, 4, 8
+        CHECK(delivered(5, frameBytes(13, 0)));
+        pkt.SetFecPercent(5);
+    }
+    // 5. 104 fragments: five full groups and a sixth of four, whose rows end early.
+    {
+        const auto [idx, parityAt] = sendTracked(6, 104, 0, 0, 4);
+        CHECK(idx.size() == 104 && parityAt.size() == 6 && parityAt.front() == 104);
+        CHECK(idx[0] == 0 && idx[1] == 20 && idx[5] == 100);          // row 0: the six groups' first members
+        CHECK(idx[12] == 2 && idx[17] == 102);                        // row 2
+        CHECK(idx[18] == 3 && idx[23] == 103);                         // row 3, the sixth group's last
+        CHECK(idx[24] == 4 && idx[25] == 24 && idx[28] == 84);         // row 4: five slots now
+        CHECK(idx[103] == 99);
+        CHECK(p.wireDropped == 5 && p.reasm->TakeStats().fragmentsRecovered == 5);  // 0,20,40,60,80
+        CHECK(delivered(6, frameBytes(104, 0)));
+    }
+    // 6. A short last fragment, and one datagram lost wherever it lay on the wire.
+    {
+        sendTracked(7, 103, 600, 30, 30);
+        CHECK(p.wireDropped == 1 && p.reasm->TakeStats().fragmentsRecovered == 1);
+        CHECK(delivered(7, frameBytes(103, 600)));
+    }
+    // 7. The switch off: index order again, each group's parity right behind it, and a run of
+    //    two on the wire is two from one group. The frame is lost, as it always was.
+    {
+        pkt.SetFecInterleave(false);
+        const auto [idx, parityAt] = sendTracked(8, 100, 0, 0, 1);
+        CHECK(idx.size() == 100 && parityAt.size() == 5);
+        for (size_t k = 0; k < idx.size(); k++) CHECK(idx[k] == int(k));
+        CHECK(parityAt[0] == 20 && parityAt[1] == 41 && parityAt[4] == 104);
+        CHECK(p.wireDropped == 2 && p.reasm->TakeStats().fragmentsRecovered == 0);
+        CHECK(!delivered(8, frameBytes(100, 0)));
+        pkt.SetFecInterleave(true);
+    }
+    // 8. One group has nothing to be dealt across: index order, parity last, and a frame of
+    //    two fragments with its short tail still comes out whole.
+    {
+        const auto [idx, parityAt] = sendTracked(9, 7, 700, -1, -1);
+        CHECK(idx.size() == 7 && parityAt.size() == 1 && parityAt[0] == 7);
+        for (size_t k = 0; k < idx.size(); k++) CHECK(idx[k] == int(k));
+        CHECK(delivered(9, frameBytes(7, 700)));
+    }
+    // 9. Parity off: data only, in index order.
+    {
+        pkt.SetFecPercent(0);
+        const auto [idx, parityAt] = sendTracked(10, 100, 0, -1, -1);
+        CHECK(idx.size() == 100 && parityAt.empty());
+        for (size_t k = 0; k < idx.size(); k++) CHECK(idx[k] == int(k));
+        CHECK(delivered(10, frameBytes(100, 0)));
+    }
+    CHECK(p.reasm->Expire(NowNs(), 10'000'000));  // the two lost frames leave the pending table
+    p.Stop();
+    std::printf("core FEC interleaved bursts: ok\n");
 }
 
 static void TestAddresses() {    NetAddress a;
@@ -1696,9 +2039,12 @@ static void TestMotionHeaderFailureDiagnostics() {
     for (int i = 0; i < 16; i++) meta.insert(meta.end(), {2, 0});
     const auto good = rc::DecodeVrMotionMetadata(true, false, targetNs, meta, hs);
     CHECK(good.decoded && good.failureStage == 0 && good.headerFailure == 0 && hs.consistent);
-    const auto shortRes = rc::DecodeVrMotionMetadata(true, false, targetNs,
+    const auto omittedRes = rc::DecodeVrMotionMetadata(true, false, targetNs,
         std::vector<uint8_t>(sizeof(rc::VrFrameMetadata)), hs);
-    CHECK(shortRes.failureStage == 1 && shortRes.headerFailure == 0);
+    CHECK(!omittedRes.decoded && omittedRes.omitted && omittedRes.failureStage == 0 && omittedRes.headerFailure == 0);
+    const auto shortRes = rc::DecodeVrMotionMetadata(true, false, targetNs,
+        std::vector<uint8_t>(sizeof(rc::VrFrameMetadata) + 8), hs);
+    CHECK(!shortRes.decoded && !shortRes.omitted && shortRes.failureStage == 1 && shortRes.headerFailure == 0);
     std::printf("individual and combined stage-2 causes without relaxed validation ok\n");
 }
 
@@ -2383,6 +2729,43 @@ static void TestMotionGate() {
         }
         CHECK(!rc::JudgeMotionField(seam, sw, sh).worth);
     }
+    {
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        CHECK(rc::MotionReadbackWaitBudgetMs(72.0, 4.0, true) == 0.0);
+        CHECK(std::abs(rc::MotionReadbackWaitBudgetMs(72.0, 4.0, false) - 2.0) < 1e-9);
+        CHECK(std::abs(rc::MotionReadbackWaitBudgetMs(120.0, 0.0, false) - 3.75) < 1e-9);
+        for (double fps : {0.0, -30.0, nan, 10.0, 45.0, 72.0, 90.0, 144.0, 240.0, 2000.0}) {
+            for (double enc : {-2.0, 0.0, 0.5, 2.0, 4.0, 20.0, nan}) {
+                const double budget = rc::MotionReadbackWaitBudgetMs(fps, enc, false);
+                CHECK(std::isfinite(budget) && budget >= 1.0 && budget <= 5.0);
+            }
+        }
+    }
+    {
+        const float nan = std::numeric_limits<float>::quiet_NaN();
+        rc::FoveaSaccadeGate gate;
+        CHECK(!gate.Confirm(false, 0.5f, 0.5f, 0.5f, 0.5f));
+        CHECK(!gate.Confirm(true, 0.70f, 0.50f, 0.50f, 0.50f) && gate.frames == 1);
+        CHECK(!gate.Confirm(true, 0.505f, 0.50f, 0.50f, 0.50f) && gate.frames == 0);
+
+        CHECK(!gate.Confirm(true, 0.70f, 0.50f, 0.50f, 0.50f));
+        CHECK(!gate.Confirm(false, 0.502f, 0.50f, 0.50f, 0.50f) && gate.frames == 0);
+
+        CHECK(!gate.Confirm(true, 0.53f, 0.50f, 0.50f, 0.50f) && gate.frames == 0);
+
+        CHECK(!gate.Confirm(true, 0.72f, 0.50f, 0.50f, 0.50f));
+        CHECK(gate.Confirm(true, 0.73f, 0.50f, 0.50f, 0.50f));
+        CHECK(gate.Confirm(true, 0.74f, 0.50f, 0.50f, 0.50f));
+        gate.Reset();
+
+        CHECK(!gate.Confirm(true, 0.70f, 0.50f, 0.50f, 0.50f));
+        CHECK(!gate.Confirm(true, 0.30f, 0.50f, 0.50f, 0.50f) && gate.frames == 1);
+        CHECK(gate.Confirm(true, 0.29f, 0.50f, 0.50f, 0.50f));
+        gate.Reset();
+
+        CHECK(!gate.Confirm(true, nan, 0.5f, 0.5f, 0.5f) && gate.frames == 0);
+        CHECK(!gate.Confirm(true, 0.70f, 0.50f, nan, 0.5f) && gate.frames == 0);
+    }
     std::printf("motion gate: connected local motion accepted, false fields rejected, recorded live field and wire-to-generation path accepted\n");
 }
 
@@ -2589,10 +2972,10 @@ static void TestHeadsetMotionPipelineReplay() {
         const auto okRes = rc::DecodeVrMotionMetadata(true, false, 4'000'000'000ULL, good, hs);
         CHECK(okRes.decoded && okRes.failureStage == 0 && hs.moves && hs.consistent && hs.frameNs == 22'000'000LL);
 
-        // Short header (104-byte metadata on foveated stream): stage 1, clears stale consistent & frameNs.
-        std::vector<uint8_t> shortMeta(sizeof(rc::VrFrameMetadata) + sizeof(rc::VrFoveationMetadata), 0);
+        // Short header (truncated 8-byte MotionHeader on foveated stream): stage 1, clears stale consistent & frameNs.
+        std::vector<uint8_t> shortMeta(sizeof(rc::VrFrameMetadata) + sizeof(rc::VrFoveationMetadata) + 8, 0);
         const auto shortRes = rc::DecodeVrMotionMetadata(true, true, 4'022'000'000ULL, shortMeta, hs);
-        CHECK(!shortRes.decoded && shortRes.failureStage == 1 && !hs.moves && !hs.consistent && hs.frameNs == 0);
+        CHECK(!shortRes.decoded && !shortRes.omitted && shortRes.failureStage == 1 && !hs.moves && !hs.consistent && hs.frameNs == 0);
 
         // Re-arm valid coherent state, then test invalid-header (previousTimestampNs == trackingTimestampNs -> stage 2).
         CHECK(rc::DecodeVrMotionMetadata(true, false, 4'050'000'000ULL,
@@ -2618,6 +3001,85 @@ static void TestHeadsetMotionPipelineReplay() {
         CHECK(stillRes.decoded && stillRes.failureStage == 0 && !stillRes.uploadMotion && !hs.moves && !hs.consistent);
     }
     std::printf("headset motion pipeline replay: latency skew, failure reset, and recovery verified\n");
+}
+
+static void TestDecodeVrMotionMetadataDistinguishesOmittedVsTruncated() {
+    std::printf("decode vr motion metadata omitted vs truncated: ");
+    constexpr uint64_t kTargetNs = 4'000'000'000ULL;
+    const size_t baseFoveated = sizeof(rc::VrFrameMetadata) + sizeof(rc::VrFoveationMetadata);
+    const size_t basePlain = sizeof(rc::VrFrameMetadata);
+
+    rc::HeadsetMotionState hs;
+    hs.moves = true;
+    hs.consistent = true;
+    hs.frameNs = 22'000'000LL;
+
+    // 1. Exact base metadata (0-byte motion payload) = legal PC omission, not short-header.
+    const auto omittedFov = rc::DecodeVrMotionMetadata(true, true, kTargetNs, std::vector<uint8_t>(baseFoveated, 0), hs);
+    CHECK(!omittedFov.decoded && omittedFov.omitted && omittedFov.failureStage == 0 && omittedFov.headerFailure == 0);
+    CHECK(!hs.moves && !hs.consistent && hs.frameNs == 0);
+
+    hs.moves = true;
+    hs.consistent = true;
+    hs.frameNs = 22'000'000LL;
+    const auto omittedPlain = rc::DecodeVrMotionMetadata(true, false, kTargetNs, std::vector<uint8_t>(basePlain, 0), hs);
+    CHECK(!omittedPlain.decoded && omittedPlain.omitted && omittedPlain.failureStage == 0 && omittedPlain.headerFailure == 0);
+    CHECK(!hs.moves && !hs.consistent && hs.frameNs == 0);
+
+    // 2. Partial MotionHeader (at + 8, at + sizeof(MotionHeader) - 1) = real truncation (stage 1).
+    hs.moves = true;
+    hs.consistent = true;
+    hs.frameNs = 22'000'000LL;
+    const auto halfHdr = rc::DecodeVrMotionMetadata(true, true, kTargetNs, std::vector<uint8_t>(baseFoveated + 8, 0), hs);
+    CHECK(!halfHdr.decoded && !halfHdr.omitted && halfHdr.failureStage == 1 && halfHdr.headerFailure == 0);
+    CHECK(!hs.moves && !hs.consistent && hs.frameNs == 0);
+
+    const auto oneShort = rc::DecodeVrMotionMetadata(
+        true, true, kTargetNs, std::vector<uint8_t>(baseFoveated + sizeof(rc::MotionHeader) - 1, 0), hs);
+    CHECK(!oneShort.decoded && !oneShort.omitted && oneShort.failureStage == 1 && oneShort.headerFailure == 0);
+
+    // 3. Truncated base metadata (< at) remains stage 1; disabled decoder never sets omitted.
+    const auto truncBase = rc::DecodeVrMotionMetadata(true, true, kTargetNs, std::vector<uint8_t>(baseFoveated - 1, 0), hs);
+    CHECK(!truncBase.decoded && !truncBase.omitted && truncBase.failureStage == 1);
+    const auto disabled = rc::DecodeVrMotionMetadata(false, true, kTargetNs, std::vector<uint8_t>(baseFoveated, 0), hs);
+    CHECK(!disabled.decoded && !disabled.omitted && disabled.failureStage == 0);
+    std::printf("ok\n");
+}
+
+static void TestAttachMotionFieldDoesNotCountIntentionalSkipAsMissing() {
+    std::printf("attach motion field intentional skip vs missing: ");
+    rc::MotionFieldMailbox mailbox;
+    const size_t baseSize = sizeof(rc::VrFrameMetadata) + sizeof(rc::VrFoveationMetadata);
+    std::vector<uint8_t> frameMeta(baseSize, 0x2a);
+    const rc::MotionMailboxStats initial = mailbox.Stats();
+
+    // 1. Explicit GPU-pressure skip (motionQueued == false) increments skippedPressure, never misses.
+    CHECK(!rc::AttachMotionField(true, mailbox, 10, 10'000, frameMeta, nullptr, false, rc::MotionSkipReason::Pressure));
+    CHECK(frameMeta.size() == baseSize);
+    auto stats = mailbox.Stats();
+    CHECK(stats.misses == 0 && stats.skipped == 1 && stats.skippedPressure == 1 && stats.resetGap == 0);
+    CHECK(rc::MotionMailboxHasActivity(stats, initial));
+
+    // 2. Producer-marked ResetGap resolved by frameIndex on encoder attach (motionQueued == false).
+    mailbox.MarkSkipped(11, rc::MotionSkipReason::ResetGap);
+    CHECK(!rc::AttachMotionField(true, mailbox, 11, 11'000, frameMeta, nullptr, false));
+    CHECK(frameMeta.size() == baseSize);
+    stats = mailbox.Stats();
+    CHECK(stats.misses == 0 && stats.skipped == 2 && stats.skippedPressure == 1 && stats.resetGap == 1);
+
+    // 3. Producer-marked Idle and Stride skips increment their own buckets without touching misses.
+    mailbox.MarkSkipped(12, rc::MotionSkipReason::Idle);
+    CHECK(!rc::AttachMotionField(true, mailbox, 12, 12'000, frameMeta, nullptr, false));
+    mailbox.MarkSkipped(13, rc::MotionSkipReason::Stride);
+    CHECK(!rc::AttachMotionField(true, mailbox, 13, 13'000, frameMeta, nullptr, false));
+    stats = mailbox.Stats();
+    CHECK(stats.misses == 0 && stats.skipped == 4 && stats.skippedIdle == 1 && stats.skippedStride == 1);
+
+    // 4. Genuine missing field (motionQueued == true, absent from mailbox) still increments misses.
+    CHECK(!rc::AttachMotionField(true, mailbox, 14, 14'000, frameMeta, nullptr, true));
+    stats = mailbox.Stats();
+    CHECK(stats.misses == 1 && stats.skipped == 4 && stats.skippedPressure == 1 && stats.resetGap == 1);
+    std::printf("ok\n");
 }
 
 // Multi-threaded producer-encoder synchronization test: proves bounded wake-wait prevents
@@ -2914,6 +3376,91 @@ static void TestMusic() {
         CHECK(l.rms > 500);                   // still audible after the swap
         mix.SetActive(false);
         for (int i = 0; i < 25; i++) step();
+    }
+    // Round 14 P2-3: Render tolerates null output / non-positive frame counts.
+    {
+        mix.Render(nullptr, 480);
+        mix.Render(block.data(), -1);
+        mix.Render(block.data(), 0);
+    }
+    // Round 14 P1-5: a library with a broken first track still plays a good one (Start tries
+    // every track once without replacement instead of re-randomising over the broken ones).
+    {
+        rc::MusicMixer m2;
+        std::vector<rc::TrackData> tracks;
+        tracks.push_back(std::make_shared<const std::vector<uint8_t>>(std::vector<uint8_t>{'b', 'a', 'd'}));
+        tracks.push_back(std::make_shared<const std::vector<uint8_t>>(std::vector<uint8_t>{'x'}));
+        tracks.push_back(MakeOggOpus(440, 500, 0));
+        // Any seed: Start must find the one good track and actually play it.
+        m2.SetTracks(tracks, 1);
+        m2.SetActive(true);
+        std::vector<int16_t> b2(4800 * 2);
+        double peak = 0;
+        for (int i = 0; i < 40; i++) {
+            m2.Render(b2.data(), 4800);
+            peak = std::max(peak, double(Measure(b2.data(), 4800).rms));
+        }
+        CHECK(peak > 500);
+    }
+    // Round 14 P1-5 (2): a track shorter than the 8 s crossfade window must not be killed
+    // on the first frame (level 0, negative rate => alive=false before a sample is mixed).
+    {
+        rc::MusicMixer m3;
+        m3.SetGain(8.f);  // the 200 ms track fades in over its whole length; lift the output
+        // 10 packets = 200 ms track: far shorter than kCrossfadeSeconds.
+        m3.SetTracks({MakeOggOpus(440, 10, 0)}, 5);
+        m3.SetActive(true);
+        std::vector<int16_t> b3(4800 * 2);
+        double peak = 0;
+        for (int i = 0; i < 10; i++) {
+            // Round 15: interleave the degenerate callbacks a real audio device produces
+            // (paused / unusual period). This is what gives the block discriminating power:
+            // with the Round-14 P2-3 entry guard (`if (!out || frames <= 0) return;`)
+            // removed, Render(out, -1) memsets size_t(-1) * 2 * sizeof(int16_t) bytes and
+            // takes the process down, and Render(out, 0) would start m_current with level 0
+            // and no samples mixed.
+            m3.Render(b3.data(), 0);
+            m3.Render(b3.data(), -1);
+            m3.Render(b3.data(), 4800);
+            if (i > 0) peak = std::max(peak, double(Measure(b3.data(), 4800).rms));
+        }
+        // Even with the 4 s fade-in shortened, the track must still be audible for a while.
+        CHECK(peak > 500);
+        // Round 15 - scope note on the `ending->level > 0.f` gate this block was written
+        // for. Audit P1-5(2) is a FALSE POSITIVE and the gate is defensive-only; no test can
+        // isolate it, because with frames > 0 the condition is unreachable:
+        //   * music.cpp:211-216 - when m_current is null, Start() runs and the mixing loop at
+        //     243-251 follows UNCONDITIONALLY in the same callback, so a freshly started
+        //     voice mixes `got` samples at rate = 1/(fade*kRate) > 0 and level ends > 0.
+        //   * music.cpp:253 - a voice that mixed nothing (got == 0 < frames) is killed in
+        //     that same callback, so it cannot survive to the else branch at level 0.
+        //   * the only way to leave a voice alive at level 0 is a frames == 0 callback
+        //     (`0 < 0` is false), and that is exactly what the P2-3 entry guard above now
+        //     rejects before any mixer state is touched.
+        // So this block asserts the reachable invariant (a 200 ms track, far shorter than the
+        // 8 s crossfade window, stays audible across degenerate callbacks). The gate itself
+        // is left in place as harmless defence in depth - see .patchwork/round15_shared_fixes.md.
+    }
+    // Round 14 P0-4: a corrupt final-page granule (high bit set) must not overflow a signed
+    // subtraction or make the length absurd; the scan keeps walking back to the last good
+    // page and reports a sane, non-negative total, and the track still plays.
+    {
+        auto good = MakeOggOpus(440, 60, 0);
+        std::vector<uint8_t> bad(*good);
+        size_t last = 0;
+        for (size_t at = 0; at + 27 <= bad.size(); at++) {
+            if (std::memcmp(&bad[at], "OggS", 4) == 0) last = at;
+        }
+        for (int i = 0; i < 8; i++) bad[last + 6 + i] = (i == 7) ? uint8_t(0x80) : uint8_t(0);  // granule = 2^63
+        rc::OggOpusReader rb;
+        const bool ok = rb.Open(std::make_shared<const std::vector<uint8_t>>(std::move(bad)));
+        CHECK(ok);
+        if (ok) {
+            CHECK(rb.TotalFrames() >= 0);
+            CHECK(rb.TotalFrames() <= 60 * 960);  // not the absurd 2^63 value
+            std::vector<int16_t> chunk(1000 * 2);
+            CHECK(rb.Read(chunk.data(), 1000) > 0);  // still plays
+        }
     }
     std::printf("music OK\n");
 }
@@ -3503,9 +4050,16 @@ static void TestFoveaQpDelta() {
         CHECK(rc::BuildNvencDynamicQpMap(3072, 1536, 32, false, start, 0.40f, 0.50f, 0.50f, 130000, qp, bw, bh));
         CHECK(qp[size_t(24) * bw + 24] == -1);
         CHECK(qp[0] == 3);
-        // >160 Mbps: all zeros to prevent dark-gradient banding.
+        // >160 Mbps (r17): center-only negative delta (-1 HEVC / -4 AV1), periphery 0
+        // so dark peripheral gradients never get positive bias while center stays sharp.
         CHECK(rc::BuildNvencDynamicQpMap(3072, 1536, 32, false, start, 0.40f, 0.50f, 0.50f, 180000, qp, bw, bh));
-        for (int8_t v : qp) CHECK(v == 0);
+        CHECK(qp[size_t(24) * bw + 24] == -1);
+        CHECK(qp[0] == 0);
+        for (int8_t v : qp) CHECK(v <= 0 && v >= -1);
+        CHECK(rc::BuildNvencDynamicQpMap(3072, 1536, 32, true, start, 0.40f, 0.50f, 0.50f, 180000, qp, bw, bh));
+        CHECK(qp[size_t(24) * bw + 24] == -4);
+        CHECK(qp[0] == 0);
+        for (int8_t v : qp) CHECK(v <= 0 && v >= -4);
         // Non-finite gaze / density inputs fall back safely without NaN poisoning.
         const float nanStart[2][2] = {{std::numeric_limits<float>::quiet_NaN(), 0.30f},
                                       {0.30f, -std::numeric_limits<float>::infinity()}};
@@ -4020,6 +4574,220 @@ static void TestGuardRecoveryCost() {
     }
 }
 
+// P0-4 (phase0_root_cause.md §1.4): tail-wave dip 2.5 s after a zero-loss cascade must not
+// ratchet m_ceiling down near the floor or lock AimKbps() at ~29637 kbps.
+static void TestGuardNoCeilingRatchetOnTailDip() {
+    rc::QueueGuardConfig cfg;
+    cfg.targetMs = 30.0;
+    cfg.bandMs = 12.0;
+    cfg.floorExtraMs = 25.0;  // dipAt = 42 ms, climbUnder = 18 ms (matches AUTO Loop C field session)
+    const uint32_t target = 200000;
+    rc::QueueGuard guard;
+    guard.Configure(cfg);
+    int64_t now = 5'000'000'000LL;
+    guard.Seed(77861);
+    guard.Update(target, 0.0, 0.0, false, now, 0.0);
+
+    int cascadeDips = 0;
+    for (int i = 0; i < 40; ++i) {
+        now += 100'000'000LL;
+        const double q = 43.0 + (77.0 - 43.0) * (double(i) / 39.0);
+        const auto res = guard.Update(target, q, 0.0, false, now, 0.0);
+        if (res.action == rc::QueueGuard::Action::Dip) ++cascadeDips;
+    }
+    CHECK(cascadeDips >= 7);
+    CHECK(guard.Cap() <= 35000);
+
+    // 2.5 s after the cascade (< 10 s clean stability), inject a 50 ms tail-wave dip at 0% loss.
+    for (int i = 0; i < 24; ++i) {
+        now += 100'000'000LL;
+        guard.Update(target, 15.0, 0.0, false, now, 0.0);
+    }
+    now += 100'000'000LL;
+    const auto tail = guard.Update(target, 50.0, 0.0, false, now, 0.0);
+    CHECK(tail.action == rc::QueueGuard::Action::Dip);
+    CHECK(guard.Ceiling() >= 70000);
+
+    for (int i = 0; i < 50; ++i) {
+        now += 100'000'000LL;
+        guard.Update(target, 5.0, 0.0, false, now, 0.0);
+    }
+    CHECK(guard.AimKbps(target) >= 70000);
+    std::printf("queue guard: P0-4 tail-dip ratchet blocked (dips=%d, ceiling=%u, aim=%u)\n",
+                cascadeDips, guard.Ceiling(), guard.AimKbps(target));
+}
+
+// P0-4 (phase0_root_cause.md §1.4): from floor (25000 kbps) with depressed ceiling (30554 kbps),
+// clean zero-loss reports must recover >= 150000 kbps within 300 s; non-zero loss stays conservative.
+static void TestGuardRecoversFromFloorWithin5Min() {
+    rc::QueueGuardConfig cfg;
+    const uint32_t target = 200000;
+    {
+        rc::QueueGuard guard;
+        guard.Configure(cfg);
+        int64_t now = 10'000'000'000LL;
+        guard.Seed(25000);
+        guard.SeedCeiling(30554, now);
+        for (int i = 0; i < 3000; ++i) {
+            now += 100'000'000LL;
+            guard.Update(target, 5.0, 1.0, false, now, 0.0);
+        }
+        const uint32_t effectiveKbps = guard.Cap() ? guard.Cap() : target;
+        std::printf("queue guard: P0-4 floor recovery in 300 s -> %u kbps (ceiling=%u)\n",
+                    effectiveKbps, guard.Ceiling());
+        CHECK(effectiveKbps >= 150000);
+        CHECK(guard.Ceiling() == 0);
+    }
+    {
+        rc::QueueGuard guard;
+        guard.Configure(cfg);
+        int64_t now = 10'000'000'000LL;
+        guard.Seed(25000);
+        guard.SeedCeiling(30554, now);
+        for (int i = 0; i < 700; ++i) {  // 70 s with 2% loss: must not clear ceiling early
+            now += 100'000'000LL;
+            guard.Update(target, 5.0, 1.0, false, now, 0.02);
+        }
+        CHECK(guard.Ceiling() > 0 && guard.Ceiling() < 40000);
+    }
+}
+
+// r32 C2 P2-2: single-packet micro-loss (< 0.5%) must not break dip() ceiling guards or
+// wipe zero-loss floor-recovery streaks, while sustained 2% loss still halts recovery.
+static void TestGuardMicroLossDoesNotBreakGuards() {
+    {
+        rc::QueueGuardConfig cfg;
+        cfg.targetMs = 30.0;
+        cfg.bandMs = 12.0;
+        cfg.floorExtraMs = 25.0;
+        const uint32_t target = 200000;
+        rc::QueueGuard guard;
+        guard.Configure(cfg);
+        int64_t now = 5'000'000'000LL;
+        guard.Seed(77861);
+        guard.Update(target, 0.0, 0.0, false, now, 0.0);
+
+        for (int i = 0; i < 40; ++i) {
+            now += 100'000'000LL;
+            const double q = 43.0 + (77.0 - 43.0) * (double(i) / 39.0);
+            guard.Update(target, q, 0.0, false, now, 0.0);
+        }
+        for (int i = 0; i < 24; ++i) {
+            now += 100'000'000LL;
+            guard.Update(target, 15.0, 0.0, false, now, 0.0);
+        }
+        now += 100'000'000LL;
+        const auto tail = guard.Update(target, 50.0, 0.0, false, now, 0.001);
+        CHECK(tail.action == rc::QueueGuard::Action::Dip);
+        CHECK(guard.Ceiling() >= 70000);
+    }
+    {
+        rc::QueueGuardConfig cfg;
+        const uint32_t target = 200000;
+        rc::QueueGuard guard;
+        guard.Configure(cfg);
+        int64_t now = 10'000'000'000LL;
+        guard.Seed(25000);
+        guard.SeedCeiling(30554, now);
+        for (int i = 1; i <= 3000; ++i) {
+            now += 100'000'000LL;
+            const double loss = (i % 250 == 0) ? 0.001 : 0.0;
+            guard.Update(target, 5.0, 1.0, false, now, loss);
+        }
+        const uint32_t effectiveKbps = guard.Cap() ? guard.Cap() : target;
+        CHECK(effectiveKbps >= 150000);
+        CHECK(guard.Ceiling() == 0);
+    }
+    {
+        rc::QueueGuardConfig cfg;
+        const uint32_t target = 200000;
+        rc::QueueGuard guard;
+        guard.Configure(cfg);
+        int64_t now = 10'000'000'000LL;
+        guard.Seed(25000);
+        guard.SeedCeiling(30554, now);
+        for (int i = 0; i < 700; ++i) {
+            now += 100'000'000LL;
+            guard.Update(target, 5.0, 1.0, false, now, 0.02);
+        }
+        CHECK(guard.Ceiling() > 0 && guard.Ceiling() < 40000);
+    }
+    {
+        // Sustained 10% loss followed by a single 0.0 report must not trigger zero-loss accel.
+        rc::QueueGuardConfig cfg;
+        const uint32_t target = 200000;
+        rc::QueueGuard guard;
+        guard.Configure(cfg);
+        int64_t now = 20'000'000'000LL;
+        guard.Seed(25000);
+        guard.SeedCeiling(30554, now);
+        for (int i = 0; i < 500; ++i) {
+            now += 100'000'000LL;
+            guard.Update(target, 5.0, 1.0, false, now, 0.10);
+        }
+        const uint32_t before = guard.Ceiling();
+        now += 100'000'000LL;
+        guard.Update(target, 5.0, 1.0, false, now, 0.0);
+        CHECK(guard.Ceiling() <= before);
+    }
+    std::printf("queue guard: micro-loss tolerance verified\n");
+}
+
+// P0-4 (phase0_root_cause.md §1.4): rebasing pcEncodeStartNs/pcEncodeEndNs right before
+// VideoSender::Send() excludes PC-internal sendWait/sendBacklog from HMD queueDelayMs and
+// QueueGuard::Update() while preserving encode duration and pcSubmitNs diagnostics.
+static void TestQueueDelayExcludesSendWait() {
+    rc::QueueGuardConfig cfg;
+    cfg.targetMs = 30.0;
+    cfg.bandMs = 12.0;
+    cfg.floorExtraMs = 25.0;  // dipAt = 42 ms
+    const uint32_t target = 200000;
+    rc::QueueGuard guard;
+    guard.Configure(cfg);
+
+    constexpr int64_t kFramePeriodNs = 16'666'667LL;  // 60 fps
+    constexpr int64_t kEncodeDurNs = 12'000'000LL;
+    constexpr int64_t kNetDelayNs = 3'000'000LL;      // constant 3 ms network transit
+    constexpr int64_t kSendWaitNs = 30'000'000LL;     // 30 ms PC sendWait
+    constexpr int64_t kSendBacklogNs = 15'000'000LL;  // 15 ms PC pacing backlog
+
+    double minDownlinkMs = 1e9;
+    double maxQueueMs = 0.0;
+    int dips = 0;
+
+    for (int f = 0; f < 90; ++f) {
+        rc::VrFrameMetadata meta{};
+        meta.pcSubmitNs = 1'000'000'000LL + int64_t(f) * kFramePeriodNs;
+        meta.pcEncodeStartNs = meta.pcSubmitNs + 2'000'000LL;
+        meta.pcEncodeEndNs = meta.pcEncodeStartNs + kEncodeDurNs;
+        const int64_t origSubmitNs = meta.pcSubmitNs;
+
+        const bool injectBackpressure = (f >= 30);
+        const int64_t sendWaitNs = injectBackpressure ? kSendWaitNs : 0;
+        const int64_t sendBacklogNs = injectBackpressure ? kSendBacklogNs : 0;
+        const int64_t pcSendStartNs = meta.pcEncodeEndNs + sendWaitNs;
+        const int64_t hmdRecvNs = pcSendStartNs + sendBacklogNs + kNetDelayNs;
+
+        rc::RebaseFrameTimestampsForSend(meta.pcEncodeStartNs, meta.pcEncodeEndNs,
+                                         pcSendStartNs, sendBacklogNs);
+
+        CHECK(meta.pcSubmitNs == origSubmitNs);
+        CHECK(meta.pcEncodeEndNs - meta.pcEncodeStartNs == kEncodeDurNs);
+
+        const double downlinkMs = double(hmdRecvNs - meta.pcEncodeEndNs) / 1e6;
+        minDownlinkMs = std::min(minDownlinkMs, downlinkMs);
+        const double queueMs = std::max(0.0, downlinkMs - minDownlinkMs);
+        maxQueueMs = std::max(maxQueueMs, queueMs);
+
+        const auto res = guard.Update(target, queueMs, 0.0, false, hmdRecvNs, 0.0);
+        if (res.action == rc::QueueGuard::Action::Dip) ++dips;
+    }
+    std::printf("queue guard: P0-4 sendWait excluded (maxQueueMs=%.2f ms, dips=%d)\n", maxQueueMs, dips);
+    CHECK(maxQueueMs < 5.0);
+    CHECK(dips == 0);
+    CHECK(guard.Cap() == 0);
+}
+
 // A86b: foveation does NOT follow an (invisible) rung any more. A rung-driven
 // fovea radius changed edge sharpness in step with link noise - visible flicker.
 // The chosen share is passed through untouched; the geometry below is unchanged.
@@ -4116,16 +4884,18 @@ static void TestFpsLadder() {
     CHECK(rc::QuantizeFps(47.0, 90) == 45);
     CHECK(rc::QuantizeFps(44.0, 45) == 45);   // within 15%: no reconfigure
     CHECK(rc::QuantizeFps(30.0, 45) == 30);
-    CHECK(rc::QuantizeFps(25.0, 30) == 24);
+    CHECK(rc::QuantizeFps(25.0, 30) == 30);   // -16.7% is inside the -18% down-hysteresis window
+    CHECK(rc::QuantizeFps(24.0, 30) == 24);   // -20.0% is outside the hold window: follow the rung down
     CHECK(rc::QuantizeFps(15.0, 45) == 24);   // a stall must not inflate the budget
     CHECK(rc::QuantizeFps(60.0, 45) == 60);   // measured above current: follow it up
-    // 96/144 rungs (60-144 Hz tiers): hold window, rung-down and top-rung snap.
-    CHECK(rc::QuantizeFps(95.5, 96) == 96);   // within 15% of 96: no reconfigure
-    CHECK(rc::QuantizeFps(80.0, 96) == 80);   // outside the hold window: follow the rung down
+    // 96/144 rungs (60-144 Hz tiers): asymmetric -18% down / +15% up hold window, rung-down and top-rung snap.
+    CHECK(rc::QuantizeFps(95.5, 96) == 96);   // within -18% of 96: no reconfigure
+    CHECK(rc::QuantizeFps(80.0, 96) == 96);   // -16.7% is inside the -18% down-hysteresis window
+    CHECK(rc::QuantizeFps(78.0, 96) == 72);   // -18.75% is outside the hold window: follow the rung down
     CHECK(rc::QuantizeFps(94.0, 72) == 90);   // measured 94 on a 72 setting: largest rung <= 94
     CHECK(rc::QuantizeFps(143.0, 120) == 144);  // 144*0.98 = 141.12 -> 143 snaps to the top
     CHECK(rc::QuantizeFps(141.0, 120) == 120);  // three frames short: outside the snap window
-    std::printf("fps ladder: 24/30/40/45/48/54/60/72/80/90/96/120/144, +-15%% hold, stalls floor at 24");
+    std::printf("fps ladder: 24/30/40/45/48/54/60/72/80/90/96/120/144, -18%%/+15%% hold, stalls floor at 24");
 }
 
 // D: the fill floor is derived from the refresh tier and the VBV percentage, never a
@@ -5556,6 +6326,1355 @@ static void TestFillModeGateEdges() {
     std::printf("ok\n");
 }
 
+// AUTO stream governor (2026-12-26; r15 servo v2): offline contract tests for
+// rc::StreamGovernor. Loop A QP floor servo (capped at the rung default), Loop B
+// frame-rate/VBV gate (encoder/decoder read against the measured frame interval), Loop C
+// queue brake line (republish dead band).
+// Pure arithmetic + nowNs timers, no clock / device / GPU. The synthetic clock starts
+// at a large nonzero base (session nowNs is a steady-clock ns in production); the
+// hold windows are measured by elapsed seconds from that base.
+static void TestStreamGovernorServo() {
+    constexpr int64_t S = 1'000'000'000LL;
+    const int64_t t0 = 1000 * S;
+    auto at = [&](int64_t t) { return t0 + t * S; };
+    // A fast PC and an easy link at the nominal rate: every signal inside every budget.
+    auto healthy = [](int rung, double qp) {
+        rc::StreamGovernorInput in{};
+        in.ceilingKbps = 95238;
+        in.wireMbps = 0.68 * 95.238;
+        in.qp = qp;
+        in.queueMs = 0.7;
+        in.encodeMs = 3.0;
+        in.encodeBudgetMs = 7.64;
+        in.decodeMs = 5.0;
+        in.decodeBudgetMs = 10.0;
+        in.loss = 0.0;
+        in.fps = 72.0;
+        in.nominalFps = 72.0;
+        in.queueBaselineMs = -1.0;
+        in.streamActive = true;
+        in.rungId = rung;
+        return in;
+    };
+
+    // ---- A: initial / rung reset -------------------------------------------
+    {
+        rc::StreamGovernor gov;
+        auto in = healthy(1, 12.2);
+        auto o = gov.Update(in, at(0));
+        CHECK(o.qpFloor == 0);            // override 0 = rung default applies
+        CHECK(o.qpFloorNow == 16);
+        CHECK(!o.qpFloorChanged);
+        CHECK(!o.rateGateChanged);         // first init must not report a gate change
+
+        in.rungId = 2;
+        o = gov.Update(in, at(1));
+        CHECK(o.qpFloorNow == 12);
+        CHECK(o.qpFloor == 0);
+
+        in.rungId = 0;
+        o = gov.Update(in, at(2));
+        CHECK(o.qpFloorNow == 24);
+        CHECK(o.qpFloor == 0);
+    }
+
+    // A2: walk the floor off the default, then a rung change re-seeds at the new
+    // rung's default and closes an open gate.
+    {
+        rc::StreamGovernor gov;
+        // Calm path: gate opens after 5 s; the floor steps down after 10 s.
+        for (int64_t t = 0; t <= 10; ++t) {
+            const auto o = gov.Update(healthy(2, 12.2), at(t));
+            if (t == 10) {
+                CHECK(o.floorDown);
+                CHECK(o.qpFloorNow == 11);
+                CHECK(o.qpFloor == 11);
+            }
+        }
+        CHECK(gov.RateGateOpen());
+        const auto o1 = gov.Update(healthy(1, 12.2), at(11));
+        CHECK(o1.rateGateOpen == false);
+        CHECK(o1.rateGateChanged == true);  // open gate closed on rung change
+        CHECK(o1.qpFloorNow == 16);
+        CHECK(o1.qpFloor == 0);
+        CHECK(!o1.qpFloorChanged);
+
+        auto back = healthy(2, 12.2);
+        const auto o2 = gov.Update(back, at(12));
+        CHECK(o2.qpFloorNow == 12);
+        CHECK(o2.qpFloor == 0);
+    }
+
+    // ---- B: Loop A step-down walk ------------------------------------------
+    {
+        rc::StreamGovernor gov;
+        int64_t t = 0;
+        for (; t <= 9; ++t) {
+            const auto o = gov.Update(healthy(2, 12.2), at(t));
+            CHECK(!o.floorDown);
+            CHECK(o.qpFloorNow == 12);
+        }
+        // t=10: first step 12 -> 11.
+        auto o = gov.Update(healthy(2, 12.2), at(t));
+        CHECK(o.floorDown);
+        CHECK(o.qpFloorNow == 11);
+        CHECK(o.qpFloor == 11);
+        CHECK(o.qpFloorChanged);
+        CHECK(o.qpFloorPrev == 12);
+
+        // qp follows the floor; next step no earlier than 10 s later.
+        uint32_t floor = 11;
+        for (t = 11; t <= 19; ++t) {
+            o = gov.Update(healthy(2, double(floor) + 0.2), at(t));
+            CHECK(o.qpFloorNow == floor);
+            CHECK(!o.floorDown);
+        }
+        // One step per 10 s down to kMinFloor = 1.
+        for (t = 20; t <= 110; t += 10) {
+            o = gov.Update(healthy(2, double(floor) + 0.2), at(t));
+            CHECK(o.floorDown);
+            floor = o.qpFloorNow;
+        }
+        CHECK(floor == 1);
+        // 30 more s at the floor: no further step down.
+        for (t = 111; t <= 140; ++t) {
+            o = gov.Update(healthy(2, 1.2), at(t));
+            CHECK(o.qpFloorNow == 1);
+            CHECK(!o.floorDown);
+        }
+    }
+
+    // B2: a device tune may bound how low the servo goes (0 = the kMinFloor default).
+    {
+        rc::StreamGovernor gov;
+        uint32_t floor = 12;
+        for (int64_t t = 0; t <= 60; ++t) {
+            auto in = healthy(2, double(floor) + 0.2);
+            in.floorMin = 8;
+            const auto o = gov.Update(in, at(t));
+            floor = o.qpFloorNow;
+            CHECK(floor >= 8);
+        }
+        CHECK(floor == 8);
+        auto last = healthy(2, 8.2);
+        last.floorMin = 8;
+        const auto o = gov.Update(last, at(61));
+        CHECK(o.qpFloor == 8);  // below the rung default: still an override
+        CHECK(!o.floorDown);
+        // A bound at or above the rung default collapses the window onto the default.
+        rc::StreamGovernor gov2;
+        auto hi = healthy(2, 12.2);
+        hi.floorMin = 20;
+        for (int64_t t = 0; t <= 30; ++t) {
+            const auto o2 = gov2.Update(hi, at(t));
+            CHECK(o2.qpFloorNow == 12);
+            CHECK(o2.qpFloor == 0);
+        }
+    }
+
+    // ---- C: pressure walks the floor back UP to the rung default, never past it -------
+    {
+        // One clean step 12 -> 11 first: at the default pressure has nothing to walk back.
+        auto stepped = [&] {
+            rc::StreamGovernor gov;
+            for (int64_t t = 0; t <= 10; ++t) gov.Update(healthy(2, 12.2), at(t));
+            CHECK(gov.Floor() == 11);
+            return gov;
+        };
+        auto upOne = [&](void (*press)(rc::StreamGovernorInput&)) {
+            auto gov = stepped();
+            auto in = healthy(2, 11.2);
+            press(in);
+            const auto o = gov.Update(in, at(11));
+            CHECK(o.floorUp);
+            CHECK(!o.floorDown);
+            CHECK(o.qpFloorNow == 12);
+            CHECK(o.qpFloorPrev == 11);
+            CHECK(o.qpFloor == 0);  // back at the rung default = no override
+        };
+        upOne([](rc::StreamGovernorInput& in) { in.wireMbps = 0.96 * 95.238; });
+        upOne([](rc::StreamGovernorInput& in) { in.queueMs = 60.0; });
+        upOne([](rc::StreamGovernorInput& in) { in.loss = 0.03; });
+        // r16 (T2): decode over budget requires kFloorUpDecodeHoldNs (2 s elapsed = 3 consecutive
+        // ~1 Hz ticks) so single-tick spikes in B segment do not saw-tooth the floor.
+        {
+            auto gov = stepped();
+            auto in = healthy(2, 11.2);
+            in.decodeMs = 11.0;
+            CHECK(!gov.Update(in, at(11)).floorUp);  // 1-tick spike: hold
+            CHECK(!gov.Update(in, at(12)).floorUp);  // 2-tick spike: hold
+            const auto o = gov.Update(in, at(13));   // 3rd consecutive tick (2 s elapsed): walk up
+            CHECK(o.floorUp);
+            CHECK(!o.floorDown);
+            CHECK(o.qpFloorNow == 12);
+            CHECK(o.qpFloorPrev == 11);
+            CHECK(o.qpFloor == 0);
+            CHECK(std::string_view(o.reason) == "decode over budget");
+        }
+        // A clean or unknown decode sample resets the pending decode-over-budget hold.
+        {
+            auto gov = stepped();
+            auto spike = healthy(2, 11.2);
+            spike.decodeMs = 11.0;
+            CHECK(!gov.Update(spike, at(11)).floorUp);
+            CHECK(!gov.Update(spike, at(12)).floorUp);
+            auto calm = healthy(2, 11.2);
+            calm.decodeMs = 9.0;  // <= budget: resets hold
+            CHECK(!gov.Update(calm, at(13)).floorUp);
+            CHECK(!gov.Update(spike, at(14)).floorUp);
+            CHECK(!gov.Update(spike, at(15)).floorUp);
+            CHECK(gov.Update(spike, at(16)).floorUp);
+
+            auto gov2 = stepped();
+            CHECK(!gov2.Update(spike, at(11)).floorUp);
+            CHECK(!gov2.Update(spike, at(12)).floorUp);
+            auto unk = healthy(2, 11.2);
+            unk.decodeMs = 0.0;  // unknown decode: resets hold
+            CHECK(!gov2.Update(unk, at(13)).floorUp);
+            CHECK(!gov2.Update(spike, at(14)).floorUp);
+            CHECK(!gov2.Update(spike, at(15)).floorUp);
+            CHECK(gov2.Update(spike, at(16)).floorUp);
+        }
+
+        // At the default the same pressure is a no-op: no step, no override, no change.
+        {
+            rc::StreamGovernor gov;
+            gov.Update(healthy(2, 12.2), at(0));
+            auto in = healthy(0, 24.2);
+            in.wireMbps = 0.99 * 95.238;
+            in.queueMs = 60.0;
+            in.loss = 0.03;
+            in.decodeMs = 11.0;
+            const auto o = gov.Update(in, at(1));
+            CHECK(!o.floorUp);
+            CHECK(!o.qpFloorChanged);
+            CHECK(o.qpFloorNow == 24);
+            CHECK(o.qpFloor == 0);
+        }
+        // Sustained pressure from the bottom of the range stops exactly at the default.
+        {
+            rc::StreamGovernor gov;
+            for (int64_t t = 0; t <= 110; ++t) gov.Update(healthy(2, double(gov.Floor()) + 0.2), at(t));
+            CHECK(gov.Floor() == 1);
+            uint32_t highest = 0;
+            for (int64_t t = 111; t < 150; ++t) {
+                auto in = healthy(2, 12.2);
+                in.wireMbps = 0.99 * 95.238;
+                const auto o = gov.Update(in, at(t));
+                highest = std::max(highest, o.qpFloorNow);
+            }
+            CHECK(highest == 12);  // r14 walked this to its kMaxFloor = 24 and stayed there
+            CHECK(gov.Floor() == 12);
+        }
+    }
+
+    // ---- C2: the 2026-12-25 dev telemetry (RTX 4060 Laptop + PICO 4) ------------------
+    // r14 fed "encode 12.7 ms > 7.64 ms budget" into Loop A: on that PC the encoder is
+    // over the budget at EVERY preset, so the Quality floor walked 12 -> 24 in about 12 s
+    // and could never come back (down needed enc < 0.8 x budget). The same absolute
+    // budget kept the rate gate shut, which is the loop meant to fix that PC's heavy
+    // scenes (22-25 fps, per-frame budget frozen at ceiling / 40).
+    {
+        // Low-load map at 200 Mbps, 72 Hz: encoder over budget on every tick, decoder at
+        // 14.1 of 16 ms, QP pinned at the floor with 27% of the ceiling unused.
+        auto dev = healthy(2, 12.2);
+        dev.encodeMs = 12.7;
+        dev.decodeMs = 14.1;
+        dev.decodeBudgetMs = 15.97;  // EffectiveDecodeBudgetMs(45, 72)
+        dev.ceilingKbps = 194000;
+        dev.wireMbps = 141.0;
+        dev.queueMs = 1.9;
+        rc::StreamGovernor gov;
+        for (int64_t t = 0; t < 300; ++t) {
+            const auto o = gov.Update(dev, at(t));
+            CHECK(o.qpFloorNow == 12);  // never above the rung default
+            CHECK(o.qpFloor == 0);
+            CHECK(!o.rateGateOpen);  // ...and at 72 Hz the decoder has no gate slack either
+        }
+        // Decode sits within 15% of its budget: a step down would be paid in decode time
+        // (on this headset decode grows with the bits a frame carries), so the floor stays.
+        CHECK(gov.Floor() == 12);
+
+        // The heavy map at 100 Mbps: the game only delivers 24 fps, so the frame interval
+        // is 41.7 ms and the decoder idles two thirds of it.
+        auto heavy = dev;
+        heavy.fps = 24.0;
+        heavy.qp = 17.4;  // not pinned: the frozen frame budget sets QP, not the floor
+        heavy.decodeBudgetMs = 17.78;  // EffectiveDecodeBudgetMs(45, 24)
+        heavy.ceilingKbps = 96531;
+        heavy.wireMbps = 44.9;
+        heavy.queueMs = 1.5;
+        rc::StreamGovernor gov2;
+        for (int64_t t = 0; t <= 4; ++t) {
+            const auto o = gov2.Update(heavy, at(t));
+            CHECK(!o.rateGateOpen);
+            CHECK(!o.rateGateChanged);
+        }
+        auto o = gov2.Update(heavy, at(5));
+        CHECK(o.rateGateOpen);  // r14: never (encode 12.7 > 0.85 x 7.64)
+        CHECK(o.rateGateChanged);
+        CHECK(std::fabs(o.encodeUtil - 12.7 * 24.0 / 1000.0) < 1e-9);
+        CHECK(std::fabs(o.decodeUtil - 14.1 * 24.0 / 1000.0) < 1e-9);
+        for (int64_t t = 6; t <= 60; ++t) {
+            o = gov2.Update(heavy, at(t));
+            CHECK(o.rateGateOpen);
+            CHECK(o.qpFloorNow == 12);
+        }
+        // Pinned at the floor at 24 fps with the same decode: now there is slack, and
+        // the servo spends it (one step per 10 s).
+        auto pinned24 = heavy;
+        pinned24.qp = 12.2;
+        for (int64_t t = 61; t <= 70; ++t) {
+            o = gov2.Update(pinned24, at(t));
+            CHECK(!o.floorDown);
+        }
+        o = gov2.Update(pinned24, at(71));
+        CHECK(o.floorDown);
+        CHECK(o.qpFloorNow == 11);
+        // ...but not against the nominal-rate budget: 14.1 ms is within 15% of 16 ms. The
+        // session has to hand the governor the budget at the DELIVERED fps for the servo
+        // to see this slack; with the nominal one the floor stays put.
+        rc::StreamGovernor gov3;
+        auto nominal = pinned24;
+        nominal.decodeBudgetMs = 15.97;
+        for (int64_t t = 0; t < 120; ++t) {
+            const auto o3 = gov3.Update(nominal, at(t));
+            CHECK(o3.qpFloorNow == 12);
+        }
+    }
+
+    // ---- D: dead band, no oscillation, inactive clears streak ----------------
+    {
+        rc::StreamGovernor gov;
+        for (int64_t t = 0; t < 30; ++t) {
+            auto in = healthy(2, 12.2);
+            in.wireMbps = 0.90 * 95.238;
+            const auto o = gov.Update(in, at(t));
+            CHECK(o.qpFloorNow == 12);
+            CHECK(!o.floorUp && !o.floorDown);
+        }
+        for (int64_t t = 30; t < 60; ++t) {
+            auto in = healthy(2, 12.2);
+            in.wireMbps = 0.94 * 95.238;
+            const auto o = gov.Update(in, at(t));
+            CHECK(o.qpFloorNow == 12);
+            CHECK(!o.floorUp && !o.floorDown);
+        }
+    }
+    // The down line is strict: fill inside the dead band never steps, 0.79 does.
+    {
+        rc::StreamGovernor gov;
+        auto edge = healthy(2, 12.2);
+        edge.wireMbps = 0.84 * 95.238;
+        for (int64_t t = 0; t < 40; ++t) CHECK(!gov.Update(edge, at(t)).floorDown);
+        rc::StreamGovernor gov2;
+        auto inside = healthy(2, 12.2);
+        inside.wireMbps = 0.79 * 95.238;
+        for (int64_t t = 0; t <= 9; ++t) CHECK(!gov2.Update(inside, at(t)).floorDown);
+        CHECK(gov2.Update(inside, at(10)).floorDown);
+    }
+    // Decode hysteresis: a step taken below 0.85 x budget is not walked back by the
+    // same decode reading - only by one over the budget.
+    {
+        rc::StreamGovernor gov;
+        auto in = healthy(2, 12.2);
+        in.decodeMs = 8.4;  // 0.84 x 10
+        for (int64_t t = 0; t <= 9; ++t) gov.Update(in, at(t));
+        CHECK(gov.Update(in, at(10)).floorDown);
+        in.qp = 11.2;
+        auto o = gov.Update(in, at(11));
+        CHECK(!o.floorUp);
+        in.decodeMs = 10.5;  // over the budget: brief spike holds, 3rd tick walks back up
+        CHECK(!gov.Update(in, at(12)).floorUp);
+        CHECK(!gov.Update(in, at(13)).floorUp);
+        o = gov.Update(in, at(14));
+        CHECK(o.floorUp);
+        CHECK(o.qpFloorNow == 12);
+        in.decodeMs = 9.0;  // 0.9 x budget: neither line - the floor holds
+        for (int64_t t = 15; t <= 80; ++t) {
+            o = gov.Update(in, at(t));
+            CHECK(o.qpFloorNow == 12);
+        }
+    }
+    {
+        rc::StreamGovernor gov;
+        for (int64_t t = 0; t <= 9; ++t) gov.Update(healthy(2, 12.2), at(t));
+        auto o = gov.Update(healthy(2, 12.2), at(10));
+        CHECK(o.floorDown);
+        CHECK(o.qpFloorNow == 11);
+        // Immediate pressure: back up to 12.
+        auto up = healthy(2, 12.2);
+        up.wireMbps = 0.99 * 95.238;
+        o = gov.Update(up, at(11));
+        CHECK(o.floorUp);
+        CHECK(o.qpFloorNow == 12);
+        // Clean again: the streak restarts at the first clean sample; 9 s still
+        // short, 10th active s steps down.
+        for (int64_t t = 12; t <= 21; ++t) {
+            o = gov.Update(healthy(2, 12.2), at(t));
+            CHECK(!o.floorDown);
+        }
+        o = gov.Update(healthy(2, 12.2), at(22));
+        CHECK(o.floorDown);
+        CHECK(o.qpFloorNow == 11);
+    }
+    {
+        rc::StreamGovernor gov;
+        for (int64_t t = 0; t <= 8; ++t) gov.Update(healthy(2, 12.2), at(t));
+        auto inactive = healthy(2, 12.2);
+        inactive.streamActive = false;
+        auto o = gov.Update(inactive, at(9));
+        CHECK(!o.qpFloorChanged);
+        CHECK(o.qpFloorNow == 12);
+        for (int64_t t = 10; t <= 19; ++t) {
+            o = gov.Update(healthy(2, 12.2), at(t));
+            CHECK(!o.floorDown);
+        }
+        o = gov.Update(healthy(2, 12.2), at(20));
+        CHECK(o.floorDown);
+    }
+
+    // ---- E: unknown signals are not evidence --------------------------------
+    {
+        // qp unknown: pinned-at-floor vetoes the step down.
+        rc::StreamGovernor gov;
+        for (int64_t t = 0; t < 30; ++t) {
+            auto in = healthy(2, -1.0);
+            in.wireMbps = 0.5 * 95.238;
+            const auto o = gov.Update(in, at(t));
+            CHECK(o.qpFloorNow == 12);
+            CHECK(!o.floorDown);
+        }
+        // Fill unknown: neither down nor up.
+        rc::StreamGovernor gov2;
+        for (int64_t t = 0; t < 30; ++t) {
+            auto in = healthy(2, 12.2);
+            in.wireMbps = -1.0;
+            in.ceilingKbps = 0;
+            const auto o = gov2.Update(in, at(t));
+            CHECK(o.qpFloorNow == 12);
+            CHECK(!o.floorDown && !o.floorUp);
+        }
+        // Unknown queue/decode/loss do not veto a down step.
+        auto unknownIn = [&] {
+            auto in = healthy(2, 12.2);
+            in.queueMs = -1.0;
+            in.decodeMs = 0.0;
+            in.decodeBudgetMs = 0.0;
+            in.loss = -1.0;
+            return in;
+        };
+        rc::StreamGovernor gov3;
+        for (int64_t t = 0; t <= 9; ++t) gov3.Update(unknownIn(), at(t));
+        const auto o3 = gov3.Update(unknownIn(), at(10));
+        CHECK(o3.floorDown);
+
+        // NaN qp = unknown; 30 s of low fill does not step down.
+        rc::StreamGovernor gov4;
+        for (int64_t t = 0; t < 30; ++t) {
+            auto in = healthy(2, std::numeric_limits<double>::quiet_NaN());
+            in.wireMbps = 0.5 * 95.238;
+            const auto o = gov4.Update(in, at(t));
+            CHECK(!o.floorDown);
+        }
+        // Out-of-range loss (1.5) reads as unknown: no up, no veto on down.
+        rc::StreamGovernor gov5;
+        for (int64_t t = 0; t <= 9; ++t) {
+            auto in = healthy(2, 12.2);
+            in.loss = 1.5;
+            gov5.Update(in, at(t));
+        }
+        auto badLoss = healthy(2, 12.2);
+        badLoss.loss = 1.5;
+        const auto o5 = gov5.Update(badLoss, at(10));
+        CHECK(!o5.floorUp);
+        CHECK(o5.floorDown);
+    }
+
+    // ---- F: Loop B rate gate ------------------------------------------------
+    {
+        auto openIn = [](double fill, double queue, double enc, double dec, double loss) {
+            rc::StreamGovernorInput in{};
+            in.ceilingKbps = 95238;
+            in.wireMbps = fill * 95.238;
+            in.qp = 12.2;
+            in.queueMs = queue;
+            in.encodeMs = enc;
+            in.encodeBudgetMs = 7.64;
+            in.decodeMs = dec;
+            in.decodeBudgetMs = 10.0;
+            in.loss = loss;
+            in.fps = 72.0;
+            in.nominalFps = 72.0;
+            in.queueBaselineMs = -1.0;
+            in.streamActive = true;
+            in.rungId = 2;
+            return in;
+        };
+        const auto calm = openIn(0.70, 5.0, 2.0, 3.0, 0.0);
+        // Open: 4 s calm, opens at t=5.
+        rc::StreamGovernor gov;
+        for (int64_t t = 0; t <= 4; ++t) {
+            const auto o = gov.Update(calm, at(t));
+            CHECK(!o.rateGateOpen);
+            CHECK(!o.rateGateChanged);
+        }
+        auto o = gov.Update(calm, at(5));
+        CHECK(o.rateGateOpen);
+        CHECK(o.rateGateChanged);
+        o = gov.Update(calm, at(6));
+        CHECK(o.rateGateOpen);
+        CHECK(!o.rateGateChanged);
+
+        // Hysteresis: between the open and the close lines the gate stays where it is
+        // (enc 0.90 of the interval, dec 1.00).
+        o = gov.Update(openIn(0.70, 5.0, 12.5, 14.0, 0.0), at(7));
+        CHECK(o.rateGateOpen);
+        CHECK(!o.rateGateChanged);
+
+        // Close: queue >= 25; re-open needs another 5 s of calm.
+        o = gov.Update(openIn(0.70, 25.0, 2.0, 3.0, 0.0), at(8));
+        CHECK(!o.rateGateOpen);
+        CHECK(o.rateGateChanged);
+        CHECK(std::string_view(o.gateReason) == "queue over budget");
+        for (int64_t t = 9; t <= 13; ++t) gov.Update(calm, at(t));
+        o = gov.Update(calm, at(14));
+        CHECK(o.rateGateOpen);
+
+        // Other close triggers, fresh governors. The Loop B gate reason follows the priority
+        // queue > encoder > decoder > loss > motion; each trigger pins its own attributed
+        // reason with queue / decode / loss held clean so a higher-priority cause cannot win.
+        auto closeOne = [&](const rc::StreamGovernorInput& cin) {
+            rc::StreamGovernor g;
+            for (int64_t t = 0; t <= 5; ++t) g.Update(calm, at(t));
+            CHECK(g.RateGateOpen());
+            const auto co = g.Update(cin, at(6));
+            CHECK(!co.rateGateOpen);
+            CHECK(co.rateGateChanged);
+            return co;
+        };
+        CHECK(std::string_view(closeOne(openIn(0.70, 5.0, 74.0, 3.0, 0.0)).gateReason) == "encoder saturated");  // encode 5.3 intervals: a backlog
+        CHECK(std::string_view(closeOne(openIn(0.70, 5.0, 2.0, 3.0, 0.01)).gateReason) == "loss");  // loss boundary
+        CHECK(std::string_view(closeOne(openIn(0.70, 5.0, 2.0, 17.0, 0.0)).gateReason) == "decoder saturated");  // decode 1.22 intervals: decoder wall
+
+        // Not-open cases.
+        auto staysClosed = [&](const rc::StreamGovernorInput& in) {
+            rc::StreamGovernor g;
+            for (int64_t t = 0; t <= 8; ++t) {
+                const auto x = g.Update(in, at(t));
+                CHECK(!x.rateGateOpen);
+            }
+        };
+        staysClosed(openIn(0.70, -1.0, 2.0, 3.0, 0.0));   // queue unknown
+        staysClosed(openIn(0.81, 5.0, 2.0, 3.0, 0.0));   // fill at/above the 0.80 boundary
+        staysClosed(openIn(0.70, 5.0, 2.0, 3.0, 0.01));  // loss boundary
+        staysClosed(openIn(0.70, 10.0, 2.0, 3.0, 0.0));  // queue at the 10 ms line
+        staysClosed(openIn(0.70, 5.0, 12.5, 3.0, 0.0));  // encode 0.90 of the interval
+        staysClosed(openIn(0.70, 5.0, 2.0, 11.0, 0.0));  // decode 0.79 of the interval
+        {
+            rc::StreamGovernor g;
+            auto in = openIn(0.79, 9.9, 11.5, 9.5, 0.0);  // inside the envelope (0.83 / 0.68)
+            for (int64_t t = 0; t <= 4; ++t) g.Update(in, at(t));
+            CHECK(g.Update(in, at(5)).rateGateOpen);
+        }
+        {
+            // Unknown rate -> unknown utilisation: enc/dec do not veto a calm wire.
+            rc::StreamGovernor g;
+            auto in = openIn(0.70, 5.0, 0.0, 0.0, 0.0);
+            in.fps = 0.0;
+            in.nominalFps = 0.0;
+            for (int64_t t = 0; t <= 4; ++t) g.Update(in, at(t));
+            const auto x = g.Update(in, at(5));
+            CHECK(x.rateGateOpen);
+            CHECK(x.encodeUtil < 0.0);
+            CHECK(x.decodeUtil < 0.0);
+        }
+        {
+            // The same decoder at two rates: 14.1 ms is 1.01 intervals at 72 Hz (no
+            // slack) and 0.56 at 40 fps (plenty). r14 compared the absolute number with
+            // 0.7 x budget and shut the gate on both.
+            auto in = openIn(0.45, 1.5, 2.0, 14.1, 0.0);
+            in.decodeBudgetMs = 16.0;
+            staysClosed(in);
+            in.fps = 40.0;
+            rc::StreamGovernor g;
+            for (int64_t t = 0; t <= 4; ++t) CHECK(!g.Update(in, at(t)).rateGateOpen);
+            CHECK(g.Update(in, at(5)).rateGateOpen);
+        }
+        {
+            // Queue thresholds sit above the device's idle queue once it is known: a
+            // headset idling at 12 ms is 2 ms from calm at queue 14, 28 ms into pressure
+            // at queue 40.
+            auto in = openIn(0.70, 14.0, 2.0, 3.0, 0.0);
+            in.queueBaselineMs = 12.0;
+            rc::StreamGovernor g;
+            for (int64_t t = 0; t <= 4; ++t) g.Update(in, at(t));
+            CHECK(g.Update(in, at(5)).rateGateOpen);
+            in.queueMs = 40.0;
+            const auto co = g.Update(in, at(6));
+            CHECK(!co.rateGateOpen);
+            CHECK(co.rateGateChanged);
+        }
+        // Close conditions unknown do not fire: stay open with queue/loss unknown and no
+        // rate to form a utilisation from.
+        {
+            rc::StreamGovernor g;
+            for (int64_t t = 0; t <= 5; ++t) g.Update(calm, at(t));
+            auto cin = openIn(0.70, -1.0, 0.0, 0.0, -1.0);
+            cin.fps = 0.0;
+            cin.nominalFps = 0.0;
+            const auto co = g.Update(cin, at(6));
+            CHECK(co.rateGateOpen);
+            CHECK(!co.rateGateChanged);
+        }
+        // r16 (T5): fillModeEnabled = false suppresses opening and closes an open gate.
+        {
+            rc::StreamGovernor g;
+            auto off = calm;
+            off.fillModeEnabled = false;
+            for (int64_t t = 0; t <= 10; ++t) {
+                const auto x = g.Update(off, at(t));
+                CHECK(!x.rateGateOpen);
+                CHECK(!x.rateGateChanged);
+            }
+            rc::StreamGovernor g2;
+            for (int64_t t = 0; t <= 5; ++t) g2.Update(calm, at(t));
+            CHECK(g2.RateGateOpen());
+            const auto co = g2.Update(off, at(6));
+            CHECK(!co.rateGateOpen);
+            CHECK(co.rateGateChanged);
+            CHECK(std::string_view(co.gateReason) == "fill mode off");
+        }
+        // r16 (T3): simultaneous Loop A step and Loop B transition keep separate reasons.
+        {
+            rc::StreamGovernor g;
+            auto qBlock = healthy(2, 12.2);
+            qBlock.queueMs = 10.0;  // blocks Loop B (< 10 required) while Loop A stays clean (< 24)
+            for (int64_t t = 0; t <= 4; ++t) CHECK(!g.Update(qBlock, at(t)).rateGateOpen);
+            auto bothCalm = healthy(2, 12.2);
+            for (int64_t t = 5; t <= 9; ++t) {
+                const auto x = g.Update(bothCalm, at(t));
+                CHECK(!x.floorDown && !x.rateGateOpen);
+            }
+            const auto xOpen = g.Update(bothCalm, at(10));
+            CHECK(xOpen.floorDown);
+            CHECK(xOpen.rateGateOpen && xOpen.rateGateChanged);
+            CHECK(std::string_view(xOpen.reason) == "pinned at floor with low fill");
+            CHECK(std::string_view(xOpen.gateReason) == "rate gate calm");
+
+            auto bothPress = healthy(2, 11.2);
+            bothPress.wireMbps = 0.99 * 95.238;
+            bothPress.queueMs = 30.0;  // queue over the 25 ms close line: Loop B closes on queue
+            const auto xClose = g.Update(bothPress, at(11));
+            CHECK(xClose.floorUp);
+            CHECK(!xClose.rateGateOpen && xClose.rateGateChanged);
+            // Loop A reason (fill) stays separate from the Loop B gate reason; in the attribution
+            // priority queue outranks encoder/decoder/loss/motion, so this close is "queue".
+            CHECK(std::string_view(xClose.reason) == "fill above dead band");
+            CHECK(std::string_view(xClose.gateReason) == "queue over budget");
+        }
+    }
+
+    // ---- G: Loop C queue brake line -----------------------------------------
+    {
+        rc::StreamGovernor gov;
+        auto in = healthy(2, 12.2);
+        in.queueBaselineMs = 0.7;
+        auto o = gov.Update(in, at(0));
+        CHECK(std::fabs(o.targetQueueMs - 30.7) < 1e-6);  // Quality: 0.7 + extra 30
+        CHECK(o.targetQueueChanged);
+        o = gov.Update(in, at(1));
+        CHECK(!o.targetQueueChanged);
+        // The baseline is a creeping min-tracker (+0.1 ms/s): sub-step drift is not a
+        // new line. r14 republished (and the sender logged) on every 1e-6 ms of it.
+        in.queueBaselineMs = 0.9;
+        o = gov.Update(in, at(2));
+        CHECK(std::fabs(o.targetQueueMs - 30.7) < 1e-6);
+        CHECK(!o.targetQueueChanged);
+        in.queueBaselineMs = 3.3;  // raw 33.3: 2.6 ms from the published line
+        o = gov.Update(in, at(3));
+        CHECK(std::fabs(o.targetQueueMs - 33.3) < 1e-6);
+        CHECK(o.targetQueueChanged);
+        in.queueBaselineMs = 100.0;
+        o = gov.Update(in, at(4));
+        CHECK(o.targetQueueMs == 60.0);  // clamp upper bound
+        CHECK(o.targetQueueChanged);
+        in.queueBaselineMs = -1.0;
+        o = gov.Update(in, at(5));
+        CHECK(o.targetQueueMs == 0.0);
+        CHECK(!o.targetQueueChanged);
+
+        rc::StreamGovernor g0;
+        auto i0 = healthy(0, 24.2);
+        i0.queueBaselineMs = 0.7;
+        CHECK(std::fabs(g0.Update(i0, at(0)).targetQueueMs - 15.7) < 1e-6);
+        i0.queueBaselineMs = 0.0;  // raw 15.0: inside the dead band, the published line stays
+        CHECK(std::fabs(g0.Update(i0, at(1)).targetQueueMs - 15.7) < 1e-6);
+
+        rc::StreamGovernor g1;
+        auto i1 = healthy(1, 16.2);
+        i1.queueBaselineMs = 0.7;
+        auto o1 = g1.Update(i1, at(0));
+        CHECK(std::fabs(o1.targetQueueMs - 25.7) < 1e-6);
+        // A rung change always clears the dead band: the rung's own headroom moved.
+        i1.rungId = 0;
+        o1 = g1.Update(i1, at(1));
+        CHECK(std::fabs(o1.targetQueueMs - 15.7) < 1e-6);
+        CHECK(o1.targetQueueChanged);
+
+        // Up uses the dynamic brake line: rung 1, baseline 0.7 -> 25.7. Walk the floor
+        // down first (the default has nothing to walk back to), then queue 30 ms.
+        rc::StreamGovernor g2;
+        auto i2 = healthy(1, 16.2);
+        i2.queueBaselineMs = 0.7;
+        for (int64_t t = 0; t <= 10; ++t) g2.Update(i2, at(t));
+        CHECK(g2.Floor() == 15);
+        i2.queueMs = 30.0;
+        auto up = g2.Update(i2, at(11));
+        CHECK(up.floorUp);
+        CHECK(up.qpFloorNow == 16);
+        // Baseline unknown -> the rung default 45 is the line: queue 30 is not pressure.
+        rc::StreamGovernor g3;
+        auto i3 = healthy(1, 16.2);
+        for (int64_t t = 0; t <= 10; ++t) g3.Update(i3, at(t));
+        CHECK(g3.Floor() == 15);
+        i3.queueMs = 30.0;
+        auto hold = g3.Update(i3, at(11));
+        CHECK(!hold.floorUp);
+        CHECK(hold.qpFloorNow == 15);
+    }
+
+    // ---- H: Reset() ----------------------------------------------------------
+    {
+        rc::StreamGovernor gov;
+        for (int64_t t = 0; t <= 20; ++t) gov.Update(healthy(2, double(gov.Floor()) + 0.2), at(t));
+        CHECK(gov.RateGateOpen());
+        CHECK(gov.Floor() < 12);
+        gov.Reset();
+        const auto o = gov.Update(healthy(2, 12.2), at(30));
+        CHECK(o.qpFloorNow == 12);
+        CHECK(o.qpFloor == 0);
+        CHECK(!o.qpFloorChanged);
+        CHECK(!o.rateGateOpen);
+        CHECK(!o.rateGateChanged);
+    }
+    std::printf("stream governor: capped servo, fps-relative gate, brake line dead band\n");
+}
+
+// P1-5 (r33): optional motion-pressure hook on the StreamGovernor. motionPressure is an
+// optional 0..1 signal; the default 0 (what every current caller leaves) keeps the pre-hook
+// governor behavior bit-for-bit. These tests pin the opt-in paths: high motion blocks gate
+// opens and closes an open gate, walks the floor up towards the rung default, sub-threshold /
+// NaN / negative samples behave like 0, and recovery leaves no residual stuck state.
+static void TestStreamGovernorMotionPressure() {
+    constexpr int64_t S = 1'000'000'000LL;
+    const int64_t t0 = 1000 * S;
+    auto at = [&](int64_t t) { return t0 + t * S; };
+
+    // Same easy-link / fast-PC fixture as TestStreamGovernorServo; the extra motion arg is
+    // the only difference.
+    auto healthy = [](int rung, double qp, double motion) {
+        rc::StreamGovernorInput in{};
+        in.ceilingKbps = 95238;
+        in.wireMbps = 0.68 * 95.238;
+        in.qp = qp;
+        in.queueMs = 0.7;
+        in.encodeMs = 3.0;
+        in.encodeBudgetMs = 7.64;
+        in.decodeMs = 5.0;
+        in.decodeBudgetMs = 10.0;
+        in.loss = 0.0;
+        in.fps = 72.0;
+        in.nominalFps = 72.0;
+        in.queueBaselineMs = -1.0;
+        in.streamActive = true;
+        in.rungId = rung;
+        in.motionPressure = motion;
+        return in;
+    };
+
+    // ---- (a) default equivalence: motionPressure left at 0 -----------------------
+    // Golden values mirror the existing TestStreamGovernorServo contract (rung 2): floor 12
+    // at the default, gate opens at t=5, first floor-down at t=10. The motion diagnostic must
+    // stay false and no existing reason/gateReason string may appear.
+    {
+        rc::StreamGovernor gov;
+        for (int64_t t = 0; t <= 10; ++t) {
+            const auto o = gov.Update(healthy(2, 12.2, 0.0), at(t));
+            CHECK(!o.motionPressure);
+            if (t == 0) {
+                CHECK(o.qpFloorNow == 12 && o.qpFloor == 0);
+                CHECK(!o.qpFloorChanged);
+                CHECK(!o.rateGateChanged);
+            }
+            if (t == 5) CHECK(o.rateGateOpen && o.rateGateChanged);
+            if (t == 10) CHECK(o.floorDown && o.qpFloorNow == 11 && o.qpFloor == 11);
+        }
+        // Existing immediate-pressure paths still work unchanged: queue at the brake line
+        // walks the floor back up, with the pre-hook reason string.
+        auto g = gov;  // floor 11, gate open after the calm walk above
+        auto in = healthy(2, 11.2, 0.0);
+        in.queueMs = 60.0;
+        const auto up = g.Update(in, at(11));
+        CHECK(up.floorUp && !up.floorDown);
+        CHECK(up.qpFloorNow == 12 && up.qpFloorPrev == 11);
+        CHECK(std::string_view(up.reason) == "queue at brake line");
+
+        // Loss pressure and the decode-over-budget hold keep their pre-hook behavior.
+        rc::StreamGovernor g2;
+        for (int64_t t = 0; t <= 10; ++t) g2.Update(healthy(2, 12.2, 0.0), at(t));
+        auto loss = healthy(2, 11.2, 0.0);
+        loss.loss = 0.03;
+        CHECK(g2.Update(loss, at(11)).floorUp);
+        rc::StreamGovernor g3;
+        for (int64_t t = 0; t <= 10; ++t) g3.Update(healthy(2, 12.2, 0.0), at(t));
+        auto dec = healthy(2, 11.2, 0.0);
+        dec.decodeMs = 11.0;
+        CHECK(!g3.Update(dec, at(11)).floorUp);  // 1-tick spike: 2 s hold
+        CHECK(!g3.Update(dec, at(12)).floorUp);
+        CHECK(g3.Update(dec, at(13)).floorUp);
+    }
+
+    // ---- (b) high motion (0.9): gate blocked, open gate closes, floor up ----------
+    // D2 hysteresis: on-threshold samples must hold kMotionPressureHoldNs (2 s) before pressure
+    // latches; the first two high-motion ticks are treated like calm.
+    {
+        // Otherwise-calm wire: the gate never opens while motion is high; diagnostic latches
+        // after the 2 s hold.
+        rc::StreamGovernor g;
+        for (int64_t t = 0; t <= 8; ++t) {
+            const auto o = g.Update(healthy(2, 12.2, 0.9), at(t));
+            CHECK(!o.rateGateOpen);
+            CHECK(!o.rateGateChanged);
+            if (t < 2) CHECK(!o.motionPressure);
+            else CHECK(o.motionPressure);
+        }
+
+        // Gate already open: motion holds 2 s, then the gate closes; motion-specific reason.
+        rc::StreamGovernor g2;
+        for (int64_t t = 0; t <= 5; ++t) g2.Update(healthy(2, 12.2, 0.0), at(t));
+        CHECK(g2.RateGateOpen());
+        CHECK(g2.Update(healthy(2, 12.2, 0.9), at(6)).rateGateOpen);
+        CHECK(g2.Update(healthy(2, 12.2, 0.9), at(7)).rateGateOpen);
+        const auto close = g2.Update(healthy(2, 12.2, 0.9), at(8));
+        CHECK(!close.rateGateOpen);
+        CHECK(close.rateGateChanged);
+        CHECK(std::string_view(close.gateReason) == "motion");
+        CHECK(std::string_view(close.reason) == "motion");
+
+        // Floor: step down first (12 -> 11), then two motion ticks walk it back up to the
+        // rung default; no down step is added, and it never passes the default.
+        rc::StreamGovernor g3;
+        for (int64_t t = 0; t <= 10; ++t) g3.Update(healthy(2, 12.2, 0.0), at(t));
+        CHECK(g3.Floor() == 11);
+        CHECK(!g3.Update(healthy(2, 11.2, 0.9), at(11)).floorUp);
+        CHECK(!g3.Update(healthy(2, 11.2, 0.9), at(12)).floorUp);
+        const auto up = g3.Update(healthy(2, 11.2, 0.9), at(13));
+        CHECK(up.floorUp && !up.floorDown);
+        CHECK(up.qpFloorNow == 12 && up.qpFloorPrev == 11);
+        CHECK(up.qpFloor == 0);  // back at the rung default = no override
+        CHECK(std::string_view(up.reason) == "motion pressure");
+
+        // At the default the motion pressure is a no-op, exactly like fill/queue/loss at cap.
+        rc::StreamGovernor g4;
+        g4.Update(healthy(2, 12.2, 0.0), at(0));
+        const auto noop = g4.Update(healthy(2, 12.2, 0.9), at(1));
+        CHECK(!noop.floorUp && !noop.qpFloorChanged);
+        CHECK(noop.qpFloorNow == 12 && noop.qpFloor == 0);
+
+        // PreserveMotionQuality: the motion signal stays diagnostic only - it never floors up
+        // or vetoes the open gate, even after the hold has latched the diagnostic.
+        rc::StreamGovernor gq;
+        for (int64_t t = 0; t <= 10; ++t) gq.Update(healthy(2, 12.2, 0.0), at(t));
+        CHECK(gq.RateGateOpen());
+        auto quietMotion = healthy(2, 11.2, 0.9);
+        quietMotion.motionPolicy = rc::MotionPressurePolicy::PreserveMotionQuality;
+        gq.Update(quietMotion, at(11));
+        gq.Update(quietMotion, at(12));
+        const auto qm = gq.Update(quietMotion, at(13));
+        CHECK(qm.motionPressure);
+        CHECK(!qm.floorUp && !qm.qpFloorChanged);
+        CHECK(gq.Floor() == 11);
+        CHECK(qm.rateGateOpen);
+    }
+
+    // ---- (c) sub-threshold / NaN / negative: identical to the default 0 -----------
+    {
+        const double samples[] = {0.0, 0.3, 0.64, -1.0, -0.65, 1.5,
+                                  std::numeric_limits<double>::quiet_NaN()};
+        for (double v : samples) {
+            // Closed gate: sub-threshold motion must not veto the calm open (t=5, like 0).
+            rc::StreamGovernor g;
+            for (int64_t t = 0; t <= 5; ++t) {
+                const auto o = g.Update(healthy(2, 12.2, v), at(t));
+                CHECK(!o.motionPressure);
+                if (t == 5) CHECK(o.rateGateOpen && o.rateGateChanged);
+            }
+            // Open gate: sub-threshold motion must not close it.
+            rc::StreamGovernor g2;
+            for (int64_t t = 0; t <= 5; ++t) g2.Update(healthy(2, 12.2, 0.0), at(t));
+            const auto stay = g2.Update(healthy(2, 12.2, v), at(6));
+            CHECK(stay.rateGateOpen && !stay.rateGateChanged);
+            // Floor: sub-threshold motion must not step the floor up.
+            rc::StreamGovernor g3;
+            for (int64_t t = 0; t <= 10; ++t) g3.Update(healthy(2, 12.2, 0.0), at(t));
+            const auto hold = g3.Update(healthy(2, 11.2, v), at(11));
+            CHECK(!hold.floorUp && g3.Floor() == 11);
+        }
+    }
+
+    // ---- (d) recovery: motion clears, no residual stuck state ---------------------
+    {
+        rc::StreamGovernor gov;
+        for (int64_t t = 0; t <= 10; ++t) gov.Update(healthy(2, 12.2, 0.0), at(t));
+        CHECK(gov.RateGateOpen());
+        CHECK(gov.Floor() == 11);
+        // Motion burst: gate closes, floor walks back up to the rung default.
+        for (int64_t t = 11; t <= 15; ++t) gov.Update(healthy(2, 11.2, 0.9), at(t));
+        CHECK(!gov.RateGateOpen());
+        CHECK(gov.Floor() == 12);
+        // Motion clears: another 5 s calm re-opens the gate; no latch keeps it shut, and no
+        // residual floor-up survives the burst.
+        for (int64_t t = 16; t <= 20; ++t) {
+            const auto o = gov.Update(healthy(2, 12.2, 0.0), at(t));
+            CHECK(!o.rateGateOpen);
+            CHECK(!o.floorUp);
+        }
+        const auto reopen = gov.Update(healthy(2, 12.2, 0.0), at(21));
+        CHECK(reopen.rateGateOpen && reopen.rateGateChanged);
+        CHECK(!reopen.floorUp);
+    }
+
+    std::printf("stream governor: optional motion-pressure hook (P1-5)\n");
+}
+
+
+// AUTO loop B: gate-open plan (PlanEncoderRateGated) contract. The closed-gate
+// arithmetic stays byte-identical to the frozen D-034 plan; the open gate drops
+// the rung to the ladder bottom and sizes VBV on the resulting rateNum.
+static void TestGatedEncoderRatePlan() {
+    rc::EncoderRateTracker tracker;
+    auto settle = [&](double fps) {
+        tracker = {};
+        for (int i = 0; i < 200; ++i) tracker.Observe(1e9 / fps);
+    };
+    auto plain = [&](double nominal, bool desktop, bool startup, uint32_t current,
+                     uint32_t vbvPct, bool fill) {
+        return rc::PlanEncoderRate(100000, nominal, desktop, startup, tracker, current, 100, vbvPct, fill);
+    };
+    auto gated = [&](double nominal, bool desktop, bool startup, uint32_t current,
+                     uint32_t vbvPct, bool fill) {
+        return rc::PlanEncoderRateGated(100000, nominal, desktop, startup, tracker, current,
+                                        100, vbvPct, fill, false);
+    };
+
+    settle(16);
+    const auto off = plain(72.0, false, false, 72000, 200, true);
+    CHECK(off.rateNum == 40000);  // FillFloorRung(72, 200) = 40
+    CHECK(off.budget.maxBitrate == 100'000'000);
+    const uint32_t plainVbv = uint32_t(double(100000) * 1000.0 * 200.0 / 100.0 / 72.0);
+    CHECK(std::abs(int64_t(off.budget.vbvBufferSize) - int64_t(plainVbv)) <= 1);
+
+    const auto g = gated(72.0, false, false, 72000, 200, true);
+    CHECK(g.rateNum == 24000);  // gate open: floor drops to kFpsLadder[0] = 24
+    CHECK(g.budget.maxBitrate == 100'000'000);
+    const uint32_t gatedVbv = uint32_t(double(100000) * 1000.0 * 200.0 / 100.0 / 24.0);
+    CHECK(std::abs(int64_t(g.budget.vbvBufferSize) - int64_t(gatedVbv)) <= 1);
+    CHECK(double(g.budget.maxBitrate) / (double(g.rateNum) / 1000.0) <= double(g.budget.vbvBufferSize) + 1.0);
+
+    // 150% VBV, slow 16: rung 24, VBV follows the rung.
+    const auto g150 = gated(72.0, false, false, 72000, 150, true);
+    CHECK(g150.rateNum == 24000);
+    const uint32_t vbv150 = uint32_t(double(100000) * 1000.0 * 150.0 / 100.0 / 24.0);
+    CHECK(std::abs(int64_t(g150.budget.vbvBufferSize) - int64_t(vbv150)) <= 1);
+    CHECK(double(g150.budget.maxBitrate) / 24.0 <= double(g150.budget.vbvBufferSize) + 1.0);
+
+    // Fill branch off: plans identical (desktop / startup / fill off).
+    settle(16);
+    CHECK(rc::SameRatePlan(plain(72.0, true, false, 72000, 200, true),
+                           gated(72.0, true, false, 72000, 200, true)));
+    CHECK(rc::SameRatePlan(plain(72.0, false, true, 72000, 200, true),
+                           gated(72.0, false, true, 72000, 200, true)));
+    CHECK(rc::SameRatePlan(plain(72.0, false, false, 72000, 200, false),
+                           gated(72.0, false, false, 72000, 200, false)));
+
+    // Slow ~ nominal: rateNum == nominal, the two VBV formulas agree.
+    settle(72);
+    CHECK(rc::SameRatePlan(plain(72.0, false, false, 72000, 200, true),
+                           gated(72.0, false, false, 72000, 200, true)));
+
+    // Old contract non-regression: slow 40 @ nominal 90, 200% VBV -> rung 45,
+    // VBV on the nominal denominator (the TestFillModePlan golden).
+    settle(40);
+    const auto old = plain(90.0, false, false, 90000, 200, true);
+    CHECK(old.rateNum == 45000);
+    const uint32_t oldVbv = uint32_t(double(100000) * 1000.0 * 200.0 / 100.0 / 90.0);
+    CHECK(std::abs(int64_t(old.budget.vbvBufferSize) - int64_t(oldVbv)) <= 1);
+    // r16 (T1): gate open while rung >= FillFloorRung must stay byte-identical to closed gate
+    // (zero VBV churn / reconfigure in B segment). At 72 Hz / 200%, FillFloorRung = 40.
+    settle(40);
+    CHECK(rc::SameRatePlan(plain(72.0, false, false, 72000, 200, true),
+                           gated(72.0, false, false, 72000, 200, true)));
+    settle(54);
+    CHECK(rc::SameRatePlan(plain(72.0, false, false, 72000, 200, true),
+                           gated(72.0, false, false, 72000, 200, true)));
+    // Just below FillFloorRung (72 Hz / 150% -> floor 48, slow 45 -> rung 45): gate activates VBV.
+    settle(45);
+    const auto p150 = plain(72.0, false, false, 72000, 150, true);
+    const auto g150b = gated(72.0, false, false, 72000, 150, true);
+    CHECK(p150.rateNum == 48000);
+    CHECK(g150b.rateNum == 45000);
+    CHECK(!rc::SameRatePlan(p150, g150b));
+    const uint32_t vbv45 = uint32_t(double(100000) * 1000.0 * 150.0 / 100.0 / 45.0);
+    CHECK(std::abs(int64_t(g150b.budget.vbvBufferSize) - int64_t(vbv45)) <= 1);
+    std::printf("gated plan: open floor 24, VBV follows rung only below fill floor; closed gate byte-identical\n");
+}
+
+// r15: the decode budget at the DELIVERED fps (autoscale.h), and "decode-bound" read at
+// that rate (auto_tune.h). Pure helpers the session feeds the governor and its own
+// decode-bound profile step from.
+static void TestGovernorBudgetHelpers() {
+    const double nominalPico = rc::EffectiveDecodeBudgetMs(45, 72.0);  // 1.15 x 13.89 ms
+    CHECK(std::fabs(nominalPico - 15.9722) < 1e-3);
+    // At or above 85% of nominal, with an unknown rate, or above nominal: the nominal
+    // budget stands, so 1 Hz fps jitter can never loosen it.
+    CHECK(rc::EffectiveDecodeBudgetAtFps(45, 72.0, 72.0) == nominalPico);
+    CHECK(rc::EffectiveDecodeBudgetAtFps(45, 72.0, 62.0) == nominalPico);
+    CHECK(rc::EffectiveDecodeBudgetAtFps(45, 72.0, 80.0) == nominalPico);
+    CHECK(rc::EffectiveDecodeBudgetAtFps(45, 72.0, 0.0) == nominalPico);
+    CHECK(rc::EffectiveDecodeBudgetAtFps(45, 72.0, -3.0) == nominalPico);
+    CHECK(rc::EffectiveDecodeBudgetAtFps(45, 72.0, std::numeric_limits<double>::quiet_NaN()) == nominalPico);
+    // Below it the budget follows the measured interval - and never drops under the
+    // nominal one: the measured-rate formula can only relax it.
+    const double slow = rc::EffectiveDecodeBudgetAtFps(45, 72.0, 24.0);
+    CHECK(std::fabs(slow - 17.7778) < 1e-3);  // the 45 fps hint: 0.8 x 1000 / 45
+    CHECK(slow > nominalPico);
+    CHECK(rc::EffectiveDecodeBudgetAtFps(45, 72.0, 12.0) == slow);  // the hint still caps it
+    CHECK(rc::EffectiveDecodeBudgetAtFps(0, 72.0, 24.0) == 20.0);   // no hint: the 20 ms ceiling
+    // No hint at nominal: unchanged, the 1.15 x frame period.
+    CHECK(std::fabs(rc::EffectiveDecodeBudgetAtFps(0, 90.0, 90.0) - 12.7778) < 1e-3);
+    CHECK(std::fabs(rc::EffectiveDecodeBudgetAtFps(0, 90.0, 70.0) - 16.4286) < 1e-3);
+
+    // Decode-bound: at or near the nominal rate it is exactly the old rule.
+    CHECK(rc::DecodeBoundAtDeliveredRate(17.0, 16.0, 72.0, 72.0));
+    CHECK(!rc::DecodeBoundAtDeliveredRate(15.0, 16.0, 72.0, 72.0));
+    CHECK(rc::DecodeBoundAtDeliveredRate(17.0, 16.0, 66.0, 72.0));
+    CHECK(rc::DecodeBoundAtDeliveredRate(17.0, 16.0, 0.0, 72.0));   // unknown rate
+    CHECK(rc::DecodeBoundAtDeliveredRate(17.0, 16.0, 24.0, 0.0));   // unknown nominal
+    CHECK(rc::DecodeBoundAtDeliveredRate(17.0, 16.0, 24.0, std::numeric_limits<double>::quiet_NaN()));
+    CHECK(!rc::DecodeBoundAtDeliveredRate(0.0, 16.0, 24.0, 72.0));    // decode unknown
+    CHECK(!rc::DecodeBoundAtDeliveredRate(17.0, 0.0, 24.0, 72.0));    // no budget
+    // A decoder that fills the delivered interval is still bound, however slow the game.
+    CHECK(rc::DecodeBoundAtDeliveredRate(42.0, 16.0, 24.0, 72.0));
+    // ...and one that keeps up at that interval is not: the rate gate's heavy scene
+    // (24 fps, frames carrying more bits, 18.6 ms of a 41.7 ms interval).
+    CHECK(!rc::DecodeBoundAtDeliveredRate(18.6, 16.0, 24.0, 72.0));
+    std::printf("governor budgets: delivered-fps decode budget, decode-bound at delivered rate\n");
+}
+
+// r15: the device frame cap and the gate-open bucket cap in the encoder rate plan. Both
+// are no-ops at their defaults (0 / a bucket under the cap), so every golden above is
+// untouched.
+static void TestFrameCapAndGateVbvClamp() {
+    rc::EncoderRateTracker tracker;
+    auto settle = [&](double fps) {
+        tracker = {};
+        for (int i = 0; i < 200; ++i) tracker.Observe(1e9 / fps);
+    };
+    // No cap: byte-identical with and without the argument.
+    settle(16);
+    const auto plain = rc::PlanEncoderRateGated(100000, 72.0, false, false, tracker, 72000, 100, 200, true, false);
+    const auto zero = rc::PlanEncoderRateGated(100000, 72.0, false, false, tracker, 72000, 100, 200, true, false, 0);
+    CHECK(rc::SameRatePlan(plain, zero));
+    // 400 KB at rung 24: maxBitrate <= 400 * 8000 * 24 = 76.8 Mbit/s under a 100 ceiling.
+    const auto capped = rc::PlanEncoderRateGated(100000, 72.0, false, false, tracker, 72000, 100, 200, true, false, 400);
+    CHECK(capped.rateNum == 24000);
+    CHECK(capped.budget.maxBitrate == 76'800'000u);
+    CHECK(capped.budget.averageBitrate == 76'800'000u);
+    CHECK(double(capped.budget.maxBitrate) / 24.0 <= 400.0 * 8000.0 + 1.0);
+    // P0-1: whenever maxFrameKb > 0, VBV is unconditionally clamped to 120% of maxFrameKb
+    // (400 KB * 8000 * 1.20 = 3.84 Mbit = 480 KB), eliminating 694-800 KB burst buckets.
+    CHECK(capped.budget.vbvBufferSize == 3'840'000u);
+    CHECK(capped.requestedKbps == 100000);                             // the ceiling is still what is asked for
+    const auto capped200 = rc::PlanEncoderRateGated(200000, 72.0, false, false, tracker, 72000, 100, 200, true, false, 400);
+    CHECK(capped200.budget.maxBitrate == 76'800'000u);
+    CHECK(capped200.budget.vbvBufferSize == 3'840'000u);
+    // The closed gate takes the same cap (it applies at any rung), and it never binds
+    // while every frame's share already fits: rung 40 at a 100 ceiling is 250 KB.
+    const auto closed = rc::PlanEncoderRate(100000, 72.0, false, false, tracker, 72000, 100, 200, true, false, 400);
+    CHECK(closed.rateNum == 40000);
+    CHECK(closed.budget.maxBitrate == 100'000'000u);
+    settle(72);
+    const auto nominalCapped =
+        rc::PlanEncoderRate(100000, 72.0, false, false, tracker, 72000, 100, 200, true, false, 400);
+    CHECK(rc::SameRatePlan(nominalCapped, rc::PlanEncoderRate(100000, 72.0, false, false, tracker, 72000, 100, 200, true)));
+
+    // Gate-open bucket cap: 500 Mbps at rung 24 is a 41.7 Mbit bucket (5.2 MB, past the
+    // transport's ~2.77 MB per frame). It is held at 2.5 MB and the rate to what fits in
+    // it, so per-frame budget <= bucket still holds.
+    settle(16);
+    const auto wide = rc::PlanEncoderRateGated(500000, 72.0, false, false, tracker, 72000, 100, 200, true, false);
+    CHECK(wide.rateNum == 24000);
+    CHECK(wide.budget.vbvBufferSize == 20'000'000u);
+    CHECK(wide.budget.maxBitrate == 480'000'000u);  // 20 Mbit x 24 fps
+    CHECK(wide.budget.averageBitrate == 480'000'000u);
+    CHECK(double(wide.budget.maxBitrate) / 24.0 <= double(wide.budget.vbvBufferSize) + 1.0);
+    // 200 Mbps at rung 24 is a 16.7 Mbit bucket: under the cap, the plan is unchanged.
+    const auto fits = rc::PlanEncoderRateGated(200000, 72.0, false, false, tracker, 72000, 100, 200, true, false);
+    CHECK(fits.budget.vbvBufferSize == uint32_t(double(200000) * 1000.0 * 200.0 / 100.0 / 24.0));
+    CHECK(fits.budget.maxBitrate == 200'000'000u);
+    // The closed gate never sees the cap.
+    const auto closedWide = rc::PlanEncoderRate(500000, 72.0, false, false, tracker, 72000, 100, 200, true, false);
+    CHECK(closedWide.budget.vbvBufferSize == uint32_t(double(500000) * 1000.0 * 200.0 / 100.0 / 72.0));
+    CHECK(closedWide.budget.maxBitrate == 500'000'000u);
+    std::printf("rate plan: device frame cap and gate-open bucket cap\n");
+}
+
+// r15 device tune cascade (rc/device_tune.h): exact model -> SoC family -> caps -> generic.
+static void TestDeviceTuneCascade() {
+    auto tune = [](const char* model, bool hevc10 = false, bool av1 = false, uint32_t hint = 0) {
+        return rc::ResolveDeviceTune({std::string_view(model), hevc10, av1, hint});
+    };
+    auto is = [](const char* s, const char* want) { return s && std::string_view(s) == want; };
+
+    // The measured row: a PICO 4 reports its retail model number.
+    const auto pico4 = tune("A8110", true, false, 45);
+    CHECK(is(pico4.name, "PICO 4"));
+    CHECK(pico4.level == rc::DeviceTuneLevel::Model);
+    CHECK(pico4.soc == rc::SocFamily::Xr2Gen1);
+    CHECK(pico4.maxFrameKb == 400);
+    CHECK(is(pico4.frameCapFrom, "model"));
+    CHECK(pico4.qpFloorMin == 8);
+    // Case and surrounding text do not matter.
+    CHECK(tune("a8110").maxFrameKb == 400);
+    CHECK(tune("  A8110 ").level == rc::DeviceTuneLevel::Model);
+    // The Pro shares the silicon and is ordered before the plain 4 ("A8110 Pro" contains
+    // "A8110"); it carries no measurement yet, and r16 leaves the Xr2Gen1 family uncapped.
+    const auto pro = tune("A8110 Pro", true);
+    CHECK(is(pro.name, "PICO 4 Pro"));
+    CHECK(pro.soc == rc::SocFamily::Xr2Gen1);
+    CHECK(pro.maxFrameKb == 0);
+    CHECK(is(pro.frameCapFrom, "none"));
+    // Special before general: the Ultra is Gen 2 and is never read as a PICO 4.
+    for (const char* m : {"PICO 4 Ultra", "A9210", "A9211", "pico4ultra"}) {
+        const auto t = tune(m, true, true);
+        CHECK(is(t.name, "PICO 4 Ultra"));
+        CHECK(t.soc == rc::SocFamily::Xr2Gen2);
+        CHECK(t.maxFrameKb == 0);  // Gen 2 decode is not the measured wall: uncapped
+        CHECK(is(t.frameCapFrom, "none"));
+    }
+    // The rest of the table mirrors the headset's RecognizeVrDevice rows (one row per
+    // VrDeviceName(): if a name is added there, it needs a row here).
+    struct Row {
+        const char* model;
+        const char* name;
+        rc::SocFamily soc;
+        uint32_t cap;
+    };
+    const Row rows[] = {
+        {"PICO Neo 2", "PICO Neo 2", rc::SocFamily::LegacyOmx, 0},
+        {"A7B10", "PICO Neo 2", rc::SocFamily::LegacyOmx, 0},
+        {"PICO Neo 3", "PICO Neo 3", rc::SocFamily::Xr2Gen1, 0},
+        {"A6120", "PICO Neo 3", rc::SocFamily::Xr2Gen1, 0},
+        {"PICO 4", "PICO 4", rc::SocFamily::Xr2Gen1, 400},
+        {"Quest 3S", "Quest 3S", rc::SocFamily::Xr2Gen2, 0},
+        {"Quest 3", "Quest 3", rc::SocFamily::Xr2Gen2, 0},
+        {"Eureka", "Quest 3", rc::SocFamily::Xr2Gen2, 0},
+        {"Quest Pro", "Quest Pro", rc::SocFamily::Xr2Gen1, 0},
+        {"Quest 2", "Quest 2", rc::SocFamily::Xr2Gen1, 0},
+        {"Hollywood", "Quest 2", rc::SocFamily::Xr2Gen1, 0},
+        {"Quest", "Quest 1", rc::SocFamily::LegacyOmx, 0},
+        {"Monterey", "Quest 1", rc::SocFamily::LegacyOmx, 0},
+        {"Vive Focus 3", "Vive Focus 3", rc::SocFamily::Xr2Gen1, 0},
+        {"HF7", "Vive Focus 3", rc::SocFamily::Xr2Gen1, 0},
+    };
+    for (const auto& r : rows) {
+        const auto t = tune(r.model, true);
+        if (!is(t.name, r.name) || t.soc != r.soc || t.maxFrameKb != r.cap) {
+            std::printf("device tune mismatch: %s -> %s (cap %u)\n", r.model, t.name, t.maxFrameKb);
+            CHECK(false);
+        }
+        CHECK(t.level == rc::DeviceTuneLevel::Model);
+    }
+    // Unknown model: fall back to what the caps say, then to generic.
+    const auto gen2 = tune("Project Swan", true, true);
+    CHECK(gen2.level == rc::DeviceTuneLevel::Caps);
+    CHECK(gen2.soc == rc::SocFamily::Xr2Gen2);
+    CHECK(gen2.maxFrameKb == 0);
+    CHECK(is(gen2.name, "xr2gen2"));
+    const auto gen1 = tune("Some Future Headset", true, false);
+    CHECK(gen1.level == rc::DeviceTuneLevel::Caps);
+    CHECK(gen1.soc == rc::SocFamily::Xr2Gen1);
+    CHECK(gen1.maxFrameKb == 0);  // r16: Xr2Gen1 family stays uncapped until measured per model/refresh
+    CHECK(is(gen1.frameCapFrom, "none"));
+    // Generic = the behaviour before the cascade: everything zero, whatever the hello.
+    const std::string longModel(200, 'x');
+    for (const char* m : {"", "  ", "\xff\xfe", "YVR", "Play For Dream", longModel.c_str()}) {
+        const auto t = tune(m, false, false, 60);
+        CHECK(t.level == rc::DeviceTuneLevel::Generic);
+        CHECK(t.soc == rc::SocFamily::Unknown);
+        CHECK(t.maxFrameKb == 0);
+        CHECK(t.qpFloorMin == 0);
+        CHECK(is(t.name, "generic"));
+        CHECK(is(t.frameCapFrom, "none"));
+    }
+
+    // Phase 2 Track A: default DeviceIdentity{} strictly resolves to Generic/Unknown/"generic".
+    {
+        const auto def = rc::ResolveDeviceTune(rc::DeviceIdentity{});
+        CHECK(def.level == rc::DeviceTuneLevel::Generic);
+        CHECK(def.soc == rc::SocFamily::Unknown);
+        CHECK(is(def.name, "generic"));
+        CHECK(def.maxFrameKb == 0 && def.qpFloorMin == 0);
+    }
+
+    // Extended SocFamily & InferSocFamily full-branch coverage.
+    CHECK(rc::InferSocFamily({"", true, true, 0, 3552, 3840, 34, rc::DecoderStack::Codec2}) ==
+          rc::SocFamily::Xr2PlusGen2);
+    CHECK(rc::InferSocFamily({"", true, true, 0, 2160, 2160, 34, rc::DecoderStack::Codec2}) ==
+          rc::SocFamily::Xr2Gen2);
+    CHECK(rc::InferSocFamily({"", true, false, 0, 0, 0, 0, rc::DecoderStack::Unknown}) == rc::SocFamily::Xr2Gen1);
+    CHECK(rc::InferSocFamily({"", false, false, 0, 0, 0, 0, rc::DecoderStack::LegacyOmx}) ==
+          rc::SocFamily::LegacyOmx);
+    CHECK(rc::InferSocFamily({"", false, false, 0, 0, 0, 29, rc::DecoderStack::Unknown}) ==
+          rc::SocFamily::LegacyOmx);
+    CHECK(rc::InferSocFamily({"", false, false, 0, 0, 0, 0, rc::DecoderStack::Unknown}) == rc::SocFamily::Unknown);
+    CHECK(rc::InferSocFamily({"", false, false, 0, 0, 0, 30, rc::DecoderStack::Unknown}) == rc::SocFamily::Unknown);
+    CHECK(rc::InferSocFamily({"", false, false, 0, 0, 0, 0, rc::DecoderStack::V4l2}) ==
+          rc::SocFamily::SteamOsArmLinux);
+    CHECK(rc::InferSocFamily({"", false, true, 0, 0, 0, 0, rc::DecoderStack::V4l2}) ==
+          rc::SocFamily::SteamOsArmLinux);
+    CHECK(is(rc::SocName(rc::SocFamily::Xr2PlusGen2), "xr2plusgen2"));
+    CHECK(is(rc::SocName(rc::SocFamily::FlagshipXr3nm), "flagship-xr3nm"));
+    CHECK(is(rc::SocName(rc::SocFamily::SteamOsArmLinux), "steamos-arm-linux"));
+    CHECK(rc::SocMaxFrameKb(rc::SocFamily::Xr2PlusGen2) == 0);
+    CHECK(rc::SocMaxFrameKb(rc::SocFamily::FlagshipXr3nm) == 0);
+    CHECK(rc::SocMaxFrameKb(rc::SocFamily::SteamOsArmLinux) == 0);
+    CHECK(rc::ParseDecoderStack("legacy-omx") == rc::DecoderStack::LegacyOmx);
+    CHECK(rc::ParseDecoderStack("codec2") == rc::DecoderStack::Codec2);
+    CHECK(rc::ParseDecoderStack("v4l2") == rc::DecoderStack::V4l2);
+    CHECK(rc::ParseDecoderStack("unknown") == rc::DecoderStack::Unknown);
+    CHECK(rc::ParseDecoderStack("OMX") == rc::DecoderStack::Unknown);
+    CHECK(is(rc::DecoderStackName(rc::DecoderStack::LegacyOmx), "legacy-omx"));
+    CHECK(is(rc::DecoderStackName(rc::DecoderStack::Codec2), "codec2"));
+    CHECK(is(rc::DecoderStackName(rc::DecoderStack::V4l2), "v4l2"));
+    CHECK(is(rc::DecoderStackName(rc::DecoderStack::Unknown), "unknown"));
+
+    // Matching precedence lock: Ultra -> Enterprise -> Pro -> PICO 4; Quest 3S -> 3 -> Pro/2 -> 1.
+    CHECK(is(tune("PICO 4 Ultra Enterprise", true, true).name, "PICO 4 Ultra"));
+    CHECK(tune("PICO 4 Ultra Enterprise", true, true).soc == rc::SocFamily::Xr2Gen2);
+    for (const char* ent : {"PICO 4 Enterprise", "A8110-E"}) {
+        const auto t = tune(ent, true, false, 45);
+        CHECK(is(t.name, "PICO 4 Enterprise"));
+        CHECK(t.soc == rc::SocFamily::Xr2Gen1);
+        CHECK(t.maxFrameKb == 0 && t.qpFloorMin == 0);
+        const auto p = rc::ResolveCapabilityProfile({ent, true, false, 45});
+        CHECK(p.confidence == 0 && p.maxFrameKb == 0 && p.qpFloorMin == 0 && p.denyAv1 && !p.allowMultiSlice);
+    }
+
+    // Confidence == 2 guard: ONLY PICO 4 carries non-zero maxFrameKb=400, qpFloorMin=8.
+    for (const char* m : {"PICO 4 Pro", "PICO 4 Ultra", "PICO 4 Enterprise", "Quest 2", "Quest 3", "Quest 3S",
+                          "Quest Pro", "Quest 1", "PICO Neo 2", "PICO Neo 3", "Vive Focus 3"}) {
+        const auto p = rc::ResolveCapabilityProfile({m, true, false, 0});
+        CHECK(p.maxFrameKb == 0 && p.qpFloorMin == 0);
+    }
+    {
+        const auto p4 = rc::ResolveCapabilityProfile({"PICO 4", true, false, 45});
+        CHECK(p4.confidence == 2 && p4.maxFrameKb == 400 && p4.qpFloorMin == 8);
+    }
+
+    // Project Swan / PICO Space Pro stay out of kModelRows (Generic/Unknown without caps).
+    for (const char* m : {"Project Swan", "PICO Space Pro"}) {
+        const auto t = tune(m, false, false, 60);
+        CHECK(t.level == rc::DeviceTuneLevel::Generic);
+        CHECK(t.soc == rc::SocFamily::Unknown);
+        CHECK(is(t.name, "generic"));
+    }
+
+    // Layer 3 safety veto: old Hello (no extensions) falsely reporting av1=true on XR2 Gen 1
+    // models (Quest 2 / PICO 4) MUST stay locked to Xr2Gen1 with denyAv1=true.
+    for (const char* m : {"Quest 2", "Hollywood", "PICO 4", "A8110"}) {
+        const rc::DeviceIdentity spoofed{m, true, /*av1=*/true, 0};
+        const auto t = rc::ResolveDeviceTune(spoofed);
+        CHECK(t.level == rc::DeviceTuneLevel::Model);
+        CHECK(t.soc == rc::SocFamily::Xr2Gen1);
+        const auto p = rc::ResolveCapabilityProfile(spoofed);
+        CHECK(p.soc == rc::SocFamily::Xr2Gen1);
+        CHECK(p.denyAv1);
+        CHECK(!rc::AllowAv1ForProfile(p, spoofed.av1));
+    }
+
+    // Panel backfill: verified model panel is never overwritten; unknown model backfills cautiously.
+    {
+        const auto p4 =
+            rc::ResolveCapabilityProfile({"A8110", true, false, 45, 3840, 3840, 29, rc::DecoderStack::LegacyOmx});
+        CHECK(p4.panelW == 2160 && p4.panelH == 2160);
+        const auto unk = rc::ResolveCapabilityProfile(
+            {"Unknown Future HMD", true, true, 0, 3552, 3840, 34, rc::DecoderStack::Codec2});
+        CHECK(unk.soc == rc::SocFamily::Xr2PlusGen2);
+        CHECK(unk.panelW == 3552 && unk.panelH == 3840);
+        CHECK(unk.maxFrameKb == 0 && unk.qpFloorMin == 0);
+    }
+
+    // Unknown legacy device (maxFpsAtMaxRes = 60) keeps sliceCount == 1.
+    CHECK(rcs::ResolveEffectiveSlices(true, false, true, 60u, 200000u, rc::VideoCodec::HEVC) == 1u);
+    CHECK(rcs::ResolveEffectiveSlices(true, false, true, 60u, 200000u, rc::VideoCodec::AV1) == 1u);
+
+    // Phase 2 Track A (P0-1 + P1-1): known Legacy OMX models on old APKs (missing androidSdk /
+    // decoderStack and maxFpsAtMaxRes == 0) backfill LegacyOmx and keep sliceCount == 1.
+    for (const char* m : {"A8110", "monterey"}) {
+        const auto prof = rc::ResolveCapabilityProfile({m, false, false, 0, 0, 0, 0, rc::DecoderStack::Unknown});
+        CHECK(prof.decoderStack == rc::DecoderStack::LegacyOmx);
+        rcs::Settings pc;
+        pc.vrSlicedEncoding = true;
+        pc.vrBitrateMbps = 200;
+        rcs::ClientStreamSettings st;
+        rcs::EncoderCaps enc;
+        enc.h264 = enc.hevc = enc.hevc10 = enc.av1 = enc.av110 = true;
+        rcs::ClientCaps dec;
+        dec.maxFpsAtMaxRes = 0;
+        dec.androidSdk = 0;
+        dec.decoderStack = rc::DecoderStack::Unknown;
+        if (dec.decoderStack == rc::DecoderStack::Unknown && prof.decoderStack == rc::DecoderStack::LegacyOmx) {
+            dec.decoderStack = rc::DecoderStack::LegacyOmx;
+        }
+        const auto built = rcs::BuildVrStreamConfigGuarded(pc, st, rc::VideoCodec::HEVC, false, false, 100,
+                                                           2160, 2160, 72.0f, enc, dec, false);
+        CHECK(built.cfg.sliceCount == 1u);
+    }
+    // Layer 3 veto parity with ApplyClientInfo: Quest 2 spoofing av1=true -> denyAv1;
+    // Quest 1 (monterey) spoofing hevc10=true -> denyHevc10.
+    {
+        const auto q2 = rc::ResolveCapabilityProfile({"Quest 2", true, true, 0});
+        CHECK(q2.denyAv1 && !q2.denyHevc10);
+        rcs::EncoderCaps enc;
+        enc.h264 = enc.hevc = enc.hevc10 = enc.av1 = enc.av110 = true;
+        rcs::ClientCaps dec;
+        dec.hevc = dec.hevc10 = dec.av1 = dec.av110 = true;
+        if (q2.denyAv1) {
+            dec.av1 = false;
+            dec.av110 = false;
+        }
+        CHECK(rcs::ChooseStreamCodec(enc, dec, false, "av1") != rc::VideoCodec::AV1);
+    }
+    {
+        const auto q1 = rc::ResolveCapabilityProfile({"monterey", true, false, 0});
+        CHECK(q1.denyAv1 && q1.denyHevc10);
+        rcs::Settings pc;
+        rcs::ClientStreamSettings st;
+        st.tenBit = true;
+        rcs::EncoderCaps enc;
+        enc.h264 = enc.hevc = enc.hevc10 = true;
+        rcs::ClientCaps dec;
+        dec.hevc = dec.hevc10 = true;
+        if (q1.denyHevc10) dec.hevc10 = false;
+        const auto built = rcs::BuildVrStreamConfigGuarded(pc, st, rc::VideoCodec::HEVC, false, false, 100,
+                                                           1440, 1600, 72.0f, enc, dec, false);
+        CHECK(!built.cfg.tenBit);
+    }
+    std::printf("device tune: model -> soc -> caps -> generic cascade\n");
+}
+
 static void TestWireCeilingBudget() {
     constexpr uint32_t kCeilingKbps = 100000;  // the user's ceiling, wire
     constexpr int kFps = 90;
@@ -6325,6 +8444,29 @@ static void TestAutoTuneProfileFloor() {
         for (int64_t t = 51 * S; t <= 200 * S; t += S)
             if (g.Update(calm, in, t).action == rc::AutoAction::ProfileUp) ups++;
         CHECK(ups == 0);
+    }
+    // 1b. Encode saturation veto: ClimbProfile must NOT climb 1 -> 2 when encodeMs >= 0.85 * encodeBudgetMs
+    //     or when encodeMs is non-finite (matches the 14:31 PICO 4 log: 13.3-16.4 ms @ 72 Hz).
+    {
+        rc::AutoTune g;
+        g.Configure(cfg);
+        rc::AutoTuneInput in;
+        in.profileId = 1;
+        in.dipAtMs = dip(1);
+        rc::BottleneckSignal hot = calm;
+        hot.encodeBudgetMs = 1000.0 / 72.0;  // 13.89 ms
+        hot.encodeMs = 13.3;                 // 95.8% >= 85%
+        for (int64_t t = 0; t <= 40 * S; t += S) {
+            CHECK(g.Update(hot, in, t).action != rc::AutoAction::ProfileUp);
+        }
+        rc::BottleneckSignal nanEnc = calm;
+        nanEnc.encodeBudgetMs = hot.encodeBudgetMs;
+        nanEnc.encodeMs = std::numeric_limits<double>::quiet_NaN();
+        CHECK(g.Update(nanEnc, in, 41 * S).action != rc::AutoAction::ProfileUp);
+        rc::BottleneckSignal cool = calm;
+        cool.encodeBudgetMs = hot.encodeBudgetMs;
+        cool.encodeMs = 10.0;  // 72% < 85%
+        CHECK(g.Update(cool, in, 42 * S).action == rc::AutoAction::ProfileUp);
     }
     // 2. The field machine's revival path: floor 0 (latency-first, the position that
     //    crushed the user's bitrate) on a link that always had room. Nothing but Ok
@@ -7161,6 +9303,273 @@ static void TestFoveaGridAndBudget() {
     pc.foveaPeriphery = rc::bounds::kFoveaPeripheryMin;  // at the floor: stays at the floor
     const auto floorManual = rcs::BuildVrStreamConfig(pc, st, rc::VideoCodec::HEVC, false, false, 100, 2368, 2368, 72.f, 45);
     CHECK(std::fabs(floorManual.cfg.foveaPeriphery - rc::bounds::kFoveaPeripheryMin) < 1e-5f);
+    // r17: externalEyeTracking only shrinks default foveaSize to 0.45 when OSC is actually active.
+    pc.externalEyeTracking = true;
+    pc.foveaSize = 0.0f;
+    st.foveaSize = 0.0f;
+    const auto oscInactive = rcs::BuildVrStreamConfig(pc, st, rc::VideoCodec::HEVC, false, false, 100, 2368, 2368, 72.f, 45, false);
+    const auto oscActive = rcs::BuildVrStreamConfig(pc, st, rc::VideoCodec::HEVC, false, false, 100, 2368, 2368, 72.f, 45, true);
+    CHECK(std::fabs(oscInactive.cfg.foveaSize - rcs::Foveator::kFixedFoveaSize) < 1e-5f);
+    CHECK(std::fabs(oscActive.cfg.foveaSize - rcs::Foveator::kFoveaSize) < 1e-5f);
+    std::printf("ok\n");
+}
+
+// Phase 1 (2026-12-27): CapabilityProfile adapter, 80%/100%/150% ResolutionPlan,
+// 80% Auto zero-double-shrink, 150% pcSsaaDownsample bypass, and ResolveEffectiveSlices.
+static void TestResolutionContract() {
+    std::printf("phase 1 resolution contract & capability adapter: ");
+    const auto pico4 = rc::ResolveCapabilityProfile({"A8110", true, false, 45});
+    CHECK(std::string_view(pico4.name) == "PICO 4");
+    CHECK(pico4.confidence == 2 && pico4.maxFrameKb == 400 && pico4.qpFloorMin == 8);
+    CHECK(pico4.panelW == 2160 && pico4.panelH == 2160 && pico4.safeEncodePxPerSec == 446'054'400ULL);
+    CHECK(pico4.denyAv1 && !pico4.allowMultiSlice);
+
+    const auto pico4Pro = rc::ResolveCapabilityProfile({"A8120", true, false, 45});
+    CHECK(pico4Pro.confidence == 1 && pico4Pro.maxFrameKb == 0 && pico4Pro.qpFloorMin == 0);
+    const auto generic = rc::ResolveCapabilityProfile({});
+    CHECK(std::string_view(generic.name) == "generic" && generic.soc == rc::SocFamily::Unknown &&
+          generic.confidence == 0 && generic.maxFrameKb == 0 && generic.qpFloorMin == 0);
+
+    // PICO 4 100% keeps native 2160x2160; 80% Auto avoids legacy 1216 double-shrink.
+    const auto plan100 = rcs::ComputeResolutionPlan(2160, 2160, 1.0f, 72.0f, pico4.safeEncodePxPerSec, 0.60f, 45);
+    CHECK(plan100.renderW == 2160 && plan100.renderH == 2160);
+    CHECK(plan100.encodeW == 1760 && plan100.encodeH == 1760);
+    CHECK(!plan100.pcSsaaDownsample && plan100.clientUpscale == 1.0f);
+
+    const auto plan80 = rcs::ComputeResolutionPlan(2160, 2160, 0.8f, 72.0f, pico4.safeEncodePxPerSec, 0.60f, 45);
+    CHECK(plan80.renderW == 1728 && plan80.renderH == 1728);
+    CHECK(std::fabs(plan80.autoPeriphery - 1.0f) < 1e-5f);
+    CHECK(plan80.encodeW == 1728 && plan80.encodeH == 1728);
+    CHECK(std::fabs(plan80.clientUpscale - 1.25f) < 1e-5f);
+
+    rcs::Settings pc;
+    rcs::ClientStreamSettings st;
+    st.gazeFoveation = true;
+    const auto built80 = rcs::BuildVrStreamConfig(pc, st, rc::VideoCodec::HEVC, false, false, 100,
+                                                  plan80.renderW, plan80.renderH, 72.0f, 45, false,
+                                                  pico4.safeEncodePxPerSec, false, pico4.allowMultiSlice, false);
+    CHECK(built80.codedEyeWidth == 1728 && built80.cfg.foveatedEyeWidth == 0);
+    CHECK(!rcs::BuildAutoTuneInput(pc, st, built80.cfg).foveaOn);
+
+    // 150% pcSsaaDownsample bypasses geometry foveation even when pc.foveatedEncoding=true.
+    const auto plan150 = rcs::ComputeResolutionPlan(2160, 2160, 1.5f, 72.0f, pico4.safeEncodePxPerSec, 0.60f, 45);
+    CHECK(plan150.pcSsaaDownsample && plan150.encodeW == 1760 && plan150.encodeH == 1760);
+    pc.foveatedEncoding = true;
+    pc.encodeScalePct = 55;
+    const auto built150 = rcs::BuildVrStreamConfig(pc, st, rc::VideoCodec::HEVC, false, false, 100,
+                                                   plan150.renderW, plan150.renderH, 72.0f, 45, false,
+                                                   pico4.safeEncodePxPerSec, false, pico4.allowMultiSlice,
+                                                   plan150.pcSsaaDownsample);
+    CHECK(built150.cfg.foveatedEyeWidth == 0 && built150.cfg.encodeScale < 1.0f);
+
+    // Multi-slice / RPI deterministic gate.
+    CHECK(rcs::ResolveEffectiveSlices(true, true, true, 0u, 200000u, rc::VideoCodec::HEVC) == 1u);
+    CHECK(rcs::ResolveEffectiveSlices(true, false, true, 60u, 200000u, rc::VideoCodec::HEVC) == 1u);
+    CHECK(rcs::ResolveEffectiveSlices(true, false, false, 0u, 200000u, rc::VideoCodec::HEVC) == 1u);
+    CHECK(rcs::ResolveEffectiveSlices(true, false, true, 0u, 200000u, rc::VideoCodec::HEVC) == 4u);
+    CHECK(rcs::ResolveEffectiveSlices(true, false, true, 0u, 200000u, rc::VideoCodec::AV1) == 2u);
+    std::printf("ok\n");
+}
+
+// P1 chain A (2026-12-28): RPI eligibility whitelist, 1:1 auto-tier foveated-flag cleanup,
+// hwFallback vendor-vs-MF-probe semantics. Pure config synthesis - no device or encode session.
+static void TestP1EncoderConfigContract() {
+    std::printf("P1 encoder config: RPI whitelist, auto-1:1 foveated flag, hwFallback: ");
+
+    // ---- ResolveRpiActive truth table ----
+    rcs::EncoderCaps enc;
+    enc.hevcRpi = true;
+    enc.av1Rpi = true;
+    rcs::ClientCaps dec;
+    dec.decoderStack = rc::DecoderStack::Codec2;
+    dec.androidSdk = 34;
+    CHECK(!rcs::ResolveRpiActive(enc, dec, rc::VideoCodec::H264));
+    CHECK(rcs::ResolveRpiActive(enc, dec, rc::VideoCodec::HEVC));
+    CHECK(rcs::ResolveRpiActive(enc, dec, rc::VideoCodec::AV1));
+    dec.decoderStack = rc::DecoderStack::LegacyOmx;
+    CHECK(!rcs::ResolveRpiActive(enc, dec, rc::VideoCodec::HEVC));
+    dec.decoderStack = rc::DecoderStack::Unknown;
+    CHECK(!rcs::ResolveRpiActive(enc, dec, rc::VideoCodec::HEVC));
+    dec.decoderStack = rc::DecoderStack::Codec2;
+    dec.androidSdk = 29;
+    CHECK(!rcs::ResolveRpiActive(enc, dec, rc::VideoCodec::HEVC));
+    dec.androidSdk = 30;
+    // Per-codec isolation: the HEVC capability must not authorize AV1 RPI and vice versa.
+    enc.hevcRpi = true;
+    enc.av1Rpi = false;
+    CHECK(rcs::ResolveRpiActive(enc, dec, rc::VideoCodec::HEVC));
+    CHECK(!rcs::ResolveRpiActive(enc, dec, rc::VideoCodec::AV1));
+    enc.hevcRpi = false;
+    enc.av1Rpi = true;
+    CHECK(!rcs::ResolveRpiActive(enc, dec, rc::VideoCodec::HEVC));
+    CHECK(rcs::ResolveRpiActive(enc, dec, rc::VideoCodec::AV1));
+    enc.hevcRpi = true;
+    enc.av1Rpi = true;
+
+    // ---- Guarded builder: RPI eligible -> single slice; legacy cohort -> multi-slice ----
+    rcs::Settings pc;
+    pc.vrSlicedEncoding = true;
+    rcs::ClientStreamSettings st;
+    st.eyesTracked = true;
+    rcs::EncoderCaps encFull;
+    encFull.h264 = encFull.hevc = encFull.av1 = true;
+    encFull.hevcRpi = true;
+    encFull.av1Rpi = true;
+    rcs::ClientCaps decCodec2;
+    decCodec2.decoderStack = rc::DecoderStack::Codec2;
+    decCodec2.androidSdk = 34;
+    const auto rpiHevc = rcs::BuildVrStreamConfigGuarded(pc, st, rc::VideoCodec::HEVC, false, false, 100,
+                                                         1664, 1728, 72.f, encFull, decCodec2);
+    CHECK(rpiHevc.cfg.sliceCount == 1u);
+    const auto rpiAv1 = rcs::BuildVrStreamConfigGuarded(pc, st, rc::VideoCodec::AV1, false, false, 100,
+                                                        1664, 1728, 72.f, encFull, decCodec2);
+    CHECK(rpiAv1.cfg.sliceCount == 1u);
+
+    rcs::EncoderCaps encNoRpi = encFull;
+    encNoRpi.hevcRpi = false;
+    encNoRpi.av1Rpi = false;
+    const auto legacyHevc = rcs::BuildVrStreamConfigGuarded(pc, st, rc::VideoCodec::HEVC, false, false, 100,
+                                                            1664, 1728, 72.f, encNoRpi, decCodec2);
+    CHECK(legacyHevc.cfg.sliceCount == 4u);
+    const auto legacyAv1 = rcs::BuildVrStreamConfigGuarded(pc, st, rc::VideoCodec::AV1, false, false, 100,
+                                                           1664, 1728, 72.f, encNoRpi, decCodec2);
+    CHECK(legacyAv1.cfg.sliceCount == 2u);
+    rcs::ClientCaps decUnknown = decCodec2;
+    decUnknown.decoderStack = rc::DecoderStack::Unknown;
+    const auto unknownStack = rcs::BuildVrStreamConfigGuarded(pc, st, rc::VideoCodec::HEVC, false, false, 100,
+                                                              1664, 1728, 72.f, encFull, decUnknown);
+    CHECK(unknownStack.cfg.sliceCount == 4u);
+
+    // ---- P1-2: 1:1 auto tier drops the residual foveated flag ----
+    rcs::Settings pcFov;
+    pcFov.foveatedEncoding = true;
+    rcs::ClientStreamSettings stFov;
+    stFov.eyesTracked = true;
+    // Large pixel budget: AutoPeripheryForResolution returns 1.0f (no squeeze).
+    const uint64_t safePx = 2'000'000'000ULL;
+    const auto auto11 = rcs::BuildVrStreamConfig(pcFov, stFov, rc::VideoCodec::HEVC, false, false, 100,
+                                                 1664, 1728, 72.f, 0, false, safePx);
+    CHECK(auto11.cfg.foveated == false);
+    CHECK(auto11.cfg.foveatedEyeWidth == 0 && auto11.cfg.foveatedEyeHeight == 0);
+    // Squeeze path: manual periphery 0.6 keeps the lens QP map.
+    rcs::ClientStreamSettings stManual = stFov;
+    stManual.foveaPeriphery = 0.6f;
+    const auto manualSqueeze = rcs::BuildVrStreamConfig(pcFov, stManual, rc::VideoCodec::HEVC, false, false, 100,
+                                                        1664, 1728, 72.f, 0, false, 0);
+    CHECK(manualSqueeze.cfg.foveated == true);
+    CHECK(manualSqueeze.cfg.foveatedEyeWidth > 0);
+    // D3: a manual 1:1 periphery skips the squeeze like the auto 1:1 tier.
+    rcs::ClientStreamSettings stManual11 = stFov;
+    stManual11.foveaPeriphery = 1.0f;
+    const auto manual11 = rcs::BuildVrStreamConfig(pcFov, stManual11, rc::VideoCodec::HEVC, false, false, 100,
+                                                   1664, 1728, 72.f, 0, false, 0);
+    CHECK(manual11.cfg.foveated == false);
+    CHECK(manual11.cfg.foveatedEyeWidth == 0 && manual11.cfg.foveatedEyeHeight == 0);
+    // Squeeze path: decode-bound auto tier (safeEncodePxPerSec=0 -> AutoPeriphery 0.50).
+    const auto autoSqueeze = rcs::BuildVrStreamConfig(pcFov, stFov, rc::VideoCodec::HEVC, false, false, 100,
+                                                        1664, 1728, 72.f, 0, false, 0);
+    CHECK(autoSqueeze.cfg.foveated == true);
+    // pcSsaaDownsample bypass still clears the flag.
+    const auto ssaa = rcs::BuildVrStreamConfig(pcFov, stFov, rc::VideoCodec::HEVC, false, false, 100,
+                                                1664, 1728, 72.f, 0, false, 0, false, true, true);
+    CHECK(ssaa.cfg.foveated == false);
+
+    // ---- ResolveHwFallback truth table ----
+    CHECK(!rcs::ResolveHwFallback(true, true));
+    CHECK(rcs::ResolveHwFallback(true, false));
+    CHECK(!rcs::ResolveHwFallback(false, true));
+    CHECK(!rcs::ResolveHwFallback(false, false));
+
+    std::printf("ok\n");
+}
+
+// Phase 1 (P0-1 & P0-2): unconditional maxFrameKb VBV cap across nominal/mid/gateActive rungs
+// and kRungHoldNs anti-oscillation hold when newFrame >= oldFrame.
+static void TestFpsLadderHysteresisAndVbvCap() {
+    std::printf("phase 1 fps ladder hysteresis & vbv cap: ");
+    rc::EncoderRateTracker tracker;
+    auto settle = [&](double fps) {
+        tracker = {};
+        for (int i = 0; i < 200; ++i) tracker.Observe(1e9 / fps);
+    };
+    auto checkCapped = [](const rc::EncoderRatePlan& p) {
+        CHECK(p.budget.vbvBufferSize <= 4'000'000u);
+        const double fps = double(p.rateNum) / 1000.0;
+        CHECK(double(p.budget.maxBitrate) / fps <= double(p.budget.vbvBufferSize) + 1.0);
+    };
+    settle(72.0);
+    checkCapped(rc::PlanEncoderRate(200000, 72.0, false, false, tracker, 72000, 100, 200, true, false, 400));
+    settle(48.0);
+    checkCapped(rc::PlanEncoderRateGated(150000, 72.0, false, false, tracker, 48000, 100, 200, true, false, 400));
+    settle(30.0);
+    const auto p30 = rc::PlanEncoderRateGated(200000, 72.0, false, false, tracker, 30000, 100, 200, true, false, 400);
+    CHECK(p30.rateNum == 30000u);  // below FillFloorRung(72,200)==40 -> gateActive == true
+    checkCapped(p30);
+
+    // 45 <-> 54 <-> 48 jitter under maxFrameKb=400 (newFrame == oldFrame): held by kRungHoldNs,
+    // and changing pending target resets the 4 s timer.
+    rc::EncoderRateState state;
+    settle(45.0);
+    const auto r45 = rc::PlanEncoderRate(200000, 72.0, false, false, tracker, 45000, 100, 200, true, false, 400);
+    settle(54.0);
+    const auto r54 = rc::PlanEncoderRate(200000, 72.0, false, false, tracker, 54000, 100, 200, true, false, 400);
+    settle(48.0);
+    const auto r48 = rc::PlanEncoderRate(200000, 72.0, false, false, tracker, 48000, 100, 200, true, false, 400);
+    state.applied = r45;
+    state.lastAttemptNs = 1'000'000'000LL;
+    CHECK(!state.ShouldAttempt(r54, 3'000'000'000LL));   // arms pending 54 at t=3s
+    CHECK(!state.ShouldAttempt(r54, 6'000'000'000LL));   // 3s < 4s hold
+    CHECK(!state.ShouldAttempt(r48, 6'500'000'000LL));   // target changed to 48 -> resets timer
+    CHECK(!state.ShouldAttempt(r48, 10'000'000'000LL));  // 3.5s < 4s hold
+    CHECK(state.ShouldAttempt(r48, 10'600'000'000LL));   // 4.1s >= 4s hold -> fires
+
+    // newFrame < oldFrame (PICO 4 60->72 recovery) passes immediately after kRateRetryNs.
+    settle(60.0);
+    const auto r60 = rc::PlanEncoderRate(200000, 72.0, false, false, tracker, 60000, 100, 200, true, false, 400);
+    settle(72.0);
+    const auto r72 = rc::PlanEncoderRate(200000, 72.0, false, false, tracker, 72000, 100, 200, true, false, 400);
+    state = {};
+    state.applied = r60;
+    state.lastAttemptNs = 1'000'000'000LL;
+    CHECK(state.ShouldAttempt(r72, 2'100'000'000LL));
+    std::printf("ok\n");
+}
+
+// Phase 1 (P0-3): 8-unit (32 px) fast foreground object survives JudgeMotionField +
+// CleanMotionOutliers without 4-unit truncation, while alternating high-freq noise is rejected.
+static void TestMotionFieldFastForegroundPreserved() {
+    std::printf("phase 1 motion field fast foreground & noise guard: ");
+    constexpr int w = 12, h = 6;
+    std::vector<int8_t> grid(size_t(w) * size_t(h) * 2, 0);
+    // Coherent 4x4 fast foreground object (8 units = 32 px) in left eye + scattered noise.
+    for (int y = 1; y < 5; ++y) {
+        for (int x = 1; x < 5; ++x) {
+            const size_t b = size_t(y) * size_t(w) + size_t(x);
+            grid[b * 2] = 8;
+            grid[b * 2 + 1] = 0;
+        }
+    }
+    // Add 10 scattered noise blocks in right eye (not enough to swamp supported*2).
+    for (int i = 0; i < 10; ++i) {
+        const size_t b = size_t(i % h) * size_t(w) + size_t(6 + (i % 6));
+        grid[b * 2] = (i & 1) ? 5 : -5;
+        grid[b * 2 + 1] = (i & 2) ? 4 : -4;
+    }
+    auto g = rc::JudgeMotionField(grid, w, h);
+    CHECK(g.worth);
+    rc::CleanMotionOutliers(grid, w, h);
+    const size_t center = size_t(2) * size_t(w) + size_t(2);
+    CHECK(grid[center * 2] == 8 && grid[center * 2 + 1] == 0);  // NOT clamped to 4 units!
+
+    // Alternating high-frequency noise on still text must still be rejected.
+    std::vector<int8_t> alt(size_t(w) * size_t(h) * 2, 0);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const size_t b = size_t(y) * size_t(w) + size_t(x);
+            alt[b * 2] = ((x + y) & 1) ? 3 : -3;
+        }
+    }
+    CHECK(!rc::JudgeMotionField(alt, w, h).worth);
     std::printf("ok\n");
 }
 
@@ -9533,12 +11942,14 @@ static void TestLatencyQualityAuditRegressions() {
     CHECK(rcs::PaceWireRateKbps(100'000, 5, std::numeric_limits<double>::quiet_NaN()) == 108'000);
     CHECK(rcs::PaceWireRateKbps(100'000, 5, 5.0) == 135'000);
 
-    // 2. NVENC reference-picture invalidation stays enabled when slicing is suppressed (e.g. dual-NVENC split).
-    CHECK(rcs::NvencCanUseRefInvalidation(rc::VideoCodec::HEVC, /*useSlices=*/false, /*driverSupportsRpi=*/true));
-    CHECK(rcs::NvencCanUseRefInvalidation(rc::VideoCodec::AV1, /*useSlices=*/false, /*driverSupportsRpi=*/true));
-    CHECK(!rcs::NvencCanUseRefInvalidation(rc::VideoCodec::HEVC, /*useSlices=*/true, /*driverSupportsRpi=*/true));
-    CHECK(!rcs::NvencCanUseRefInvalidation(rc::VideoCodec::H264, /*useSlices=*/false, /*driverSupportsRpi=*/true));
-    CHECK(!rcs::NvencCanUseRefInvalidation(rc::VideoCodec::HEVC, /*useSlices=*/false, /*driverSupportsRpi=*/false));
+    // 2. NVENC reference-picture invalidation: gated by codec, multi-slice, split-frame and the
+    // driver RPI capability. Split-frame dual-NVENC is held off RPI until a real-device A/B.
+    CHECK(rcs::NvencCanUseRefInvalidation(rc::VideoCodec::HEVC, /*useSlices=*/false, /*splitFrame=*/false, /*driverSupportsRpi=*/true));
+    CHECK(rcs::NvencCanUseRefInvalidation(rc::VideoCodec::AV1, /*useSlices=*/false, /*splitFrame=*/false, /*driverSupportsRpi=*/true));
+    CHECK(!rcs::NvencCanUseRefInvalidation(rc::VideoCodec::HEVC, /*useSlices=*/true, /*splitFrame=*/false, /*driverSupportsRpi=*/true));
+    CHECK(!rcs::NvencCanUseRefInvalidation(rc::VideoCodec::HEVC, /*useSlices=*/false, /*splitFrame=*/true, /*driverSupportsRpi=*/true));
+    CHECK(!rcs::NvencCanUseRefInvalidation(rc::VideoCodec::H264, /*useSlices=*/false, /*splitFrame=*/false, /*driverSupportsRpi=*/true));
+    CHECK(!rcs::NvencCanUseRefInvalidation(rc::VideoCodec::HEVC, /*useSlices=*/false, /*splitFrame=*/false, /*driverSupportsRpi=*/false));
     std::printf("latency/quality audit regressions (PaceWireRateKbps, NvencCanUseRefInvalidation): ok\n");
 }
 
@@ -9707,9 +12118,9 @@ static void TestTransportRobustReassembly() {
     {
         std::vector<ReceivedFrame> done;
         VideoReassembler r([&](ReceivedFrame&& f) { done.push_back(std::move(f)); });
-        auto ten = RFrag(1, VideoCodec::HEVC, 0, 0, 10, 0, 1, 4, {0, 0});
+        auto ten = RFrag(1, VideoCodec::HEVC, 0, 0, 10, 0, 1, 2, {0, 0});
         auto eleven = RFrag(1, VideoCodec::HEVC, 0, 0, 11, 0, 2, 4, {0, 0});
-        auto twelve = RFrag(1, VideoCodec::HEVC, 0, 0, 12, 0, 1, 4, {0, 0});
+        auto twelve = RFrag(1, VideoCodec::HEVC, 0, 0, 12, 0, 1, 2, {0, 0});
         r.HandleFragment(ten.data(), ten.size());
         r.HandleFragment(eleven.data(), eleven.size());
         r.Expire(NowNs() + 1'000'000'000LL, 1);
@@ -9738,6 +12149,243 @@ static void TestTransportRobustReassembly() {
     }
 
     std::printf("A45 reassembly: no double-unlock/zombie/underflow, bounds hold, framesLost counted once\n");
+}
+
+static void TestRound14ReassemblyHardening() {
+    // P0-3: a non-uniform promotion must not copy a zeroed tail (abandoned tail geometry)
+    // and then complete with totalBytes == frameSize. fragmentCount=4, frameSize=2900:
+    // tail(3, 600) -> frag0(800, tailOffset 2400, 600>500 -> tail abandoned) -> frag1(700,
+    // nonUniform) -> frag2(900).
+    {
+        std::vector<ReceivedFrame> done;
+        VideoReassembler r([&](ReceivedFrame&& f) { done.push_back(std::move(f)); });
+        auto f3 = RFrag(1, VideoCodec::HEVC, 0, 0, 1, 3, 4, 2900, std::vector<uint8_t>(600, 0x33));
+        r.HandleFragment(f3.data(), f3.size());
+        auto f0 = RFrag(1, VideoCodec::HEVC, 0, 0, 1, 0, 4, 2900, std::vector<uint8_t>(800, 0x40));
+        r.HandleFragment(f0.data(), f0.size());
+        auto f1 = RFrag(1, VideoCodec::HEVC, 0, 0, 1, 1, 4, 2900, std::vector<uint8_t>(700, 0x41));
+        r.HandleFragment(f1.data(), f1.size());
+        auto f2 = RFrag(1, VideoCodec::HEVC, 0, 0, 1, 2, 4, 2900, std::vector<uint8_t>(900, 0x42));
+        r.HandleFragment(f2.data(), f2.size());
+        CHECK(done.empty());  // never delivered: the tail bytes are not real
+    }
+    // P0-1: Expire()/TryComplete() sort must be a strict weak ordering when pending frame
+    // indices span the 32-bit half-space (no UB, deterministic oldest-first order).
+    {
+        VideoReassembler r([](ReceivedFrame&&) {});
+        for (uint32_t fi : {0u, 0x60000000u, 0xC0000000u, 0x80000000u}) {
+            auto f = RFrag(1, VideoCodec::HEVC, 0, 0, fi, 0, 2, 8, {0, 0});
+            r.HandleFragment(f.data(), f.size());
+        }
+        r.Expire(NowNs() + 1'000'000'000LL, 1);
+        const auto s = r.TakeStats();
+        // Round 15: `framesLost > 0` was vacuously true - the first MarkLost always counts
+        // because m_hasCountedFrame starts false, so the assertion held whatever order the
+        // sort produced. anchor == 0 here (nothing counted, nothing completed), so the correct
+        // order is ascending unsigned distance from 0: 0, 0x60000000, 0x80000000,
+        // 0xC0000000. Each is FrameNewer than the previous watermark, so all four count.
+        // Any other order lets the watermark skip one: e.g. counting 0x80000000 first makes
+        // MarkLost(0) and MarkLost(0x60000000) look already-counted and framesLost drops
+        // to 2. (The old `int32_t(a.index - b.index) < 0` comparator is contradictory on
+        // this very set - 0 vs 0x80000000 compares BOTH ways - which is the std::sort UB
+        // P0-1 was about.)
+        CHECK(s.framesLost == 4);
+        CHECK(s.framesComplete == 0);
+        CHECK(s.packetsDropped == 0);
+    }
+    // P0-1 (Expire, watermark anchor) - Round 15: this is the block that actually has
+    // red->green power over the Expire comparator.
+    //
+    // History correction: the pre-fix comparator was `return a.index < b.index;` (plain
+    // ascending uint32_t), NOT the `int32_t(a.index - b.index) < 0` that the comment at
+    // video_transport.cpp:867-869 and the round-14 notes describe. Raw ascending IS a valid
+    // strict total order, so there was no std::sort UB; the real defect is that raw ascending
+    // ignores the anchor, and MarkLost's single loss watermark then skips frames. The fixed
+    // comparator sorts by unsigned distance from the anchor instead.
+    //
+    // The two orders only differ when the pending set straddles the anchor in RAW value, and
+    // even then the watermark hides the difference unless the straddle is wide. Anchor
+    // 0xC0000000 with pending {0x10000000, 0xE0000000} is such a case - both are FrameNewer
+    // than the anchor, so both must be counted:
+    //   fixed, ascending (index - anchor): 0xE0000000 (0x20000000), 0x10000000 (0x50000000)
+    //     -> MarkLost(0xE0000000) counts, then 0x10000000 - 0xE0000000 = 0x30000000 is still
+    //        FrameNewer, so it counts too                     => framesLost == 2
+    //   pre-fix, raw ascending:            0x10000000, 0xE0000000
+    //     -> MarkLost(0x10000000) counts and moves the watermark to 0x10000000, then
+    //        0xE0000000 - 0x10000000 = 0xD0000000 is NOT FrameNewer => silently skipped
+    //                                                                => framesLost == 1
+    {
+        VideoReassembler r([](ReceivedFrame&&) {});
+        // Expire (do NOT complete) a seed frame so m_hasCountedFrame/m_lastCountedFrame become
+        // the Expire anchor - a different branch of the anchor expression than the anchor == 0
+        // block above. Completing a frame instead would set m_hasComplete, and then
+        // HandleFragment's stale entry gate (video_transport.cpp:472) would reject every index
+        // that is not FrameNewer than the watermark, confining the pending set to a half-space
+        // where raw ascending and anchor ascending coincide.
+        auto seed = RFrag(1, VideoCodec::HEVC, 0, 0, 0xC0000000u, 0, 2, 8, {0, 0});
+        r.HandleFragment(seed.data(), seed.size());
+        r.Expire(NowNs() + 1'000'000'000LL, 1);
+        CHECK(r.TakeStats().framesLost == 1);  // anchor is now m_lastCountedFrame = 0xC0000000
+        for (uint32_t fi : {0x10000000u, 0xE0000000u}) {
+            auto f = RFrag(1, VideoCodec::HEVC, 0, 0, fi, 0, 2, 8, {0, 0});
+            r.HandleFragment(f.data(), f.size());
+        }
+        r.Expire(NowNs() + 1'000'000'000LL, 1);
+        const auto s = r.TakeStats();
+        CHECK(s.framesLost == 2);     // both straddling frames counted exactly once
+        CHECK(s.fragmentsLost == 2);  // 1 missing fragment each
+        CHECK(s.framesComplete == 0);
+    }
+    // P0-1 (TryComplete side): the stale-pending sort at video_transport.cpp:866-873 had no
+    // coverage at all. Hang three incomplete frames that straddle the 32-bit half-space
+    // BEHIND the frame that is about to complete, then complete it: MarkLost must run
+    // oldest-first so the single loss watermark counts each one exactly once.
+    {
+        std::vector<ReceivedFrame> done;
+        VideoReassembler r([&](ReceivedFrame&& f) { done.push_back(std::move(f)); });
+        // All three satisfy !FrameNewer(p, 0x10) && p != 0x10, i.e. their unsigned distance
+        // behind 0x10 lies in [1, 2^31]:
+        //   0x90000000 -> 0x70000010 (oldest)   0xFFFFFFF0 -> 0x20   0x00000005 -> 0xB
+        for (uint32_t fi : {0x90000000u, 0xFFFFFFF0u, 0x00000005u}) {
+            auto f = RFrag(1, VideoCodec::HEVC, 0, 0, fi, 0, 2, 8, {0, 0});
+            r.HandleFragment(f.data(), f.size());  // 1 of 2 fragments: stays pending
+        }
+        auto complete = RFrag(1, VideoCodec::HEVC, kVideoKeyframe, 0, 0x10, 0, 1, 6,
+                              {0, 0, 'a', 'b', 'c', 'd'});
+        r.HandleFragment(complete.data(), complete.size());
+        CHECK(done.size() == 1);
+        if (done.size() == 1) {
+            CHECK(done[0].frameIndex == 0x10);
+            CHECK(done[0].metadata.empty());
+            CHECK(done[0].bitstream.size() == 4);  // the stale eviction must not corrupt it
+        }
+        const auto s = r.TakeStats();
+        CHECK(s.framesComplete == 1);
+        // Oldest-first: 0x90000000, 0xFFFFFFF0, 0x00000005 - each FrameNewer than the
+        // previous watermark, so all three count. Counting 0xFFFFFFF0 first instead would
+        // make MarkLost(0x90000000) look already-counted and silently drop it.
+        CHECK(s.framesLost == 3);
+        CHECK(s.fragmentsLost == 3);  // 1 missing fragment per stale frame
+    }
+    // P1-3: a frame fragment whose body cannot fit must not allocate a pending assembly
+    // (the flood of len=0 fragments used to allocate 64 x 2.7 MB and then count as lost).
+    {
+        VideoReassembler r([](ReceivedFrame&&) {});
+        for (uint32_t fi = 1; fi <= 80; fi++) {
+            auto f = RFrag(1, VideoCodec::HEVC, 0, 0, fi, 0, 2048, 2048 * kMaxVideoFragmentPayloadLan, {});
+            r.HandleFragment(f.data(), f.size());
+        }
+        r.Expire(NowNs() + 1'000'000'000LL, 1);
+        const auto s = r.TakeStats();
+        CHECK(s.framesLost == 0);  // no zombie assemblies were created
+    }
+    // P0-2: fragment-count overflow for totalPayload near SIZE_MAX must not wrap to 0.
+    {
+        CHECK(VideoFrameWireBytes(1352, size_t(-1) - 10, 5) == 0);
+        CHECK(VideoFrameWireBytes(1352, size_t(-1) - 10, 0) == 0);
+        CHECK(VideoFrameWireBytes(0, 1024, 5) == 0);
+        const size_t smallTotal = 1024;
+        CHECK(VideoFrameWireBytes(1352, smallTotal, 5) ==
+              smallTotal + sizeof(VideoFragmentHeader));  // count 1 -> no parity (group needs >= 2)
+        CHECK(VideoFragmentCountFor(1352, 1352) == 1);
+        CHECK(VideoFragmentCountFor(1352, 1353) == 2);
+        CHECK(VideoFragmentCountFor(1352, size_t(-1)) > kMaxFragmentsPerFrame);
+        // Round 15: the wireBytes assertions above were green before the fix too - the old
+        // `(SIZE_MAX - 10 + 1351) / 1352` wrapped to count == 0, and
+        // VideoFrameWireBytesFromCounts(count == 0) returns 0 as well, so
+        // `VideoFrameWireBytes(1352, SIZE_MAX - 10, 5) == 0` could not fail either way.
+        // The real P0-2 crash lives in SendFrame: count == 0 slipped past
+        // `count > kMaxFragmentsPerFrame` and reached `m_frame.resize(total)` with
+        // total == SIZE_MAX (std::length_error / bad_alloc out of a video thread).
+        {
+            UdpSocket sock;
+            CHECK(sock.Open(0));
+            auto keys = crypto::DeriveSessionKeys(crypto::KeyPair::Generate().secretKey,
+                                                  crypto::KeyPair::Generate().publicKey,
+                                                  crypto::KeyPair::Generate().publicKey,
+                                                  crypto::KeyPair::Generate().publicKey, "p02");
+            Connection conn(&sock, NetAddress{0x7F000001, 1}, 1, keys, true,
+                            sizeof(PacketHeader) + kMacSize + 1400);
+            VideoPacketizer pkt(&conn);
+            DesktopFrameMetadata meta{};
+            const uint8_t oneByte[1] = {0};  // never read: the frame is rejected first
+            // total = 2 + sizeof(meta) + bitstreamSize == SIZE_MAX exactly, so it passes the
+            // `bitstreamSize > SIZE_MAX - headerPrefix` guard and must die on the
+            // `total > UINT32_MAX` wire-field gate instead of resizing m_frame.
+            const size_t bitstreamSize = size_t(~0) - 2 - sizeof(meta);
+            size_t wire = 12345;  // sentinel: every reject path must clear outWireBytes
+            CHECK(pkt.SendFrame(1, VideoCodec::HEVC, 0, 1, &meta, uint16_t(sizeof(meta)), oneByte,
+                                bitstreamSize, &wire) == 0);
+            CHECK(wire == 0);
+            CHECK(pkt.LastBilledWireBytesForTest() == 0);
+        }
+        // Round 15 P2: perParity = sizeof(VideoParityHeader) + fragPayload wraps to 0 once
+        // fragPayload > SIZE_MAX - 16, and the `nParity > (SIZE_MAX - dataWire) / perParity`
+        // guard divides by it even when nParity == 0 (count == 1), so that guard is the only
+        // thing between a caller and a divide by zero.
+        // Measured, not assumed: with the guard removed this MSVC Release build does NOT trap
+        // here - the inlined call is constant-folded and the function silently returns a
+        // non-zero wire-byte count instead of 0, i.e. the rejection is skipped and a frame
+        // that cannot exist gets billed. A production caller passes a runtime fragPayload
+        // (Connection::MaxPayload()), where the same expression is a real integer divide by
+        // zero. Either way the function must reject.
+        // VideoFrameWireBytes is pure size arithmetic - it is not a wire type and takes no
+        // part in protocol v3 serialisation.
+        CHECK(VideoFrameWireBytes(size_t(~0) - sizeof(VideoParityHeader) + 1, 1000, 0) == 0);
+        // Exactly at the limit there is no wrap: count 1 -> no parity -> data bytes only.
+        CHECK(VideoFrameWireBytes(size_t(~0) - sizeof(VideoParityHeader), 1000, 0) ==
+              1000 + sizeof(VideoFragmentHeader));
+    }
+    // P2-3: null payloads are a no-op, not a memcpy crash.
+    {
+        VideoReassembler r([](ReceivedFrame&&) {});
+        r.HandleFragment(nullptr, 64);
+        r.HandleParity(nullptr, 64);
+        CHECK(r.TakeStats().framesComplete == 0);
+    }
+    // P0-3 (b): the tail arriving after fragmentPayload is known with a length that
+    // disagrees with the frame geometry must not complete a zero-tailed frame.
+    //
+    // Round 15: the original sequence (f0/f1/f2 = 800 each, then f3 = 400) was a false
+    // positive. It stays uniform, so bytesReceived ended at 2800 != frameSize 2900 and the
+    // OLD `bytesReceived != frameSize` check in TryComplete already dropped the frame - the
+    // test was green with the new guard at video_transport.cpp:583-592 removed.
+    //
+    // The new guard only earns its keep on a SHORT tail followed by a NON-UNIFORM
+    // promotion, because that path bills `totalBytes` from fragments[].size() rather than
+    // from bytesReceived: the promotion copies fragment 3 out of a.buf as
+    // frameSize - 3*fragmentPayload == 500 bytes, i.e. the 400 real tail bytes PLUS 100
+    // bytes of untouched zero buffer. totalBytes then reads 800+700+900+500 == 2900 ==
+    // frameSize, every other gate passes, and the pre-fix code delivered a frame whose last
+    // 100 bytes are zeros (a corrupt bitstream tail handed to the decoder).
+    {
+        std::vector<ReceivedFrame> done;
+        VideoReassembler r([&](ReceivedFrame&& f) { done.push_back(std::move(f)); });
+        // 4 frags, frameSize 2900. Arrival order is the point of the test: f0 fixes
+        // fragmentPayload = 800 (so the tail is expected to be 2900 - 2400 = 500), then the
+        // short tail f3 = 400 must abandon the geometry before anything can promote it.
+        // f0's first two bytes are the metadataSize field: 0, so a pre-fix delivery is not
+        // stopped by the `2 + metaSize > totalBytes` gate and really does reach the handler.
+        std::vector<uint8_t> p0(800, 0x40);
+        p0[0] = 0;
+        p0[1] = 0;
+        auto f0 = RFrag(1, VideoCodec::HEVC, 0, 0, 1, 0, 4, 2900, p0);
+        auto f3 = RFrag(1, VideoCodec::HEVC, 0, 0, 1, 3, 4, 2900, std::vector<uint8_t>(400, 0x43));
+        auto f1 = RFrag(1, VideoCodec::HEVC, 0, 0, 1, 1, 4, 2900, std::vector<uint8_t>(700, 0x41));
+        auto f2 = RFrag(1, VideoCodec::HEVC, 0, 0, 1, 2, 4, 2900, std::vector<uint8_t>(900, 0x42));
+        r.HandleFragment(f0.data(), f0.size());
+        r.HandleFragment(f3.data(), f3.size());  // len 400 != tailExpected 500 -> abandoned
+        r.HandleFragment(f1.data(), f1.size());  // 700 != 800 -> promotion, refused at L533
+        r.HandleFragment(f2.data(), f2.size());
+        CHECK(done.empty());  // never delivered: 100 bytes of that tail are not real
+        const auto s = r.TakeStats();
+        // The abandonment must be accounted for, not silently swallowed: f3 is dropped by the
+        // tail-length guard and f1/f2 by the abandoned-geometry entry gate.
+        CHECK(s.packetsDropped == 3);
+        CHECK(s.fragmentsReceived == 1);  // only f0 ever contributed real bytes
+        CHECK(s.framesComplete == 0);
+    }
+    std::printf("round14 reassembly hardening OK\n");
 }
 
 static void TestTransportRobustPacketizer() {
@@ -10478,6 +13126,61 @@ static void TestConnectionHardening() {
         CHECK(conn.Stats().rttMs > 0.0);
     }
 
+    // --- Round 14 P1-1: chunk continuity within a message; messageId 0xFFFFFFFF is a
+    // legitimate id (the old ~0u sentinel collided with it). ---
+    {
+        const uint32_t sid = 0xA49'00006;
+        Connection conn(&dead, kInjectFrom, sid, keys, true, kMaxDatagramLan);
+        std::vector<std::string> got;
+        conn.SetControlHandler([&](const std::string& m) { got.push_back(m); });
+        PeerInjector in(conn, keys.clientToServer, sid);
+        // Skipped middle chunk: 0 of 3 then 2 of 3 must not deliver a spliced message.
+        CHECK(in.Chunk(1, 0, 3, "aa"));
+        CHECK(in.Chunk(1, 2, 3, "cc"));
+        CHECK(got.empty());
+        // A fresh well-formed message still arrives after the dropped partial one.
+        CHECK(in.Chunk(2, 0, 2, "ok"));
+        CHECK(in.Chunk(2, 1, 2, "!"));
+        CHECK(got.size() == 1 && got[0] == "ok!");
+        // messageId 0xFFFFFFFF starting at index 1 (never index 0) must not deliver: with
+        // no active assembly chunk 1 is an orphan.
+        got.clear();
+        CHECK(in.Chunk(~0u, 1, 2, "zz"));
+        CHECK(got.empty());
+        // ...but 0xFFFFFFFF as a complete message with chunk 0 opening it is a normal one.
+        CHECK(in.Chunk(~0u, 0, 2, "all-"));
+        CHECK(in.Chunk(~0u, 1, 2, "ones"));
+        CHECK(got.size() == 1 && got[0] == "all-ones");
+    }
+    // --- Round 14 P1-4: far-ahead chunk seqs must not fill the reorder table. ---
+    {
+        const uint32_t sid = 0xA49'00007;
+        Connection conn(&dead, kInjectFrom, sid, keys, true, kMaxDatagramLan);
+        std::vector<std::string> got;
+        conn.SetControlHandler([&](const std::string& m) { got.push_back(m); });
+        PeerInjector in(conn, keys.clientToServer, sid);
+        // Fill with seqs far ahead of m_expectedChunk = 0 (beyond kMaxOutOfOrder): ignored.
+        in.chunkSeq = 100000;
+        for (uint32_t i = 0; i < 3000; i++) CHECK(in.Chunk(1 + i, 0, 1, std::string(8, 'x')));
+        // Seq 1 (near-ahead) must be cacheable because the flood did not take the window;
+        // seq 0 then drains the gap and delivers both in order.
+        in.chunkSeq = 1;
+        CHECK(in.Chunk(2, 0, 1, "B"));
+        in.chunkSeq = 0;
+        CHECK(in.Chunk(2, 0, 1, "A"));
+        CHECK(got.size() == 2 && got[0] == "A" && got[1] == "B");
+    }
+    // --- Round 14 P2-1: SendControl refuses messages over 4 MiB (receiver would drop). ---
+    {
+        const uint32_t sid = 0xA49'00008;
+        UdpSocket tx;
+        CHECK(tx.Open(0));
+        Connection conn(&tx, NetAddress{0x7F000001, 1}, sid, keys, true, kMaxDatagramLan);
+        const ConnectionStats before = conn.Stats();
+        conn.SendControl(std::string(5u * 1024u * 1024u, 'a'));
+        CHECK(conn.Stats().packetsSent == before.packetsSent);
+    }
+
     std::printf("A49 connection hardening: chunk bounds, 4 MB cap, MTU floor, stats truth, version gate\n");
 }
 
@@ -10647,6 +13350,87 @@ void TestDiscoveryAndHandshakeBounds() {
     CHECK(!ParseAnnounce(badIdBytes.data(), badIdBytes.size(), keepAnn));
     CHECK(keepAnn.serverId == "untouched");
     std::printf("discovery & handshake null/field-length bounds: ok\n");
+}
+
+// ROUND13: fixes for the R3a shared net/platform audit (IPv6 zone scopes, HexDecode
+// validation, invalid-UTF-8 discovery dumps, concurrent Close unblocking RecvFrom).
+void TestSharedNetHardening() {
+    // --- F-06: %scope on link-local IPv6 literals round-trips through ToString() ---
+    {
+        rc::NetAddress a;
+        CHECK(rc::NetAddress::ParseLiteral("[fe80::1%12]", 9943, a));
+        CHECK(a.v6 && a.IsLinkLocalV6() && a.scope == 12 && a.port == 9943);
+        CHECK(a.ToString() == "[fe80::1%12]:9943");
+        rc::NetAddress rt;
+        CHECK(rc::NetAddress::ParseLiteralEndpoint(a.ToString(), rt) && rt == a);
+        CHECK(!rc::NetAddress::ParseLiteral("[fe80::1%0]", 9943, a));   // scope 0 invalid
+        CHECK(!rc::NetAddress::ParseLiteral("[fe80::1%]", 9943, a));    // empty scope
+        CHECK(!rc::NetAddress::ParseLiteral("2001:db8::1%1", 9943, a)); // scope only for link-local
+        CHECK(!rc::NetAddress::ParseLiteral("::ffff:192.0.2.1%1", 9943, a));
+        CHECK(!rc::NetAddress::ParseLiteral("1.2.3.4%1", 9943, a));
+        // A failed parse must leave the caller's address untouched.
+        rc::NetAddress keep{0x7F000001u, 1234};
+        CHECK(!rc::NetAddress::ParseLiteral("2001:db8::1%1", 9943, keep));
+        CHECK(!keep.v6 && keep.ip == 0x7F000001u && keep.port == 1234);
+    }
+    // --- F-13: HexDecode validates the whole string before writing anything ---
+    {
+        uint8_t buf[2] = {0xAA, 0xBB};
+        CHECK(!rc::HexDecode("00zz", buf, 2));
+        CHECK(buf[0] == 0xAA && buf[1] == 0xBB);
+        uint8_t decoded[2] = {};
+        CHECK(rc::HexDecode("01ff", decoded, 2) && decoded[0] == 0x01 && decoded[1] == 0xFF);
+        CHECK(!rc::HexDecode("00", buf, (std::numeric_limits<size_t>::max)() / 2 + 1));
+    }
+    // --- F-05: invalid UTF-8 in display fields must not throw out of Build*() ---
+    {
+        rc::DiscoveryProbe p;
+        p.deviceId = "id";
+        p.deviceName = std::string("bad\xFF\xFE", 5);
+        const auto probeBytes = rc::BuildProbe(p);
+        rc::DiscoveryProbe parsedProbe;
+        CHECK(rc::ParseProbe(probeBytes.data(), probeBytes.size(), parsedProbe));
+        rc::DiscoveryAnnounce ann;
+        ann.serverId = "srv";
+        ann.name = std::string("n\xFF", 2);
+        const auto annBytes = rc::BuildAnnounce(ann);
+        rc::DiscoveryAnnounce parsedAnn;
+        CHECK(rc::ParseAnnounce(annBytes.data(), annBytes.size(), parsedAnn));
+    }
+    // --- F-01: Close() on another thread unblocks a RecvFrom() that is waiting forever ---
+    {
+        rc::UdpSocket s;
+        CHECK(s.Open(0));
+        rc::NetAddress from;
+        char buf[16];
+        std::atomic<int> result{999};
+        std::thread reader([&] { result.store(s.RecvFrom(buf, sizeof(buf), from, -1)); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        s.Close();
+        reader.join();
+        CHECK(result.load() == -1);
+        CHECK(!s.IsOpen());
+    }
+    // --- F-01 follow-up: a failed bind must not publish the handle or the flags ---
+    {
+        rc::UdpSocket first;
+        CHECK(first.Open(0));
+        const uint16_t port = first.LocalPort();
+        CHECK(port != 0);
+        rc::UdpSocket second;
+        CHECK(!second.Open(port));
+        CHECK(!second.IsOpen() && !second.DualStack());
+        CHECK(second.LocalPort() == 0);
+        // OpenV6 binds [::] with IPV6_V6ONLY, so it may share the port with the dual-stack first socket.
+        // Contending with a wildcard IPv6 socket of its own, reuse=false must still fail cleanly.
+        rc::UdpSocket v6a, v6b;
+        CHECK(v6a.OpenV6(0));
+        const uint16_t port6 = v6a.LocalPort();
+        CHECK(port6 != 0);
+        CHECK(!v6b.OpenV6(port6));
+        CHECK(!v6b.IsOpen() && !v6b.DualStack());
+    }
+    std::printf("shared net hardening: scopes, hex decode, utf8 dump, concurrent close OK\n");
 }
 
 // Closed-loop offline simulation reproducing the Quest 2 SteamVR entry log (2026-12-02):
@@ -11956,7 +14740,8 @@ void TestMicDenoiseAndSoftLimiter() {
         CHECK(g50.closeRms < g50.openRms && g100.closeRms < g100.openRms);
         CHECK(g50.floorGain > 0.30f && g50.floorGain < 0.34f);
         CHECK(g100.floorGain > 0.099f && g100.floorGain < 0.101f);
-        CHECK(g0.floorGain <= 0.6001f);
+        CHECK(g0.floorGain > 0.99f);  // strength 0 is transparent: no closed-state attenuation
+        CHECK(g25.floorGain > g50.floorGain);  // continuous curve, no flat plateau below 0.6
         CHECK(rc::MicGateThresholdsFor(0.05f, 1.0f).openRms == rc::MicGateThresholdsFor(0.012f, 1.0f).openRms);
         CHECK(rc::MicGateThresholdsFor(-1.0f, 1.0f).openRms >= 0.0032f);
     }
@@ -12130,6 +14915,156 @@ void TestRnNoiseDenoiser() {
                 minGainDb, maxVad);
 }
 
+static void TestEncodeAvgResistsPeriodicSpike() {
+    // 1) 45 fps periodic 1-in-4 spike (34 ms and 38 ms on 12 ms baseline):
+    // 7-frame rolling median must hold 0 ms steady-state bias and keep both
+    // WaitForEncoder and ShouldSkipMotionForGpuPressure uncontaminated.
+    {
+        rcs::EncodeAvgEstimator est34;
+        rcs::EncodeAvgEstimator est38;
+        bool skip45 = false;
+        bool skip72 = false;
+        constexpr int64_t kBaseNs = 12'000'000LL;
+        constexpr int64_t kConvertNs = 2'000'000LL;
+        const int64_t baselineReadyDelta = kBaseNs - kConvertNs - 1'000'000LL;
+        for (int i = 0; i < 40; ++i) {
+            const bool spike = ((i + 1) % 4 == 0);
+            const int64_t v34 = est34.Observe(spike ? 34'000'000LL : kBaseNs);
+            const int64_t v38 = est38.Observe(spike ? 38'000'000LL : kBaseNs);
+            if (i >= 7) {
+                CHECK(v34 == kBaseNs);
+                CHECK(v38 == kBaseNs);
+                CHECK(v34 <= 12'500'000LL);
+                CHECK(v38 <= 12'500'000LL);
+                const int64_t readyDelta = v38 - kConvertNs - 1'000'000LL;
+                CHECK(readyDelta - baselineReadyDelta <= 500'000LL);
+                CHECK(!rc::ShouldSkipMotionForGpuPressure(v38, 45.0, skip45));
+                CHECK(!rc::ShouldSkipMotionForGpuPressure(v38, 72.0, skip72));
+            }
+        }
+    }
+    // Contrast on 14.5 ms baseline + every-4th 38 ms spike at 72 fps:
+    // legacy 7/8 EMA climbs above 20.83 ms and false-triggers GPU pressure skip,
+    // while EncodeAvgEstimator stays locked at 14.5 ms.
+    {
+        rcs::EncodeAvgEstimator est;
+        int64_t legacyEmaNs = 0;
+        bool legacyTripped = false;
+        bool medianSkip = false;
+        bool legacySkip = false;
+        for (int i = 0; i < 40; ++i) {
+            const int64_t sample = ((i + 1) % 4 == 0) ? 38'000'000LL : 14'500'000LL;
+            legacyEmaNs = legacyEmaNs ? (legacyEmaNs * 7 + sample) / 8 : sample;
+            const int64_t medNs = est.Observe(sample);
+            if (rc::ShouldSkipMotionForGpuPressure(legacyEmaNs, 72.0, legacySkip)) legacyTripped = true;
+            if (i >= 7) {
+                CHECK(medNs == 14'500'000LL);
+                CHECK(!rc::ShouldSkipMotionForGpuPressure(medNs, 72.0, medianSkip));
+            }
+        }
+        CHECK(legacyTripped);
+    }
+    // 2) Single 117 ms huge outlier on top of periodic 12/34 ms steady state:
+    // window holds at most 3 outliers (< 4), so median stays immune for all 10 following frames.
+    {
+        rcs::EncodeAvgEstimator est;
+        bool skip45 = false;
+        for (int i = 0; i < 16; ++i) {
+            est.Observe(((i + 1) % 4 == 0) ? 34'000'000LL : 12'000'000LL);
+        }
+        CHECK(est.Observe(117'000'000LL) == 12'000'000LL);
+        for (int i = 0; i < 10; ++i) {
+            const int64_t v = est.Observe(((i + 1) % 4 == 0) ? 34'000'000LL : 12'000'000LL);
+            CHECK(v <= 14'000'000LL);
+            CHECK(v == 12'000'000LL);
+            CHECK(!rc::ShouldSkipMotionForGpuPressure(v, 45.0, skip45));
+        }
+    }
+    // 3) Genuine sustained GPU overload (35 ms > 1.5 * 22.22 ms at 45 fps) tracks by frame 4,
+    // and recovers to <= 13 ms within 4 frames once overload clears.
+    {
+        rcs::EncodeAvgEstimator est;
+        bool skipping = false;
+        for (int i = 0; i < 12; ++i) est.Observe(12'000'000LL);
+        CHECK(!rc::ShouldSkipMotionForGpuPressure(est.EstimateNs(), 45.0, skipping));
+        for (int k = 1; k <= 4; ++k) est.Observe(35'000'000LL);
+        CHECK(est.EstimateNs() >= 34'000'000LL);
+        CHECK(rc::ShouldSkipMotionForGpuPressure(est.EstimateNs(), 45.0, skipping));
+        for (int k = 1; k <= 4; ++k) est.Observe(12'000'000LL);
+        CHECK(est.EstimateNs() <= 13'000'000LL);
+        CHECK(!rc::ShouldSkipMotionForGpuPressure(est.EstimateNs(), 45.0, skipping));
+    }
+    // 4) Cold-start warmup before window is full + negative clamping + Reset().
+    {
+        rcs::EncodeAvgEstimator est;
+        CHECK(est.EstimateNs() == 0);
+        CHECK(est.Observe(34'000'000LL) == 34'000'000LL);
+        CHECK(est.Observe(12'000'000LL) == 23'000'000LL);
+        CHECK(est.Observe(12'000'000LL) == 12'000'000LL);
+        est.Reset();
+        CHECK(est.EstimateNs() == 0);
+        CHECK(est.Observe(-5'000'000LL) == 0);
+    }
+    std::printf("P0-5 encode avg estimator: periodic 34/38ms + 117ms outlier rejected, 4-frame overload & warmup ok\n");
+}
+
+static void TestSlowFrameDiagReportsStageBreakdown() {
+    // 1) EncodedFrame new diagnostic fields must default zero-initialize (safe for AMF/MF).
+    {
+        rcs::EncodedFrame f;
+        CHECK(f.mapUs == 0u);
+        CHECK(f.submitUs == 0u);
+        CHECK(f.lockUs == 0u);
+        CHECK(f.otherUs == 0u);
+        CHECK(f.inputBufferIndex == 0u);
+        CHECK(f.outputBufferIndex == 0u);
+        CHECK(f.picType == 0u);
+    }
+    // 2) Atomic ring slot/picType bit-packing round-trip and name mapping.
+    {
+        const uint32_t packedP = rcs::PackDiagSlotPic(1u, 0u, uint8_t(rcs::EncodePicType::P));
+        CHECK(rcs::UnpackDiagInputSlot(packedP) == 1u);
+        CHECK(rcs::UnpackDiagOutputSlot(packedP) == 0u);
+        CHECK(rcs::UnpackDiagPicType(packedP) == uint8_t(rcs::EncodePicType::P));
+        CHECK(std::strcmp(rcs::EncodePicTypeName(rcs::UnpackDiagPicType(packedP)), "P") == 0);
+        CHECK(std::strcmp(rcs::EncodePicTypeName(uint8_t(rcs::EncodePicType::IDR)), "IDR") == 0);
+        CHECK(std::strcmp(rcs::EncodePicTypeName(uint8_t(rcs::EncodePicType::I)), "I") == 0);
+        CHECK(std::strcmp(rcs::EncodePicTypeName(uint8_t(rcs::EncodePicType::B)), "B") == 0);
+        CHECK(std::strcmp(rcs::EncodePicTypeName(uint8_t(rcs::EncodePicType::BI)), "BI") == 0);
+        CHECK(std::strcmp(rcs::EncodePicTypeName(uint8_t(rcs::EncodePicType::Skip)), "SKIP") == 0);
+        CHECK(std::strcmp(rcs::EncodePicTypeName(99u), "UNK") == 0);
+    }
+    // 3) slow-frames line preserves leading "slow-frames seq=... enc=... ms" byte-for-byte,
+    // caps at 8 slowest frames, appends top3 stage breakdown, and satisfies conservation.
+    {
+        std::vector<rcs::SlowFrameDiagSample> window = {
+            {321810u, 12.1, 300u, 9100u, 2500u, 200u, 0u, 0u, uint8_t(rcs::EncodePicType::P)},
+            {321819u, 31.1, 400u, 27900u, 2600u, 200u, 1u, 0u, uint8_t(rcs::EncodePicType::P)},
+            {321823u, 32.4, 405u, 29210u, 2610u, 175u, 2u, 0u, uint8_t(rcs::EncodePicType::P)},
+            {321827u, 32.8, 390u, 29650u, 2590u, 170u, 0u, 0u, uint8_t(rcs::EncodePicType::P)},
+            {321831u, 33.8, 410u, 30620u, 2580u, 190u, 1u, 0u, uint8_t(rcs::EncodePicType::P)},
+            {321841u, 31.3, 380u, 28100u, 2620u, 200u, 2u, 0u, uint8_t(rcs::EncodePicType::P)},
+            {321847u, 31.9, 395u, 28700u, 2605u, 200u, 0u, 0u, uint8_t(rcs::EncodePicType::P)},
+            {321851u, 32.8, 415u, 29600u, 2595u, 190u, 1u, 0u, uint8_t(rcs::EncodePicType::P)},
+            {321855u, 31.5, 385u, 28300u, 2615u, 200u, 2u, 0u, uint8_t(rcs::EncodePicType::P)},
+            {321859u, 11.8, 290u, 8800u, 2510u, 200u, 0u, 0u, uint8_t(rcs::EncodePicType::P)},
+        };
+        const std::string line = rcs::FormatSlowFramesDiag(window);
+        const size_t sep = line.find(" | top3=[");
+        CHECK(sep != std::string::npos);
+        const std::string prefix = line.substr(0, sep);
+        CHECK(prefix == "slow-frames seq=321831,321827,321851,321823,321847,321855,321841,321819 "
+                        "enc=33.8,32.8,32.8,32.4,31.9,31.5,31.3,31.1 ms");
+        CHECK(line.find("321831:map=410/sub=30620/lock=2580/oth=190us in=1 out=0 pic=P") != std::string::npos);
+        CHECK(line.find("321827:map=390/sub=29650/lock=2590/oth=170us in=0 out=0 pic=P") != std::string::npos);
+        CHECK(line.find("321851:map=415/sub=29600/lock=2595/oth=190us in=1 out=0 pic=P") != std::string::npos);
+        const double sumMs = double(410u + 30620u + 2580u + 190u) / 1000.0;
+        CHECK(std::fabs(sumMs - 33.8) < 1.0);
+        CHECK(rcs::FormatSlowFramesDiag({}).empty());
+    }
+    std::printf("P0-5 slow-frames diag: prefix byte-compatible, top3 breakdown & slot/picType verified\n");
+}
+
 int main() {
     setvbuf(stdout, nullptr, _IONBF, 0);
     TestLinkLocalDiscovery();
@@ -12150,6 +15085,8 @@ int main() {
     TestMotionGate();
     TestMotionGateExternalRegressions();
     TestHeadsetMotionPipelineReplay();
+    TestDecodeVrMotionMetadataDistinguishesOmittedVsTruncated();
+    TestAttachMotionFieldDoesNotCountIntentionalSkipAsMissing();
     TestMotionReadbackConcurrency();
     TestHandSkeleton();
     NetInit();
@@ -12166,6 +15103,7 @@ int main() {
     TestTransportRobustFixedVector();  // A45 gate §2.5: legal frame byte-for-byte unchanged
     TestTransportRobustPacketizer();   // A45 §1.2 / 1.3 / 1.7
     TestConnectionHardening();         // A49 (TASK-CONN-HARDEN-2026-11-22)
+    TestRound14ReassemblyHardening();  // round14: reassembly ordering/geometry/overflow
     TestPacing();
     TestPacingBursts();
     TestPacingStop();
@@ -12216,6 +15154,12 @@ int main() {
     TestFillModePlan();
     TestCadenceBudgetPlan();
     TestFillModeGateEdges();  // TASK-ROBUST-EDGES-2026-11-20 §1.2
+    TestStreamGovernorServo();
+    TestStreamGovernorMotionPressure();
+    TestGatedEncoderRatePlan();
+    TestGovernorBudgetHelpers();
+    TestFrameCapAndGateVbvClamp();
+    TestDeviceTuneCascade();
     TestStreamProfile();
     TestProfileFoveaGradient();
     TestBitrateSwitches();
@@ -12224,6 +15168,8 @@ int main() {
     // under 60 s, asserted inside the test itself.
     TestVrConfigComboSweep();
     TestDeriveMfParams();  // A47 (TASK-ENCODE-CONVERT-FIX-2026-11-22 §1.3)
+    TestEncodeAvgResistsPeriodicSpike();
+    TestSlowFrameDiagReportsStageBreakdown();
     TestConfigCouplingCases();
     TestH264CapsFallback();  // TASK-CAPS-GUARD: the H264 width-cap fallback cases
     TestFecWireBillingLoopback();
@@ -12248,6 +15194,10 @@ int main() {
     TestLossBrake();
     TestQueueGuard();
     TestGuardRecoveryCost();  // A73b (TASK-A73b-RECOVERY-COST): the recovery-cost table
+    TestGuardNoCeilingRatchetOnTailDip();
+    TestGuardRecoversFromFloorWithin5Min();
+    TestGuardMicroLossDoesNotBreakGuards();
+    TestQueueDelayExcludesSendWait();
     TestL7Autoscale();
     TestAutoTuneClassify();
     TestAutoTuneClassifyEdgeCases();  // TASK-ROBUST-EDGES-2026-11-20 §2
@@ -12260,6 +15210,10 @@ int main() {
     TestLinkPolicy();
     TestSuggestStartFps();
     TestFoveaGridAndBudget();
+    TestResolutionContract();
+    TestP1EncoderConfigContract();
+    TestFpsLadderHysteresisAndVbvCap();
+    TestMotionFieldFastForegroundPreserved();
     TestFrameGenerationForceCadence();
     TestShouldForceFrameGeneration();
     TestFrameGenerationSlotJolt();
@@ -12270,10 +15224,12 @@ int main() {
     TestQualityGenerationProduct();
     TestSessionDisconnectReconnect();
     TestFecDeterministic();
+    TestFecInterleavedBursts();
     TestAdaptiveFecClosedLoopSim();
     TestVrClosedLoop60sSim();
     TestHandshakeHardening();  // A44 (TASK-HANDSHAKE-HARDEN-2026-11-22)
     TestDiscoveryAndHandshakeBounds();
+    TestSharedNetHardening();
     TestHandshakeAndTransport();
     TestTransportSecurityAndAudioReinit();
     TestConnectionSendPingToRoaming();

@@ -8,6 +8,7 @@
 #include <mutex>
 #include <string>
 
+#include "decoder_watchdog_resume.h"
 #include "rc/platform.h"
 
 namespace rv {
@@ -85,7 +86,7 @@ void VideoDecoder::Fail(const char* what, const char* detail) {
 void VideoDecoder::Submit(uint32_t frameIndex, bool keyframe, bool recovery, std::vector<uint8_t>&& bitstream,
                           std::vector<uint8_t>&& metadata, int64_t receivedNs) {
     std::lock_guard lock(m_mutex);
-    if (m_chain.hadKeyframe && !keyframe && frameIndex <= m_chain.lastFrameIndex) return;  // stale duplicate / reordered
+    if (m_chain.hadKeyframe && !keyframe && int32_t(frameIndex - m_chain.lastFrameIndex) <= 0) return;  // stale duplicate / reordered
     if (bitstream.empty()) {
         Warn("empty bitstream rejected before queueing",
              rc::StrFormat("frame=%u keyframe=%d", frameIndex, int(keyframe)).c_str());
@@ -127,10 +128,11 @@ void VideoDecoder::Submit(uint32_t frameIndex, bool keyframe, bool recovery, std
                                                  bitstream.size())
                                      .c_str());
     }
-    if (keyframe && !m_queue.empty() && m_queue.back().frameIndex >= frameIndex) {
+    if (keyframe && !m_queue.empty() && int32_t(m_queue.back().frameIndex - frameIndex) >= 0) {
         m_queue.clear();
     }
-    if (keyframe && !m_infos.empty() && m_infos.rbegin()->first >= int64_t(frameIndex)) {
+    if (keyframe && !m_infos.empty() &&
+        int32_t(uint32_t(m_infos.rbegin()->first) - frameIndex) >= 0) {
         m_infos.clear();
     }
     DecodedFrameInfo info;
@@ -150,10 +152,53 @@ uint32_t VideoDecoder::LastGoodFrame() {
 
 double VideoDecoder::AverageDecodeMs() {
     std::lock_guard lock(m_statsMutex);
-    const double avg = m_decodeCount ? m_decodeMsSum / m_decodeCount : 0;
+    const double avg = m_decodeCount ? m_decodeMsSum / m_decodeCount : -1.0;
     m_decodeMsSum = 0;
     m_decodeCount = 0;
     return avg;
+}
+
+double VideoDecoder::AverageExclusiveDecodeMs() {
+    std::lock_guard lock(m_statsMutex);
+    const double avg = m_exclDecodeCount ? m_exclDecodeMsSum / m_exclDecodeCount : -1.0;
+    m_exclDecodeMsSum = 0;
+    m_exclDecodeCount = 0;
+    return avg;
+}
+
+void VideoDecoder::SetWatchdogSuspended(bool suspended) {
+    const bool was = m_watchdogSuspended.exchange(suspended, std::memory_order_acq_rel);
+    if (was && !suspended) m_watchdogResumedNs.store(rc::NowNs(), std::memory_order_release);
+}
+
+void VideoDecoder::CheckDecoderStall(int64_t nowNs) {
+    DecoderStallState s;
+    s.nowNs = nowNs;
+    s.configuredNs = m_configuredNs.load(std::memory_order_relaxed);
+    s.fedNs = m_fedNs.load(std::memory_order_relaxed);
+    s.queuedSinceNs = m_pendingSinceNs.load(std::memory_order_relaxed);
+    s.lastProgressNs = m_progressNs.load(std::memory_order_relaxed);
+    s.pictures = m_decoded.load(std::memory_order_relaxed);
+    // Acquire pairs with the release stores in Latch(): a poll/readable count that is visible also
+    // makes the matching firstPollNs / lastReadableNs / cleared unreadable anchor visible.
+    s.polled = m_polled.load(std::memory_order_acquire);
+    s.readable = m_readable.load(std::memory_order_acquire);
+    s.firstPictureNs = m_firstPictureNs.load(std::memory_order_relaxed);
+    s.lastReadableNs = m_lastReadableNs.load(std::memory_order_relaxed);
+    s.firstFedNs = m_firstFedNs.load(std::memory_order_relaxed);
+    s.firstPollNs = m_firstPollNs.load(std::memory_order_relaxed);
+    s.unreadableSinceNs = m_unreadableSinceNs.load(std::memory_order_acquire);
+    const DecoderStallVerdict v = DecideDecoderStallWithResume(
+        s, m_watchdogSuspended.load(std::memory_order_acquire),
+        m_watchdogResumedNs.load(std::memory_order_acquire));
+    if (v.stall == DecoderStall::None) return;
+    Fail(DecoderStallReason(v.stall),
+         rc::StrFormat("stall=%d elapsedMs=%lld codec=%s %dx%d queuedFrame=%u pictures=%u polled=%u readable=%u "
+                       "pendingMs=%lld",
+                       int(v.stall), static_cast<long long>(rc::NsToMs(v.elapsedNs)), CodecName(m_codec), m_width,
+                       m_height, m_lastQueued.load(), s.pictures, s.polled, s.readable,
+                       static_cast<long long>(s.queuedSinceNs > 0 ? rc::NsToMs(nowNs - s.queuedSinceNs) : 0))
+             .c_str());
 }
 
 }  // namespace rv

@@ -8,7 +8,10 @@
 
 #include "../gfx/gl.h"
 #include "../gfx/scene.h"
+#include "../app/desktop_layout_logic.h"
+#include "posture_logic.h"
 #include "ui.h"
+#include "window_detent_logic.h"
 #include "window_redraw_logic.h"
 
 namespace rv {
@@ -22,11 +25,11 @@ struct Window {
     WindowKind kind = WindowKind::Ui;
     bool visible = false;
     float baseWidthM = 0;  // before the interface size setting
-    float appear = 0;           // 0..1 animated visibility
+    float appear = 0;           // 1 while visible, 0 while hidden (visibility is immediate, no fade)
     Pose pose;                  // centre of the content area
     float widthM = 1.0f;        // content width in meters
     float aspect = 0.75f;       // content height / width
-    float minWidthM = 0.35f, maxWidthM = 5.f;
+    float minWidthM = kDesktopLayoutWidthMinM, maxWidthM = kDesktopLayoutWidthMaxM;
     float curveRadius = 0;      // meters, 0 = flat
     bool movable = true;
     bool resizable = true;
@@ -93,6 +96,23 @@ bool UpdateSteepHysteresis(float absY, bool& steep);
 // frames - which showed up as them overlapping and facing each other at odd angles.
 bool& SharedPlaceSteep();
 
+// The roll half of the same decision, from ui/posture_logic.h. `steep` only looks at the gaze
+// pitch, so a user lying on their side - gaze level, head rolled 90 degrees - used to be placed
+// with the world's up and got panels whose text lay across their field of view. Everything that
+// places a window reads this one copy, so the keyboard and the panels cannot sit on opposite
+// sides of the [kReclinedEnterDot, kReclinedExitDot] deadband and land in two different frames.
+ReclinedState& SharedPlaceReclined();
+// cos of the angle between the head's up and the world's up, which is the sample the reclined
+// hysteresis wants. The world's up is {0,1,0}, so the dot is the rotated up vector's y. Expects a
+// unit quaternion - SanitizePose() normalizes every pose the XR layer hands up, so the head's is.
+inline float HeadUpDotWorldUp(const Quat& headOrientation) { return headOrientation.Rotate(Vec3{0, 1, 0}).y; }
+// Advances SharedPlaceReclined() by one sample and returns the state it reached. Idempotent
+// within a frame - feeding it the same head twice cannot move the state - so every placement
+// calls it with the head pose it was handed instead of relying on one caller per frame.
+bool UpdateSharedPlaceReclined(float headUpDotWorldUp);
+// The frame the placements use: the head's own when the gaze is steep OR the head is reclined.
+bool PlaceUsesHeadFrame();
+
 class WindowManager {
    public:
     bool Init(UiRenderer* ui, SceneRenderer* scene);
@@ -139,6 +159,7 @@ class WindowManager {
     void Draw(SceneRenderer& scene);
     bool Dragging() const { return m_drag.window != nullptr; }
     const Window* DraggedWindow() const { return m_drag.window; }
+    bool IsHandCapturedByUi(int h) const;
     Ui& UiContext() { return *m_ui; }
     bool ConsumeHaptic() {
         const bool h = m_hapticPending;
@@ -169,6 +190,10 @@ class WindowManager {
         float startWidth = 1;
         float startSpan = 1;
         float angle0 = 0, roll0 = 0;  // tilting
+        // The grid lines the drag is on, so crossing one can pulse the controller once (see
+        // ui/window_detent_logic.h). Seeded when the drag starts, so it never pulses on the grab.
+        long detentDistance = 0;
+        long detentWidth = 0;
     } m_drag;
     bool m_hapticPending = false;
     int m_hapticHand = 1;

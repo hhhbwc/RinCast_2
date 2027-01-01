@@ -63,6 +63,7 @@ json HeadsetSettings::ToJson() const {
             {"screenWidthM", screenWidthM},
             {"screenHeightM", screenHeightM},
             {"screenDistanceVdMigrated", screenDistanceVdMigrated},
+            {"desktopLayouts", DesktopLayoutsToJson(desktopLayouts)},
             {"keyboardPoseSaved", keyboardPoseSaved},
             {"keyboardPoseMonitorAnchored", keyboardPoseMonitorAnchored},
             {"keyboardLocalX", keyboardLocalX},
@@ -73,6 +74,7 @@ json HeadsetSettings::ToJson() const {
             {"keyboardLocalQz", keyboardLocalQz},
             {"keyboardLocalQw", keyboardLocalQw},
             {"keyboardRoll", keyboardRoll},
+            {"keyboardScaleTightened", keyboardScaleTightened},
             {"streamAudio", streamAudio},
             {"micPassthrough", micPassthrough},
             {"micNoiseSuppression", micNoiseSuppression},
@@ -92,6 +94,7 @@ json HeadsetSettings::ToJson() const {
             {"music", music},
             {"readAloud", readAloud},
             {"vrMenuHints", vrMenuHints},
+            {"desktopHints", desktopHints},
             {"manualPc", manualPc},
             {"deviceSecret", deviceSecret},
             {"settingsSyncPcId", settingsSyncPcId},
@@ -186,8 +189,21 @@ void HeadsetSettings::FromJson(const json& j) {
     screenDistance = std::clamp(screenDistance, 0.5f, 15.f);
     if (!(screenWidthM > 0.05f) || !std::isfinite(screenWidthM)) screenWidthM = 0.f;
     else screenWidthM = std::clamp(screenWidthM, 0.4f, 6.f);
-    if (!std::isfinite(screenHeightM) || screenHeightM < -0.8f || screenHeightM > 0.8f) screenHeightM = -1.f;
+    // UX P2-1: the upper bound is 1.5 m, not 0.8 m. app.cpp saves this through
+    // std::clamp(delta.y, kDesktopHeightSaveMinM, kDesktopHeightSaveMaxM) = [-0.8, 1.5], because a
+    // reclined user's screen really is that far above their eyes - so the tighter load bound was
+    // silently discarding every legitimately saved high placement and replacing it with the -1.0
+    // sentinel (which LayoutMonitors then reads as "no saved height, derive one"). Load and save
+    // now span the same interval. The lower bound is untouched, and it is what still identifies
+    // the sentinel: -1.0 < -0.8, so a file holding it keeps coming back as -1.0.
+    if (!std::isfinite(screenHeightM) || screenHeightM < -0.8f || screenHeightM > 1.5f) screenHeightM = -1.f;
+    // Read through the layout logic's own parser, which sanitizes each entry and drops the ones
+    // that cannot be used, so a hand-edited or half-written file cannot put a window somewhere the
+    // drag itself could never have. No key at all leaves the vector empty, and the three global
+    // values above are then the whole arrangement - exactly as before this key existed.
+    desktopLayouts = DesktopLayoutsFromJson(j.contains("desktopLayouts") ? j["desktopLayouts"] : json());
     get("keyboardPoseSaved", keyboardPoseSaved);
+    get("keyboardScaleTightened", keyboardScaleTightened);
     get("keyboardPoseMonitorAnchored", keyboardPoseMonitorAnchored);
     get("keyboardLocalX", keyboardLocalX);
     get("keyboardLocalY", keyboardLocalY);
@@ -249,11 +265,14 @@ void HeadsetSettings::FromJson(const json& j) {
     }
     get("showStats", showStats);
     get("uiScale", uiScale);
+    uiScale = std::clamp(uiScale, 0.75f, 1.3f);
     get("highContrast", highContrast);
     get("uiSounds", uiSounds);
     get("music", music);
     get("readAloud", readAloud);
     get("vrMenuHints", vrMenuHints);
+    get("desktopHints", desktopHints);
+    if (desktopHints < 0) desktopHints = 0;
     get("manualPc", manualPc);
     get("deviceSecret", deviceSecret);
     get("settingsSyncPcId", settingsSyncPcId);
@@ -320,6 +339,9 @@ HeadsetSettings HeadsetSettings::Load(const std::string& path) {
         const bool distanceMigrated = raw.is_object() && raw.contains("screenDistanceVdMigrated") &&
                                       raw["screenDistanceVdMigrated"].is_boolean() &&
                                       raw["screenDistanceVdMigrated"].get<bool>();
+        const bool keyboardScaleMigrated = raw.is_object() && raw.contains("keyboardScaleTightened") &&
+                                           raw["keyboardScaleTightened"].is_boolean() &&
+                                           raw["keyboardScaleTightened"].get<bool>();
         HeadsetSettings parsed;
         // Saved before 1.2.0: of the runtime's recommended size; App::Init converts it.
         if (raw.is_object() && !raw.contains("vrScaleOfPanel")) parsed.vrScaleOfPanel = false;
@@ -342,8 +364,16 @@ HeadsetSettings HeadsetSettings::Load(const std::string& path) {
             }
             parsed.screenDistanceVdMigrated = true;
         }
+        if (!keyboardScaleMigrated) {
+            // V2.3: the 0.6 / 0.78 default made the full keyboard nearly a metre wide in the
+            // headset. Shrink an oversized saved scale once, while leaving a deliberately smaller
+            // one alone. Kept in Load() like the migrations above so partial FromJson calls cannot
+            // undo a later hand resize.
+            if (parsed.keyboard.scale > 0.5f) parsed.keyboard.scale = 0.5f;
+            parsed.keyboardScaleTightened = true;
+        }
         s = std::move(parsed);
-        if (needsMigrate || !distanceMigrated) s.Save(path);
+        if (needsMigrate || !distanceMigrated || !keyboardScaleMigrated) s.Save(path);
     } catch (...) {
         RC_LOGW("settings.json unreadable, using defaults");
     }

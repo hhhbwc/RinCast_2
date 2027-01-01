@@ -361,7 +361,9 @@ std::vector<std::string> Decoder::Completions(const std::string& lang2, const st
     ranks.reserve(size_t(std::distance(lo, hi)));
     for (auto it = lo; it != hi; ++it)
         if (it->first.size() > p.size()) ranks.push_back(it->second);
-    const size_t limit = std::min(ranks.size(), n + 1);
+    // The exact prefix is already filtered out above (strictly longer only), so the caller's n is
+    // the number of completions to return: n + 1 returned one extra (and wrapped to 0 at SIZE_MAX).
+    const size_t limit = std::min(ranks.size(), n);
     if (ranks.size() > limit) {
         std::partial_sort(ranks.begin(), ranks.begin() + ptrdiff_t(limit), ranks.end());
     } else {

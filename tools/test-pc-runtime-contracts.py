@@ -24,6 +24,8 @@ STREAM_CONFIG = resolve_repo_file("pc/streamer/src/stream/stream_config.h")
 VR_STREAM = resolve_repo_file("pc/streamer/src/stream/vr_stream.cpp")
 DESKTOP_STREAM = resolve_repo_file("pc/streamer/src/stream/desktop_stream.cpp")
 NVENC = resolve_repo_file("pc/streamer/src/encode/nvenc_encoder.cpp")
+ENCODER_H = resolve_repo_file("pc/streamer/src/encode/encoder.h")
+ENCODER_CPP = resolve_repo_file("pc/streamer/src/encode/encoder.cpp")
 AMF = resolve_repo_file("pc/streamer/src/encode/amf_encoder.cpp")
 MF = resolve_repo_file("pc/streamer/src/encode/mf_encoder.cpp")
 FOVEATOR = resolve_repo_file("pc/streamer/src/stream/foveator.cpp")
@@ -35,6 +37,7 @@ DESKTOP_CAPTURE = resolve_repo_file(
 )
 DESKTOP_CAPTURE_H = resolve_repo_file("pc/streamer/src/capture/desktop_capture.h")
 REMOTE_DESKTOP_CAPTURE = resolve_repo_file("pc/streamer/src/capture/remote_desktop_capture.cpp")
+REMOTE_DESKTOP_CAPTURE_H = resolve_repo_file("pc/streamer/src/capture/remote_desktop_capture.h")
 AUDIO = resolve_repo_file("pc/streamer/src/audio/audio.cpp")
 IME_STATE = resolve_repo_file("pc/streamer/src/input/ime_state.cpp")
 DRIVER = resolve_repo_file("pc/driver-openvr/src/driver.cpp")
@@ -46,9 +49,15 @@ CLOUD_CLIENT = resolve_repo_file("pc/streamer/src/cloud/cloud_client.cpp")
 PORT_MAPPER = resolve_repo_file("pc/streamer/src/net/port_mapper.cpp")
 BRIDGE_HOST = resolve_repo_file("pc/streamer/src/vr/vr_bridge_host.cpp")
 AUDIO_H = resolve_repo_file("pc/streamer/src/audio/audio.h")
+HEADSET_APP_MAIN = resolve_repo_file("headset/app/src/main/cpp/app/app.cpp")
+HEADSET_XR_INPUT = resolve_repo_file("headset/app/src/main/cpp/xr/xr_input.cpp")
+HEADSET_FILE_LOG = resolve_repo_file("headset/app/src/main/cpp/app/file_log.cpp")
+STREAM_CLIENT_HMD = resolve_repo_file("headset/app/src/main/cpp/net/stream_client.cpp")
 SERVICE_MAIN = resolve_repo_file("pc/service/main.cpp")
 CAPTURE_HOST_MAIN = resolve_repo_file("pc/capture-host/main.cpp")
 INPUT_PIPE_SERVER = resolve_repo_file("pc/capture-host/input_pipe_server.cpp")
+OSC_EYE_RECEIVER = resolve_repo_file("pc/streamer/src/vr/osc_eye_receiver.cpp")
+STREAMER_MAIN = resolve_repo_file("pc/streamer/src/main.cpp")
 
 
 def compact(source: str) -> str:
@@ -103,7 +112,7 @@ def check_stream_server_handle_hello(server_src: str) -> bool:
     handover = fn.find("ScheduleTeardown(", publish)
     mark = fn.find("MarkReplaced();", handover)
     prev_close = fn.find('Close("replaced");', mark)
-    prev_ended = fn.find('&&!live)App::Get().OnSessionEnded(', prev_close)
+    prev_ended = fn.find('&&!live&&!ActiveSession())App::Get().OnSessionEnded(', prev_close)
     return (
         prev_move >= 0
         and guard > prev_move
@@ -121,6 +130,7 @@ def check_client_session_desktop_guards(session_src: str) -> bool:
     start_fn = compact(extract_function(session_src, "void ClientSession::StartDesktop("))
     return (
         "input::ReleaseAll();" in stop_fn
+        and "std::lock_guardinputLock(m_inputMutex);input::ReleaseAll();" in stop_fn
         and "ProbeEncoderCaps(dev.Get(),info.vendorId)" in start_fn
         and "capsForAdapter(mon->adapterLuid)" in start_fn
         and "ResolveCodecForCaps(cfg.codec,cfg.tenBit,monCaps,caps.hevc,caps.av1)" in start_fn
@@ -138,6 +148,31 @@ def check_client_session_vr_decode_hold_reset(session_src: str) -> bool:
     )
 
 
+def check_tracking_sample_order(session_src: str) -> bool:
+    fn = compact(extract_function(session_src, "void ClientSession::OnPacket("))
+    gate = "if(t.sampleTimeNs!=0){if(m_lastTrackingSampleNs!=0&&t.sampleTimeNs<=m_lastTrackingSampleNs)return;m_lastTrackingSampleNs=t.sampleTimeNs;}"
+    publish = fn.find("App::Get().Bridge().PublishTracking(")
+    return gate in fn and fn.find(gate) < publish
+
+
+def check_hand_haptic_routing(driver_src: str) -> bool:
+    compact_src = compact(driver_src)
+    return (
+        "vr::VRInputComponentHandle_tHapticHandle()const{returnm_haptic;}" in compact_src
+        and "m_hands[i]&&h.componentHandle==m_hands[i]->HapticHandle()" in compact_src
+        and compact_src.count("g_shared->bridge.PushHaptic(uint32_t(i)") >= 2
+    )
+
+
+def check_released_controller_clears_local_ray(xr_input_src: str, hmd_app_src: str) -> bool:
+    update = compact(extract_function(xr_input_src, "void XrInput::UpdateHandTracking("))
+    release = update.find("if(decision.releaseController){clearSuppressedHandInput(i);}")
+    hold = update.find("elseif(decision.holdController", release)
+    app = compact(extract_function(hmd_app_src, "void App::UpdateTracking("))
+    packet_release = app.find("if(handPolicy.releaseController){c={};continue;}")
+    return release >= 0 and hold > release and packet_release >= 0
+
+
 def check_video_sender_guards(sender_src: str) -> bool:
     set_profile = compact(extract_function(sender_src, "void VideoSender::SetProfile("))
     start_at = compact(extract_function(sender_src, "void VideoSender::StartAt("))
@@ -153,7 +188,7 @@ def check_video_sender_guards(sender_src: str) -> bool:
     fb_lock_pos = on_fb.find("std::lock_guardguardLock(m_guardMutex);")
     fb_aim_pos = on_fb.find("aim=m_adaptive?m_maxKbps.load(std::memory_order_relaxed):m_targetKbps.load(std::memory_order_relaxed);")
     fb_brake_pos = on_fb.find("brake=rc::LossBrakeStep(m_brake,lossAvg,aim,now);")
-    fb_update_pos = on_fb.find("res=m_guard.Update(aim,q,queueFloor,keyframeEpisode,now);")
+    fb_update_pos = on_fb.find("res=m_guard.Update(aim,q,queueFloor,keyframeEpisode,now,lossRate);")
     return (
         "std::lock_guardlock(m_guardMutex);" in set_profile
         and "std::lock_guardlock(m_guardMutex);" in start_at
@@ -452,7 +487,14 @@ def check_client_session_vr_state_resync(session_src: str) -> bool:
     notify_vr = compact(extract_function(session_src, "void ClientSession::NotifyVrState("))
     close_fn = compact(extract_function(session_src, "void ClientSession::Close(const std::string& reason)"))
     unpause_pos = start_vr.find("vr->SetPaused(false);")
-    unpause_ret = start_vr.find("return;", unpause_pos) if unpause_pos >= 0 else -1
+    unpause_close_rollback = (
+        'if(m_closed.load(std::memory_order_acquire)){'
+        'if(!m_replaced.load(std::memory_order_relaxed))App::Get().Bridge().SetHeadsetConnected(false);'
+        'return;}'
+    )
+    unpause_rollback_pos = start_vr.find(unpause_close_rollback, unpause_pos) if unpause_pos >= 0 else -1
+    unpause_running_pos = start_vr.find("if(vr->Running()){", unpause_pos) if unpause_pos >= 0 else -1
+    unpause_ret = start_vr.find("return;", unpause_running_pos) if unpause_running_pos >= 0 else -1
     unpause_branch = start_vr[unpause_pos:unpause_ret] if unpause_pos >= 0 and unpause_ret > unpause_pos else ""
     running_pos = launch_vr.find("if(stream->Running()){")
     running_ret = launch_vr.find("return;", running_pos) if running_pos >= 0 else -1
@@ -496,8 +538,13 @@ def check_client_session_vr_state_resync(session_src: str) -> bool:
         and 'm_vrState="running";' in tick_branch
         and 'SendControl({{"type",rc::msg::kVrState},{"state","running"}' in tick_branch
         and notify_call in tick_branch
-        and "StopVr();steamvr::Restart();StartVr();" in restart_branch
+        and unpause_rollback_pos > unpause_pos
+        and unpause_running_pos > unpause_rollback_pos
+        and restart_branch.find("StopVr();") >= 0
+        and restart_branch.find("RetirePool::Global().WaitIdle(") > restart_branch.find("StopVr();")
+        and restart_branch.find("steamvr::Restart();") > restart_branch.find("RetirePool::Global().WaitIdle(")
         and "if(m_closed.load(std::memory_order_acquire))return;" in restart_branch
+        and restart_branch.find("StartVr();") > restart_branch.find("steamvr::Restart();")
         and "if(!VrOf())return;" in restart_branch
         and 'NotifyVrState("launching","steamvr","");' in restart_branch
         and "StartVr();" in launch_vr
@@ -509,10 +556,22 @@ def check_client_session_vr_state_resync(session_src: str) -> bool:
 
 def check_bridge_liveness_writers(bridge_host_src: str) -> bool:
     start_fn = compact(extract_function(bridge_host_src, "bool VrBridgeHost::Start("))
+    stop_fn = compact(extract_function(bridge_host_src, "void VrBridgeHost::Stop()"))
     heartbeat_fn = compact(extract_function(bridge_host_src, "void VrBridgeHost::HeartbeatLoop("))
+    reset_fn = compact(extract_function(bridge_host_src, "void VrBridgeHost::ResetPlayspaceOffset("))
+    add_fn = compact(extract_function(bridge_host_src, "void VrBridgeHost::AddPlayspaceDelta("))
+    set_fn = compact(extract_function(bridge_host_src, "void VrBridgeHost::SetPlayspaceOffset("))
     return (
         "InterlockedExchange64(&m_shared->streamerHeartbeatNs,now);" in heartbeat_fn
         and "InterlockedExchange64(&shared->streamerHeartbeatNs,rcvr::QpcNowNs());" in start_fn
+        # Space Drag: every playspace writer must stay wired to the shared-memory
+        # publish. Dropping any of these leaves the driver reading a stale offset.
+        and "WritePlayspace(shared,m_playspace)" in start_fn
+        and "WritePlayspace(m_shared,m_playspace)" in stop_fn
+        and "WritePlayspace(m_shared,psCopy)" in heartbeat_fn
+        and "WritePlayspace(m_shared,m_playspace)" in reset_fn
+        and "WritePlayspace(m_shared,m_playspace)" in add_fn
+        and "WritePlayspace(m_shared,m_playspace)" in set_fn
     )
 
 
@@ -592,6 +651,94 @@ def check_remote_desktop_capture_cancel_guard(remote_capture_src: str) -> bool:
         and guard_pos >= 0
         and warn_pos > guard_pos
     )
+
+
+def check_desktop_stream_quiet_nonblocking(desktop_src: str, remote_capture_src: str, remote_h_src: str) -> bool:
+    # D-1: Quiet() stays "flags + wake-ups only". The cancel issued under m_captureMutex must be the
+    # non-blocking variant; the capture's 3 s bounded wait stays only on the Shutdown/join paths that
+    # default waitForExit=true.
+    quiet_fn = compact(extract_function(desktop_src, "void DesktopStream::Quiet()"))
+    remote_cancel = compact(extract_function(remote_capture_src, "void RemoteDesktopCapture::CancelIo("))
+    adapter_cancel = compact(extract_function(remote_capture_src, "void DesktopCaptureSource::CancelIo("))
+    header = compact(remote_h_src)
+    early_return = remote_cancel.find("if(!waitForExit)return;")
+    return (
+        "m_activeCapture->CancelIo(false);" in quiet_fn
+        and early_return >= 0
+        and "CancelSynchronousIo(dup);if(!waitForExit)return;" in remote_cancel
+        and "remote->CancelIo(waitForExit);" in adapter_cancel
+        and header.count("voidCancelIo(boolwaitForExit=true);") == 2
+    )
+
+
+def check_remote_desktop_capture_r33_rework(remote_capture_src: str, remote_h_src: str, desktop_src: str) -> bool:
+    # R33 T2.2: (A) Init must not wipe the parent's latched cancel; (B) the connect/handshake path
+    # is bounded; (C) the desktop ring keyed-mutex acquire shares the device-gate budget; (D)
+    # Shutdown() joins with the default waitForExit=true cancel, not the non-blocking variant.
+    header = compact(remote_h_src)
+    whole = compact(remote_capture_src)
+    init_fn = compact(extract_function(remote_capture_src, "bool RemoteDesktopCapture::Init("))
+    shutdown_fn = compact(extract_function(remote_capture_src, "void RemoteDesktopCapture::Shutdown()"))
+    connect_fn = compact(extract_function(remote_capture_src, "bool RemoteDesktopCapture::ConnectAndInit()"))
+    cap_fn = compact(extract_function(remote_capture_src, "DesktopCapture::Result RemoteDesktopCapture::Capture("))
+    helper_fn = compact(extract_function(remote_capture_src, "AcquireDesktopKeyedWithGate(std::timed_mutex*"))
+    cancel_req_fn = compact(extract_function(remote_capture_src, "bool RemoteDesktopCapture::CancelRequested() const"))
+    source_init = compact(extract_function(remote_capture_src, "bool DesktopCaptureSource::Init("))
+    desktop_run = compact(extract_function(desktop_src, "void DesktopStream::Run()"))
+
+    # A: parent cancel flag survives Init; CancelRequested() ORs the local flag with the stop flag.
+    a_stopflag_declared = (
+        "conststd::atomic<bool>*stopFlag=nullptr" in header
+        and "conststd::atomic<bool>*m_stopFlag=nullptr;" in header
+        and "boolCancelRequested()const;" in header
+    )
+    a_entry_recheck = (
+        "if(stopFlag&&stopFlag->load(std::memory_order_acquire))returnfalse;" in init_fn
+        and init_fn.find("if(stopFlag") < init_fn.find("m_cancelled.store(false,")
+    )
+    a_cancel_req = (
+        "boolRemoteDesktopCapture::CancelRequested()const" in cancel_req_fn
+        and "m_cancelled.load(std::memory_order_acquire)" in cancel_req_fn
+        and "returnm_stopFlag!=nullptr&&m_stopFlag->load(std::memory_order_acquire);" in cancel_req_fn
+    )
+    a_call_site = "remote->Init(device,monitor,outWidth,outHeight,&m_cancelled)" in source_init
+    a_connect_rechecks = connect_fn.count("CancelRequested()") >= 4
+    a_ok = a_stopflag_declared and a_entry_recheck and a_cancel_req and a_call_site and a_connect_rechecks
+
+    # B: bounded busy-instance wait + pipe timeouts; the duplicate thread handle no longer asks for
+    # THREAD_TERMINATE (never issued).
+    b_ok = (
+        "WaitNamedPipeW(" in connect_fn
+        and "WaitNamedPipeW(videoPipe.c_str(),2000)" in connect_fn
+        and "COMMTIMEOUTSpipeTimeouts{};" in connect_fn
+        and "SetCommTimeouts(h,&pipeTimeouts);" in connect_fn
+        and "THREAD_TERMINATE" not in whole
+        and "THREAD_SET_CONTEXT|THREAD_QUERY_LIMITED_INFORMATION|SYNCHRONIZE" in whole
+    )
+
+    # C: gate-shared keyed acquire (key 1, abandoned released back exactly once). The helper owns the
+    # abandoned ReleaseSync(0); the caller releases only on the acquired path, so the mutex is never
+    # double-released.
+    c_ok = (
+        "AcquireDesktopKeyedWithGate" in whole
+        and "AcquireSync(1,leftMs)" in whole
+        and helper_fn.count("ReleaseSync(0)") == 1
+        and cap_fn.count("ReleaseSync(0)") == 1
+        and whole.count("ReleaseSync(0)") == 2
+        and "std::timed_mutex*m_deviceGate=nullptr;" in header
+        and "voidSetDeviceGate(std::timed_mutex*gate);" in header
+        and "AcquireDesktopKeyedWithGate(m_deviceGate,m_ringMutex[reply.slot].Get(),kDesktopDeviceGateBudgetMs,&hr)" in cap_fn
+        and "std::timed_mutexdeviceGate;" in desktop_run
+        and "capture.SetDeviceGate(&deviceGate);" in desktop_run
+        and "std::unique_lock<std::timed_mutex>d3dGate(deviceGate,std::defer_lock);" in desktop_run
+        and "d3dGate.try_lock()" in desktop_run
+        and "d3dGate.try_lock_for(std::chrono::milliseconds(kDesktopDeviceGateBudgetMs))" in desktop_run
+    )
+
+    # D: Shutdown() issues the waitForExit=true cancel (bare CancelIo()), never CancelIo(false).
+    d_ok = "CancelIo();" in shutdown_fn and "CancelIo(false)" not in shutdown_fn
+
+    return a_ok and b_ok and c_ok and d_ok
 
 
 def check_amf_probe_guards(amf_src: str) -> bool:
@@ -764,7 +911,7 @@ def check_pc_ime_state(ime_src: str) -> bool:
         and "returnfinish(ClassifyIme(langId,asked!=0,int(answer)));" in query
         and "constexprUINTkAskFlags=SMTO_ABORTIFHUNG|SMTO_ERRORONEXIT;" in code
         and 0
-        <= toggle.find("conststd::vector<uint16_t>keys=ImeToggleKeys(KeyboardLangIdOf(front));")
+        <= toggle.find("conststd::vector<uint16_t>keys=ImeToggleKeys(langId);")
         < toggle.find("for(uint16_tvk:keys)Key(vk,true);")
         < toggle.find("for(autoit=keys.rbegin();it!=keys.rend();++it)Key(*it,false);")
         # Only a state the PC could actually read reaches the headset, and only when it is new.
@@ -955,8 +1102,10 @@ def check_video_sender_round10(sender_src: str) -> bool:
     pace_pos = send_fn.find("if(m_queuePacing){")
     pace_set_pos = send_fn.find("m_packetizer.SetPacingKbps(paceWireKbps);")
     return (
-        "constchar*val=std::getenv(name);" in flag_fn
-        and "return!(val&&val[0]=='0'&&val[1]=='\\0');" in flag_fn
+        "char*val=nullptr;" in flag_fn
+        and "if(_dupenv_s(&val,nullptr,name)!=0||!val){free(val);returntrue;}" in flag_fn
+        and "booloff=val[0]=='0'&&val[1]=='\\0';" in flag_fn
+        and "free(val);return!off;" in flag_fn
         and 'm_jointFecBudget=ReadEnvFlagDefaultOn("RINCAST_FEC_JOINT_BUDGET");' in ctor_fn
         and 'm_queuePacing=ReadEnvFlagDefaultOn("RINCAST_QUEUE_PACING");' in ctor_fn
         and "PaceWireRateKbps(paceBase,CurrentFecPercent(),measuredOverhead)" in send_fn
@@ -971,6 +1120,272 @@ def check_video_sender_round10(sender_src: str) -> bool:
         and "VideoSenderStatss=m_stats;" in stats_fn
         and "framesLost=0" not in stats_fn
     )
+
+
+def check_client_session_eye_gaze_arbitration(session_src: str) -> bool:
+    header_ok = '#include "../stream/eye_gaze_source.h"' in session_src
+    on_ext = compact(extract_function(session_src, "void ClientSession::OnExternalGaze("))
+    valid_pos = on_ext.find("constboolvalid=(gaze.flags!=0)&&IsFiniteGaze(gaze);")
+    guard_pos = on_ext.find("if(valid){", valid_pos if valid_pos >= 0 else 0)
+    store_pos = on_ext.find("m_lastExternalGazeNs.store(nowNs,std::memory_order_relaxed);")
+    on_ext_ok = (
+        valid_pos >= 0
+        and guard_pos > valid_pos
+        and store_pos > guard_pos
+        and on_ext.count("m_lastExternalGazeNs.store(") == 1
+        and on_ext.find("m_externalGaze=gaze;") > guard_pos
+        and "ReevaluateEyeGaze(nowNs);" in on_ext
+    )
+    reeval = compact(extract_function(session_src, "void ClientSession::ReevaluateEyeGaze("))
+    eye_lock_pos = reeval.find("std::lock_guardeyeLock(m_eyeGazeMutex);")
+    main_lock_pos = reeval.find("std::lock_guardlock(m_mutex);")
+    reeval_ok = (
+        "SelectEyeGaze(in,nowNs)" in reeval
+        and eye_lock_pos >= 0
+        and main_lock_pos > eye_lock_pos
+        and "}std::lock_guardlock(m_mutex);if(m_vr)m_vr->SetGaze(choice.gaze);" in reeval
+    )
+    packet = compact(extract_function(session_src, "void ClientSession::OnPacket("))
+    tracking_ok = (
+        "externalFresh" not in packet
+        and "500'000'000LL" not in packet
+        and "if(builtinG.flags!=0&&IsFiniteGaze(builtinG)){std::lock_guardeyeLock(m_eyeGazeMutex);"
+            "m_builtinGaze=builtinG;m_lastBuiltinGazeNs.store(nowNs,std::memory_order_relaxed);}"
+            "ReevaluateEyeGaze(nowNs);" in packet
+    )
+    auto_fn = compact(extract_function(session_src, "void ClientSession::RunAutoTune("))
+    auto_ok = (
+        "constint64_tlastExternalNs=m_lastExternalGazeNs.load(std::memory_order_relaxed);" in auto_fn
+        and "constboolexternalLive=m_externalEyeAllowed.load(std::memory_order_relaxed)&&lastExternalNs>0&&now>=lastExternalNs&&(now-lastExternalNs)<=1'500'000'000LL;"
+        in auto_fn
+        and "BuildAutoTuneInput(eff,st,m_vr?m_vr->Config():VrStreamConfig{},externalLive);" in auto_fn
+    )
+    msg_fn = compact(extract_function(session_src, "void ClientSession::HandleMessage(const json& m)"))
+    tick_pos = msg_fn.find('if(type=="_tick"){')
+    tick_end = msg_fn.find("if(type==", tick_pos + 1) if tick_pos >= 0 else -1
+    tick_branch = msg_fn[tick_pos:tick_end] if tick_pos >= 0 and tick_end > tick_pos else ""
+    tick_ok = (
+        "m_externalEyeAllowed.store(SettingsStore::Get().Snapshot().externalEyeTracking,std::memory_order_relaxed);"
+        in tick_branch
+        and "ReevaluateEyeGaze(rc::NowNs());" in tick_branch
+    )
+    return header_ok and on_ext_ok and reeval_ok and tracking_ok and auto_ok and tick_ok
+
+
+# Phase 2 Track B/C: the device's measured decode budget must reach the resolution-aware
+# Auto periphery solver. StartVr resolves the capability profile (same device identity as
+# ApplyClientInfo's Layer-3 veto), logs it, and passes safeEncodePxPerSec into the guarded
+# builder; the builder takes the budget as a parameter and forwards it to BOTH inner
+# BuildVrStreamConfig calls. Unmeasured devices keep 0 (legacy AutoPeriphery).
+def check_resolution_budget_session(session_src: str) -> bool:
+    start_vr = compact(extract_function(session_src, "void ClientSession::StartVr()"))
+    resolve_needle = (
+        "constrc::CapabilityProfiledevProfile=rc::ResolveCapabilityProfile({m_hello.model,caps.hevc10,"
+        "caps.av1,caps.maxFpsAtMaxRes,caps.panelWidth,caps.panelHeight,caps.androidSdk,caps.decoderStack});"
+    )
+    call_needle = "externalEyesActive,devProfile.safeEncodePxPerSec);"
+    guarded_pos = start_vr.find("BuildVrStreamConfigGuarded(eff,")
+    return (
+        resolve_needle in start_vr
+        and call_needle in start_vr
+        and guarded_pos >= 0
+        and start_vr.index(resolve_needle) < guarded_pos
+        and 'RC_LOGI("VRstream:decodebudget' in start_vr
+    )
+
+
+def check_resolution_budget_config(config_src: str) -> bool:
+    guarded = compact(extract_function(config_src, "inline VrStreamBuild BuildVrStreamConfigGuarded("))
+    return (
+        "uint64_tsafeEncodePxPerSec=0){" in guarded
+        and guarded.count("externalEyesActive,safeEncodePxPerSec,") == 2
+        and "externalEyesActive,safeEncodePxPerSec,false,allowMultiSlice)" not in guarded
+    )
+
+
+def _auto_foveated_block(config_src: str) -> str:
+    body = compact(extract_function(config_src, "inline VrStreamBuild BuildVrStreamConfig("))
+    idx = body.find("if(!manualPeriphery&&autoPeriphery>=0.999f)")
+    if idx < 0:
+        return ""
+    open_b = body.find("{", idx)
+    if open_b < 0:
+        return ""
+    depth = 0
+    for i in range(open_b, len(body)):
+        if body[i] == "{":
+            depth += 1
+        elif body[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return body[open_b:i + 1]
+    return ""
+
+
+def check_p1_encoder_config(encoder_h: str, encoder_cpp: str, nvenc_src: str, config_src: str,
+                            mf_src: str, amf_src: str) -> bool:
+    h = compact(encoder_h)
+    cpp = compact(encoder_cpp)
+    nv = compact(nvenc_src)
+    cfg = compact(config_src)
+    mf = compact(mf_src)
+    amf = compact(amf_src)
+    caps_fn = compact(extract_function(encoder_h, "struct EncoderCaps {"))
+    probe_fn = compact(extract_function(nvenc_src, "bool NvencProbe("))
+    guarded = compact(extract_function(config_src, "inline VrStreamBuild BuildVrStreamConfigGuarded("))
+    mf_start = compact(extract_function(mf_src, "void EnsureMfStarted()"))
+    auto_block = compact(_auto_foveated_block(config_src))
+
+    return (
+        # P1-1: EncoderCaps reports per-codec RPI and the generic-hardware fallback state.
+        "boolhevcRpi=false;" in caps_fn
+        and "boolav1Rpi=false;" in caps_fn
+        and "boolvendorFallback=false;" in caps_fn
+        and "boolrefPicInvalidation=false;" not in caps_fn
+        and "inlineboolResolveHwFallback(boolwantedHardwareVendor,boolmfHardwareEncoderFound)" in h
+        and "inlineboolNvencCanUseRefInvalidation(rc::VideoCodeccodec,booluseSlices,boolsplitFrame,booldriverSupportsRpi)" in h
+        and "NV_ENC_CAPS_SUPPORT_REF_PIC_INVALIDATION" in probe_fn
+        and "caps.hevcRpi=" in probe_fn
+        and "caps.av1Rpi=" in probe_fn
+        and "caps.refPicInvalidation=" not in probe_fn
+        # P1-4a: MF probe result feeds hwFallback + vendorFallback; no unconditional wantedHw assignment.
+        and "constboolmfOk=MfProbe(device,caps);" in cpp
+        and "caps.hwFallback=ResolveHwFallback(wantedHw,mfOk);" in cpp
+        and "caps.vendorFallback=wantedHw&&mfOk;" in cpp
+        and "caps.hwFallback=wantedHw;" not in cpp
+        # P1-1: ResolveRpiActive defined, reads the per-codec cap, invoked from guarded builds; no hardcoded false.
+        and "inlineboolResolveRpiActive(constEncoderCaps&enc,constClientCaps&dec,rc::VideoCodeccodec)" in cfg
+        and "constboolcodecRpi=(codec==rc::VideoCodec::AV1)?enc.av1Rpi:enc.hevcRpi;" in cfg
+        and guarded.count("ResolveRpiActive(enc,dec,") == 2
+        and "safeEncodePxPerSec,false,allowMultiSlice)" not in guarded
+        # P1-2: the 1:1 auto branch drops the residual foveated QP-delta map flag.
+        and "cfg.foveated=false;" in auto_block
+        # P1-4b: MF startup is an atomic-flag double-checked retryable, not a one-shot static.
+        and "if(!(caps.h264||caps.hevc||caps.av1))returnfalse;" in mf
+        and "std::atomic<bool>g_mfStarted{false};" in mf
+        and "g_mfStarted.load(std::memory_order_acquire)" in mf_start
+        and "g_mfStarted.store(true,std::memory_order_release)" in mf_start
+        and "SUCCEEDED(MFStartup(" in mf_start
+        and "staticboolstarted=" not in mf
+        # P1-4c: AMF last-need-more-input flag is an atomic.
+        and "std::atomic<bool>m_lastNeedMoreInput{false};" in amf
+        and "boolm_lastNeedMoreInput=false;" not in amf
+    )
+
+
+# Log verbosity tiers (Settings::logLevel + rc::msg::kLogControl): the whole feature is
+# wiring - deleting any single link silently reverts to "one tier, everything on" while
+# every other gate stays green, so each link gets its own pin and negative mutation.
+def check_log_verbosity_wiring_session(session_src: str) -> bool:
+    server_info = compact(extract_function(session_src, "void ClientSession::SendServerInfo("))
+    send_log = compact(extract_function(session_src, "void ClientSession::SendLogControl("))
+    send_ctl = compact(extract_function(session_src, "void ClientSession::SendControl("))
+    hmd_log = compact(extract_function(session_src, "void ClientSession::HandleHmdLog("))
+    expected_send_body = (
+        "{constSettingss=SettingsStore::Get().Snapshot();"
+        'SendControl({{"type",rc::msg::kLogControl},{"record",s.recordLogs},{"level",std::clamp(s.logLevel,0,2)}});}'
+    )
+    return (
+        "SendControl(info);SendLogControl();}" in server_info
+        and 'if (type == "_logControl") return SendLogControl();' in session_src
+        and send_log.endswith(expected_send_body)
+        and send_log.count("SettingsStore::Get().Snapshot()") == 1
+        and send_log.count("SendControl(") == 1
+        and "m_connection->SendControl(message.dump(" in send_ctl
+        and "kLogControl" not in send_ctl
+        and "logfilter::FilterHmdLogChunk(text,pc.logLevel,sink.carry,last)" in hmd_log
+        and 'if (changed.contains("recordLogs") || changed.contains("logLevel"))' in session_src
+        and 'Enqueue(json{{"type", "_logControl"}});' in session_src
+        and "std::filesystem::file_size(logPath,ec)" in hmd_log
+        and "sink.bytes=ec?0:static_cast<size_t>(existingBytes);" in hmd_log
+    )
+
+
+def check_log_verbosity_wiring_app(app_src: str) -> bool:
+    # Round-2 P1-2: scoped + ordered pins, not a content-blind window. The publish must live
+    # in the setSettings handler, AFTER the persisted g_recordLogs publish and BEFORE
+    # ApplySettingSideEffects(changes), and must not survive inside ApplySettingSideEffects
+    # (whose double-failure early return would skip it - the original P2-5 bug).
+    sink = compact(extract_function(app_src, "void FileLogSink("))
+    handler = compact(extract_function(app_src, "void App::HandleUiMessage("))
+    side = compact(extract_function(app_src, "std::string App::ApplySettingSideEffects("))
+    pub = ("g_logLevel.store(logfilter::ClampDetail(SettingsStore::Get().Snapshot().logLevel),"
+           "std::memory_order_relaxed);")
+    rec_pub = "g_recordLogs.store(rec,std::memory_order_relaxed);"
+    call = "ApplySettingSideEffects(changes);"
+    return (
+        "if(!logfilter::KeepsOwnLine(g_logLevel.load(std::memory_order_relaxed),level,text))return;" in sink
+        and 0 <= handler.find(rec_pub) < handler.find(pub) < handler.find(call)
+        and "g_logLevel.store(" not in side
+    )
+
+
+def check_log_verbosity_wiring_headset(hmd_app_src: str) -> bool:
+    pump = compact(extract_function(hmd_app_src, "void App::PumpHmdLog("))
+    ctrl = compact(extract_function(hmd_app_src, "void App::HandleControl("))
+    # Round-4 Chain B B4-1 (P2): scope strictly to the kLogControl branch, not the whole
+    # 218-line HandleControl function, so moving the logic/warning into another branch fails.
+    branch = extract_function(ctrl, "elseif(type==rc::msg::kLogControl){")
+    warn_sig = "if(req.recordMalformed||req.levelMalformed)RC_LOGW("
+    warn_pos = branch.find(warn_sig)
+    warn_end = branch.find(");", warn_pos) if warn_pos >= 0 else -1
+    warn_args = branch[warn_pos + len(warn_sig):warn_end] if warn_end > warn_pos else ""
+    return (
+        "if(!m_logRecord.load(std::memory_order_relaxed))return;" in pump
+        and bool(branch)
+        and "rv::FileLogSetPolicy(record,level);" in branch
+        # Round-3 P1-1: the "log.control" parse decision (missing vs present-but-wrong-type, and
+        # which of them is a malformed field the caller must warn about) was extracted out of this
+        # branch into the pure rv::ResolveLogControl in app/log_policy.h, so that - not the
+        # ClampLogLevel call it used to make inline - is what has to be wired here. The clamp still
+        # happens; it happens inside ResolveLogControl and is asserted by tools/headset-tests'
+        # 18-shape matrix.
+        and "rv::ResolveLogControl(" in branch
+        # Round-3 Chain B F1 (P2) + Round-4 B4-2 (P3): pin the malformed-field warning branch and
+        # require both flags in order and un-negated in the RC_LOGW call arguments.
+        and warn_pos >= 0
+        and ",int(req.recordMalformed),int(req.levelMalformed),record?1:0,level" in warn_args
+    )
+
+
+def check_log_verbosity_wiring_filelog(hmd_file_log_src: str) -> bool:
+    sink = compact(extract_function(hmd_file_log_src, "void Sink("))
+    return (
+        "if(g_logRecord.load(std::memory_order_relaxed)&&"
+        "ShouldWriteLogLine(g_logLevel.load(std::memory_order_relaxed),level)){" in sink
+    )
+
+
+# The complete INFO->DEBUG demotion list of the log-verbosity tiers (review P2-b): every
+# demoted line is pinned at the macro level with its exact occurrence count, so silently
+# reverting any one of them re-opens the firehose and this gate goes red. FIX-14's
+# `rc fov cmp` line is included on purpose; nothing is implicitly exempt.
+# Exact source text of the handler publish (round-2 P1-2 mutations splice with it).
+LOG_STORE_TEXT = ('        g_logLevel.store(logfilter::ClampDetail(SettingsStore::Get().Snapshot().logLevel),\n'
+                  '                         std::memory_order_relaxed);\n')
+
+LOG_TELEMETRY_DEMOTIONS = [
+    ("sender", 'RC_LOGD("Stream %u throughput:', 2),
+    ("sender", 'RC_LOGD("Stream %u latency:', 1),
+    ("vr", 'RC_LOGD("rc diag 1s:', 1),
+    ("vr", 'RC_LOGD("rc diag 1s lost:', 1),
+    ("vr", 'RC_LOGD("rc motion 1s:', 1),
+    ("hmd_app", 'RC_LOGD("%s", cmp);', 1),
+    ("hmd_app", 'RC_LOGD("rc vr diag 1s:', 1),
+    ("stream_client", 'RC_LOGD("rc vr rx 1s:', 1),
+]
+
+
+def check_log_telemetry_demotions(sender_src, vr_src, hmd_app_src, stream_client_src) -> bool:
+    srcs = {"sender": sender_src, "vr": vr_src, "hmd_app": hmd_app_src,
+            "stream_client": stream_client_src}
+    for key, needle, count in LOG_TELEMETRY_DEMOTIONS:
+        src = srcs[key]
+        if src.count(needle) != count:
+            return False
+        if src.count(needle.replace("RC_LOGD(", "RC_LOGI(", 1)) != 0:
+            return False
+    return True
 
 
 def check_client_session_round10(session_src: str) -> bool:
@@ -1055,10 +1470,14 @@ def check_mf_round10(mf_src: str) -> bool:
         and "m_primingSubmitted++;" in encode_fn
         and "if(!frame.data.empty()){frame.timestamp=matched?meta.frameTs:(m_frameCount>0?m_frameCount-1:0);" in drain_fn
         and "m_readyOutputs.push_back(std::move(frame));m_hasEmittedOutput=true;" in drain_fn
-        and "m_transform->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH,0);m_transform->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM,0);m_pendingInputs.clear();m_readyOutputs.clear();m_needInput=0;m_hasEmittedOutput=false;m_primingSubmitted=0;m_forceNextKeyframe=true;" in recover_fn
+        and "m_transform->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH,0);m_transform->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM,0);m_pendingInputs.clear();m_readyOutputs.clear();m_needInput=0;m_hasEmittedOutput=false;m_primingSubmitted=0;m_timestamp=0;m_frameCount=0;m_forceNextKeyframe=true;" in recover_fn
         and "m_frameCount=0;" in shutdown_fn
         and "m_forceNextKeyframe=false;" in shutdown_fn
         and "m_pendingInputs.clear();" in shutdown_fn
+        # T2.4: per-thread MTA RAII in probe/init; the MF backend label is only written on a hit.
+        and code.count("MtaComInitcom;") == 2
+        and "if(!(caps.h264||caps.hevc||caps.av1))returnfalse;" in code
+        and "caps.backend=\"mf\";" in code
     )
 
 
@@ -1102,7 +1521,9 @@ def check_stream_config_round10(config_src: str) -> bool:
     clamp_pos = build_fn.find(
         "constfloatperiphery=std::isfinite(chosenPeriphery)?std::clamp(chosenPeriphery,rc::bounds::kFoveaPeripheryMin,rc::bounds::kFoveaPeripheryMax):rc::bounds::kFoveaPeripheryMin;")
     assign_pos = build_fn.find("cfg.foveaPeriphery=periphery;")
-    return req_pos >= 0 and clamp_pos > req_pos and assign_pos > clamp_pos
+    # D3: a manual 1:1 periphery takes the same no-squeeze skip as the auto 1:1 tier.
+    manual_skip = "manualPeriphery&&std::isfinite(chosenPeriphery)&&chosenPeriphery>=0.999f" in build_fn
+    return req_pos >= 0 and clamp_pos > req_pos and assign_pos > clamp_pos and manual_skip
 
 
 def check_vr_stream_meta_fifo(vr_src: str) -> bool:
@@ -1143,10 +1564,66 @@ def check_vr_stream_meta_fifo(vr_src: str) -> bool:
         and attach_pos > branch_pos
         and send_pos > branch_pos
         and "frameMeta=std::move(matched.meta);" in fn
-        and "WaitForMotionField(matched.frameIndex,matched.headsetTargetNs);" in fn
+        and "WaitForMotionField(matched.frameIndex,matched.headsetTargetNs,rc::NsToMs(encEnd-encStart));" in fn
         and "send.predictedDisplayPcNs=matched.predictedDisplayPcNs;" in fn
         and "send.submitToJobNs=matched.submitToJobNs;" in fn
         and "send.frameIndex=static_cast<uint32_t>(job.frameIndex)" not in fn
+    )
+
+
+def check_motion_wait_and_pacing_batch(vr_src: str, vr_h_src: str, cc_src: str, desktop_src: str,
+                                       driver_src: str, timer_h_src: str,
+                                       motion_h_src: str, fovea_h_src: str) -> bool:
+    wait_fn = compact(extract_function(vr_src, "void VrStream::WaitForMotionField("))
+    place_fn = compact(extract_function(vr_src, "void VrStream::PlaceFovea("))
+    budget_h = compact(motion_h_src)
+    fovea_h = compact(fovea_h_src)
+    hold_fn = compact(extract_function(vr_src, "int64_t VrStream::WaitForEncoder("))
+    pj_start = vr_src.find("const auto publishJob = [&] {")
+    pj_end = vr_src.find("if (EarlyJobHandoff())", pj_start) if pj_start >= 0 else -1
+    job_fn = compact(vr_src[pj_start:pj_end]) if pj_start >= 0 and pj_end > pj_start else ""
+    convert_fn = compact(extract_function(cc_src, "bool ColorConverter::Convert("))
+    init_fn = compact(extract_function(cc_src, "bool ColorConverter::Init("))
+    ps_uv = compact(cc_src[cc_src.find("float2 psUV("):cc_src.find("float2 psUV(") + 900])
+    tonemap = compact(cc_src[cc_src.find("float3 ToSdrSrgb("):cc_src.find("float3 SampleSdrRgb(")])
+    shift_pos = ps_uv.find("uv.x-=0.5*invSize.x;")
+    stereo_pos = ps_uv.find("if(isStereo>0.5)")
+    return (
+        "MotionReadbackWaitBudgetMs(m_config.fps,encodeMs,jobPending)" in wait_fn
+        and "budgetMs<=0.0)return;" in wait_fn
+        and "m_jobSinceNs.load(std::memory_order_relaxed)!=0" in wait_fn
+        and "std::chrono::microseconds" in wait_fn
+        and "m_motionSyncCv.notify_all();" in job_fn
+        and "m_motionWaiters.load(std::memory_order_acquire)>0" in job_fn
+        and "EnvDisabledByZero(\"RINCAST_MOTION_IDLE_GATE\")" in vr_src
+        and "EnvDisabledByZero(\"RINCAST_EARLY_JOB_HANDOFF\")" in vr_src
+        and "voidWaitForMotionField(uint64_tframeIndex,uint64_theadsetTargetNs,doubleencodeMs);" in compact(vr_h_src)
+        and "m_holdTimer.ArmRelativeNs(" in hold_fn
+        and "WaitForMultipleObjects(" in hold_fn
+        and "pollMotion&&pollMotion()" in hold_fn
+        and "CREATE_WAITABLE_TIMER_HIGH_RESOLUTION" in timer_h_src
+        and "thread_localrc::HighResTimertimer;" in compact(driver_src)
+        and "SleepUntilNs(nextVsync,300'000,&m_running);" in compact(driver_src)
+        and "floatpeak=max(c.r,max(c.g,c.b));" in tonemap
+        and "c*=target/peak;" in tonemap
+        and "lerp(c,shoulder,step(kKnee,c))" not in tonemap
+        and 0 <= shift_pos < stereo_pos
+        and "Ign(p+float2(17.0,31.0))" in compact(cc_src)
+        and "i.pos.xy+extraParams.zw" in compact(cc_src)
+        and "D3D11_USAGE_DYNAMIC" in init_fn
+        and "D3D11_CPU_ACCESS_WRITE" in init_fn
+        and "D3D11_MAP_WRITE_DISCARD" in convert_fn
+        and "ctx->Map(cb,0,D3D11_MAP_WRITE_DISCARD" in convert_fn
+        and "ctx->Unmap(cb,0);" in convert_fn
+        and "std::atomic<uint32_t>g_ditherPhase{0};" in compact(cc_src)
+        and "m_bridge->VendorId()==0x1002" in compact(vr_src)
+        and "gpu.vendorId==0x1002" in compact(desktop_src)
+        and "m_saccadeGate[eye].Confirm(rawSaccade,target[0],target[1]," in place_fn
+        and place_fn.count("m_saccadeGate[eye].Reset();") >= 2
+        and "if(jobPending)return0.0;" in budget_h
+        and "0.45*(1000.0/safeFps)" in budget_h
+        and "structFoveaSaccadeGate" in fovea_h
+        and "cosDir>=0.7f" in fovea_h
     )
 
 
@@ -1436,6 +1913,67 @@ def check_desktop_stream_round12(desktop_src: str) -> bool:
     )
 
 
+def check_amf_capped_vbr(amf_src: str, encoder_h_src: str) -> bool:
+    amf = compact(amf_src)
+    init_fn = compact(extract_function(amf_src, "bool Init(ID3D11Device* device, const EncoderConfig& config)"))
+    apply_fn = compact(extract_function(amf_src, "void ApplyPendingBitrateLocked()"))
+    derive_fn = compact(extract_function(encoder_h_src, "inline AmfRateParams DeriveAmfParams("))
+    return (
+        "m_cappedVbr=m_config.cappedVbr;" in init_fn
+        and "AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_PEAK_CONSTRAINED_VBR" in amf
+        and "AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_PEAK_CONSTRAINED_VBR" in amf
+        and "AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_METHOD_PEAK_CONSTRAINED_VBR" in amf
+        # Driver-initiated CBR fallback must Terminate, re-apply all props, and retry Init once.
+        and "if(res!=AMF_OK&&m_cappedVbr){" in init_fn
+        and "m_cappedVbr=false;" in init_fn
+        and "m_encoder->Terminate();" in init_fn
+        and init_fn.count("applyEncoderProperties();") == 2
+        # Dynamic bitrate updates must separate average target from ceiling peak under VBR.
+        and "m_cappedVbr?amfRate.peakBps:amfRate.targetBps" in apply_fn
+        and "AMF_VIDEO_ENCODER_PEAK_BITRATE,peakBps)" in apply_fn
+        and "AMF_VIDEO_ENCODER_HEVC_PEAK_BITRATE,peakBps)" in apply_fn
+        and "AMF_VIDEO_ENCODER_AV1_PEAK_BITRATE,peakBps)" in apply_fn
+        # Pure rate derivation honors cappedVbr and keeps peakBps as the VBV reference.
+        and "c.cappedVbr?" in derive_fn
+        and "peakBps" in derive_fn
+    )
+
+
+def check_t24_wiring(app_src: str, session_src: str, desktop_src: str, amf_src: str) -> bool:
+    app = compact(app_src)
+    sess = compact(session_src)
+    desk = compact(desktop_src)
+    amf = compact(amf_src)
+    # T2.4: capability dict exposes the new per-codec RPI and vendor-fallback states.
+    app_caps = (
+        '"vendorFallback",m_caps.vendorFallback' in app
+        and '"hevcRpi",m_caps.hevcRpi' in app
+        and '"av1Rpi",m_caps.av1Rpi' in app
+    )
+    # T2.4: the secondary codec fallback recomputes RPI eligibility and the slice count for the
+    # downgraded codec instead of keeping the builder's per-request-codec values.
+    sess_downgrade = (
+        "constEncoderCaps&encNow=App::Get().Caps();" in sess
+        and "ResolveRpiActive(encNow,caps,cfg.codec)" in sess
+        and "cfg.sliceCount=ResolveEffectiveSlices(eff.vrSlicedEncoding,rpiNow,allowMultiSlice," in sess
+    )
+    # T2.4: desktop metadata FIFO aligns priming/NeedMoreInput inputs with their later outputs;
+    # every encoder reset path drains the queue.
+    desk_fifo = (
+        "std::deque<rc::DesktopFrameMetadata>pendingMeta;" in desk
+        and "if(pendingMeta.size()>=kPendingMetaMax)pendingMeta.pop_front();" in desk
+        and "pendingMeta.push_back(curMeta);" in desk
+        and "pendingMeta.front();" in desk
+        and desk.count("pendingMeta.clear();") >= 3
+    )
+    # T2.4: AMF bitrate property updates surface a failed SetProperty instead of ignoring it.
+    amf_bitrate = (
+        "AMF_RESULTres=AMF_OK;" in amf
+        and "AMF:bitratepropertyupdatefailed" in amf
+    )
+    return app_caps and sess_downgrade and desk_fifo and amf_bitrate
+
+
 def check_mic_player_header_round12(audio_h_src: str) -> bool:
     cls = compact(extract_function(audio_h_src, "class MicPlayer"))
     return "#include<mutex>" in compact(audio_h_src) and "std::mutexm_pushMutex;" in cls
@@ -1482,10 +2020,11 @@ def check_service_stop_event_round12(service_src: str) -> bool:
 
 def check_input_pipe_server_round12(input_pipe_src: str) -> bool:
     fn = compact(extract_function(input_pipe_src, "void RunInputPipeServer("))
-    verify = fn.find("if(hooks.verifyPeer(pipe,expectedStreamer,requireSignature,nullptr)&&!stop.load(std::memory_order_acquire)){")
+    verify = fn.find("if(hooks.verifyPeer&&hooks.verifyPeer(pipe,expectedStreamer,requireSignature,nullptr)&&!stop.load(std::memory_order_acquire)){")
     hs = fn.find("IpcHandshakehs{};", verify if verify >= 0 else 0)
-    flush = fn.find("if(!stop.load(std::memory_order_acquire))FlushFileBuffers(pipe);", hs if hs >= 0 else 0)
-    return 0 <= verify < hs < flush
+    disc = fn.find("DisconnectNamedPipe(pipe);", hs if hs >= 0 else 0)
+    no_flush = "FlushFileBuffers(pipe)" not in fn
+    return 0 <= verify < hs < disc and no_flush
 
 
 def check_desktop_capture_destructor_shutdown(capture_src: str) -> bool:
@@ -1504,14 +2043,62 @@ def check_capture_host_main_round12(capture_main_src: str) -> bool:
     return 0 <= cap < vstop < vwrite and 0 <= verify < astop < auth
 
 
+def check_service_autostart_not_delayed(service_src: str) -> bool:
+    fn = extract_function(service_src, "int InstallService()")
+    if not fn:
+        return False
+    c = compact(fn)
+    return (
+        "GetLastError()==ERROR_SERVICE_DOES_NOT_EXIST" in c
+        and "delayed.fDelayedAutostart=FALSE;" in c
+        and "ChangeServiceConfig2W(svc,SERVICE_CONFIG_DELAYED_AUTO_START_INFO,&delayed)!=FALSE" in c
+        and "returnok?0:1;" in c
+    )
+
+
+def check_osc_eye_receiver_contracts(osc_src: str) -> bool:
+    open_fn = extract_function(osc_src, "bool OpenListenFixedSocket(")
+    sub_fn = extract_function(osc_src, "bool SendSubscribePacket(")
+    cal_fn = extract_function(osc_src, "void OscEyeReceiver::UpdateCalibration(")
+    worker_fn = extract_function(osc_src, "void OscEyeReceiver::WorkerLoop(")
+    if not (open_fn and sub_fn and cal_fn and worker_fn):
+        return False
+    co, cs, cc, cw = compact(open_fn), compact(sub_fn), compact(cal_fn), compact(worker_fn)
+    return (
+        "if(cfg.port==0){outErr=WSAEINVAL;returnfalse;}" in co
+        and "inet_pton(AF_INET,cfg.bindAddress.c_str(),&local.sin_addr)!=1){closesocket(sock);outErr=WSAEINVAL;returnfalse;}" in co
+        and "if(rt.cfg.mode!=OscTransportMode::Subscribe)returnfalse;" in cs
+        and "m_calSeq.store(seq+2u,std::memory_order_release);" in cc
+        and "trackedGaze&&!m_sessionActive.load(std::memory_order_acquire))continue;" in cw
+    )
+
+
+def check_dll_search_hardening(nvenc_src: str, amf_src: str, main_src: str) -> bool:
+    # r34 RI-08: vendor encoder DLLs must be loaded with LoadLibraryExW restricted to
+    # System32; the bare LoadLibraryW call (search-path hijack surface) must be gone, and
+    # the streamer entry must pin the process-wide search before any third-party load.
+    for src in (nvenc_src, amf_src):
+        if "LoadLibraryW(" in src:
+            return False
+        if "LoadLibraryExW(" not in src or "LOAD_LIBRARY_SEARCH_SYSTEM32" not in src:
+            return False
+    return "SetDefaultDllDirectories(" in main_src and "LOAD_LIBRARY_SEARCH_SYSTEM32" in main_src
+
+
 def main() -> int:
     app_src = APP.read_text(encoding="utf-8")
     server_src = STREAM_SERVER.read_text(encoding="utf-8")
     session_src = CLIENT_SESSION.read_text(encoding="utf-8")
     sender_src = VIDEO_SENDER.read_text(encoding="utf-8")
     vr_src = VR_STREAM.read_text(encoding="utf-8")
+    vr_h_src = VR_STREAM.with_name("vr_stream.h").read_text(encoding="utf-8")
+    timer_h_src = resolve_repo_file("pc/common/high_res_timer.h").read_text(encoding="utf-8")
+    motion_h_src = resolve_repo_file("shared/include/rc/motion_field.h").read_text(encoding="utf-8")
+    fovea_h_src = resolve_repo_file("shared/include/rc/fovea_placement.h").read_text(encoding="utf-8")
     desktop_src = DESKTOP_STREAM.read_text(encoding="utf-8")
     nvenc_src = NVENC.read_text(encoding="utf-8")
+    encoder_h_src = ENCODER_H.read_text(encoding="utf-8")
+    encoder_cpp_src = ENCODER_CPP.read_text(encoding="utf-8")
     amf_src = AMF.read_text(encoding="utf-8")
     mf_src = MF.read_text(encoding="utf-8")
     foveator_src = FOVEATOR.read_text(encoding="utf-8")
@@ -1519,6 +2106,7 @@ def main() -> int:
     capture_src = DESKTOP_CAPTURE.read_text(encoding="utf-8")
     capture_h_src = DESKTOP_CAPTURE_H.read_text(encoding="utf-8")
     remote_capture_src = REMOTE_DESKTOP_CAPTURE.read_text(encoding="utf-8")
+    remote_h_src = REMOTE_DESKTOP_CAPTURE_H.read_text(encoding="utf-8")
     audio_src = AUDIO.read_text(encoding="utf-8")
     ime_src = IME_STATE.read_text(encoding="utf-8")
     driver_src = DRIVER.read_text(encoding="utf-8")
@@ -1534,12 +2122,22 @@ def main() -> int:
     service_src = SERVICE_MAIN.read_text(encoding="utf-8")
     capture_main_src = CAPTURE_HOST_MAIN.read_text(encoding="utf-8")
     input_pipe_src = INPUT_PIPE_SERVER.read_text(encoding="utf-8")
+    hmd_app_src = HEADSET_APP_MAIN.read_text(encoding="utf-8")
+    xr_input_src = HEADSET_XR_INPUT.read_text(encoding="utf-8")
+    hmd_file_log_src = HEADSET_FILE_LOG.read_text(encoding="utf-8")
+    stream_client_src = STREAM_CLIENT_HMD.read_text(encoding="utf-8")
+    osc_src = OSC_EYE_RECEIVER.read_text(encoding="utf-8")
+    streamer_main_src = STREAMER_MAIN.read_text(encoding="utf-8")
 
     checks = [
         ("app_shutdown_order", check_app_shutdown_order(app_src)),
         ("stream_server_handle_hello", check_stream_server_handle_hello(server_src)),
         ("client_session_desktop_guards", check_client_session_desktop_guards(session_src)),
         ("client_session_vr_decode_hold_reset", check_client_session_vr_decode_hold_reset(session_src)),
+        ("tracking_sample_order", check_tracking_sample_order(session_src)),
+        ("hand_haptic_routing", check_hand_haptic_routing(driver_src)),
+        ("released_controller_clears_local_ray",
+         check_released_controller_clears_local_ray(xr_input_src, hmd_app_src)),
         ("video_sender_guards", check_video_sender_guards(sender_src)),
         ("video_sender_boundary_debt_log", check_video_sender_boundary_debt_log(sender_src)),
         ("video_sender_loss_brake_log", check_video_sender_loss_brake_log(sender_src)),
@@ -1553,9 +2151,14 @@ def main() -> int:
         ("mf_encoder_guards", check_mf_encoder_guards(mf_src)),
         ("foveator_hdr_guards", check_foveator_hdr_guards(foveator_src)),
         ("color_converter_cache_release", check_color_converter_cache_release(color_convert_src)),
+        ("motion_wait_pacing_and_a3_a4_batch",
+         check_motion_wait_and_pacing_batch(vr_src, vr_h_src, color_convert_src, desktop_src,
+                                            driver_src, timer_h_src, motion_h_src, fovea_h_src)),
         ("foveator_cache_release", check_foveator_cache_release(foveator_src)),
         ("desktop_capture_shutdown", check_desktop_capture_shutdown(capture_src)),
         ("remote_desktop_capture_cancel_guard", check_remote_desktop_capture_cancel_guard(remote_capture_src)),
+        ("desktop_stream_quiet_nonblocking", check_desktop_stream_quiet_nonblocking(desktop_src, remote_capture_src, remote_h_src)),
+        ("remote_desktop_capture_r33_rework", check_remote_desktop_capture_r33_rework(remote_capture_src, remote_h_src, desktop_src)),
         ("pc_audio_guards", check_pc_audio_guards(audio_src)),
         ("pc_audio_level_meters", check_pc_audio_level_meters(audio_src)),
         ("app_audio_meter", check_app_audio_meter(app_src)),
@@ -1580,11 +2183,22 @@ def main() -> int:
         ("stream_config_round10", check_stream_config_round10(config_src)),
         ("vr_stream_meta_fifo", check_vr_stream_meta_fifo(vr_src)),
         ("client_session_round101", check_client_session_round101(session_src)),
+        ("client_session_eye_gaze_arbitration", check_client_session_eye_gaze_arbitration(session_src)),
+        ("resolution_budget_session", check_resolution_budget_session(session_src)),
+        ("resolution_budget_config", check_resolution_budget_config(config_src)),
+        ("p1_encoder_config", check_p1_encoder_config(encoder_h_src, encoder_cpp_src, nvenc_src, config_src, mf_src, amf_src)),
+        ("log_verbosity_wiring_session", check_log_verbosity_wiring_session(session_src)),
+        ("log_verbosity_wiring_app", check_log_verbosity_wiring_app(app_src)),
+        ("log_verbosity_wiring_headset", check_log_verbosity_wiring_headset(hmd_app_src)),
+        ("log_verbosity_wiring_filelog", check_log_verbosity_wiring_filelog(hmd_file_log_src)),
+        ("log_telemetry_demotions", check_log_telemetry_demotions(sender_src, vr_src, hmd_app_src, stream_client_src)),
         ("http_guards", check_http_guards(http_src)),
         ("firewall_guards", check_firewall_guards(fw_src)),
         ("cloud_client_guards", check_cloud_client_guards(cloud_src)),
         ("port_mapper_guards", check_port_mapper_guards(pm_src)),
         ("desktop_stream_round12", check_desktop_stream_round12(desktop_src)),
+        ("t24_encoder_wiring", check_t24_wiring(app_src, session_src, desktop_src, amf_src)),
+        ("amf_capped_vbr_rs05", check_amf_capped_vbr(amf_src, encoder_h_src)),
         ("mic_player_header_round12", check_mic_player_header_round12(audio_h_src)),
         ("mic_player_round12", check_mic_player_round12(audio_src)),
         ("stream_server_round12", check_stream_server_round12(server_src)),
@@ -1592,6 +2206,9 @@ def main() -> int:
         ("input_pipe_server_round12", check_input_pipe_server_round12(input_pipe_src)),
         ("capture_host_main_round12", check_capture_host_main_round12(capture_main_src)),
         ("desktop_capture_destructor_shutdown", check_desktop_capture_destructor_shutdown(capture_h_src)),
+        ("service_autostart_not_delayed", check_service_autostart_not_delayed(service_src)),
+        ("osc_eye_receiver_contracts", check_osc_eye_receiver_contracts(osc_src)),
+        ("dll_search_hardening", check_dll_search_hardening(nvenc_src, amf_src, streamer_main_src)),
     ]
     for name, ok in checks:
         if not ok:
@@ -1599,9 +2216,17 @@ def main() -> int:
             return 1
 
     # Negative-mutation self-tests proving every check catches a reverted fix.
+    mwb_sources = [vr_src, vr_h_src, color_convert_src, desktop_src, driver_src, timer_h_src, motion_h_src, fovea_h_src]
+
+    def mwb(i: int):
+        return lambda mutated: check_motion_wait_and_pacing_batch(*(
+            mwb_sources[:i] + [mutated] + mwb_sources[i + 1:]
+        ))
+
     mutations = [
         ("app_shutdown:swap_order",
-         app_src.replace("m_server.Stop();\n    m_bridge.Stop();", "m_bridge.Stop();\n    m_server.Stop();", 1),
+         app_src.replace("m_server.Stop();\n    m_bridge.SetSkipSharedReleaseOnStop(RetirePool::Global().Live() != 0);\n    m_bridge.Stop();",
+                        "m_bridge.Stop();\n    m_server.Stop();", 1),
          app_src, check_app_shutdown_order),
         ("app_audio_meter:run_without_stream",
          app_src.replace("m_audioMeterWanted && m_streaming.load(std::memory_order_relaxed) && !ShuttingDown()",
@@ -1690,14 +2315,14 @@ def main() -> int:
          server_src.replace("    m_session = session;\n", "", 1),
          server_src, check_stream_server_handle_hello),
         ("stream_server:unconditional_end_report",
-         server_src.replace('if (previous && !live) App::Get().OnSessionEnded(previous.get(), "replaced");',
+         server_src.replace('if (previous && !live && !ActiveSession()) App::Get().OnSessionEnded(previous.get(), "replaced");',
                             'if (previous) App::Get().OnSessionEnded(previous.get(), "replaced");', 1),
          server_src, check_stream_server_handle_hello),
         ("stream_server:close_without_mark_replaced",
          server_src.replace("previous->MarkReplaced();", "", 1),
          server_src, check_stream_server_handle_hello),
         ("client_session:drop_release_all",
-         session_src.replace("RC_LOGI(\"Desktop: stopped %zu monitor stream(s)\", old.size());\n        input::ReleaseAll();",
+         session_src.replace("RC_LOGI(\"Desktop: stopped %zu monitor stream(s)\", old.size());\n        {\n            std::lock_guard inputLock(m_inputMutex);\n            input::ReleaseAll();\n        }",
                              "RC_LOGI(\"Desktop: stopped %zu monitor stream(s)\", old.size());", 1),
          session_src, check_client_session_desktop_guards),
         ("client_session:drop_per_adapter_caps",
@@ -1856,6 +2481,10 @@ def main() -> int:
          sender_src.replace("NextAdaptiveCeilingFound(m_adaptiveCeilingFound, res.action, guardActive, brakeActive, brake.released)",
                             "NextAdaptiveCeilingFound(m_adaptiveCeilingFound, res.action, guardActive, brakeActive, false)", 1),
          sender_src, check_video_sender_guards),
+        ("video_sender:pass_loss_avg_to_guard",
+         sender_src.replace("res = m_guard.Update(aim, q, queueFloor, keyframeEpisode, now, lossRate);",
+                            "res = m_guard.Update(aim, q, queueFloor, keyframeEpisode, now, lossAvg);", 1),
+         sender_src, check_video_sender_guards),
         ("vr_stream:flush_after_release_sync",
          vr_src.replace("ctx->Flush();\n        if (mutex) mutex->ReleaseSync(0);",
                         "if (mutex) mutex->ReleaseSync(0);\n        ctx->Flush();", 1),
@@ -1998,8 +2627,8 @@ def main() -> int:
          session_src, check_client_session_vr_state_resync),
         ("client_session:start_vr_unpause_drops_running_resync",
          session_src.replace(
-             '            SendControl({{"type", rc::msg::kVrState}, {"state", "running"}, {"producer", curProducer}, {"app", curApp}});\n            App::Get().OnVrStateChanged("running", curProducer, curApp);\n        }\n        return;',
-             '        }\n        return;', 1),
+             '                SendControl({{"type", rc::msg::kVrState}, {"state", "running"}, {"producer", curProducer}, {"app", curApp}});\n                App::Get().OnVrStateChanged("running", curProducer, curApp);\n            }\n        }\n        return;',
+             '            }\n        }\n        return;', 1),
          session_src, check_client_session_vr_state_resync),
         ("client_session:launch_steamvr_running_drops_resync",
          session_src.replace(
@@ -2039,6 +2668,39 @@ def main() -> int:
          bridge_host_src.replace(
              "            InterlockedExchange64(&m_shared->streamerHeartbeatNs, now);\n", "", 1),
          bridge_host_src, check_bridge_liveness_writers),
+        # Space Drag: each WritePlayspace publish site must have its own pin.
+        ("bridge_liveness:start_drops_playspace_publish",
+         bridge_host_src.replace(
+             "        rcvr::WritePlayspace(shared, m_playspace);\n", "", 1),
+         bridge_host_src, check_bridge_liveness_writers),
+        ("bridge_liveness:stop_drops_playspace_publish",
+         bridge_host_src.replace(
+             "        m_playspace = {};\n"
+             "        if (m_shared) rcvr::WritePlayspace(m_shared, m_playspace);\n",
+             "        m_playspace = {};\n", 1),
+         bridge_host_src, check_bridge_liveness_writers),
+        ("bridge_liveness:heartbeat_drops_playspace_refresh",
+         bridge_host_src.replace(
+             "            rcvr::WritePlayspace(m_shared, psCopy);\n", "", 1),
+         bridge_host_src, check_bridge_liveness_writers),
+        ("bridge_liveness:reset_drops_playspace_publish",
+         bridge_host_src.replace(
+             "    m_playspace = {};\n"
+             "    if (m_shared) rcvr::WritePlayspace(m_shared, m_playspace);\n",
+             "    m_playspace = {};\n", 1),
+         bridge_host_src, check_bridge_liveness_writers),
+        ("bridge_liveness:add_delta_drops_playspace_publish",
+         bridge_host_src.replace(
+             "    m_playspace.yawRad = rcvr::NormalizeYawRad(m_playspace.yawRad + dYawRad);\n"
+             "    if (m_shared) rcvr::WritePlayspace(m_shared, m_playspace);\n",
+             "    m_playspace.yawRad = rcvr::NormalizeYawRad(m_playspace.yawRad + dYawRad);\n", 1),
+         bridge_host_src, check_bridge_liveness_writers),
+        ("bridge_liveness:set_drops_playspace_publish",
+         bridge_host_src.replace(
+             "    m_playspace = clean;\n"
+             "    if (m_shared) rcvr::WritePlayspace(m_shared, m_playspace);\n",
+             "    m_playspace = clean;\n", 1),
+         bridge_host_src, check_bridge_liveness_writers),
         ("client_session:tick_timeout_ignores_running",
          session_src.replace("                if (m_vr && m_vr->Running()) {", "                if (false) {", 1),
          session_src, check_client_session_vr_state_resync),
@@ -2072,8 +2734,15 @@ def main() -> int:
              '        }\n', "", 1),
          session_src, check_client_session_vr_state_resync),
         ("video_transport:drop_parity_burst_spread",
-         transport_src.replace("} else if (burstSpreadNs > 0 && sent > 0 && (sent % 24) == 0 && totalDatagrams > 0) {\n                        const int64_t batchDueNs =",
-                               "} else if (false) {\n                        const int64_t batchDueNs =", 1),
+         # The parity datagram's spread wait sits in SendFrame's sendParity lambda; the data
+         # datagram's own (same condition, earlier in the function) ends its batchDueNs on one
+         # line, and that line break is what tells the two apart.
+         transport_src.replace("} else if (burstSpreadNs > 0 && sent > 0 && (sent % 24) == 0 && totalDatagrams > 0) {\n"
+                               "            const int64_t batchDueNs =\n"
+                               "                frameStartNs +\n",
+                               "} else if (false) {\n"
+                               "            const int64_t batchDueNs =\n"
+                               "                frameStartNs +\n", 1),
          transport_src, check_video_transport_burst_spread),
         ("vr_stream:slot_age_from_caller_clock",
          vr_src.replace("        const int64_t ageNow = rc::NowNs();\n", "", 1)
@@ -2129,6 +2798,61 @@ def main() -> int:
              "if (m_cancelled.load(std::memory_order_acquire)) {\n            Disconnect();\n            return DesktopCapture::Result::Lost;\n        }",
              "", 1),
          remote_capture_src, check_remote_desktop_capture_cancel_guard),
+        ("desktop_stream:quiet_cancels_with_wait",
+         desktop_src.replace("m_activeCapture->CancelIo(false);", "m_activeCapture->CancelIo();", 1),
+         desktop_src, lambda x: check_desktop_stream_quiet_nonblocking(x, remote_capture_src, remote_h_src)),
+        ("remote_desktop_capture:drop_nonblocking_early_return",
+         remote_capture_src.replace("    if (!waitForExit) return;\n", "", 1),
+         remote_capture_src, lambda x: check_desktop_stream_quiet_nonblocking(desktop_src, x, remote_h_src)),
+        ("r33_a:init_entry_stopflag_check_dropped",
+         remote_capture_src.replace("if (stopFlag && stopFlag->load(std::memory_order_acquire)) return false;", "", 1),
+         remote_capture_src, lambda x: check_remote_desktop_capture_r33_rework(x, remote_h_src, desktop_src)),
+        ("r33_a:callsite_drop_parent_flag",
+         remote_capture_src.replace("remote->Init(device, monitor, outWidth, outHeight, &m_cancelled)",
+                                    "remote->Init(device, monitor, outWidth, outHeight)", 1),
+         remote_capture_src, lambda x: check_remote_desktop_capture_r33_rework(x, remote_h_src, desktop_src)),
+        ("r33_a:cancelreq_ignore_stopflag",
+         remote_capture_src.replace("return m_stopFlag != nullptr && m_stopFlag->load(std::memory_order_acquire);",
+                                    "return false;", 1),
+         remote_capture_src, lambda x: check_remote_desktop_capture_r33_rework(x, remote_h_src, desktop_src)),
+        ("r33_a:header_stopflag_param_dropped",
+         remote_h_src.replace("const std::atomic<bool>* stopFlag = nullptr", "", 1),
+         remote_h_src, lambda x: check_remote_desktop_capture_r33_rework(remote_capture_src, x, desktop_src)),
+        ("r33_b:drop_wait_named_pipe",
+         remote_capture_src.replace("WaitNamedPipeW(videoPipe.c_str(), 2000)", "0", 1),
+         remote_capture_src, lambda x: check_remote_desktop_capture_r33_rework(x, remote_h_src, desktop_src)),
+        ("r33_b:drop_set_comm_timeouts",
+         remote_capture_src.replace("SetCommTimeouts(h, &pipeTimeouts);", "", 1),
+         remote_capture_src, lambda x: check_remote_desktop_capture_r33_rework(x, remote_h_src, desktop_src)),
+        ("r33_b:re_add_thread_terminate",
+         remote_capture_src.replace("THREAD_SET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION | SYNCHRONIZE",
+                                    "THREAD_TERMINATE | THREAD_SET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION | SYNCHRONIZE", 1),
+         remote_capture_src, lambda x: check_remote_desktop_capture_r33_rework(x, remote_h_src, desktop_src)),
+        ("r33_c:acquire_key_zero",
+         remote_capture_src.replace("mutex->AcquireSync(1, leftMs)", "mutex->AcquireSync(0, leftMs)", 1),
+         remote_capture_src, lambda x: check_remote_desktop_capture_r33_rework(x, remote_h_src, desktop_src)),
+        ("r33_c:desktop_drop_gate_binding",
+         desktop_src.replace("capture.SetDeviceGate(&deviceGate);", "", 1),
+         desktop_src, lambda x: check_remote_desktop_capture_r33_rework(remote_capture_src, remote_h_src, x)),
+        ("r33_c:desktop_drop_gate_lock",
+         desktop_src.replace("std::unique_lock<std::timed_mutex> d3dGate(deviceGate, std::defer_lock);", "", 1),
+         desktop_src, lambda x: check_remote_desktop_capture_r33_rework(remote_capture_src, remote_h_src, x)),
+        ("r33_c:caller_double_release_abandoned",
+         remote_capture_src.replace(
+             "        // Abandoned ownership was already released back inside AcquireDesktopKeyedWithGate; releasing\n"
+             "        // here too would double-release the keyed mutex, so the caller must not call ReleaseSync(0).",
+             "        if (gateAcquire.abandoned) {\n"
+             "            m_ringMutex[reply.slot]->ReleaseSync(0);\n"
+             "        }", 1),
+         remote_capture_src, lambda x: check_remote_desktop_capture_r33_rework(x, remote_h_src, desktop_src)),
+        ("r33_c:helper_drop_abandoned_release",
+         remote_capture_src.replace("        mutex->ReleaseSync(0);\n        out.abandoned = true;",
+                                    "        out.abandoned = true;", 1),
+         remote_capture_src, lambda x: check_remote_desktop_capture_r33_rework(x, remote_h_src, desktop_src)),
+        ("r33_d:shutdown_cancel_nonblocking",
+         remote_capture_src.replace("void RemoteDesktopCapture::Shutdown() {\n    CancelIo();",
+                                    "void RemoteDesktopCapture::Shutdown() {\n    CancelIo(false);", 1),
+         remote_capture_src, lambda x: check_remote_desktop_capture_r33_rework(x, remote_h_src, desktop_src)),
         ("setup:drop_get_message_loop",
          setup_src.replace("while (GetMessageW(&m, nullptr, 0, 0))", "while (false)", 1),
          setup_src, check_setup_message_loop),
@@ -2177,7 +2901,7 @@ def main() -> int:
          server_src.replace("            if (m_askedAt.size() >= kMaxDevices && m_askedAt.find(info.deviceId) == m_askedAt.end())\n                PruneDeviceState(now);\n", "", 1),
          server_src, check_stream_server_round10),
         ("video_sender:default_on_flag_opt_in",
-         sender_src.replace("return !(val && val[0] == '0' && val[1] == '\\0');", "return val && val[0] == '1';", 1),
+         sender_src.replace("bool off = val[0] == '0' && val[1] == '\\0';", "bool off = !(val[0] == '1' && val[1] == '\\0');", 1),
          sender_src, check_video_sender_round10),
         ("video_sender:joint_fec_default_off",
          sender_src.replace('m_jointFecBudget = ReadEnvFlagDefaultOn("RINCAST_FEC_JOINT_BUDGET");',
@@ -2275,8 +2999,8 @@ def main() -> int:
                         "        m_transform->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);\n        m_pendingInputs.clear();", 1),
          mf_src, check_mf_round10),
         ("mf_encoder:recover_forgets_idr",
-         mf_src.replace("        m_primingSubmitted = 0;\n        m_forceNextKeyframe = true;\n    }",
-                        "        m_primingSubmitted = 0;\n    }", 1),
+         mf_src.replace("        m_frameCount = 0;\n        m_forceNextKeyframe = true;\n    }",
+                        "        m_frameCount = 0;\n    }", 1),
          mf_src, check_mf_round10),
         ("mf_encoder:shutdown_keeps_force_keyframe",
          mf_src.replace("        m_timestamp = 0;\n        m_frameCount = 0;\n        m_forceNextKeyframe = false;\n",
@@ -2491,8 +3215,10 @@ def main() -> int:
          fw_src.replace("        const VARTYPE elemType = v.vt & VT_TYPEMASK;\n        if (elemType == VT_VARIANT) {", "        if (true) {", 1),
          fw_src, check_firewall_guards),
         ("firewall:usb_open_ignores_block_rules",
-         fw_src.replace("const long usbReachable = (allowed | usbAllowed) & ~(blocked | usbBlocked);",
-                        "const long usbReachable = (allowed | usbAllowed);", 1),
+         fw_src.replace("(discAllowed | discUsbAllowed) & ~(discBlocked | discUsbBlocked)",
+                        "discAllowed | discUsbAllowed", 1)
+         .replace("(streamAllowed | streamUsbAllowed) & ~(streamBlocked | streamUsbBlocked)",
+                  "streamAllowed | streamUsbAllowed", 1),
          fw_src, check_firewall_guards),
         ("cloud_client:stop_leaks_rendezvous_handler",
          cloud_src.replace("    if (m_server) m_server->SetRendezvousHandler({});\n", "", 1),
@@ -2506,11 +3232,11 @@ def main() -> int:
                            "            if (m_accessToken.empty()) continue;\n", 1),
          cloud_src, check_cloud_client_guards),
         ("cloud_client:signin_store_tokens_without_refresh_mutex",
-         cloud_src.replace("    {\n        std::lock_guard refreshLock(m_refreshMutex);\n        StoreTokens(tokens);\n    }\n    Wake();",
-                           "    StoreTokens(tokens);\n    Wake();", 1),
+         cloud_src.replace("    {\n        std::lock_guard refreshLock(m_refreshMutex);\n        stored = StoreTokens(tokens, url);\n    }\n    if (!stored) return \"The server address changed. Please try again.\";\n    Wake();",
+                           "    stored = StoreTokens(tokens, url);\n    Wake();", 1),
          cloud_src, check_cloud_client_guards),
         ("cloud_client:signout_keeps_stale_error_and_expiry",
-         cloud_src.replace("        m_accessExpiresNs = 0;\n", "", 1),
+         cloud_src.replace("            m_accessExpiresNs = 0;\n            m_status = \"signed_out\";\n", "            m_status = \"signed_out\";\n", 1),
          cloud_src, check_cloud_client_guards),
         ("port_mapper:unmap_keeps_stale_status",
          pm_src.replace("        m_status.clear();\n", "", 1),
@@ -2569,16 +3295,22 @@ def main() -> int:
          service_src, check_service_stop_event_round12),
         ("capture_host_r12:input_pipe_no_stop_check",
          input_pipe_src.replace(
-             "        if (hooks.verifyPeer(pipe, expectedStreamer, requireSignature, nullptr) &&\n"
+             "        if (hooks.verifyPeer && hooks.verifyPeer(pipe, expectedStreamer, requireSignature, nullptr) &&\n"
              "            !stop.load(std::memory_order_acquire)) {",
-             "        if (hooks.verifyPeer(pipe, expectedStreamer, requireSignature, nullptr)) {", 1),
+             "        if (hooks.verifyPeer && hooks.verifyPeer(pipe, expectedStreamer, requireSignature, nullptr)) {", 1),
          input_pipe_src, check_input_pipe_server_round12),
-        ("capture_host_r12:input_pipe_flush_no_stop_check",
-         re.sub(
-             r"if\s*\(\s*!stop\.load\(std::memory_order_acquire\)\s*\)\s*FlushFileBuffers\(pipe\);",
-             "FlushFileBuffers(pipe);",
-             input_pipe_src,
-             count=1,
+        # Round 15: an empty std::function throws, and nothing in the loop catches, so the
+        # guard is what keeps a missing hook from aborting a SYSTEM process.
+        ("capture_host_r15:input_pipe_verify_no_null_guard",
+         input_pipe_src.replace(
+             "        if (hooks.verifyPeer && hooks.verifyPeer(pipe, expectedStreamer, requireSignature, nullptr) &&",
+             "        if (hooks.verifyPeer(pipe, expectedStreamer, requireSignature, nullptr) &&", 1),
+         input_pipe_src, check_input_pipe_server_round12),
+        ("capture_host_r12:input_pipe_flush_on_disconnect",
+         input_pipe_src.replace(
+             "        DisconnectNamedPipe(pipe);\n    }\n}",
+             "        FlushFileBuffers(pipe);\n        DisconnectNamedPipe(pipe);\n    }\n}",
+             1,
          ),
          input_pipe_src, check_input_pipe_server_round12),
         ("capture_host_r12:video_reply_no_stop_check",
@@ -2592,6 +3324,323 @@ def main() -> int:
              "                break;\n"
              "            }\n", "", 1),
          capture_main_src, check_capture_host_main_round12),
+        # Phase 2 Track C: live eye-gaze arbitration must ignore flags == 0 / non-finite samples
+        # (Pitfall #1: timeout center packets must not refresh the external timestamp) and feed
+        # the live external freshness into BuildAutoTuneInput.
+        ("client_session_eye:on_external_untracked_refreshes_ts",
+         session_src.replace("const bool valid = (gaze.flags != 0) && IsFiniteGaze(gaze);",
+                             "const bool valid = true;", 1),
+         session_src, check_client_session_eye_gaze_arbitration),
+        ("client_session_eye:builtin_zero_flags_accepted",
+         session_src.replace("if (builtinG.flags != 0 && IsFiniteGaze(builtinG)) {",
+                             "if (IsFiniteGaze(builtinG)) {", 1),
+         session_src, check_client_session_eye_gaze_arbitration),
+        ("client_session_eye:runautotune_external_const_false",
+         session_src.replace("BuildAutoTuneInput(eff, st, m_vr ? m_vr->Config() : VrStreamConfig{}, externalLive)",
+                             "BuildAutoTuneInput(eff, st, m_vr ? m_vr->Config() : VrStreamConfig{}, false)", 1),
+         session_src, check_client_session_eye_gaze_arbitration),
+        ("client_session_eye:tick_skips_reevaluate",
+         session_src.replace('        ReevaluateEyeGaze(rc::NowNs());\n        stats["rttMs"] = m_connection->Stats().rttMs;',
+                             '        stats["rttMs"] = m_connection->Stats().rttMs;', 1),
+         session_src, check_client_session_eye_gaze_arbitration),
+        # Phase 2 Track B/C: resolution-budget wiring. Dropping the argument, zeroing it at
+        # the call site, hardcoding 0 inside the builder, or removing the builder parameter
+        # each silently return the Auto periphery to the legacy double-shrink path.
+        ("resolution_budget:session_drops_budget_arg",
+         session_src.replace("externalEyesActive, devProfile.safeEncodePxPerSec);",
+                             "externalEyesActive);", 1),
+         session_src, check_resolution_budget_session),
+        ("resolution_budget:session_zero_budget",
+         session_src.replace("externalEyesActive, devProfile.safeEncodePxPerSec);",
+                             "externalEyesActive, 0);", 1),
+         session_src, check_resolution_budget_session),
+        ("resolution_budget:config_hardcodes_zero",
+         config_src.replace("externalEyesActive, safeEncodePxPerSec, rpiActive, allowMultiSlice)",
+                            "externalEyesActive, 0, rpiActive, allowMultiSlice)", 1),
+         config_src, check_resolution_budget_config),
+        ("resolution_budget:config_drops_param",
+         config_src.replace("bool externalEyesActive = false,\n                                                uint64_t safeEncodePxPerSec = 0) {",
+                            "bool externalEyesActive = false) {", 1),
+         config_src, check_resolution_budget_config),
+        # Log verbosity wiring: every link of PC sink -> settings handler -> session relay ->
+        # headset pump/file gate, each with a mutation that must be rejected.
+        ("log_verbosity:session_drops_sendlogcontrol",
+         session_src.replace("    SendLogControl();\n}", "\n}", 1),
+         session_src, check_log_verbosity_wiring_session),
+        ("log_verbosity:session_sendlogcontrol_drops_clamp",
+         session_src.replace("std::clamp(s.logLevel, 0, 2)", "s.logLevel", 1),
+         session_src, check_log_verbosity_wiring_session),
+        ("log_verbosity:session_sendlogcontrol_drops_record",
+         session_src.replace('{"record", s.recordLogs},\n                 ', "", 1),
+         session_src, check_log_verbosity_wiring_session),
+        ("log_verbosity:session_sendlogcontrol_wrong_type",
+         session_src.replace("rc::msg::kLogControl", "rc::msg::kServerInfo", 1),
+         session_src, check_log_verbosity_wiring_session),
+        ("log_verbosity:session_hmd_filter_bypassed",
+         session_src.replace("logfilter::FilterHmdLogChunk(text, pc.logLevel, sink.carry, last)", "text", 1),
+         session_src, check_log_verbosity_wiring_session),
+        ("log_verbosity:app_sink_gate_removed",
+         app_src.replace("    if (!logfilter::KeepsOwnLine(g_logLevel.load(std::memory_order_relaxed), level, text)) return;\n", "", 1),
+         app_src, check_log_verbosity_wiring_app),
+        ("log_verbosity:app_handler_store_removed",
+         app_src.replace(LOG_STORE_TEXT, "", 1),
+         app_src, check_log_verbosity_wiring_app),
+        ("log_verbosity:app_store_after_side_effects",
+         app_src.replace(LOG_STORE_TEXT + "        const std::string error = ApplySettingSideEffects(changes);",
+                         "        const std::string error = ApplySettingSideEffects(changes);\n" + LOG_STORE_TEXT, 1),
+         app_src, check_log_verbosity_wiring_app),
+        ("log_verbosity:app_store_before_persist",
+         app_src.replace(LOG_STORE_TEXT, "", 1).replace(
+             "            if (auto session = m_server.ActiveSession()) session->OwnSyncedSettings(changes);",
+             "            g_logLevel.store(logfilter::ClampDetail(SettingsStore::Get().Snapshot().logLevel),\n"
+             "                             std::memory_order_relaxed);\n"
+             "            if (auto session = m_server.ActiveSession()) session->OwnSyncedSettings(changes);", 1),
+         app_src, check_log_verbosity_wiring_app),
+        ("log_verbosity:app_store_back_in_side_effects",
+         app_src.replace(LOG_STORE_TEXT, "", 1).replace(
+             "milestone whitelist.\n    return error;",
+             "milestone whitelist.\n    g_logLevel.store(logfilter::ClampDetail(SettingsStore::Get().Snapshot().logLevel),\n"
+             "                     std::memory_order_relaxed);\n    return error;", 1),
+         app_src, check_log_verbosity_wiring_app),
+        # P2-b: one negative needle per demoted telemetry line (revert RC_LOGD -> RC_LOGI).
+        ("log_demotion:sender_throughput_reverted",
+         sender_src.replace('RC_LOGD("Stream %u throughput:', 'RC_LOGI("Stream %u throughput:', 1),
+         sender_src, lambda x: check_log_telemetry_demotions(x, vr_src, hmd_app_src, stream_client_src)),
+        ("log_demotion:sender_latency_reverted",
+         sender_src.replace('RC_LOGD("Stream %u latency:', 'RC_LOGI("Stream %u latency:', 1),
+         sender_src, lambda x: check_log_telemetry_demotions(x, vr_src, hmd_app_src, stream_client_src)),
+        ("log_demotion:vr_diag_reverted",
+         vr_src.replace('RC_LOGD("rc diag 1s:', 'RC_LOGI("rc diag 1s:', 1),
+         vr_src, lambda x: check_log_telemetry_demotions(sender_src, x, hmd_app_src, stream_client_src)),
+        ("log_demotion:vr_diag_lost_reverted",
+         vr_src.replace('RC_LOGD("rc diag 1s lost:', 'RC_LOGI("rc diag 1s lost:', 1),
+         vr_src, lambda x: check_log_telemetry_demotions(sender_src, x, hmd_app_src, stream_client_src)),
+        ("log_demotion:vr_motion_reverted",
+         vr_src.replace('RC_LOGD("rc motion 1s:', 'RC_LOGI("rc motion 1s:', 1),
+         vr_src, lambda x: check_log_telemetry_demotions(sender_src, x, hmd_app_src, stream_client_src)),
+        ("log_demotion:hmd_fov_cmp_reverted",
+         hmd_app_src.replace('RC_LOGD("%s", cmp);', 'RC_LOGI("%s", cmp);', 1),
+         hmd_app_src, lambda x: check_log_telemetry_demotions(sender_src, vr_src, x, stream_client_src)),
+        ("log_demotion:hmd_vr_diag_reverted",
+         hmd_app_src.replace('RC_LOGD("rc vr diag 1s:', 'RC_LOGI("rc vr diag 1s:', 1),
+         hmd_app_src, lambda x: check_log_telemetry_demotions(sender_src, vr_src, x, stream_client_src)),
+        ("log_demotion:client_vr_rx_reverted",
+         stream_client_src.replace('RC_LOGD("rc vr rx 1s:', 'RC_LOGI("rc vr rx 1s:', 1),
+         stream_client_src, lambda x: check_log_telemetry_demotions(sender_src, vr_src, hmd_app_src, x)),
+        ("log_verbosity:headset_pump_gate_removed",
+         hmd_app_src.replace("    if (!m_logRecord.load(std::memory_order_relaxed)) return;\n", "", 1),
+         hmd_app_src, check_log_verbosity_wiring_headset),
+        ("log_verbosity:headset_logcontrol_parse_inlined_again",
+         # Round-3 P1-1: the semantic rollback this needle exists to catch. Re-inlining the parse
+         # as two direct json reads is exactly the P2-6 bug - JsonInt and the ternary both return
+         # the same thing for "the field is missing" and "the field is there but is the wrong
+         # type", so {"level":"full"} becomes 2 (the firehose re-opens) and {"record":"no"} becomes
+         # the default true (a headset the PC just silenced starts writing again), and neither is
+         # reported as malformed. Dropping the ResolveLogControl call is what makes it observable.
+         hmd_app_src.replace(
+             "        const rv::LogControlRequest req =\n"
+             "            rv::ResolveLogControl(hasRecord, recordIsBool, recordIsBool ? recordIt->get<bool>() : false,\n"
+             "                                  hadRecord, hasLevel, levelIsInt, levelIsInt ? levelIt->get<int>() : 0);\n"
+             "        const bool record = req.record;\n"
+             "        const int level = req.level;\n",
+             "        const bool record = recordIsBool ? recordIt->get<bool>() : rv::kDefaultLogRecord;\n"
+             "        const int level = JsonInt(m, \"level\", rv::kDefaultLogLevel);\n", 1),
+         hmd_app_src, check_log_verbosity_wiring_headset),
+        ("log_verbosity:headset_malformed_warn_removed",
+         hmd_app_src.replace(
+             '        if (req.recordMalformed || req.levelMalformed)\n'
+             '            RC_LOGW("Log control: malformed field ignored (record=%d level=%d), applied record=%d level=%d",\n'
+             '                    int(req.recordMalformed), int(req.levelMalformed), record ? 1 : 0, level);\n',
+             "", 1),
+         hmd_app_src, check_log_verbosity_wiring_headset),
+        ("log_verbosity:headset_malformed_warn_drops_record_flag",
+         hmd_app_src.replace("if (req.recordMalformed || req.levelMalformed)",
+                             "if (req.levelMalformed)", 1),
+         hmd_app_src, check_log_verbosity_wiring_headset),
+        ("log_verbosity:headset_malformed_warn_drops_level_flag",
+         hmd_app_src.replace("if (req.recordMalformed || req.levelMalformed)",
+                             "if (req.recordMalformed)", 1),
+         hmd_app_src, check_log_verbosity_wiring_headset),
+        ("log_verbosity:headset_malformed_warn_moved_to_notice",
+         hmd_app_src.replace(
+             '        if (req.recordMalformed || req.levelMalformed)\n'
+             '            RC_LOGW("Log control: malformed field ignored (record=%d level=%d), applied record=%d level=%d",\n'
+             '                    int(req.recordMalformed), int(req.levelMalformed), record ? 1 : 0, level);\n',
+             "", 1).replace(
+             "    } else if (type == rc::msg::kNotice) {\n",
+             '    } else if (type == rc::msg::kNotice) {\n'
+             '        if (req.recordMalformed || req.levelMalformed)\n'
+             '            RC_LOGW("Log control: malformed field ignored (record=%d level=%d), applied record=%d level=%d",\n'
+             '                    int(req.recordMalformed), int(req.levelMalformed), record ? 1 : 0, level);\n', 1),
+         hmd_app_src, check_log_verbosity_wiring_headset),
+        ("log_verbosity:headset_malformed_warn_swapped_args",
+         hmd_app_src.replace(
+             "int(req.recordMalformed), int(req.levelMalformed), record ? 1 : 0, level",
+             "int(req.levelMalformed), int(req.recordMalformed), record ? 1 : 0, level", 1),
+         hmd_app_src, check_log_verbosity_wiring_headset),
+        ("log_verbosity:headset_sink_gate_always_true",
+         hmd_file_log_src.replace("if (g_logRecord.load(std::memory_order_relaxed) &&\n        ShouldWriteLogLine(g_logLevel.load(std::memory_order_relaxed), level)) {",
+                                  "if (true) {", 1),
+         hmd_file_log_src, check_log_verbosity_wiring_filelog),
+        ("service_autostart:delayed_true",
+         service_src.replace("delayed.fDelayedAutostart = FALSE;", "delayed.fDelayedAutostart = TRUE;", 1),
+         service_src, check_service_autostart_not_delayed),
+        ("service_autostart:open_error_blind_create",
+         service_src.replace("} else if (GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST) {", "} else {", 1),
+         service_src, check_service_autostart_not_delayed),
+        ("service_autostart:ignore_config2_return",
+         service_src.replace("return ok ? 0 : 1;", "return 0;", 1),
+         service_src, check_service_autostart_not_delayed),
+        ("osc_eye:allow_listen_port_zero",
+         osc_src.replace("if (cfg.port == 0) {\n        outErr = WSAEINVAL;", "if (false) {\n        outErr = WSAEINVAL;", 1),
+         osc_src, check_osc_eye_receiver_contracts),
+        ("osc_eye:subscribe_allows_listen",
+         osc_src.replace("if (rt.cfg.mode != OscTransportMode::Subscribe) return false;", "if (false) return false;", 1),
+         osc_src, check_osc_eye_receiver_contracts),
+        ("osc_eye:drop_session_active_recheck",
+         osc_src.replace("if (trackedGaze && !m_sessionActive.load(std::memory_order_acquire)) continue;", "", 1),
+         osc_src, check_osc_eye_receiver_contracts),
+        # R33 P1 chain A: encoder-capability wiring, RPI eligibility, auto-1:1 foveated flag,
+        # hwFallback/MF-probe semantics, MF retryable startup, AMF atomic flag.
+        ("r33_p1_hwfallback_unconditional",
+         encoder_cpp_src.replace(
+             "const bool mfOk = MfProbe(device, caps);\n    caps.hwFallback = ResolveHwFallback(wantedHw, mfOk);",
+             "MfProbe(device, caps);\n    caps.hwFallback = wantedHw;", 1),
+         encoder_cpp_src, lambda x: check_p1_encoder_config(encoder_h_src, x, nvenc_src, config_src, mf_src, amf_src)),
+        ("r33_p1_nvenc_probe_skips_rpi",
+         nvenc_src.replace(
+             "if (caps.hevc) caps.hevcRpi = GetCap(enc, hevcGuid, NV_ENC_CAPS_SUPPORT_REF_PIC_INVALIDATION) != 0;\n    if (caps.av1) caps.av1Rpi = GetCap(enc, av1Guid, NV_ENC_CAPS_SUPPORT_REF_PIC_INVALIDATION) != 0;",
+             "caps.hevcRpi = false;\n    caps.av1Rpi = false;", 1),
+         nvenc_src, lambda x: check_p1_encoder_config(encoder_h_src, encoder_cpp_src, x, config_src, mf_src, amf_src)),
+        ("r33_p1_rpi_first_call_hardcoded_false",
+         config_src.replace("safeEncodePxPerSec, rpiActive, allowMultiSlice)",
+                            "safeEncodePxPerSec, false, allowMultiSlice)", 1),
+         config_src, lambda x: check_p1_encoder_config(encoder_h_src, encoder_cpp_src, nvenc_src, x, mf_src, amf_src)),
+        ("r33_p1_rpi_hevc_fallback_hardcoded_false",
+         config_src.replace("ResolveRpiActive(enc, dec, rc::VideoCodec::HEVC)", "false", 1),
+         config_src, lambda x: check_p1_encoder_config(encoder_h_src, encoder_cpp_src, nvenc_src, x, mf_src, amf_src)),
+        ("r33_p1_rpi_resolver_renamed",
+         config_src.replace(
+             "inline bool ResolveRpiActive(const EncoderCaps& enc, const ClientCaps& dec, rc::VideoCodec codec) {",
+             "inline bool ResolveRpiActiveDisabled(const EncoderCaps& enc, const ClientCaps& dec, rc::VideoCodec codec) {", 1),
+         config_src, lambda x: check_p1_encoder_config(encoder_h_src, encoder_cpp_src, nvenc_src, x, mf_src, amf_src)),
+        ("r33_p1_auto11_keeps_foveated_flag",
+         config_src.replace("            cfg.foveated = false;\n", "", 1),
+         config_src, lambda x: check_p1_encoder_config(encoder_h_src, encoder_cpp_src, nvenc_src, x, mf_src, amf_src)),
+        ("r33_p1_caps_drops_rpi_field",
+         encoder_h_src.replace("    bool hevcRpi = false;\n", "", 1),
+         encoder_h_src, lambda x: check_p1_encoder_config(x, encoder_cpp_src, nvenc_src, config_src, mf_src, amf_src)),
+        ("r33_p1_hwfallback_helper_renamed",
+         encoder_h_src.replace("inline bool ResolveHwFallback(", "inline bool ResolveHwFallbackDisabled(", 1),
+         encoder_h_src, lambda x: check_p1_encoder_config(x, encoder_cpp_src, nvenc_src, config_src, mf_src, amf_src)),
+        ("r33_p1_mf_one_shot_static",
+         mf_src.replace(
+             "std::atomic<bool> g_mfStarted{false};\nstd::mutex g_mfStartMutex;\n\nvoid EnsureMfStarted() {\n    if (g_mfStarted.load(std::memory_order_acquire)) return;\n    std::lock_guard<std::mutex> lock(g_mfStartMutex);\n    if (g_mfStarted.load(std::memory_order_acquire)) return;\n    // MFStartup only counts as started when it succeeds; a failure leaves the flag clear so\n    // the next call retries instead of the old one-shot static locking the backend out.\n    if (SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_FULL))) {\n        g_mfStarted.store(true, std::memory_order_release);\n    }\n}",
+             "void EnsureMfStarted() {\n    static bool started = [] { return SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_FULL)); }();\n    (void)started;\n}", 1),
+         mf_src, lambda x: check_p1_encoder_config(encoder_h_src, encoder_cpp_src, nvenc_src, config_src, x, amf_src)),
+        ("r33_p1_amf_plain_bool_flag",
+         amf_src.replace("std::atomic<bool> m_lastNeedMoreInput{false};", "bool m_lastNeedMoreInput = false;", 1),
+         amf_src, lambda x: check_p1_encoder_config(encoder_h_src, encoder_cpp_src, nvenc_src, config_src, mf_src, x)),
+        # T2.4 batch 3: per-codec RPI wiring, vendor fallback state, desktop meta FIFO, AMF
+        # bitrate return check, MF backend label on miss, and session downgrade recompute.
+        ("t24_app_dict_drops_vendor_fallback",
+         app_src.replace('"vendorFallback", m_caps.vendorFallback}', "", 1),
+         app_src, lambda x: check_t24_wiring(x, session_src, desktop_src, amf_src)),
+        ("t24_session_downgrade_skips_rpi_recompute",
+         session_src.replace("ResolveRpiActive(encNow, caps, cfg.codec)", "false", 1),
+         session_src, lambda x: check_t24_wiring(app_src, x, desktop_src, amf_src)),
+        ("t24_desktop_meta_fifo_push_removed",
+         desktop_src.replace(
+             "if (pendingMeta.size() >= kPendingMetaMax) pendingMeta.pop_front();\n                    pendingMeta.push_back(curMeta);\n                    continue;",
+             "continue;", 1),
+         desktop_src, lambda x: check_t24_wiring(app_src, session_src, x, amf_src)),
+        ("t24_amf_bitrate_failure_ignored",
+         amf_src.replace(
+             'if (res != AMF_OK) RC_LOGW("AMF: bitrate property update failed (%d)", int(res));',
+             "(void)res;", 1),
+         amf_src, lambda x: check_t24_wiring(app_src, session_src, desktop_src, x)),
+        ("t24_mf_probe_labels_miss_as_mf",
+         mf_src.replace(
+             "if (!(caps.h264 || caps.hevc || caps.av1)) return false;\n    caps.backend = \"mf\";",
+             "caps.backend = \"mf\";", 1),
+         mf_src, lambda x: check_p1_encoder_config(encoder_h_src, encoder_cpp_src, nvenc_src, config_src, x, amf_src)),
+        ("r34_dll_nvenc_bare_loadlibrary",
+         nvenc_src.replace(
+             "            l.module = LoadLibraryExW(L\"nvEncodeAPI64.dll\", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);",
+             "            l.module = LoadLibraryW(L\"nvEncodeAPI64.dll\");", 1),
+         nvenc_src, lambda x: check_dll_search_hardening(x, amf_src, streamer_main_src)),
+        ("r34_dll_amf_bare_loadlibrary",
+         amf_src.replace(
+             "            l.module = LoadLibraryExW(AMF_DLL_NAME, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);",
+             "            l.module = LoadLibraryW(AMF_DLL_NAME);", 1),
+         amf_src, lambda x: check_dll_search_hardening(nvenc_src, x, streamer_main_src)),
+        ("r34_dll_main_no_default_dirs",
+         streamer_main_src.replace("    SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);\n", "", 1),
+         streamer_main_src, lambda x: check_dll_search_hardening(nvenc_src, amf_src, x)),
+        ("rs05_amf_h264_vbr_forced_back_to_cbr",
+         amf_src.replace(
+             "m_cappedVbr ? AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_PEAK_CONSTRAINED_VBR",
+             "true ? AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_CBR : AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_CBR", 1),
+         amf_src, lambda x: check_amf_capped_vbr(x, encoder_h_src)),
+        ("rs05_amf_cbr_fallback_retry_removed",
+         amf_src.replace("if (res != AMF_OK && m_cappedVbr) {", "if (false) {", 1),
+         amf_src, lambda x: check_amf_capped_vbr(x, encoder_h_src)),
+        ("rs05_amf_dynamic_bitrate_ignores_peak_ceiling",
+         amf_src.replace(
+             "const int64_t peakBps = m_cappedVbr ? amfRate.peakBps : amfRate.targetBps;",
+             "const int64_t peakBps = bps;", 1),
+         amf_src, lambda x: check_amf_capped_vbr(x, encoder_h_src)),
+        ("rs05_amf_derive_ignores_capped_vbr_flag",
+         encoder_h_src.replace("c.cappedVbr ? (c.vbrAveragePercent", "false ? (c.vbrAveragePercent", 1),
+         encoder_h_src, lambda x: check_amf_capped_vbr(amf_src, x)),
+        ("v241_wait_motion_budget_guard_removed",
+         vr_src.replace("    if (budgetMs <= 0.0) return;\n", "", 1), vr_src, mwb(0)),
+        ("v241_wait_motion_job_preemption_removed",
+         vr_src.replace("m_jobSinceNs.load(std::memory_order_relaxed) != 0", "false"),
+         vr_src, mwb(0)),
+        ("v241_publish_job_no_cv_wakeup",
+         vr_src.replace(
+             "            m_jobReady.notify_one();\n"
+             "            if (m_motionWaiters.load(std::memory_order_acquire) > 0) {\n"
+             "                std::lock_guard lock(m_motionSyncMutex);\n"
+             "                m_motionSyncCv.notify_all();\n"
+             "            }\n",
+             "            m_jobReady.notify_one();\n", 1),
+         vr_src, mwb(0)),
+        ("v241_idle_gate_default_reverted",
+         vr_src.replace('const bool on = !EnvDisabledByZero("RINCAST_MOTION_IDLE_GATE");',
+                        'const bool on = false;', 1), vr_src, mwb(0)),
+        ("v241_early_handoff_default_reverted",
+         vr_src.replace('const bool on = !EnvDisabledByZero("RINCAST_EARLY_JOB_HANDOFF");',
+                        'const bool on = false;', 1), vr_src, mwb(0)),
+        ("v241_tonemap_peak_ratio_removed",
+         color_convert_src.replace("c *= target / peak;", "c = c;", 1), color_convert_src, mwb(2)),
+        ("v241_amd_chroma_shift_removed",
+         color_convert_src.replace("if (extraParams.y > 0.5) uv.x -= 0.5 * invSize.x;", "", 1),
+         color_convert_src, mwb(2)),
+        ("v241_color_cb_not_dynamic",
+         color_convert_src.replace("bd.Usage = D3D11_USAGE_DYNAMIC;", "bd.Usage = D3D11_USAGE_IMMUTABLE;", 1),
+         color_convert_src, mwb(2)),
+        ("v241_dither_phase_not_shared_atomic",
+         color_convert_src.replace("std::atomic<uint32_t> g_ditherPhase{0};", "uint32_t g_ditherPhase = 0;", 1),
+         color_convert_src, mwb(2)),
+        ("v241_amd_chroma_vendor_gate_removed",
+         vr_src.replace("m_bridge->VendorId() == 0x1002", "false", 1), vr_src, mwb(0)),
+        ("v241_desktop_amd_chroma_vendor_gate_removed",
+         desktop_src.replace("gpu.vendorId == 0x1002", "false", 1), desktop_src, mwb(3)),
+        ("v241_hold_timer_arm_removed",
+         vr_src.replace("m_holdTimer.ArmRelativeNs(waitNs - 300'000)", "false", 1), vr_src, mwb(0)),
+        ("v241_driver_timer_not_thread_local",
+         driver_src.replace("static thread_local rc::HighResTimer timer;",
+                            "static rc::HighResTimer timer;", 1), driver_src, mwb(4)),
+        ("v241_budget_job_pending_zero_removed",
+         motion_h_src.replace("if (jobPending) return 0.0;", "if (false) return 0.0;", 1),
+         motion_h_src, mwb(6)),
+        ("v241_saccade_gate_direction_threshold_removed",
+         fovea_h_src.replace("cosDir >= 0.7f", "cosDir >= -1.0f", 1), fovea_h_src, mwb(7)),
+        ("v241_place_fovea_confirm_target_disconnected",
+         vr_src.replace("m_saccadeGate[eye].Confirm(rawSaccade, target[0], target[1],",
+                        "m_saccadeGate[eye].Confirm(rawSaccade, 0.0f, target[1],", 1), vr_src, mwb(0)),
     ]
 
     for label, mutated, original, fn in mutations:

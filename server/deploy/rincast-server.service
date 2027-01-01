@@ -16,6 +16,10 @@ Environment=RINCAST_HTTP=127.0.0.1:38080
 Environment=RINCAST_UDP=:38720
 Environment=RINCAST_PUBLIC_URL=https://rincast.example.com
 Environment=RINCAST_RENDEZVOUS_HOST=rincast.example.com
+# Since round 15 (P1-2) -trust-proxy no longer trusts X-Forwarded-For from
+# everywhere: only loopback proxies are trusted by default. That is exactly right
+# here because Apache proxies from 127.0.0.1 (see RINCAST_HTTP above). If the
+# reverse proxy is ever on another host, set RINCAST_TRUST_PROXY_CIDR to its range.
 Environment=RINCAST_TRUST_PROXY=true
 Environment=RINCAST_ALLOW_SIGNUPS=true
 # Where the website's download buttons go.
@@ -36,6 +40,27 @@ ProtectControlGroups=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
+# Round-15 hardening (P2-8): cheap sandbox directives that were missing.
+UMask=0077
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+ProtectClock=yes
+ProtectKernelLogs=yes
+ProtectProc=invisible
+ProcSubset=pid
+PrivateMounts=yes
+RemoveIPC=yes
+CapabilityBoundingSet=
+# Resource ceilings. With the refresh-token bucket bounded per user (P1-6) and the
+# HTTP connection/concurrency caps (P2-11) these are the operator's last backstop.
+LimitNOFILE=65536
+LimitCORE=0
+TasksMax=4096
+MemoryHigh=512M
+MemoryMax=1G
 
 [Install]
 WantedBy=multi-user.target

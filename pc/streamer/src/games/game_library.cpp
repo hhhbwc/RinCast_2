@@ -201,7 +201,10 @@ std::vector<Game> GameLibrary::Scan() {
         if (a.lastPlayed != b.lastPlayed) return a.lastPlayed > b.lastPlayed;
         return a.name < b.name;
     });
-    m_cache = games;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_cache = games;
+    }
     return games;
 }
 
@@ -210,30 +213,72 @@ bool GameLibrary::Launch(const std::string& id) {
         RC_LOGW("Refusing game launch (%s) under SYSTEM context", id.c_str());
         return false;
     }
-    if (m_cache.empty()) Scan();
-    for (const auto& g : m_cache) {
-        if (g.id == id) {
-            if (!IsSafeSteamLaunchUrl(g.launchUrl)) {
-                RC_LOGW("Refusing unsafe game launch URL for %s", g.id.c_str());
-                return false;
+    Game matched;
+    bool found = false;
+    bool needScan = false;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_cache.empty()) {
+            needScan = true;
+        } else {
+            for (const auto& g : m_cache) {
+                if (g.id == id) {
+                    matched = g;
+                    found = true;
+                    break;
+                }
             }
-            RC_LOGI("Launching %s", g.name.c_str());
-            return reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", Widen(g.launchUrl).c_str(), nullptr,
-                                                           nullptr, SW_SHOWNORMAL)) > 32;
         }
+    }
+    if (needScan) {
+        const auto games = Scan();
+        for (const auto& g : games) {
+            if (g.id == id) {
+                matched = g;
+                found = true;
+                break;
+            }
+        }
+    }
+    if (found) {
+        if (!IsSafeSteamLaunchUrl(matched.launchUrl)) {
+            RC_LOGW("Refusing unsafe game launch URL for %s", matched.id.c_str());
+            return false;
+        }
+        RC_LOGI("Launching %s", matched.name.c_str());
+        return reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", Widen(matched.launchUrl).c_str(), nullptr,
+                                                       nullptr, SW_SHOWNORMAL)) > 32;
     }
     return false;
 }
 
 std::vector<uint8_t> GameLibrary::Image(const std::string& id) {
-    if (m_cache.empty()) Scan();
-    std::vector<uint8_t> bytes;
-    for (const auto& g : m_cache) {
-        if (g.id == id && !g.image.empty()) {
-            if (IsRegularNonSymlinkFile(g.image)) ReadFileBytes(g.image, bytes);
-            break;
+    fs::path imagePath;
+    bool needScan = false;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_cache.empty()) {
+            needScan = true;
+        } else {
+            for (const auto& g : m_cache) {
+                if (g.id == id && !g.image.empty()) {
+                    imagePath = g.image;
+                    break;
+                }
+            }
         }
     }
+    if (needScan) {
+        const auto games = Scan();
+        for (const auto& g : games) {
+            if (g.id == id && !g.image.empty()) {
+                imagePath = g.image;
+                break;
+            }
+        }
+    }
+    std::vector<uint8_t> bytes;
+    if (!imagePath.empty() && IsRegularNonSymlinkFile(imagePath)) ReadFileBytes(imagePath, bytes);
     return bytes;
 }
 

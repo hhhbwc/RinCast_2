@@ -7,6 +7,8 @@ import sys
 
 REPO = Path(__file__).resolve().parent.parent
 APP = REPO / "headset/app/src/main/cpp/app/app.cpp"
+APP_H = REPO / "headset/app/src/main/cpp/app/app.h"
+RECONNECT_POLICY = REPO / "headset/app/src/main/cpp/app/reconnect_policy.h"
 BG_SLEEP = REPO / "headset/app/src/main/cpp/app/background_sleep_logic.h"
 SCREENS = REPO / "headset/app/src/main/cpp/app/screens.cpp"
 UI = REPO / "headset/app/src/main/cpp/ui/ui.cpp"
@@ -175,7 +177,8 @@ def check_stats_canvas_exclusivity(app_src: str, window_src: str) -> bool:
     draw = compact(extract_function(window_src, "void WindowManager::Draw("))
     return (
         "constboolvrClearStats=m_mode==Mode::Vr&&m_vrHasFrame&&m_warp<=0.001f&&!anyNonLayerWindow;" in frame_fn
-        and "if(!w||w->removed||w->canvasLayer||(!w->visible&&w->appear<0.01f))" in update_ui
+        and "if(!w||w->removed||w->canvasLayer||!w->visible)" in update_ui
+        and "Blit2DAlpha" not in update_ui
         and "if(m_statsLayerActive&&m_statsLayer.handle&&!m_statsLayer.imageAcquired)" in build_layers
         and "if(w->canvasLayer)continue;" in draw
     )
@@ -284,6 +287,31 @@ def check_desktop_monitor_relayout(app_src: str) -> bool:
     )
 
 
+def check_desktop_mixed_layout_overlap_guard(app_src: str) -> bool:
+    layout = compact(extract_function(app_src, "void App::LayoutMonitors("))
+    gate = "if(remembered>0&&remembered<order.size()){"
+    start = layout.find(gate)
+    if start < 0:
+        return False
+    block = layout[start:]
+    move_idx = block.find("if(movedScreens>0){")
+    capture_stmt = (
+        "if(!m_desktopStreams.empty())"
+        "m_settings.desktopLayouts=CaptureDesktopWindowLayouts(m_windows,m_desktopStreams,m_head);"
+    )
+    return (
+        "if(mons.size()>=2&&lockedMons>0&&lockedMons<mons.size()){" in block
+        and "layHeights.push_back(e.w->HeightM()/e.dist);" in block
+        and "layYCenters.push_back(e.heightOff/e.dist);" in block
+        and "layLocked.push_back(e.fromMemory);" in block
+        and "ResolveMonitorArcOverlap(layYaws,layWidths,layDists,0.10f,anchorIdx,layHeights,layYCenters,true,layLocked)" in block
+        and "if(mons[i].fromMemory)continue;" in block
+        and move_idx >= 0
+        and capture_stmt in block[move_idx:]
+        and "SaveSettings();" in block[move_idx:]
+    )
+
+
 def check_desktop_menu_stack_and_layout_persist(app_src: str) -> bool:
     home = compact(extract_function(app_src, "Pose ComputeHomePose("))
     enter_mode = compact(extract_function(app_src, "void App::EnterMode("))
@@ -310,7 +338,7 @@ def check_desktop_controls_hide_until_pointed(app_src: str) -> bool:
         "w->showChrome=false;" in cfg
         and "UpdateDesktopDockReveal(dt);" not in update
         and 'make("dock"' not in compact(app_src)
-        and "if(m_handState[h].menu)ToggleWindow(\"home\");" in update
+        and "if(m_handState[h].menu)screens::ToggleMenu(*this);" in update
         and "m_handState[h].menuHeld>=0.6f" in update
     )
 
@@ -341,6 +369,8 @@ def check_desktop_recenter_keeps_arrangement(app_src: str) -> bool:
     return (
         "Desktoprecenter:keptarrangement" in recenter
         and "constPoseanchorPose=anchor->pose;" in recenter
+        and "if(!w||!w->visible||m_mode!=Mode::Desktop)continue;" in recenter
+        and "elseif(m_mode==Mode::Desktop){LayoutMonitors(true);}" in recenter
         and "LayoutMonitors(true);" in recenter
         and recenter.find("Desktoprecenter:keptarrangement") < recenter.find("LayoutMonitors(true);")
         and "BeginDesktopDragLink(nowDragged);" in frame
@@ -378,6 +408,38 @@ def check_desktop_mouse_and_secondary_aim(app_src: str) -> bool:
         "rv::ApplyDesktopClickStabilizer(st,m_rays[mouseHand].triggerPressed,m_rays[mouseHand].triggerDown,dt," in app_code
         and "constboolsecondaryOnMonitor=onMonitor&&m_mode==Mode::Desktop&&h!=m_lastMouseHand;" in render_eyes
         and "if(secondaryOnMonitor){" in render_eyes
+    )
+
+
+def check_ray_emphasis_and_instant_menu_visibility(app_src: str, window_src: str) -> bool:
+    render_eyes = compact(extract_function(app_src, "void App::RenderEyes("))
+    wm_update = compact(extract_function(window_src, "void WindowManager::Update("))
+    wm_sort = compact(extract_function(window_src, "void WindowManager::SortForDrawing("))
+    wm_draw = compact(extract_function(window_src, "void WindowManager::Draw("))
+    return (
+        "constfloatbeamScale=std::clamp(len/1.4f,0.85f,1.75f);" in render_eyes
+        and "constfloatbeamW=(secondaryOnMonitor?0.0062f:0.0050f)*beamScale;" in render_eyes
+        and "m_scene.Beam(from,end,beamW*2.6f,glowStart,glowEnd);" in render_eyes
+        and "m_scene.Beam(from,end,beamW,start,tip);" in render_eyes
+        and "elseif(onMonitor){" in render_eyes
+        and "constfloataimScale=std::clamp(hit.distance/1.3f,0.85f,1.9f)*(press>0.f?1.22f:1.f);" in render_eyes
+        and "m_scene.Dot(hit.point,hit.normal,0.0135f*aimScale,Color(0.20f,0.80f,1.0f,0.92f));" in render_eyes
+        and "m_scene.Dot(hit.point,hit.normal,0.0062f*aimScale,Color(1.0f,1.0f,1.0f,1.0f));" in render_eyes
+        and "m_scene.Dot(hit.point,hit.normal,0.0088f*aimScale,Color(0.20f,0.80f,1.0f,0.72f));" in render_eyes
+        and "m_scene.Dot(hit.point,hit.normal,0.0048f*aimScale,Color(1.0f,1.0f,1.0f,1.0f));" in render_eyes
+        and "for(auto&w:m_windows)w->appear=w->visible?1.f:0.f;" in wm_update
+        and "Damp(w->appear" not in wm_update
+        and "return!w||w->removed||!w->visible||w->appear<=0.01f;" in wm_sort
+        and "if(!w->removed&&w->visible&&w->appear>0.01f&&" in wm_sort
+        and "0.94f+0.06f*w->appear" not in wm_draw
+    )
+
+
+def check_keyboard_advanced_side_alignment(kb_layout_src: str) -> bool:
+    advanced = compact(extract_function(kb_layout_src, "std::vector<Row> Data::AdvancedRows("))
+    return (
+        'nav("PrtSc","prtsc"),nav("ScrLk","scrlk"),nav("Pause","pause"),gap(),Spacer(4.0f)' in advanced
+        and "Spacer(4.5f)" not in advanced
     )
 
 
@@ -541,6 +603,7 @@ def check_stream_client_and_cloud_guards(stream_client_src: str, cloud_src: str)
     send_fb_emit = compact(send_fb_emit_raw)
     cloud_run = compact(extract_function(cloud_src, "void Cloud::Run()"))
     cloud_signout = compact(extract_function(cloud_src, "void Cloud::SignOut()"))
+    cloud_persist = compact(extract_function(cloud_src, "void Cloud::PersistCurrentState("))
     self_disc_pos = disconnect_fn.find("if(g_activeClientThread==this){m_running.store(false);m_state=State::Failed;return;}")
     life_lock_pos = disconnect_fn.find("std::lock_guardlifecycle(m_lifecycleMutex);")
     connect_self_pos = connect_fn.find("if(g_activeClientThread==this){")
@@ -615,17 +678,19 @@ def check_stream_client_and_cloud_guards(stream_client_src: str, cloud_src: str)
         and "if(n<0&&m_running)rc::SleepMs(50);" in disc_run
         and "message.dump(-1,'',false,json::error_handler_t::replace)" in send_ctrl
         and "hello.dump(-1,'',false,json::error_handler_t::replace)" in run_compact
-        and "std::unique_lockrefreshLock(m_refreshMutex,std::try_to_lock);" in cloud_signout
-        # R33: SignOut's disk clear is deferred behind a try_to_lock, and the enqueued request
-        # re-checks under m_mutex before it may wipe the stored credentials. The re-check must refuse
-        # a session that signed in again; spelling that "== SignedOut" or "!= SignedIn" is the same
-        # guard here (an in-flight re-login has no tokens in m_refresh yet, and the request thread
-        # serialises the clear ahead of that login's own persist). A bare `stillSignedOut = true;`
-        # is the clobber this pins, and the mutation below proves it.
-        and re.search(
-            r"stillSignedOut=m_refresh\.empty\(\)&&m_state(?:==SignInState::SignedOut|!=SignInState::SignedIn);",
-            cloud_signout,
-        ) is not None
+        # R33 (v2.3.0-audit redesign): SignOut clears credentials under m_mutex and defers the disk
+        # write to the request thread via PersistCurrentState(true) — no UI-thread disk I/O, no
+        # try_to_lock best-effort gap. PersistCurrentState takes m_persistMutex first (never
+        # m_refreshMutex, never across HTTP) and re-checks under m_mutex, so the last writer can
+        # never resurrect stale credentials after a re-login. The guard spelling "!= SignedIn" plus
+        # the m_refresh.empty() conjunct is load-bearing; a bare always-persist is the clobber this
+        # pins.
+        and "std::lock_guardlock(m_mutex);" in cloud_signout
+        and "EnqueueRequest([this]{PersistCurrentState(true);});" in cloud_signout
+        and "PersistCurrentState()" not in cloud_signout
+        and "m_refreshMutex" not in cloud_persist
+        and "std::lock_guardpersistLock(m_persistMutex);" in cloud_persist
+        and "constboolsignedOut=m_refresh.empty()&&m_state!=SignInState::SignedIn;if(onlyIfSignedOut&&!signedOut){m_pendingSignOutPersist=false;return;}" in cloud_persist
     )
 
 
@@ -689,7 +754,7 @@ def check_ui_round8_fixes(screens_src: str, ui_src: str, window_src: str, ui_ren
         and "requireBounds,float&tOut,float&uOut,float&vOut)" in hit_logic
         and hit_logic.count("if(requireBounds&&") >= 2
         and "if(z>R)continue;" in hit_logic
-        and "if(m_pressHand>=0&&hands[m_pressHand].triggerReleased){m_pressHand=-1;m_pressWindowId.clear();}" in wm_update
+        and "if(m_pressHand>=0&&(hands[m_pressHand].triggerReleased||!hands[m_pressHand].valid)){m_pressHand=-1;m_pressWindowId.clear();}" in wm_update
         # Wrapping logic lives in a testable header; height limits truncate with an ellipsis.
         and '#include "text_wrap_logic.h"' in ui_renderer_src
         and "WrapTextLines(" in wrap_fn
@@ -747,8 +812,10 @@ def check_keyboard_super_and_shortcuts(keyboard_src: str, kb_layout_src: str) ->
         and "ResolveMinimalFnKey((*digitKey)[0])" in press_fn
         and "ResolveShortcutCombo(a,combo)" in press_fn
         and 'if(a=="ctrl-alt-del")Flash("Ctrl+Alt+Del",1.2f);' in press_fn
-        and '"win-v"' in bar_items
-        and '"ctrl-alt-del"' in bar_items
+        # The bar no longer exposes Win+V or Ctrl+Alt+Del: the drawer/legacy shortcuts were removed
+        # to keep the keyboard strip compact (Press branches stay for older saved layouts).
+        and '"win-v"' not in bar_items
+        and '"ctrl-alt-del"' not in bar_items
     )
 
 
@@ -784,8 +851,11 @@ def check_keyboard_ime_badge(keyboard_src: str, kb_layout_src: str, logic_src: s
         and "bottom==o.bottom&&lgroup==o.lgroup;}" in sig
         and "returnswipe==o.swipe&&curved==o.curved&&panel==o.panel&&theme==o.theme&&ime==o.ime;" in sig
         and "if(now==m_st.ime)return;m_st.ime=std::move(now);" in set_fn
-        and 'conststd::stringime=ImeBadge(st.ime);if(!ime.empty()){Keybadge=t("ime",ime,"Inputmethod",false);'
-        'badge.on=st.ime.mode==ImeMode::Native;bar.insert(bar.begin(),badge);}' in bar_items
+        # The PC's input method badge was removed from the keyboard bar (no icon, just repeated
+        # its tooltip); the PC IME state still drives layout style/logging and the "ime" press
+        # branch stays for compatibility, but BarItems must not inject a badge key again.
+        and "ImeBadge(st.ime)" not in bar_items
+        and 'Keybadge=t("ime","Inputmethod",false)' not in bar_items
         and 'if(mode=="native")returnImeMode::Native;' in parse
         and 'if(mode=="alphanumeric")returnImeMode::Alphanumeric;' in parse
         and 'caseImeMode::Unknown:return"";' in badge
@@ -798,6 +868,32 @@ def check_keyboard_ime_badge(keyboard_src: str, kb_layout_src: str, logic_src: s
         and '}elseif(type==rc::msg::kImeState){'
         'm_keyboard.SetPcImeState(kb::ParseImeMode(JsonString(m,"mode")),JsonString(m,"lang"));}' in control_fn
         and 'm_keyboard.SetPcImeState(kb::ImeMode::Unknown,"");' in disconnect_fn
+    )
+
+
+def check_desktop_keyboard_mouse_capture(window_src: str, app_src: str, screens_src: str) -> bool:
+    # A twoHands window (the keyboard) must own a trigger press only when that press STARTED
+    # over its canvas; a visible keyboard hearing "trigger down" anywhere used to make
+    # IsHandCapturedByUi() block the hand from desktop mouse routing, so clicking the streamed
+    # desktop stopped working while the keyboard was open. The ownership survives the ray
+    # sliding off the keyboard until release (hold-to-repeat / swipe typing).
+    update_fn = compact(extract_function(window_src, "void WindowManager::Update("))
+    capture_fn = compact(extract_function(window_src, "bool WindowManager::IsHandCapturedByUi("))
+    desktop_fn = compact(extract_function(app_src, "void App::UpdateInput("))
+    return (
+        "constboolwasDown=p.down;" in update_fn
+        and "p.pressed=over&&valid&&hands[h].triggerPressed;" in update_fn
+        and "p.down=p.pressed||(wasDown&&valid&&hands[h].triggerDown);" in update_fn
+        and "p.released=valid?((wasDown||p.pressed)&&hands[h].triggerReleased):wasDown;" in update_fn
+        and "if(m_pressHand==h)returntrue;" in capture_fn
+        # No `w->visible` guard: a keyboard close-bar press hides the keyboard while the trigger
+        # is still down; its owned `down` must keep blocking desktop mouse until release.
+        and "if(w&&!w->removed&&w->twoHands&&w->hands[h].down)returntrue;" in capture_fn
+        # Same for a normal UI window that closes/hides mid-press: keep m_pressHand as a consumed
+        # press, dropping only the window id, so it cannot fall through to a desktop click.
+        and "if(!pressWin||pressWin->removed||pressWin->kind!=WindowKind::Ui||pressWin->twoHands||!pressWin->visible){m_pressWindowId.clear();pressWin=nullptr;}" in update_fn
+        and "kb->twoHands=true;" in compact(screens_src)
+        and "if(m_windows.IsHandCapturedByUi(h))returnfalse;" in desktop_fn
     )
 
 
@@ -828,6 +924,7 @@ def check_keyboard_round8_fixes(keyboard_src: str, kb_layout_src: str, logic_src
     input_fn = compact(extract_function(keyboard_src, "void Keyboard::Input("))
     conf_fn = compact(extract_function(keyboard_src, "void Keyboard::ConfChanged("))
     setvis_fn = compact(extract_function(keyboard_src, "void Keyboard::SetVisible("))
+    cancel_fn = compact(extract_function(keyboard_src, "void Keyboard::CancelAllInput("))
     dtor = compact(extract_function(keyboard_src, "Keyboard::~Keyboard("))
     logic = compact(logic_src)
     sound = compact(sound_src)
@@ -864,8 +961,7 @@ def check_keyboard_round8_fixes(keyboard_src: str, kb_layout_src: str, logic_src
             "constboolaccelerates=k.act==\"back\"||k.act==\"del\"||k.act==\"left\"||k.act==\"right\";"
             "m_repeat->next=now+kb::RepeatInterval(now-m_repeat->since,accelerates);}" in timers_fn
         and "!(g_kbCache.owner==this&&g_kbCache.hasCapsKey)){m_st.caps=true;" in timers_fn
-        and "constboolpressShift=needShift||(mods&&m_st.shift);if(pressShift&&m_out.key)m_out.key(VK_SHIFT,true);"
-            "Tap(vk,true,false);if(pressShift&&m_out.key)m_out.key(VK_SHIFT,false);" in tap_char_fn
+        and "constboolpressShift=needShift||(mods&&m_st.shift);Tap(vk,true,false,pressShift);" in tap_char_fn
         and "voidKeyboard::TypeChar(conststd::string&c){if(DirectVkActive()&&c.size()==1&&TapCharVk(c,false))return;"
             "TypeText(c);}" in type_char_fn
         and "if(!TapCharVk(c,mods))TypeText(c);" in press_fn
@@ -927,7 +1023,9 @@ def check_keyboard_round8_fixes(keyboard_src: str, kb_layout_src: str, logic_src
         and "constboollangChanged=m_st.lang!=m_conf.lang;" in conf_fn
         and "m_st.erecent=m_conf.recent;m_st.efav=m_conf.fav;" in conf_fn
         and "if(langChanged){m_st.alt=-1;m_swipeProbe=false;ClearComposition();}" in conf_fn
-        and "m_shiftLock.reset();m_st.alt=-1;ClearComposition();}" in setvis_fn
+        and "if(!visible)CancelAllInput();}" in setvis_fn
+        and "m_st.locks.clear();" in cancel_fn
+        and "m_shiftLock.reset();m_st.alt=-1;ClearComposition();m_visualDirty=true;}" in cancel_fn
         and "constfloatbx=kb::ClampTooltipLeft((it.x0+it.x1)/2,w,m_W,6.f);" in overlays_fn
         and "gyc-=lift;" in overlays_fn
         and "if(gyc+1.45f*cell+4.f>m_H)cell=std::max(4.f,(m_H-gyc-4.f)/1.45f);" in overlays_fn
@@ -945,10 +1043,15 @@ def check_keyboard_round8_fixes(keyboard_src: str, kb_layout_src: str, logic_src
             in overlays_fn
         and "elseif(m_wordMode==\"type\"&&i>0)R.RectFill({x0+H*0.16f,m_stripY0+H*0.18f,x1-x0-H*0.32f,H*0.64f},"
             "Pal(\"mod\",0.55f),H*0.32f);" in overlays_fn
-        # --- Flick's digits/symbols use Minimal's rows; Ctrl+Alt+Del stands apart on the bar
+        # --- Flick's digits/symbols use Minimal's rows; the keyboard bar is one compact strip:
+        # layouts, editing shortcuts, toggles and close together, without Ctrl+Alt+Del or the
+        # "..." drawer (the drawer state and its keys were intentionally removed).
         and "if(lang.kana||lang.flick)layout=\"minimal\";" in compact(kb_layout_src)
-        and "Spacer(0.5f),minimal,full,advanced,Spacer(0.75f),t(\"ctrl-alt-del\",\"Ctrl+Alt+Del\",\"SendCtrl+Alt+Del\"),"
-            "Spacer(0.75f),b(\"recenter\"," in bar_items
+        and 'Rowbar{minimal,full,advanced,Spacer(0.35f),b("undo","undo","Undo"),b("cut","cut","Cut"),' in bar_items
+        and 'Spacer(0.35f),emoji,swipe,curve,panel,Spacer(0.35f),b("hide","close","Closekeyboard")};' in bar_items
+        and '"ctrl-alt-del"' not in bar_items
+        and "barMore.on=st.barMore;" not in bar_items
+        and "bar.insert(bar.end(),drawer.begin(),drawer.end());" not in bar_items
         # --- click voices are capped so a burst of repeats is not a wall of noise
         and "m_voices.reserve(16);" in sound
         and "if(m_voices.size()<8)m_voices.push_back({&m_clicks[i],0});" in sound
@@ -1004,8 +1107,43 @@ def check_launching_vr_frame_gate(app_src: str) -> bool:
     )
 
 
+def check_reconnect_recovery_policy(app_src: str, app_h_src: str, policy_src: str) -> bool:
+    pol = compact(policy_src)
+    tick = compact(extract_function(app_src, "void App::ReconnectTick("))
+    update = compact(extract_function(app_src, "void App::UpdateMode("))
+    lan = compact(extract_function(app_src, "void App::ConnectLan("))
+    cloud = compact(extract_function(app_src, "void App::ConnectCloud("))
+    disc = compact(extract_function(app_src, "void App::DisconnectNow("))
+    conn_reconnecting = compact(extract_function(app_h_src, "bool Reconnecting() const"))
+    dismiss = compact(extract_function(app_h_src, "void DismissProblem()"))
+    return (
+        "kReconnectWindowSec=60.f" in pol
+        and "kReconnectRetryIntervalSec=4.f" in pol
+        and "retryUntil=nowSec+kReconnectWindowSec;" in pol
+        and "lastRetry=nowSec-kReconnectRetryIntervalSec;" in pol
+        and "returnReconnectWindowOpen(retryUntil,nowSec)||autoConnecting;" in pol
+        and "returnnowSec<lastRetry||nowSec-lastRetry>=kReconnectRetryIntervalSec;" in pol
+        and "retryUntil=0.f;autoConnecting=false;" in pol
+        and "rc::ReconnectActive(m_retryUntil,m_time,m_reconnectAutoConnecting&&m_mode==Mode::Connecting)" in conn_reconnecting
+        and "rc::ReconnectCancel(m_retryUntil,m_reconnectAutoConnecting);" in dismiss
+        and "if(!rc::ReconnectShouldAttempt(m_retryUntil,m_lastRetry,m_time))return;" in tick
+        and "m_retryAttempt++;RetryConnection();" in tick
+        and "m_reconnectAutoConnecting=(m_mode==Mode::Connecting);" in tick
+        and "rc::ReconnectStartWindow(m_time,m_retryUntil,m_lastRetry,m_retryAttempt);" in update
+        and "constboolreconnecting=Reconnecting();" in update
+        and "constboollaunchSteamVr=m_settings.autoLaunchSteamVr&&!reconnecting;" in update
+        and "if(m_settings.uiSounds&&!rc::ReconnectWindowOpen(m_retryUntil,m_time))" in update
+        and "m_retryUntil=m_time+20.f;" not in update
+        and "m_reconnectAutoConnecting=false;" in lan
+        and "m_reconnectAutoConnecting=false;" in cloud
+        and "m_retryUntil=0;" in disc
+        and "m_reconnectAutoConnecting=false;" in disc
+    )
+
 def main() -> int:
     app_src = APP.read_text(encoding="utf-8")
+    app_h_src = APP_H.read_text(encoding="utf-8")
+    reconnect_policy_src = RECONNECT_POLICY.read_text(encoding="utf-8")
     bgsleep_src = BG_SLEEP.read_text(encoding="utf-8")
     screens_src = SCREENS.read_text(encoding="utf-8")
     ui_src = UI.read_text(encoding="utf-8")
@@ -1041,6 +1179,7 @@ def main() -> int:
         ("curved_ui_cylinder_layer", check_curved_ui_cylinder_layer(app_src)),
         ("stats_mode_persistence", check_stats_mode_persistence(app_src)),
         ("desktop_monitor_relayout", check_desktop_monitor_relayout(app_src)),
+        ("desktop_mixed_layout_overlap_guard", check_desktop_mixed_layout_overlap_guard(app_src)),
         ("removed_desktop_stream_drops_state",
          check_removed_desktop_stream_drops_state(app_src, stream_client_src, window_src, ui_src)),
         ("desktop_menu_stack_and_layout_persist", check_desktop_menu_stack_and_layout_persist(app_src)),
@@ -1050,6 +1189,9 @@ def main() -> int:
         ("ui_overlap_guards", check_ui_overlap_guards(screens_src, ui_src)),
         ("ui_scroll_thumb_clamp", check_ui_scroll_thumb_clamp(ui_src)),
         ("desktop_mouse_and_secondary_aim", check_desktop_mouse_and_secondary_aim(app_src)),
+        ("ray_emphasis_and_instant_menu_visibility",
+         check_ray_emphasis_and_instant_menu_visibility(app_src, window_src)),
+        ("keyboard_advanced_side_alignment", check_keyboard_advanced_side_alignment(kb_layout_src)),
         ("lifecycle_and_safety_guards", check_lifecycle_and_safety_guards(app_src, ui_src, window_src, scene_src, xr_src)),
         ("cross_device_xr_compat", check_cross_device_xr_compat(app_src, xr_src)),
         ("xr_input_hand_vs_controller_and_aim_fallback", check_xr_input_hand_vs_controller_and_aim_fallback(xr_input_src, hand_switch_src)),
@@ -1062,9 +1204,11 @@ def main() -> int:
                                                   window_hit_src, strings_src)),
         ("keyboard_super_and_shortcuts", check_keyboard_super_and_shortcuts(keyboard_src, kb_layout_src)),
         ("keyboard_ime_badge", check_keyboard_ime_badge(keyboard_src, kb_layout_src, keyboard_logic_src, app_src, charset)),
+        ("desktop_keyboard_mouse_capture", check_desktop_keyboard_mouse_capture(window_src, app_src, screens_src)),
         ("keyboard_round8_fixes", check_keyboard_round8_fixes(keyboard_src, kb_layout_src, keyboard_logic_src, kb_sound_src)),
         ("background_sleep_disconnect", check_background_sleep_disconnect(app_src, bgsleep_src)),
         ("launching_vr_frame_gate", check_launching_vr_frame_gate(app_src)),
+        ("reconnect_recovery_policy", check_reconnect_recovery_policy(app_src, app_h_src, reconnect_policy_src)),
     ]
     for name, ok in checks:
         if not ok:
@@ -1131,11 +1275,34 @@ def main() -> int:
         ("desktop_monitor_relayout:gate", check_desktop_monitor_relayout(
             app_src.replace("LayoutMonitors(relayout);", "LayoutMonitors(!m_monitorsLaidOut);", 1)
         )),
+        ("desktop_mixed_layout_overlap_guard:block_removed", check_desktop_mixed_layout_overlap_guard(
+            app_src.replace("if (remembered > 0 && remembered < order.size()) {", "if (false) {", 1)
+        )),
+        ("desktop_mixed_layout_overlap_guard:locked_mask_dropped", check_desktop_mixed_layout_overlap_guard(
+            app_src.replace("layLocked.push_back(e.fromMemory);", "layLocked.push_back(false);", 1)
+        )),
+        ("desktop_mixed_layout_overlap_guard:locked_call_reverted", check_desktop_mixed_layout_overlap_guard(
+            app_src.replace(
+                "ResolveMonitorArcOverlap(layYaws, layWidths, layDists, 0.10f, anchorIdx, layHeights,\n"
+                "                                         layYCenters, true, layLocked)",
+                "ResolveMonitorArcOverlap(layYaws, layWidths, layDists, 0.10f, anchorIdx, layHeights,\n"
+                "                                         layYCenters)", 1)
+        )),
+        ("desktop_mixed_layout_overlap_guard:writeback_guard_dropped", check_desktop_mixed_layout_overlap_guard(
+            app_src.replace("if (mons[i].fromMemory) continue;", "/* dropped */", 1)
+        )),
+        ("desktop_mixed_layout_overlap_guard:capture_dropped", check_desktop_mixed_layout_overlap_guard(
+            app_src.replace(
+                "            if (!m_desktopStreams.empty())\n"
+                "                m_settings.desktopLayouts =\n"
+                "                    CaptureDesktopWindowLayouts(m_windows, m_desktopStreams, m_head);\n",
+                "", 1)
+        )),
         ("desktop_controls_hide_until_pointed:chrome", check_desktop_controls_hide_until_pointed(
             app_src.replace("w->showChrome = false;", "w->showChrome = true;", 1)
         )),
         ("desktop_controls_hide_until_pointed:menu", check_desktop_controls_hide_until_pointed(
-            app_src.replace('if (m_handState[h].menu) ToggleWindow("home");', "", 1)
+            app_src.replace("if (m_handState[h].menu) screens::ToggleMenu(*this);", "", 1)
         )),
         ("desktop_menu_stack_and_layout_persist:floor", check_desktop_menu_stack_and_layout_persist(
             app_src.replace("menuDist = PanelDistanceInFrontOfMonitor(menuDist, nearestMonitorFront, 0.25f);",
@@ -1161,6 +1328,20 @@ def main() -> int:
         )),
         ("desktop_mouse_and_secondary_aim:secondaryDot", check_desktop_mouse_and_secondary_aim(
             app_src.replace("if (secondaryOnMonitor) {", "if (false) {", 1)
+        )),
+        ("ray_emphasis_and_instant_menu_visibility:activeDot", check_ray_emphasis_and_instant_menu_visibility(
+            app_src.replace("0.0135f * aimScale, Color(0.20f, 0.80f, 1.0f, 0.92f)",
+                            "0.0045f, Color(1.0f, 1.0f, 1.0f, 0.45f)", 1), window_src
+        )),
+        ("ray_emphasis_and_instant_menu_visibility:hideFade", check_ray_emphasis_and_instant_menu_visibility(
+            app_src, window_src.replace("w->appear = w->visible ? 1.f : 0.f;",
+                                        "w->appear = Damp(w->appear, w->visible ? 1.f : 0.f, 14.f, dt);", 1)
+        )),
+        ("ray_emphasis_and_instant_menu_visibility:hiddenDrawn", check_ray_emphasis_and_instant_menu_visibility(
+            app_src, window_src.replace("return !w || w->removed || !w->visible ||", "return !w || w->removed ||", 1)
+        )),
+        ("keyboard_advanced_side_alignment:topSpacer", check_keyboard_advanced_side_alignment(
+            kb_layout_src.replace("Spacer(4.0f)", "Spacer(4.5f)", 1)
         )),
         ("lifecycle_and_safety_guards:xrShutdown", check_lifecycle_and_safety_guards(
             app_src, ui_src, window_src, scene_src, xr_src.replace("m_session = XR_NULL_HANDLE;", "", 1)
@@ -1420,17 +1601,17 @@ def main() -> int:
         )),
         ("cloud:signOutBlocksOnRefreshMutex", check_stream_client_and_cloud_guards(
             stream_client_src,
-            cloud_src.replace("std::unique_lock refreshLock(m_refreshMutex, std::try_to_lock);",
-                              "std::lock_guard refreshLock(m_refreshMutex);", 1),
+            # v2.3.0-audit redesign: SignOut must not touch disk on the caller thread at all —
+            # mutating the deferred EnqueueRequest into a synchronous persist trips the needle.
+            cloud_src.replace("EnqueueRequest([this] { PersistCurrentState(/*onlyIfSignedOut=*/true); });",
+                              "PersistCurrentState(/*onlyIfSignedOut=*/true);", 1),
         )),
         ("cloud:signOutDeferredPersistClobbersReSignIn", check_stream_client_and_cloud_guards(
             stream_client_src,
-            # R33: regex so the mutation tracks whichever re-check spelling the needle above accepted.
-            # It drops the session condition entirely (unconditional deferred wipe), which is the
+            # R33: drops the re-check entirely (unconditional deferred wipe), which is the
             # regression this pins; if the pattern ever stops matching, cloud_src stays unmodified and
             # the unmodified source passes, so this fails loudly instead of degrading into a no-op.
-            re.sub(r"stillSignedOut = m_refresh\.empty\(\) && m_state [!=]= SignInState::\w+;",
-                   "stillSignedOut = true;", cloud_src, count=1),
+            cloud_src.replace("if (onlyIfSignedOut && !signedOut) {", "if (false) {", 1),
         )),
         ("vr_overlay:disconnectReset", check_vr_overlay_state_and_audio_controls(
             app_src.replace("m_vrLeftByUser = false;\n    m_vrOverlay = false;",
@@ -1463,13 +1644,34 @@ def main() -> int:
             keyboard_src.replace("ResolveShortcutCombo(a, combo)", "0", 1),
             kb_layout_src,
         )),
-        ("keyboard:barCtrlAltDel", check_keyboard_super_and_shortcuts(
+        ("keyboard:barCtrlAltDelBack", check_keyboard_super_and_shortcuts(
             keyboard_src,
-            kb_layout_src.replace('"ctrl-alt-del"', '"removed"', 1),
+            kb_layout_src.replace('b("hide", "close", "Close keyboard")',
+                                  'b("ctrl-alt-del", "ctrl-alt-del", "Ctrl+Alt+Del"), b("hide", "close", "Close keyboard")', 1),
         )),
         ("keyboard:imeBadgeDoesNotSwitch", check_keyboard_ime_badge(
             keyboard_src.replace("if (m_out.imeToggle) m_out.imeToggle();", "if (false) m_out.imeToggle();", 1),
             kb_layout_src, keyboard_logic_src, app_src, charset,
+        )),
+        ("desktop_keyboard_mouse_capture:anyTrigger", check_desktop_keyboard_mouse_capture(
+            window_src.replace("p.down = p.pressed || (wasDown && valid && hands[h].triggerDown);",
+                               "p.down = valid && hands[h].triggerDown;", 1),
+            app_src, screens_src,
+        )),
+        ("desktop_keyboard_mouse_capture:pressOffKeyboard", check_desktop_keyboard_mouse_capture(
+            window_src.replace("p.pressed = over && valid && hands[h].triggerPressed;",
+                               "p.pressed = valid && hands[h].triggerPressed;", 1),
+            app_src, screens_src,
+        )),
+        ("desktop_keyboard_mouse_capture:hiddenKeyboardLeak", check_desktop_keyboard_mouse_capture(
+            window_src.replace("if (w && !w->removed && w->twoHands && w->hands[h].down) return true;",
+                               "if (w && !w->removed && w->visible && w->twoHands && w->hands[h].down) return true;", 1),
+            app_src, screens_src,
+        )),
+        ("desktop_keyboard_mouse_capture:closedUiPressFallsThrough", check_desktop_keyboard_mouse_capture(
+            window_src.replace("            m_pressWindowId.clear();\n            pressWin = nullptr;",
+                               "            m_pressHand = -1;\n            m_pressWindowId.clear();\n            pressWin = nullptr;", 1),
+            app_src, screens_src,
         )),
         ("keyboard:imeBadgeNotLaidOutAgain", check_keyboard_ime_badge(
             keyboard_src.replace("!ime.empty(), m_st.words, directVk,", "false, m_st.words, directVk,", 1),
@@ -1484,14 +1686,15 @@ def main() -> int:
                                  "        // being typed or held carries on\n        CancelSlot(0);\n        Layout();", 1),
             kb_layout_src, keyboard_logic_src, app_src, charset,
         )),
-        ("kb_layout:imeBadgeBeforeThePcSays", check_keyboard_ime_badge(
+        ("kb_layout:imeBadgeBack", check_keyboard_ime_badge(
             keyboard_src,
-            kb_layout_src.replace("if (!ime.empty()) {", "if (true) {", 1),
+            kb_layout_src.replace("Key minimal = b(",
+                                  'Key badge = b("ime", ImeBadge(st.ime), "Input method");\n    Key minimal = b(', 1),
             keyboard_logic_src, app_src, charset,
         )),
         ("keyboard_logic:imeBadgeGlyphNotInFont", check_keyboard_ime_badge(
             keyboard_src, kb_layout_src,
-            keyboard_logic_src.replace('return ime.lang == "zh" ? "中"', 'return ime.lang == "zh" ? "英"', 1),
+            keyboard_logic_src.replace('if (ime.lang == "zh") return "中";', 'if (ime.lang == "zh") return "英";', 1),
             app_src, charset,
         )),
         ("keyboard_logic:imeModeTakenLoosely", check_keyboard_ime_badge(
@@ -1697,10 +1900,10 @@ def main() -> int:
             kb_sound_src.replace("if (m_voices.size() < 8) m_voices.push_back({&m_clicks[i], 0});",
                                  "m_voices.push_back({&m_clicks[i], 0});", 1),
         )),
-        ("kb_r8:ctrlAltDelNextToWinV", check_keyboard_round8_fixes(
+        ("kb_r8:ctrlAltDelBackOnBar", check_keyboard_round8_fixes(
             keyboard_src,
-            kb_layout_src.replace("advanced, Spacer(0.75f),\n            t(\"ctrl-alt-del\"",
-                                  "advanced, Spacer(0.5f),\n            t(\"ctrl-alt-del\"", 1),
+            kb_layout_src.replace("Row bar{minimal, full, advanced, Spacer(0.35f),",
+                                  'Row bar{minimal, full, advanced, Spacer(0.35f), b("ctrl-alt-del", "ctrl-alt-del", "Ctrl+Alt+Del"),', 1),
             keyboard_logic_src, kb_sound_src,
         )),
         ("kb_r8:holdShiftReplaceUsesPlainText", check_keyboard_round8_fixes(
@@ -1781,7 +1984,7 @@ def main() -> int:
         )),
         ("ui_round8:pressClearedOnRelease", check_ui_round8_fixes(
             screens_src, ui_src,
-            window_src.replace("if (m_pressHand >= 0 && hands[m_pressHand].triggerReleased) {", "if (false) {", 1),
+            window_src.replace("if (m_pressHand >= 0 && (hands[m_pressHand].triggerReleased || !hands[m_pressHand].valid)) {", "if (false) {", 1),
             ui_renderer_src, text_wrap_src, window_hit_src, strings_src,
         )),
         ("ui_round8:flushOnVrOverlayClose", check_ui_round8_fixes(
@@ -1817,6 +2020,36 @@ def main() -> int:
                 '            RC_LOGI("VR state sync: %s -> %s (producer=%s, mode=%d, hasFrame=%d)", prevVrState.c_str(),\n'
                 '                    m_vrState.c_str(), m_vrProducer.c_str(), int(m_mode), int(m_vrHasFrame));\n'
                 '        }', "", 1),
+        )),
+        ("reconnect:window_back_to_20s", check_reconnect_recovery_policy(
+            app_src, app_h_src,
+            reconnect_policy_src.replace("kReconnectWindowSec = 60.f", "kReconnectWindowSec = 20.f", 1),
+        )),
+        ("reconnect:first_retry_delayed_again", check_reconnect_recovery_policy(
+            app_src, app_h_src,
+            reconnect_policy_src.replace("lastRetry = nowSec - kReconnectRetryIntervalSec;",
+                                         "lastRetry = nowSec - 3.f;", 1),
+        )),
+        ("reconnect:ignores_inflight_attempt", check_reconnect_recovery_policy(
+            app_src, app_h_src,
+            reconnect_policy_src.replace("return ReconnectWindowOpen(retryUntil, nowSec) || autoConnecting;",
+                                         "return ReconnectWindowOpen(retryUntil, nowSec);", 1),
+        )),
+        ("app:reconnect_does_not_mark_auto_connecting", check_reconnect_recovery_policy(
+            app_src.replace("    m_reconnectAutoConnecting = (m_mode == Mode::Connecting);\n", "", 1),
+            app_h_src, reconnect_policy_src,
+        )),
+        ("app:steamvr_launch_ignores_reconnecting", check_reconnect_recovery_policy(
+            app_src.replace("const bool launchSteamVr = m_settings.autoLaunchSteamVr && !reconnecting;",
+                            "const bool launchSteamVr = m_settings.autoLaunchSteamVr;", 1),
+            app_h_src, reconnect_policy_src,
+        )),
+        ("app:lan_connect_keeps_stale_auto_flag", check_reconnect_recovery_policy(
+            app_src.replace(
+                "void App::ConnectLan(const DiscoveredPc& pc) {\n"
+                "    m_reconnectAutoConnecting = false;  // ReconnectTick re-marks it only for auto-retry dispatches\n",
+                "void App::ConnectLan(const DiscoveredPc& pc) {\n", 1),
+            app_h_src, reconnect_policy_src,
         )),
     ]
     for name, still_passed in mutations:

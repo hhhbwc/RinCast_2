@@ -107,10 +107,26 @@ inline bool BuildAmfDynamicRoiMap(uint32_t width, uint32_t height, uint32_t bloc
     return true;
 }
 
+// Shared bitrate-adaptive NVENC delta-QP ladder (<=100 Mbps: -2/+5, 100..160 Mbps: -1/+3,
+// >160 Mbps: center-only -1/0 to avoid dark-gradient banding in the periphery while keeping
+// foveation active when paired with NV_ENC_PIC_FLAG_PREQPDELTAMINQP; AV1 scales by 4).
+inline void NvencFoveaQpDeltas(uint32_t bitrateKbps, bool isAv1, int& centerDelta, int& edgeDelta) {
+    const int qpScale = isAv1 ? 4 : 1;
+    if (bitrateKbps <= 100000) {
+        centerDelta = -2 * qpScale;
+        edgeDelta = 5 * qpScale;
+    } else if (bitrateKbps <= 160000) {
+        centerDelta = -1 * qpScale;
+        edgeDelta = 3 * qpScale;
+    } else {
+        centerDelta = -1 * qpScale;
+        edgeDelta = 0;
+    }
+}
+
 // Dual-track dynamic NVENC delta-QP map on an already Foveator-squeezed stereo frame.
-// Mirrors BuildAmfDynamicRoiMap's finite-value guards and bitrate-adaptive ladder
-// (<=100 Mbps: -2/+5, 100..160 Mbps: -1/+3, >160 Mbps: 0 to avoid dark-gradient banding;
-// AV1 multiplies delta-QP by 4).
+// Mirrors BuildAmfDynamicRoiMap's finite-value guards and bitrate-adaptive ladder via
+// NvencFoveaQpDeltas.
 inline bool BuildNvencDynamicQpMap(uint32_t width, uint32_t height, uint32_t blockSize,
                                    bool isAv1, const float foveaStart[2][2], float foveaSize,
                                    float densityX, float densityY, uint32_t bitrateKbps,
@@ -120,15 +136,8 @@ inline bool BuildNvencDynamicQpMap(uint32_t width, uint32_t height, uint32_t blo
     outBh = (height + blockSize - 1) / blockSize;
     out.assign(size_t(outBw) * outBh, 0);
 
-    const int qpScale = isAv1 ? 4 : 1;
     int centerDelta = 0, edgeDelta = 0;
-    if (bitrateKbps <= 100000) {
-        centerDelta = -2 * qpScale;
-        edgeDelta = 5 * qpScale;
-    } else if (bitrateKbps <= 160000) {
-        centerDelta = -1 * qpScale;
-        edgeDelta = 3 * qpScale;
-    }
+    NvencFoveaQpDeltas(bitrateKbps, isAv1, centerDelta, edgeDelta);
     if (centerDelta == 0 && edgeDelta == 0) return true;
 
     const float F = std::isfinite(foveaSize) ? std::clamp(foveaSize, 0.05f, 0.95f) : 0.40f;

@@ -20,6 +20,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -47,17 +48,22 @@ _CANON_KEYS = {
     "sessionsecret": "sessionSecret",
     "clientsecret": "clientSecret",
     "apikey": "apiKey",
+    "api-key": "api-key",
+    "api_key": "api_key",
     "privatekey": "privateKey",
     "token": "token",
     "secret": "secret",
     "password": "password",
     "passwd": "passwd",
+    # PC settings.json persists the DPAPI-wrapped cloud refresh token under this key;
+    # the wrapped blob must not leave the machine inside a diagnostics zip either.
+    "cloudrefreshtokenprotected": "cloudRefreshTokenProtected",
 }
-_KEY_ALT = "|".join(sorted(_CANON_KEYS.values(), key=len, reverse=True))
+_KEY_ALT = "|".join(sorted(set(_CANON_KEYS.values()), key=len, reverse=True))
 # Authorization headers can carry "Bearer <token>" with spaces; consume the whole credential
 # so only "Bearer" is not masked while the token leaks.
 _AUTHZ_RE = re.compile(
-    r"(?i)\b(?P<prefix>Authorization\b\s*[:=]\s*)(?P<scheme>(?:Bearer|Basic|Token)\s+)?(?P<value>[^\s,;\"'\r\n]+)")
+    r'(?i)\b(?P<prefix>Authorization"?\s*[:=]\s*"?)(?P<scheme>(?:Bearer|Basic|Token)\s+)?(?P<value>[^\s,;\"\'\r\n]+)')
 _BEARER_RE = re.compile(r"(?i)\b(?P<prefix>Bearer\s+)(?P<value>[A-Za-z0-9._~+/=-]+)")
 _KV_RE = re.compile(
     r'(?i)(?P<prefix>"?\b(?:' + _KEY_ALT + r')\b"?\s*[:=]\s*)'
@@ -65,6 +71,41 @@ _KV_RE = re.compile(
 _KV_KEY_RE = re.compile(r'(?i)(' + _KEY_ALT + r')')
 _OCTET = r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"
 _IPV4_RE = re.compile(rf"\b({_OCTET})\.({_OCTET})\.({_OCTET})\.({_OCTET})\b")
+_V4 = rf"(?:{_OCTET}\.){{3}}{_OCTET}"
+_IPV6_RE = re.compile(
+    rf"(?<![0-9a-zA-Z_:])(?:"
+    rf"(?:[0-9a-f]{{1,4}}:){{6}}{_V4}"
+    rf"|::(?:[0-9a-f]{{1,4}}:){{0,5}}{_V4}"
+    rf"|(?:[0-9a-f]{{1,4}}:){{1,5}}(?::[0-9a-f]{{1,4}}){{0,4}}:{_V4}"
+    rf"|(?:[0-9a-f]{{1,4}}:){{1,6}}:{_V4}"
+    rf"|(?:(?:[0-9a-f]{{1,4}}:){{7}}[0-9a-f]{{1,4}}"
+    rf"|(?:[0-9a-f]{{1,4}}:){{1,7}}:"
+    rf"|(?:[0-9a-f]{{1,4}}:){{1,6}}(?::[0-9a-f]{{1,4}}){{1,6}}"
+    rf"|::(?:[0-9a-f]{{1,4}}:){{0,6}}[0-9a-f]{{1,4}})(?![0-9a-zA-Z_:])(?!\.\d)"
+    rf")(?![0-9a-zA-Z_])(?!\.\d)",
+    re.IGNORECASE,
+)
+_URL_CRED_RE = re.compile(
+    r"(?i)\b([a-z][a-z0-9+.-]*://)([^/@\s?#]+):([^/@\s?#]+)@"
+)
+_QUERY_TOKEN_RE = re.compile(
+    r"(?i)([?&](?:access_?token|refresh_?token|id_?token|auth_?token|api_?key|token|secret|password|passwd)=)([^&#\s\"']+)"
+)
+_WIN_USER_PATH_RE = re.compile(
+    r"(?i)(?:"
+    r"\\\\[^\\/\s\"']+[\\/](?:[^\\/\s\"']+[\\/])?Users[\\/](?P<unc_user>[^\\/\s\"']+)"
+    r"|(?:\\\\\\\\[^\\/\s\"']+(?:\\\\[^\\/\s\"']+)?\\\\\\\\Users\\\\\\\\(?P<unc_esc_user>[^\\/\s\"'\\]+))"
+    r"|(?:[A-Za-z]:\\\\Users\\\\(?P<win_esc_user>[^\\/\s\"'\\]+))"
+    r"|(?:[A-Za-z]:[\\/]+Users[\\/]+(?P<win_user>[^\\/\s\"'/]+))"
+    r")"
+)
+_CLOUD_USER_RE = re.compile(
+    r'(?i)(?P<prefix>\b"?cloud(?:UserName|Email)"?\s*[:=]\s*)'
+    r'(?P<value>"[^"\r\n]*"|\'[^\'\r\n]*\'|[^\s,;}]+)'
+)
+
+MAX_TEXT_READ_BYTES = 16 * 1024 * 1024
+_READ_CHUNK_BYTES = 256 * 1024
 
 
 def _redacted_value(value: str) -> str:
@@ -111,13 +152,105 @@ def redact_text(text: str, redact_ips: bool = False):
 
     text = _KV_RE.sub(kv_sub, text)
 
+    def url_cred_sub(m: re.Match) -> str:
+        bump("url_credentials")
+        return f"{m.group(1)}<redacted>:<redacted>@"
+
+    text = _URL_CRED_RE.sub(url_cred_sub, text)
+
+    def query_tok_sub(m: re.Match) -> str:
+        bump("token")
+        return f"{m.group(1)}<redacted>"
+
+    text = _QUERY_TOKEN_RE.sub(query_tok_sub, text)
+
+    def win_user_sub(m: re.Match) -> str:
+        user = (
+            m.group("unc_user")
+            or m.group("unc_esc_user")
+            or m.group("win_esc_user")
+            or m.group("win_user")
+            or ""
+        )
+        if not user:
+            return m.group(0)
+        bump("user_path")
+        full = m.group(0)
+        idx = full.rfind(user)
+        if idx == -1:
+            return full
+        return full[:idx] + "<redacted>" + full[idx + len(user):]
+
+    text = _WIN_USER_PATH_RE.sub(win_user_sub, text)
+
+    def cloud_user_sub(m: re.Match) -> str:
+        val = m.group("value")
+        if val.strip('"').strip("'") == "<redacted>":
+            return m.group(0)
+        bump("cloudEmail" if "cloudemail" in m.group("prefix").lower() else "cloudUserName")
+        return m.group("prefix") + _redacted_value(val)
+
+    text = _CLOUD_USER_RE.sub(cloud_user_sub, text)
+
     if redact_ips:
+        def ipv6_sub(m: re.Match) -> str:
+            bump("ipv6")
+            return "<ipv6-redacted>"
+
+        text = _IPV6_RE.sub(ipv6_sub, text)
+
         def ip_sub(m: re.Match) -> str:
             bump("ipv4")
             return f"{m.group(1)}.{m.group(2)}.x.x"
 
         text = _IPV4_RE.sub(ip_sub, text)
     return text, counts
+
+
+def _is_safe_regular_file(path: Path) -> tuple[bool, str, os.stat_result | None]:
+    try:
+        st = os.lstat(path)
+    except OSError as e:
+        return False, f"lstat failed: {e}", None
+    if stat.S_ISLNK(st.st_mode):
+        return False, "symlink rejected", st
+    if not stat.S_ISREG(st.st_mode):
+        return False, "not a regular file", st
+    return True, "", st
+
+
+def _read_text_bounded(path: Path, max_bytes: int = MAX_TEXT_READ_BYTES) -> tuple[str, str | None]:
+    ok, reason, lst = _is_safe_regular_file(path)
+    if not ok or lst is None:
+        raise OSError(reason or "unsafe file")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise OSError("opened fd is not a regular file")
+        if (lst.st_dev, lst.st_ino) != (fst.st_dev, fst.st_ino):
+            raise OSError("TOCTOU inode mismatch")
+        truncated_note: str | None = None
+        chunks: list[bytes] = []
+        total = 0
+        if fst.st_size > max_bytes:
+            skip = fst.st_size - max_bytes
+            os.lseek(fd, skip, os.SEEK_SET)
+            truncated_note = f"[truncated: kept last {max_bytes} of {fst.st_size} bytes]\n"
+        while total < max_bytes:
+            to_read = min(_READ_CHUNK_BYTES, max_bytes - total)
+            buf = os.read(fd, to_read)
+            if not buf:
+                break
+            chunks.append(buf)
+            total += len(buf)
+        text = b"".join(chunks).decode("utf-8", errors="replace")
+        if truncated_note:
+            text = truncated_note + text
+        return text, truncated_note
+    finally:
+        os.close(fd)
 
 
 # ---------------------------------------------------------------------------
@@ -161,9 +294,13 @@ def filter_log_lines(text: str, since: datetime | None) -> str:
     if since is None:
         return text
     kept: list[str] = []
+    prefix: list[str] = []
     last_keep = False
     saw_ts = False
     for line in text.splitlines(keepends=True):
+        if not saw_ts and line.startswith("[truncated: "):
+            prefix.append(line)
+            continue
         ts = _line_ts(line)
         if ts is not None:
             saw_ts = True
@@ -174,7 +311,9 @@ def filter_log_lines(text: str, since: datetime | None) -> str:
             kept.append(line)
     if not saw_ts:
         return text  # caller decides by mtime when a file has no timestamps at all
-    return "".join(kept)
+    if not kept:
+        return ""
+    return "".join(prefix + kept)
 
 
 _VRSERVER_TS_RE = None
@@ -506,12 +645,15 @@ def export_diagnostics(logs_dir: Path, data_dir: Path, out_dir: Path, *,
     log_names: list[str] = []
 
     def display_serial(serial: str) -> str:
-        return _IPV4_RE.sub(lambda m: f"{m.group(1)}.{m.group(2)}.x.x", serial) if redact_ips else serial
+        if not redact_ips:
+            return serial
+        out = _IPV6_RE.sub("<ipv6-redacted>", serial)
+        return _IPV4_RE.sub(lambda m: f"{m.group(1)}.{m.group(2)}.x.x", out)
 
     with tempfile.TemporaryDirectory(prefix="rincast-diag-") as td:
         stage = Path(td)
 
-        def add_text(arcname: str, text: str, *, apply_redaction: bool = True) -> str:
+        def add_text(arcname: str, text: str, *, apply_redaction: bool = True, note: str | None = None) -> str:
             # Normalize CRLF for stable zip text; redact unless already redacted.
             text = text.replace("\r\n", "\n").replace("\r", "\n")
             counts: dict[str, int] = {}
@@ -524,7 +666,10 @@ def export_diagnostics(logs_dir: Path, data_dir: Path, out_dir: Path, *,
             if counts:
                 for k, v in counts.items():
                     redaction_totals[k] = redaction_totals.get(k, 0) + v
-            manifest_files.append({"path": arcname, "bytes": dest.stat().st_size, "redactions": counts})
+            entry: dict[str, object] = {"path": arcname, "bytes": dest.stat().st_size, "redactions": counts}
+            if note:
+                entry["truncated"] = note
+            manifest_files.append(entry)
             return text
 
         # 1) PC logs (read-only; a locked/unreadable file is skipped, never blocks the exporter).
@@ -532,35 +677,41 @@ def export_diagnostics(logs_dir: Path, data_dir: Path, out_dir: Path, *,
             skipped.append({"path": str(logs_dir), "reason": "logs directory not found"})
         for path in _candidate_log_paths(logs_dir, include_steam=include_steam):
             arc = f"logs/{path.name}"
+            ok_file, reason, st_info = _is_safe_regular_file(path)
+            if not ok_file or st_info is None:
+                skipped.append({"path": arc, "reason": reason})
+                continue
             try:
-                raw = path.read_bytes()
+                text, read_note = _read_text_bounded(path)
             except OSError as e:
                 skipped.append({"path": arc, "reason": f"read failed: {e}"})
                 continue
-            text = raw.decode("utf-8", errors="replace")
             if since is not None:
                 if _has_timestamped_lines(text):
                     text = filter_log_lines(text, since)
                 else:
                     try:
-                        if datetime.fromtimestamp(path.stat().st_mtime) < since:
+                        if datetime.fromtimestamp(st_info.st_mtime) < since:
                             text = ""
                     except OSError:
                         pass
                 if not text.strip():
                     filtered_out.append({"path": arc, "reason": "no lines on/after --since"})
                     continue
-            add_text(arc, text)
+            add_text(arc, text, note=read_note)
             log_names.append(path.name)
 
         # 2) PC settings.json (redacted), never pull headset settings from the device.
         settings_path = data_dir / "settings.json"
-        if settings_path.is_file():
+        ok_s, reason_s, _ = _is_safe_regular_file(settings_path)
+        if ok_s:
             try:
-                s_text = settings_path.read_bytes().decode("utf-8", errors="replace")
-                add_text("pc/settings.json", s_text)
+                s_text, s_note = _read_text_bounded(settings_path)
+                add_text("pc/settings.json", s_text, note=s_note)
             except OSError as e:
                 skipped.append({"path": "pc/settings.json", "reason": f"read failed: {e}"})
+        elif settings_path.exists() or settings_path.is_symlink():
+            skipped.append({"path": "pc/settings.json", "reason": reason_s})
         else:
             skipped.append({"path": "pc/settings.json", "reason": f"not found: {settings_path}"})
 
@@ -603,6 +754,21 @@ def export_diagnostics(logs_dir: Path, data_dir: Path, out_dir: Path, *,
                     else:
                         skipped.append({"path": f"{base}/getprop.txt",
                                         "reason": "adb getprop failed: " + out.strip()[:200]})
+                    try:
+                        pulled = _pull_adb_hmd_logs(adb, serial, timeout=min(timeout, 30))
+                    except Exception as e:
+                        skipped.append({"path": f"{base}/app_logs",
+                                        "reason": f"adb hmd log pull failed: {e}"})
+                        pulled = []
+                    for log_name, raw_bytes in pulled:
+                        pull_note = None
+                        if len(raw_bytes) > MAX_TEXT_READ_BYTES:
+                            pull_note = f"kept last {MAX_TEXT_READ_BYTES} of {len(raw_bytes)} bytes"
+                            bounded = raw_bytes[-MAX_TEXT_READ_BYTES:]
+                            decoded = f"[truncated: {pull_note}]\n" + bounded.decode("utf-8", errors="replace")
+                        else:
+                            decoded = raw_bytes.decode("utf-8", errors="replace")
+                        add_text(f"{base}/app_logs/{_safe_name(log_name)}", decoded, note=pull_note)
 
         # 5) triage + key events from the redacted staging logs only.
         triage = _load_triage()
@@ -647,7 +813,8 @@ def export_diagnostics(logs_dir: Path, data_dir: Path, out_dir: Path, *,
             suffix += 1
         with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=7) as zf:
             for p in sorted(stage.rglob("*")):
-                if p.is_file():
+                ok_p, _reason_p, _st_p = _is_safe_regular_file(p)
+                if ok_p:
                     zf.write(p, p.relative_to(stage).as_posix())
         return {"zip_path": str(zip_path.resolve()), "manifest": manifest, "summary": summary_text,
                 "out_dir": str(out_dir.resolve())}
@@ -674,6 +841,30 @@ def selftest() -> int:
     assert counts.get("token") == 1 and counts.get("ipv4") == 1, counts
     red_off, c2 = redact_text("host 10.0.0.5", redact_ips=False)
     assert red_off == "host 10.0.0.5" and not c2, (red_off, c2)
+    extra_clean, extra_counts = redact_text(
+        'https://alice:s3cr3t%21@example.com/v1?access_token=qtok '
+        r'C:\Users\Alice\AppData\Local\RinCast '
+        r'\\server\share\Users\Bob\logs '
+        r'{"path":"C:\\Users\\Carol\\x","cloudUserName":"Alice Smith"} '
+        'cloudUserName=Bob_User 2001:db8::1',
+        redact_ips=True,
+    )
+    assert "s3cr3t%21" not in extra_clean and "qtok" not in extra_clean, extra_clean
+    assert r"\Users\Alice" not in extra_clean and r"\Users\Bob" not in extra_clean, extra_clean
+    assert "Alice Smith" not in extra_clean and "Bob_User" not in extra_clean, extra_clean
+    assert "2001:db8::1" not in extra_clean and "<ipv6-redacted>" in extra_clean, extra_clean
+    assert extra_counts.get("url_credentials") == 1 and extra_counts.get("cloudUserName") == 2, extra_counts
+    assert extra_counts.get("ipv6") == 1, extra_counts
+    # Wrapped cloud refresh token (settings.json), cloud e-mail PII and hyphen/underscore
+    # API-key header spellings must be masked too (R7 E-01/E-03/E-04 regressions).
+    cloud_clean, cloud_counts = redact_text(
+        '{"cloudRefreshTokenProtected":"dpapi-blob-zzz","cloudEmail":"alice@example.com"} '
+        'x-api-key: sek-999 api_key=ak-777')
+    for secret in ("dpapi-blob-zzz", "alice@example.com", "sek-999", "ak-777"):
+        assert secret not in cloud_clean, f"redaction leak: {secret} in {cloud_clean!r}"
+    assert cloud_counts.get("cloudRefreshTokenProtected") == 1, cloud_counts
+    assert cloud_counts.get("cloudEmail") == 1, cloud_counts
+    assert cloud_counts.get("api-key") == 1 and cloud_counts.get("api_key") == 1, cloud_counts
 
     old_ts = "2026-12-17 23:59:00 INFO  old line"
     filtered = filter_log_lines(old_ts + "\n2026-12-18 00:00:00 INFO  new line\n continued\n",
@@ -708,7 +899,8 @@ def selftest() -> int:
         "taking over (a flap); from now on the hand must stay tracked 3.0 s\n"
         "[2026-12-18 10:00:17.000] [I] OK\n"
     )
-    settings = '{"deviceSecret":"file-secret","refreshToken":"file-refresh","codec":"auto"}\n'
+    settings = ('{"deviceSecret":"file-secret","refreshToken":"file-refresh",'
+                '"cloudRefreshTokenProtected":"dpapi-file-blob","cloudEmail":"file@example.com","codec":"auto"}\n')
 
     with tempfile.TemporaryDirectory(prefix="rincast-diag-selftest-") as td:
         root = Path(td)
@@ -745,9 +937,13 @@ def selftest() -> int:
         assert "old line" not in hmd_text and "192.168." not in hmd_text, hmd_text
         assert "192.168.x.x:5555" in log_text and "deviceSecret" in log_text, log_text
         assert '"<redacted>"' in settings_out and "file-secret" not in settings_out, settings_out
+        for secret in ("dpapi-file-blob", "file@example.com"):
+            assert secret not in settings_out, f"settings.json leaked {secret}: {settings_out}"
         totals = manifest.get("redaction_totals", {})
         assert totals.get("deviceSecret") == 3, totals
         assert totals.get("refreshToken") == 2, totals
+        assert totals.get("cloudRefreshTokenProtected") == 1, totals
+        assert totals.get("cloudEmail") == 1, totals
         assert totals.get("token") == 1, totals
         assert totals.get("authorization") == 1 and totals.get("bearer") == 1, totals
         assert totals.get("ipv4") == 1, totals

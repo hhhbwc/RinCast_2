@@ -432,6 +432,15 @@ bool XrContext::CreateSession(bool preferStage) {
     XR_CHECK(xrEnumerateSwapchainFormats(m_session, 0, &formatCount, nullptr));
     std::vector<int64_t> formats(formatCount);
     XR_CHECK(xrEnumerateSwapchainFormats(m_session, formatCount, &formatCount, formats.data()));
+    {
+        std::string fmtList;
+        for (size_t i = 0; i < formats.size(); ++i) {
+            char b[24];
+            snprintf(b, sizeof(b), "%s0x%llx", i ? "," : "", static_cast<unsigned long long>(formats[i]));
+            fmtList += b;
+        }
+        RC_LOGI("OpenXR swapchain formats (%u): [%s]", formatCount, fmtList.c_str());
+    }
 
     m_colorSwapchainFormat = SelectColorSwapchainFormat(formats, GL_SRGB8_ALPHA8, GL_RGBA8, GL_RGBA16F,
                                                         GL_RGB10_A2, GL_RGB8, GL_SRGB8, m_srgbSwapchain);
@@ -764,7 +773,8 @@ void XrContext::HandleStateChange(XrSessionState state) {
         // come back empty (72 Hz fallback). With the session now running, ask once more.
         if (m_running && m_refreshRates.size() <= 1) EnumerateRefreshRates();
         if (m_requestedHz > 0) SetRefreshRate(m_requestedHz);
-        SetPerformanceLevels();
+        // Restore the previously chosen level instead of forcing sustained low on every wake-up.
+        SetPerformanceLevels(m_perfHigh);
     } else if (state == XR_SESSION_STATE_STOPPING || state == XR_SESSION_STATE_LOSS_PENDING ||
                state == XR_SESSION_STATE_EXITING) {
         // ROUND32 H1 (review C-6): the spec ends the session from the app on all three. Only STOPPING

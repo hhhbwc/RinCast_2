@@ -42,7 +42,7 @@ class CloudClient {
     void Run();
     bool EnsureAccessToken();
     bool RefreshTokens(bool force = false);
-    void StoreTokens(const json& tokens);
+    bool StoreTokens(const json& tokens, const std::string& issuerUrl);
     HttpResponse Api(const std::string& method, const std::string& path, const json& body, int timeoutMs = 15000);
     void RegisterPc();
     void Heartbeat();
@@ -66,6 +66,9 @@ class CloudClient {
     std::string m_lastError;
     bool m_registered = false;
     std::string m_registeredName;
+    std::string m_registeredUrl;
+    std::string m_tokenUrl;  // server URL the current tokens (persisted refresh + access) belong to
+    std::string m_lastUnreadableRefreshProtected;
 
     // Detached rendezvous threads: Stop waits for them so App's members cannot
     // be destroyed under a thread that is still resolving or punching.

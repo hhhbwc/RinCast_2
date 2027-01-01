@@ -17,9 +17,14 @@
 
 namespace rv {
 
-Program::~Program() {
-    if (m_id) glDeleteProgram(m_id);
+void Program::Reset() {
+    if (m_id) {
+        glDeleteProgram(m_id);
+        m_id = 0;
+    }
 }
+
+Program::~Program() { Reset(); }
 
 static GLuint Compile(GLenum type, const char* source, const char* name) {
     const GLuint s = glCreateShader(type);
@@ -129,6 +134,8 @@ std::vector<uint8_t> DecodeImage(const std::vector<uint8_t>& file, int channels,
 }
 
 void UploadImageTexture(const uint8_t* pixels, int w, int h, int channels, bool srgb, bool mipmaps, Texture& out) {
+    out.Destroy();
+    if (!pixels || w <= 0 || h <= 0 || (channels != 1 && channels != 4)) return;
     glGenTextures(1, &out.id);
     glBindTexture(GL_TEXTURE_2D, out.id);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
@@ -140,6 +147,7 @@ void UploadImageTexture(const uint8_t* pixels, int w, int h, int channels, bool 
         glTexStorage2D(GL_TEXTURE_2D, levels, srgb ? GL_SRGB8_ALPHA8 : GL_RGBA8, w, h);
         glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
     }
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
     if (mipmaps) glGenerateMipmap(GL_TEXTURE_2D);
     SetSampling(GL_TEXTURE_2D, mipmaps);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -149,6 +157,7 @@ void UploadImageTexture(const uint8_t* pixels, int w, int h, int channels, bool 
 
 Texture CreateTexture(int width, int height, GLenum internalFormat, bool mipmaps) {
     Texture t;
+    if (width <= 0 || height <= 0) return t;
     t.width = width;
     t.height = height;
     glGenTextures(1, &t.id);
@@ -193,10 +202,25 @@ void GlCheck(const char* where) {
     if (err != GL_NO_ERROR) RC_LOGW("GL error 0x%x at %s", err, where);
 }
 
-GLuint EmptyVao() {
+namespace {
+GLuint& EmptyVaoStorage() {
     static GLuint vao = 0;
+    return vao;
+}
+}  // namespace
+
+GLuint EmptyVao() {
+    GLuint& vao = EmptyVaoStorage();
     if (!vao) glGenVertexArrays(1, &vao);
     return vao;
+}
+
+void ResetEmptyVao() {
+    GLuint& vao = EmptyVaoStorage();
+    if (vao) {
+        glDeleteVertexArrays(1, &vao);
+        vao = 0;
+    }
 }
 
 }  // namespace rv

@@ -74,6 +74,7 @@ target_compile_definitions(rincast-capture-common PRIVATE UNICODE _UNICODE)
 target_link_libraries(rincast-capture-common PUBLIC rincast-core d3d11 dxgi d3dcompiler)
 if(MSVC)
   target_compile_options(rincast-capture-common PRIVATE /W3 /utf-8 /permissive- /Zc:__cplusplus /MP)
+  target_compile_options(rincast-capture-common PRIVATE $<$<CONFIG:Release>:/sdl /guard:cf>)
 endif()
 
 add_subdirectory(streamer)
@@ -94,6 +95,10 @@ set_target_properties(rincast-setup PROPERTIES OUTPUT_NAME "RinCast Setup")
 target_compile_definitions(rincast-setup PRIVATE UNICODE _UNICODE)
 target_link_libraries(rincast-setup PRIVATE advapi32 dwmapi shell32 ole32)
 target_link_options(rincast-setup PRIVATE /MANIFEST:NO)
+if(MSVC)
+  target_compile_options(rincast-setup PRIVATE $<$<CONFIG:Release>:/sdl /guard:cf>)
+  target_link_options(rincast-setup PRIVATE $<$<CONFIG:Release>:/guard:cf /CETCOMPAT /HIGHENTROPYVA /DYNAMICBASE>)
+endif()
 
 # Developer tool: simulates a headset against a running streamer.
 add_executable(headset-sim ../tools/headset-sim/main.cpp)

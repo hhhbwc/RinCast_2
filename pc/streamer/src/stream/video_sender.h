@@ -37,6 +37,7 @@ struct VideoSenderStats {
     double gameFps = 0, encFps = 0, droppedFps = 0;  // 10 s averages from the frame-flow log
     int64_t lastFrameNs = 0;     // last encoded frame handed to the sender, 0 = none
     int64_t lastFeedbackNs = 0;  // last usable headset feedback, 0 = none
+    double queueFloorMs = -1;  // device's own idle queue (QueueGuard floor input), -1 = no feedback yet
     struct StageLatencyMs {
         double captureLockMaxMs = 0;    // lockWait 1 s window max
         double convertMaxMs = 0;        // convertBlock 1 s window max
@@ -317,6 +318,9 @@ class VideoSender {
     // The preference behind the automatic-bitrate switch. Maps to the guard's
     // latency budget before the first frame; the UI can call it at runtime too.
     void SetProfile(rc::StreamProfile profile);
+    // AUTO loop C: override the guard's queue brake line (targetQueueMs). 0 or a
+    // non-positive value returns the guard to the rung's own targetQueueMs.
+    void SetTargetQueueMsOverride(double targetMs);
     rc::StreamProfile Profile() const {
         std::lock_guard lock(m_guardMutex);
         return m_profile;
@@ -379,6 +383,7 @@ class VideoSender {
     bool m_jointFecBudget = false;
     bool m_queuePacing = false;
     rc::StreamProfile m_profile = rc::StreamProfile::Balanced;
+    double m_targetQueueMsOverride = 0.0;  // guarded by m_guardMutex; 0 = rung default (AUTO loop C)
     bool m_adaptiveCeilingFound = false;  // guarded by m_guardMutex: slows ABR ceiling probes after first dip
     std::atomic<bool> m_pace{false};
     std::atomic<int> m_pacingMode{0};
@@ -421,9 +426,10 @@ class VideoSender {
     double m_windowEncodeMs = 0;
     VideoSenderStats m_stats;
     int64_t m_lastStatsLogNs = 0;
+    uint32_t m_lastLoggedRefused = 0;
     std::atomic<double> m_queueMs{-1};  // smoothed queueing delay reported by the headset
-    // A81 M2: the queueFloor exactly as the guard's Update() receives it, published for
-    // the send thread's latency readout (m_queueBaselineMs is network-thread only).
+    // Exact queueFloor passed to the guard's Update(); drives send-thread queue pacing,
+    // AUTO StreamGovernor baseline, and the latency readout (m_queueBaselineMs is network-thread only).
     std::atomic<double> m_queueFloorMs{-1};  // -1 = no feedback report yet
     std::atomic<int64_t> m_lastFrameNs{0};
     std::atomic<int64_t> m_lastFeedbackNs{0};

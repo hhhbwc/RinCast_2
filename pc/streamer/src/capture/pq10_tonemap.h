@@ -1,7 +1,8 @@
 // Scalar reference of the psPq shader math (P3-2 D1): desktop HDR frames delivered as
 // DXGI_FORMAT_R10G10B10A2_UNORM carry BT.2020 primaries with the ST.2084 (PQ) transfer.
 // Pipeline: PQ -> linear nits -> BT.2020-to-BT.709 -> normalize by the Windows HDR SDR
-// white level -> Reinhard -> sRGB OETF, matching the FP16 scRGB path (psHdr) tonemapper.
+// white level -> shared knee 0.8 / 0.2 shoulder roll-off -> sRGB OETF, matching the
+// FP16 scRGB path (psHdr) tonemapper and encode/color_convert.cpp ToSdrSrgb.
 // Unit-tested in rincast-streamer-tests; keep in sync with gpu.cpp psPq.
 #pragma once
 
@@ -43,12 +44,17 @@ inline float Pq10PqToNits(float signal) {
 
 // Shared tail of psHdr / psPq: normalize linear nits by Windows SDR white level
 // (sdrWhiteLevel is a multiple of 80 nits, clamped to [1.0, 12.5] = [80, 1000] nits),
-// apply Reinhard tonemapping, then encode with the sRGB OETF.
+// apply the knee 0.8 / 0.2 shoulder roll-off (identical to gpu.cpp ApplySdrShoulder and
+// color_convert.cpp ToSdrSrgb), then encode with the sRGB OETF. The plain Reinhard
+// 1/(1+rgb) used to collapse a 1.0 SDR white to a 0.5 linear gray.
 inline float HdrNormalizeTonemapToSrgb(float linearNits, float sdrWhiteLevel) {
     if (!std::isfinite(linearNits) || linearNits <= 0.0f) return 0.0f;
     const float white = std::clamp(std::isfinite(sdrWhiteLevel) ? sdrWhiteLevel : 1.0f, 1.0f, 12.5f);
     float rgb = std::min(linearNits / (80.0f * white), 65504.0f);
-    rgb = rgb / (1.0f + rgb);
+    rgb = std::max(rgb, 0.0f);
+    const float d = std::max(rgb - 0.8f, 0.0f);
+    const float shoulder = 0.8f + (0.2f * d) / (0.2f + d);
+    rgb = rgb < 0.8f ? rgb : shoulder;
     const float lo = rgb * 12.92f;
     const float hi = 1.055f * std::pow(std::max(rgb, 1e-6f), 1.0f / 2.4f) - 0.055f;
     return std::clamp(rgb >= 0.0031308f ? hi : lo, 0.0f, 1.0f);

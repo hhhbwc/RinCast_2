@@ -3,7 +3,9 @@
 #include <avrt.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <deque>
 #include <utility>
 
 #include "../gpu.h"
@@ -12,6 +14,26 @@
 #include "rc/stale_flush.h"
 
 #pragma comment(lib, "avrt.lib")
+
+namespace {
+
+// Throttled one-liner: the shared device gate was held past the budget. Mirrors VrStream's
+// WarnEvery5s but kept file-local - the desktop pipeline has no VrBridge host.
+void WarnDesktopGateTimeout() {
+    static std::mutex mu;
+    static int64_t lastNs = 0;
+    static uint32_t count = 0;
+    std::lock_guard lock(mu);
+    ++count;
+    const int64_t now = rc::NowNs();
+    if (lastNs && now - lastNs < 5'000'000'000LL) return;
+    RC_LOGW("DesktopStream: device gate held over %u ms; encoding without gate (%u times)",
+            rcs::kDesktopDeviceGateBudgetMs, count);
+    lastNs = now;
+    count = 0;
+}
+
+}  // namespace
 
 namespace rcs {
 
@@ -57,7 +79,9 @@ void DesktopStream::Quiet() {
         std::lock_guard lock(m_captureMutex);
         // R32 P1-8: the worker may be rebuilding the pipeline right now; DesktopCaptureSource
         // keeps its own lock around the objects a foreign thread is allowed to touch here.
-        if (m_activeCapture) m_activeCapture->CancelIo();
+        // waitForExit=false: non-blocking cancel, so this critical section stays microseconds
+        // and never holds m_captureMutex across the capture's 3 s bounded wait budget.
+        if (m_activeCapture) m_activeCapture->CancelIo(false);
     }
     if (m_thread.joinable()) {
         // Wake any blocking synchronous pipe ReadFile/WriteFile in RemoteDesktopCapture immediately.
@@ -104,6 +128,10 @@ void DesktopStream::Run() {
     }
 
     DesktopCaptureSource capture;
+    // Capture and encoder run on this same thread/device, so a local timed_mutex is enough to
+    // serialize the capture-side keyed-mutex acquire against the encoder's device submission.
+    std::timed_mutex deviceGate;
+    capture.SetDeviceGate(&deviceGate);
     struct ActiveCaptureGuard {
         std::mutex& mu;
         DesktopCaptureSource*& slot;
@@ -126,7 +154,10 @@ void DesktopStream::Run() {
     };
     int initFailures = 0;
     int64_t lastInitFailLogNs = 0;
-    auto initAll = [&]() -> bool {
+    // Capture layer: (re)connect the DXGI/RemoteDesktopCapture source on the current device.
+    // Owns the D3D11 device-lost recovery: a removed device tears capture/converter/encoder
+    // down together, recreates the device, and leaves the capture ready to (re)Init.
+    auto initCapture = [&]() -> bool {
         if (!m_running) return false;
         if (!device || FAILED(device->GetDeviceRemovedReason())) {
             RC_LOGW("DesktopStream: D3D11 device lost (0x%08lX); recreating device",
@@ -148,33 +179,39 @@ void DesktopStream::Run() {
             if (!m_running) return false;
         }
         if (!capture.Init(device.Get(), m_monitor, m_config.width, m_config.height)) return false;
-        if (!m_running) return false;
-        auto tryBuildPipeline = [&](bool tenBit) -> bool {
-            if (!converter.Init(device.Get(), m_config.width, m_config.height, tenBit)) return false;
-            EncoderConfig ec;
-            ec.codec = m_config.codec;
-            ec.width = m_config.width;
-            ec.height = m_config.height;
-            ec.fps = float(safeFps);
-            ec.bitrateKbps = m_sender.TargetBitrateKbps();
-            ec.profile = m_config.profile;
-            ec.tenBit = tenBit;
-            ec.desktop = true;
-            ec.adaptiveQuant = m_config.adaptiveQuant;
-            // Two passes by default; while VR streams the desktop gives them up (T8).
-            ec.twoPass = !m_config.cheapEncode;
-            ec.inputFormat = converter.Format();
-            encoder.reset();
-            encoder = CreateEncoder(device.Get(), gpu.vendorId, ec);
-            if (encoder) {
-                RC_LOGI("DesktopStream %s: encoder=%s codec=%s%s %ux%u @%.0f fps (adapter='%s' luid=%08lx:%08lx rot=%d)",
-                        m_monitor.id.c_str(), encoder->Name(), CodecName(ec.codec), ec.tenBit ? " 10-bit" : "",
-                        ec.width, ec.height, ec.fps, gpu.name.c_str(),
-                        static_cast<unsigned long>(gpu.luid.HighPart), static_cast<unsigned long>(gpu.luid.LowPart),
-                        m_monitor.rotation);
-            }
-            return encoder != nullptr;
-        };
+        return m_running;
+    };
+    // Pipeline layer: (re)build the colour converter and encoder on the current device.
+    // Keeps the capture source and its connected frame surface intact; a transient
+    // encode/convert failure never tears the DXGI pipe down behind the rebuild.
+    auto tryBuildPipeline = [&](bool tenBit) -> bool {
+        if (!converter.Init(device.Get(), m_config.width, m_config.height, tenBit, false,
+                            gpu.vendorId == 0x1002)) return false;
+        EncoderConfig ec;
+        ec.codec = m_config.codec;
+        ec.width = m_config.width;
+        ec.height = m_config.height;
+        ec.fps = float(safeFps);
+        ec.bitrateKbps = m_sender.TargetBitrateKbps();
+        ec.profile = m_config.profile;
+        ec.tenBit = tenBit;
+        ec.desktop = true;
+        ec.adaptiveQuant = m_config.adaptiveQuant;
+        // Two passes by default; while VR streams the desktop gives them up (T8).
+        ec.twoPass = !m_config.cheapEncode;
+        ec.inputFormat = converter.Format();
+        encoder.reset();
+        encoder = CreateEncoder(device.Get(), gpu.vendorId, ec);
+        if (encoder) {
+            RC_LOGI("DesktopStream %s: encoder=%s codec=%s%s %ux%u @%.0f fps (adapter='%s' luid=%08lx:%08lx rot=%d)",
+                    m_monitor.id.c_str(), encoder->Name(), CodecName(ec.codec), ec.tenBit ? " 10-bit" : "",
+                    ec.width, ec.height, ec.fps, gpu.name.c_str(),
+                    static_cast<unsigned long>(gpu.luid.HighPart), static_cast<unsigned long>(gpu.luid.LowPart),
+                    m_monitor.rotation);
+        }
+        return encoder != nullptr;
+    };
+    auto buildPipeline = [&]() -> bool {
         if (tryBuildPipeline(m_config.tenBit)) return true;
         if (m_config.tenBit) {
             RC_LOGW("DesktopStream: 10-bit pipeline unavailable on %s; falling back to 8-bit NV12", gpu.name.c_str());
@@ -186,7 +223,7 @@ void DesktopStream::Run() {
         return false;
     };
     // Capture can fail transiently (secure desktop); keep retrying with bounded backoff.
-    while (m_running && !initAll()) {
+    while (m_running && (!initCapture() || !buildPipeline())) {
         if (rc::NowNs() - lastInitFailLogNs > 10'000'000'000LL) {
             lastInitFailLogNs = rc::NowNs();
             RC_LOGW("DesktopStream %s: pipeline not ready; retrying (failures %d)", m_monitor.id.c_str(),
@@ -218,12 +255,20 @@ void DesktopStream::Run() {
     bool chainBroken = false;
     int64_t keyframeSuppressUntilNs = 0;
     int64_t socketRefusedProbeUntilNs = 0;
+    // Metadata FIFO aligned with submitted inputs: an AMF NeedMoreInput frame yields its output
+    // a frame or two later, so the metadata carried on an emitted frame may belong to an
+    // earlier input. Mirrors VrStream's pendingMeta alignment.
+    std::deque<rc::DesktopFrameMetadata> pendingMeta;
+    constexpr size_t kPendingMetaMax = 3;
 
     while (m_running) {
         // A failed rebuild leaves no encoder: skip frames until one can be created, instead
         // of dereferencing the null it just assigned.
         if (!encoder) {
-            if (!initAll()) {
+            // First try a pipeline-only rebuild: keep the capture pipe connected. Only if the
+            // pipeline cannot be built on the current device (e.g. the device was lost, which
+            // the capture layer owns) fall back to the whole capture reconnect path.
+            if (!buildPipeline() && (!initCapture() || !buildPipeline())) {
                 if (rc::NowNs() - lastInitFailLogNs > 10'000'000'000LL) {
                     lastInitFailLogNs = rc::NowNs();
                     RC_LOGW("DesktopStream %s: rebuild failed; retrying (failures %d)", m_monitor.id.c_str(),
@@ -236,6 +281,7 @@ void DesktopStream::Run() {
             appliedKbps = m_sender.TargetBitrateKbps();
             haveConverted = false;
             haveFrame = false;
+            pendingMeta.clear();
         }
         const int64_t now = rc::NowNs();
         const bool allowRefine = m_active && !m_config.cheapEncode;
@@ -275,6 +321,7 @@ void DesktopStream::Run() {
                 appliedKbps = 0;
                 haveConverted = false;
                 haveFrame = false;
+                pendingMeta.clear();
             } else {
                 rc::SleepMs(20);
             }
@@ -308,6 +355,16 @@ void DesktopStream::Run() {
             appliedKbps = encoderKbps;
         }
         const int64_t captureNs = t;
+        // Frame metadata for the input about to be encoded. If this input is held by the encoder
+        // (priming / AMF NeedMoreInput), the matching output comes later and this entry rides the
+        // FIFO; an emitted frame otherwise takes the oldest pending entry.
+        rc::DesktopFrameMetadata curMeta{};
+        curMeta.width = m_config.width;
+        curMeta.height = m_config.height;
+        curMeta.pcCaptureNs = captureNs;
+        const POINT curCursor = capture.CursorPosition();
+        curMeta.cursorX = curCursor.x;
+        curMeta.cursorY = curCursor.y;
         if (needConvert) {
             if (!converter.Convert(ctx.Get(), capture.Output())) {
                 m_sender.RequestKeyframe();
@@ -319,6 +376,7 @@ void DesktopStream::Run() {
                     appliedKbps = 0;
                     haveConverted = false;
                     haveFrame = false;
+                    pendingMeta.clear();
                 } else {
                     rc::SleepMs(20);
                 }
@@ -329,24 +387,45 @@ void DesktopStream::Run() {
         }
         const bool keyframe = m_sender.BeginFrame(*encoder);
         const int64_t encStart = rc::NowNs();
-        if (!encoder->Encode(converter.Output(), keyframe, out)) {
-            RC_LOGW("Desktop encode failed; re-initializing");
-            m_sender.RequestKeyframe();
-            encoder.reset();
-            appliedKbps = 0;
-            haveConverted = false;
-            continue;
+        // Hold the shared D3D device gate across Encode (and any encoder work it drives), the same
+        // contract as VrStream: the capture-side keyed-mutex acquire shares this one budget. A gate
+        // timeout only warns; the frame is still encoded. The lock is released before Send so the
+        // next capture can acquire the ring mutex.
+        {
+            std::unique_lock<std::timed_mutex> d3dGate(deviceGate, std::defer_lock);
+            if (!d3dGate.try_lock() &&
+                !d3dGate.try_lock_for(std::chrono::milliseconds(kDesktopDeviceGateBudgetMs))) {
+                WarnDesktopGateTimeout();
+            }
+            if (!encoder->Encode(converter.Output(), keyframe, out)) {
+                if (encoder->LastEncodeNeededMoreInput()) {
+                    // The input was consumed but its output is pending: park this frame's metadata
+                    // in the FIFO so it aligns with the later output.
+                    if (pendingMeta.size() >= kPendingMetaMax) pendingMeta.pop_front();
+                    pendingMeta.push_back(curMeta);
+                    continue;
+                }
+                RC_LOGW("Desktop encode failed; re-initializing");
+                m_sender.RequestKeyframe();
+                encoder.reset();
+                appliedKbps = 0;
+                haveConverted = false;
+                pendingMeta.clear();
+                continue;
+            }
         }
         const int64_t encEnd = rc::NowNs();
         const bool recovery = m_sender.TakeRecovery();
+        // FIFO match: the oldest pending metadata belongs to the first output in priming /
+        // NeedMoreInput conditions; otherwise the current frame's own entry is the match.
         rc::DesktopFrameMetadata meta{};
-        meta.width = m_config.width;
-        meta.height = m_config.height;
-        meta.pcCaptureNs = captureNs;
+        if (pendingMeta.empty()) {
+            meta = curMeta;
+        } else {
+            meta = pendingMeta.front();
+            pendingMeta.pop_front();
+        }
         meta.pcEncodeEndNs = encEnd;
-        const POINT cursor = capture.CursorPosition();
-        meta.cursorX = cursor.x;
-        meta.cursorY = cursor.y;
         if (!m_sender.Send(out, &meta, sizeof(meta), 0, rc::NsToMs(encEnd - encStart), recovery)) {
             const SendFailureKind fail = m_sender.LastSendFailure();
             if (fail == SendFailureKind::Stopping) break;

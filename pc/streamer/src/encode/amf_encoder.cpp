@@ -24,7 +24,7 @@ struct AmfLib {
     static AmfLib& Get() {
         static AmfLib lib = [] {
             AmfLib l;
-            l.module = LoadLibraryW(AMF_DLL_NAME);
+            l.module = LoadLibraryExW(AMF_DLL_NAME, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
             if (!l.module) return l;
             auto init = reinterpret_cast<AMFInit_Fn>(GetProcAddress(l.module, AMF_INIT_FUNCTION_NAME));
             if (!init || init(AMF_FULL_VERSION, &l.factory) != AMF_OK) l.factory = nullptr;
@@ -82,6 +82,8 @@ class AmfEncoder final : public VideoEncoder {
             return false;
         }
         m_config = sanitized;
+        m_cappedVbr = m_config.cappedVbr;
+        m_bitrateKbps.store(m_config.bitrateKbps, std::memory_order_release);
         auto& lib = AmfLib::Get();
         if (!lib.factory) return false;
         if (lib.factory->CreateContext(&m_context) != AMF_OK || !m_context) return false;
@@ -98,7 +100,6 @@ class AmfEncoder final : public VideoEncoder {
         const AMFSize size = AMFConstructSize(int32_t(m_config.width), int32_t(m_config.height));
         const AmfRateParams amfRate = DeriveAmfParams(m_config);
         const AMFRate rate = AMFConstructRate(amfRate.frameRateNum, 1000);
-        const int64_t bps = amfRate.targetBps;
         const int64_t vbv = amfRate.vbvBufferBytes;
         // Optional extras: an older driver without one still encodes, just without it.
         bool isModernRdna = false;
@@ -138,104 +139,150 @@ class AmfEncoder final : public VideoEncoder {
             }
         };
 
-        switch (m_config.codec) {
-            case rc::VideoCodec::H264:
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_USAGE, AMF_VIDEO_ENCODER_USAGE_ULTRA_LOW_LATENCY);
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_FRAMESIZE, size);
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_FRAMERATE, rate);
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD, AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_CBR);
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_TARGET_BITRATE, bps);
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_PEAK_BITRATE, bps);
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_VBV_BUFFER_SIZE, vbv);
-                // CBR must not pad frames with filler data (wasted bandwidth); HRD keeps every frame
-                // within the VBV, so frame sizes (and so transfer times) stay bounded.
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_FILLER_DATA_ENABLE, false);
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_ENFORCE_HRD, true);
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_QUERY_TIMEOUT, int64_t(kQueryTimeoutMs));
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_B_PIC_PATTERN, 0);
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_IDR_PERIOD, 0);
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_LOWLATENCY_MODE, true);
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_QUALITY_PRESET,
-                                       balancedPreset ? AMF_VIDEO_ENCODER_QUALITY_PRESET_BALANCED
-                                                      : AMF_VIDEO_ENCODER_QUALITY_PRESET_SPEED);
-                if (sliceCount > 1) m_encoder->SetProperty(AMF_VIDEO_ENCODER_SLICES_PER_FRAME, int64_t(sliceCount));
-                optional(AMF_VIDEO_ENCODER_ENABLE_VBAQ, true, aq);
-                optional(AMF_VIDEO_ENCODER_PREENCODE_ENABLE, int64_t(AMF_VIDEO_ENCODER_PREENCODE_ENABLED), twoPass);
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_OUTPUT_COLOR_PRIMARIES, AMF_COLOR_PRIMARIES_BT709);
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_OUTPUT_TRANSFER_CHARACTERISTIC,
-                                       AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709);
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_OUTPUT_COLOR_PROFILE,
-                                       AMF_VIDEO_CONVERTER_COLOR_PROFILE_709);
-                break;
-            case rc::VideoCodec::HEVC:
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_USAGE, AMF_VIDEO_ENCODER_HEVC_USAGE_ULTRA_LOW_LATENCY);
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_FRAMESIZE, size);
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_FRAMERATE, rate);
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD,
-                                       AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_CBR);
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_TARGET_BITRATE, bps);
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_PEAK_BITRATE, bps);
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_VBV_BUFFER_SIZE, vbv);
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_FILLER_DATA_ENABLE, false);
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_ENFORCE_HRD, true);
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_QUERY_TIMEOUT, int64_t(kQueryTimeoutMs));
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_GOP_SIZE, 0);
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_LOWLATENCY_MODE, true);
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET,
-                                       balancedPreset ? AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET_BALANCED
-                                                      : AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET_SPEED);
-                if (sliceCount > 1) m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_SLICES_PER_FRAME, int64_t(sliceCount));
-                optional(AMF_VIDEO_ENCODER_HEVC_ENABLE_VBAQ, true, aq);
-                optional(AMF_VIDEO_ENCODER_HEVC_PREENCODE_ENABLE, true, twoPass);
-                if (m_config.tenBit) {
-                    m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_PROFILE, AMF_VIDEO_ENCODER_HEVC_PROFILE_MAIN_10);
-                    m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_COLOR_BIT_DEPTH, AMF_COLOR_BIT_DEPTH_10);
+        // Chroma siting note: the AMF encoder SDK exposes no chroma_sample_location /
+        // chroma sample location VUI property for H264, HEVC or AV1 (verified against
+        // VideoEncoderVCE.h / VideoEncoderHEVC.h / VideoEncoderAV1.h). The block-centre
+        // (0.5, 0.5) sampling used by psUV therefore cannot be signaled from this
+        // backend; NVENC and MF set the centre siting explicitly.
+        // Pre-Init property setup is a callable block so a driver that rejects VBR can
+        // Terminate() and re-apply EVERY property cleanly before its CBR retry (AMF resets
+        // component properties on Terminate). Mirrors the NVENC capped-VBR fallback.
+        auto applyEncoderProperties = [&]() {
+            aq = m_config.adaptiveQuant;
+            twoPass = m_config.twoPass;
+            AmfRateParams propsRate = amfRate;
+            if (!m_cappedVbr) propsRate.targetBps = propsRate.peakBps;
+            const int64_t targetBps = propsRate.targetBps;
+            const int64_t peakBps = propsRate.peakBps;
+            switch (m_config.codec) {
+                case rc::VideoCodec::H264:
+                    m_encoder->SetProperty(AMF_VIDEO_ENCODER_USAGE, AMF_VIDEO_ENCODER_USAGE_ULTRA_LOW_LATENCY);
+                    m_encoder->SetProperty(AMF_VIDEO_ENCODER_FRAMESIZE, size);
+                    m_encoder->SetProperty(AMF_VIDEO_ENCODER_FRAMERATE, rate);
+                    m_encoder->SetProperty(AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD,
+                                           m_cappedVbr ? AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_PEAK_CONSTRAINED_VBR
+                                                       : AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_CBR);
+                    m_encoder->SetProperty(AMF_VIDEO_ENCODER_TARGET_BITRATE, targetBps);
+                    m_encoder->SetProperty(AMF_VIDEO_ENCODER_PEAK_BITRATE, peakBps);
+                    m_encoder->SetProperty(AMF_VIDEO_ENCODER_VBV_BUFFER_SIZE, vbv);
+                    // CBR must not pad frames with filler data (wasted bandwidth); HRD keeps every frame
+                    // within the VBV, so frame sizes (and so transfer times) stay bounded.
+                    m_encoder->SetProperty(AMF_VIDEO_ENCODER_FILLER_DATA_ENABLE, false);
+                    m_encoder->SetProperty(AMF_VIDEO_ENCODER_ENFORCE_HRD, true);
+                    m_encoder->SetProperty(AMF_VIDEO_ENCODER_QUERY_TIMEOUT, int64_t(kQueryTimeoutMs));
+                    m_encoder->SetProperty(AMF_VIDEO_ENCODER_B_PIC_PATTERN, 0);
+                    m_encoder->SetProperty(AMF_VIDEO_ENCODER_IDR_PERIOD, 0);
+                    m_encoder->SetProperty(AMF_VIDEO_ENCODER_LOWLATENCY_MODE, true);
+                    m_encoder->SetProperty(AMF_VIDEO_ENCODER_QUALITY_PRESET,
+                                           balancedPreset ? AMF_VIDEO_ENCODER_QUALITY_PRESET_BALANCED
+                                                          : AMF_VIDEO_ENCODER_QUALITY_PRESET_SPEED);
+                    if (sliceCount > 1) m_encoder->SetProperty(AMF_VIDEO_ENCODER_SLICES_PER_FRAME, int64_t(sliceCount));
+                    optional(AMF_VIDEO_ENCODER_ENABLE_VBAQ, true, aq);
+                    optional(AMF_VIDEO_ENCODER_PREENCODE_ENABLE, int64_t(AMF_VIDEO_ENCODER_PREENCODE_ENABLED), twoPass);
+                    m_encoder->SetProperty(AMF_VIDEO_ENCODER_OUTPUT_COLOR_PRIMARIES, AMF_COLOR_PRIMARIES_BT709);
+                    m_encoder->SetProperty(AMF_VIDEO_ENCODER_OUTPUT_TRANSFER_CHARACTERISTIC,
+                                           AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709);
+                    m_encoder->SetProperty(AMF_VIDEO_ENCODER_OUTPUT_COLOR_PROFILE,
+                                           AMF_VIDEO_CONVERTER_COLOR_PROFILE_709);
+                    break;
+                case rc::VideoCodec::HEVC:
+                    m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_USAGE, AMF_VIDEO_ENCODER_HEVC_USAGE_ULTRA_LOW_LATENCY);
+                    m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_FRAMESIZE, size);
+                    m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_FRAMERATE, rate);
+                    m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD,
+                                           m_cappedVbr ? AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_PEAK_CONSTRAINED_VBR
+                                                       : AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_CBR);
+                    m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_TARGET_BITRATE, targetBps);
+                    m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_PEAK_BITRATE, peakBps);
+                    m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_VBV_BUFFER_SIZE, vbv);
+                    m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_FILLER_DATA_ENABLE, false);
+                    m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_ENFORCE_HRD, true);
+                    m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_QUERY_TIMEOUT, int64_t(kQueryTimeoutMs));
+                    m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_GOP_SIZE, 0);
+                    m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_LOWLATENCY_MODE, true);
+                    m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET,
+                                           balancedPreset ? AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET_BALANCED
+                                                          : AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET_SPEED);
+                    if (sliceCount > 1) m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_SLICES_PER_FRAME, int64_t(sliceCount));
+                    optional(AMF_VIDEO_ENCODER_HEVC_ENABLE_VBAQ, true, aq);
+                    optional(AMF_VIDEO_ENCODER_HEVC_PREENCODE_ENABLE, true, twoPass);
+                    if (m_config.tenBit) {
+                        m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_PROFILE, AMF_VIDEO_ENCODER_HEVC_PROFILE_MAIN_10);
+                        m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_COLOR_BIT_DEPTH, AMF_COLOR_BIT_DEPTH_10);
+                    }
+                    m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_OUTPUT_COLOR_PRIMARIES, AMF_COLOR_PRIMARIES_BT709);
+                    m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_OUTPUT_TRANSFER_CHARACTERISTIC,
+                                           AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709);
+                    m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_OUTPUT_COLOR_PROFILE,
+                                           AMF_VIDEO_CONVERTER_COLOR_PROFILE_709);
+                    break;
+                case rc::VideoCodec::AV1:
+                    m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_USAGE, AMF_VIDEO_ENCODER_AV1_USAGE_ULTRA_LOW_LATENCY);
+                    m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_FRAMESIZE, size);
+                    m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_FRAMERATE, rate);
+                    m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_ALIGNMENT_MODE,
+                                           AMF_VIDEO_ENCODER_AV1_ALIGNMENT_MODE_NO_RESTRICTIONS);
+                    m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_METHOD,
+                                           m_cappedVbr ? AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_METHOD_PEAK_CONSTRAINED_VBR
+                                                       : AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_METHOD_CBR);
+                    m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_TARGET_BITRATE, targetBps);
+                    m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_PEAK_BITRATE, peakBps);
+                    m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_VBV_BUFFER_SIZE, vbv);
+                    m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_FILLER_DATA, false);
+                    m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_ENFORCE_HRD, true);
+                    m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_QUERY_TIMEOUT, int64_t(kQueryTimeoutMs));
+                    m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_GOP_SIZE, 0);
+                    m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_HEADER_INSERTION_MODE,
+                                           AMF_VIDEO_ENCODER_AV1_HEADER_INSERTION_MODE_KEY_FRAME_ALIGNED);
+                    m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_ENCODING_LATENCY_MODE,
+                                           AMF_VIDEO_ENCODER_AV1_ENCODING_LATENCY_MODE_LOWEST_LATENCY);
+                    m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_QUALITY_PRESET,
+                                           balancedPreset ? AMF_VIDEO_ENCODER_AV1_QUALITY_PRESET_BALANCED
+                                                          : AMF_VIDEO_ENCODER_AV1_QUALITY_PRESET_SPEED);
+                    if (aq) {
+                        optional(AMF_VIDEO_ENCODER_AV1_AQ_MODE, int64_t(AMF_VIDEO_ENCODER_AV1_AQ_MODE_CAQ), aq);
+                    } else {
+                        m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_AQ_MODE,
+                                               int64_t(AMF_VIDEO_ENCODER_AV1_AQ_MODE_NONE));
+                    }
+                    optional(AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_PREENCODE, true, twoPass);
+                    if (m_config.tenBit) m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_COLOR_BIT_DEPTH, AMF_COLOR_BIT_DEPTH_10);
+                    m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_OUTPUT_COLOR_PRIMARIES, AMF_COLOR_PRIMARIES_BT709);
+                    m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_OUTPUT_TRANSFER_CHARACTERISTIC,
+                                           AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709);
+                    m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_OUTPUT_COLOR_PROFILE,
+                                           AMF_VIDEO_CONVERTER_COLOR_PROFILE_709);
+                    break;
+            }
+            // Capped VBR's other half is the QP floor so still pictures stop filling the
+            // budget (same profile minQp policy as NVENC). AMF AV1 exposes no scalar MinQP
+            // property in this SDK header, so the floor applies to H264 and HEVC only.
+            if (m_cappedVbr) {
+                const int rawMinQp = m_config.vbrMinQp < 0
+                                         ? int(rc::ProfileParams(m_config.profile).minQp)
+                                         : m_config.vbrMinQp;
+                const int minQp = std::clamp(rawMinQp, 1, 51);
+                bool minQpProp = true;
+                if (m_config.codec == rc::VideoCodec::H264) {
+                    optional(AMF_VIDEO_ENCODER_MIN_QP, int64_t(minQp), minQpProp);
+                } else if (m_config.codec == rc::VideoCodec::HEVC) {
+                    optional(AMF_VIDEO_ENCODER_HEVC_MIN_QP_I, int64_t(minQp), minQpProp);
+                    optional(AMF_VIDEO_ENCODER_HEVC_MIN_QP_P, int64_t(minQp), minQpProp);
                 }
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_OUTPUT_COLOR_PRIMARIES, AMF_COLOR_PRIMARIES_BT709);
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_OUTPUT_TRANSFER_CHARACTERISTIC,
-                                       AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709);
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_OUTPUT_COLOR_PROFILE,
-                                       AMF_VIDEO_CONVERTER_COLOR_PROFILE_709);
-                break;
-            case rc::VideoCodec::AV1:
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_USAGE, AMF_VIDEO_ENCODER_AV1_USAGE_ULTRA_LOW_LATENCY);
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_FRAMESIZE, size);
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_FRAMERATE, rate);
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_ALIGNMENT_MODE,
-                                       AMF_VIDEO_ENCODER_AV1_ALIGNMENT_MODE_NO_RESTRICTIONS);
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_METHOD,
-                                       AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_METHOD_CBR);
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_TARGET_BITRATE, bps);
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_PEAK_BITRATE, bps);
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_VBV_BUFFER_SIZE, vbv);
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_FILLER_DATA, false);
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_ENFORCE_HRD, true);
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_QUERY_TIMEOUT, int64_t(kQueryTimeoutMs));
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_GOP_SIZE, 0);
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_HEADER_INSERTION_MODE,
-                                       AMF_VIDEO_ENCODER_AV1_HEADER_INSERTION_MODE_KEY_FRAME_ALIGNED);
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_ENCODING_LATENCY_MODE,
-                                       AMF_VIDEO_ENCODER_AV1_ENCODING_LATENCY_MODE_LOWEST_LATENCY);
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_QUALITY_PRESET,
-                                       balancedPreset ? AMF_VIDEO_ENCODER_AV1_QUALITY_PRESET_BALANCED
-                                                      : AMF_VIDEO_ENCODER_AV1_QUALITY_PRESET_SPEED);
-                if (aq) {
-                    optional(AMF_VIDEO_ENCODER_AV1_AQ_MODE, int64_t(AMF_VIDEO_ENCODER_AV1_AQ_MODE_CAQ), aq);
-                } else {
-                    m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_AQ_MODE,
-                                           int64_t(AMF_VIDEO_ENCODER_AV1_AQ_MODE_NONE));
-                }
-                optional(AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_PREENCODE, true, twoPass);
-                if (m_config.tenBit) m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_COLOR_BIT_DEPTH, AMF_COLOR_BIT_DEPTH_10);
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_OUTPUT_COLOR_PRIMARIES, AMF_COLOR_PRIMARIES_BT709);
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_OUTPUT_TRANSFER_CHARACTERISTIC,
-                                       AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709);
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_OUTPUT_COLOR_PROFILE,
-                                       AMF_VIDEO_CONVERTER_COLOR_PROFILE_709);
-                break;
-        }
+            }
+        };
+        applyEncoderProperties();
         const amf::AMF_SURFACE_FORMAT fmt = m_config.tenBit ? amf::AMF_SURFACE_P010 : amf::AMF_SURFACE_NV12;
-        const AMF_RESULT res = m_encoder->Init(fmt, int32_t(m_config.width), int32_t(m_config.height));
+        AMF_RESULT res = m_encoder->Init(fmt, int32_t(m_config.width), int32_t(m_config.height));
+        if (res != AMF_OK && m_cappedVbr) {
+            // A driver that refuses VBR with this preset/codec still works in CBR; losing
+            // the stream over a rate-control mode would be a poor trade.
+            RC_LOGW("AMF: capped VBR init failed (%d); retrying with CBR", int(res));
+            m_cappedVbr = false;
+            m_encoder->Terminate();
+            applyEncoderProperties();
+            res = m_encoder->Init(fmt, int32_t(m_config.width), int32_t(m_config.height));
+        }
         if (res != AMF_OK) {
             RC_LOGE("AMF: encoder init failed (%d)", int(res));
             ShutdownLocked();
@@ -261,8 +308,9 @@ class AmfEncoder final : public VideoEncoder {
                 default: accelName = "other"; break;
             }
         }
-        RC_LOGI("AMF %s %ux%u @%.0f fps, %u kbps%s%s%s [accel=%s fmt=%s slices=%d]", CodecName(m_config.codec),
-                m_config.width, m_config.height, m_config.fps, m_config.bitrateKbps, aq ? ", AQ" : "",
+        RC_LOGI("AMF %s %ux%u @%.0f fps, %u kbps (%s)%s%s%s [accel=%s fmt=%s slices=%d]", CodecName(m_config.codec),
+                m_config.width, m_config.height, m_config.fps, m_config.bitrateKbps,
+                m_cappedVbr ? "capped VBR" : "CBR", aq ? ", AQ" : "",
                 twoPass ? ", two-pass" : "", m_roiSupported ? ", ROI foveation" : "", accelName,
                 m_config.tenBit ? "P010" : "NV12", sliceCount);
         return true;
@@ -270,6 +318,7 @@ class AmfEncoder final : public VideoEncoder {
 
     bool Encode(ID3D11Texture2D* input, bool forceKeyframe, EncodedFrame& out) override {
         std::lock_guard<std::mutex> lock(m_mutex);
+        m_lastNeedMoreInput.store(false, std::memory_order_relaxed);
         if (!input || !m_encoder || !m_context) return false;
         ApplyPendingBitrateLocked();
         if (forceKeyframe) m_forceNextKeyframe = true;
@@ -342,8 +391,8 @@ class AmfEncoder final : public VideoEncoder {
                 }
             } else if (m_pendingTs.size() < 3) {
                 // Mid-stream pipeline refill (e.g. after a flush): let the next live frame
-                // complete priming without flushing back to empty or emitting ~0ULL.
-                if (requestedKeyframe) m_forceNextKeyframe = false;
+                // complete priming without tearing down the encoder or dropping a pending IDR.
+                m_lastNeedMoreInput.store(true, std::memory_order_relaxed);
                 return false;
             }
             if (res != AMF_OK) {
@@ -372,8 +421,20 @@ class AmfEncoder final : public VideoEncoder {
                     m_forceNextKeyframe = true;
                     return false;
                 }
+                const size_t bufSize = buffer->GetSize();
+                if (bufSize == 0) {
+                    // R11 A11-01: tell a real corrupt/empty output apart from a driver quirk
+                    // (B-01 still awaits hardware A/B). Control flow is unchanged: fail closed.
+                    RC_LOGW("AMF: %s returned a 0-byte output buffer (pendingTs=%zu ts=%llu); flushing and forcing IDR",
+                            CodecName(m_config.codec), m_pendingTs.size(),
+                            static_cast<unsigned long long>(ts));
+                    m_encoder->Flush();
+                    DrainAfterFlush();
+                    m_forceNextKeyframe = true;
+                    return false;
+                }
                 const auto* p = static_cast<const uint8_t*>(buffer->GetNative());
-                out.data.assign(p, p + buffer->GetSize());
+                out.data.assign(p, p + bufSize);
                 if (!m_pendingTs.empty()) {
                     out.timestamp = m_pendingTs.front();
                     m_pendingTs.pop_front();
@@ -428,9 +489,12 @@ class AmfEncoder final : public VideoEncoder {
     void SetBitrate(uint32_t kbps) override {
         if (kbps == 0) return;
         const uint32_t clamped = std::min<uint32_t>(kbps, 4'000'000u);
-        m_pendingBitrateKbps.store(clamped, std::memory_order_relaxed);
-        std::lock_guard<std::mutex> lock(m_mutex);
-        m_config.bitrateKbps = clamped;
+        m_bitrateKbps.store(clamped, std::memory_order_release);
+        m_pendingBitrateKbps.store(clamped, std::memory_order_release);
+        std::unique_lock<std::mutex> lock(m_mutex, std::try_to_lock);
+        if (lock.owns_lock()) {
+            m_config.bitrateKbps = m_bitrateKbps.load(std::memory_order_acquire);
+        }
     }
 
     void SetFoveation(const float fovTan[2][4]) override {
@@ -516,38 +580,46 @@ class AmfEncoder final : public VideoEncoder {
         while (rc::NowNs() < drainDeadline) {
             amf::AMFDataPtr stale;
             const AMF_RESULT dr = m_encoder->QueryOutput(&stale);
-            if (dr != AMF_OK || !stale) break;
+            if (dr == AMF_OK && stale) continue;
+            // Flush() synchronously discards the queue, so an empty QueryOutput returns
+            // AMF_REPEAT (or AMF_OK with no data) immediately. Sleeping until drainDeadline
+            // here would hold m_mutex + d3dGate for the whole budget on every flush.
+            break;
         }
         if (timeoutProp) m_encoder->SetProperty(timeoutProp, int64_t(kQueryTimeoutMs));
         m_pendingTs.clear();
     }
 
     void ApplyPendingBitrateLocked() {
-        const uint32_t kbps = m_pendingBitrateKbps.exchange(0, std::memory_order_relaxed);
+        const uint32_t kbps = m_pendingBitrateKbps.exchange(0, std::memory_order_acq_rel);
         if (kbps == 0 || !m_encoder) return;
-        m_config.bitrateKbps = kbps;
+        const uint32_t latest = m_bitrateKbps.load(std::memory_order_acquire);
+        m_config.bitrateKbps = latest ? latest : kbps;
         const AmfRateParams amfRate = DeriveAmfParams(m_config);
         const int64_t bps = amfRate.targetBps;
+        const int64_t peakBps = m_cappedVbr ? amfRate.peakBps : amfRate.targetBps;
         // The VBV follows the bitrate, or a lowered bitrate would still allow frames
         // sized for the old one.
         const int64_t vbv = amfRate.vbvBufferBytes;
+        AMF_RESULT res = AMF_OK;
         switch (m_config.codec) {
             case rc::VideoCodec::H264:
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_TARGET_BITRATE, bps);
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_PEAK_BITRATE, bps);
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_VBV_BUFFER_SIZE, vbv);
+                res = m_encoder->SetProperty(AMF_VIDEO_ENCODER_TARGET_BITRATE, bps);
+                if (res == AMF_OK) res = m_encoder->SetProperty(AMF_VIDEO_ENCODER_PEAK_BITRATE, peakBps);
+                if (res == AMF_OK) res = m_encoder->SetProperty(AMF_VIDEO_ENCODER_VBV_BUFFER_SIZE, vbv);
                 break;
             case rc::VideoCodec::HEVC:
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_TARGET_BITRATE, bps);
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_PEAK_BITRATE, bps);
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_VBV_BUFFER_SIZE, vbv);
+                res = m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_TARGET_BITRATE, bps);
+                if (res == AMF_OK) res = m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_PEAK_BITRATE, peakBps);
+                if (res == AMF_OK) res = m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_VBV_BUFFER_SIZE, vbv);
                 break;
             case rc::VideoCodec::AV1:
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_TARGET_BITRATE, bps);
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_PEAK_BITRATE, bps);
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_VBV_BUFFER_SIZE, vbv);
+                res = m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_TARGET_BITRATE, bps);
+                if (res == AMF_OK) res = m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_PEAK_BITRATE, peakBps);
+                if (res == AMF_OK) res = m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_VBV_BUFFER_SIZE, vbv);
                 break;
         }
+        if (res != AMF_OK) RC_LOGW("AMF: bitrate property update failed (%d)", int(res));
     }
 
     void ShutdownLocked() {
@@ -557,7 +629,9 @@ class AmfEncoder final : public VideoEncoder {
         m_frames = 0;
         m_pendingTs.clear();
         m_forceNextKeyframe = false;
+        m_cappedVbr = true;
         m_pendingBitrateKbps.store(0, std::memory_order_relaxed);
+        m_bitrateKbps.store(0, std::memory_order_relaxed);
         if (m_encoder) {
             m_encoder->Terminate();
             m_encoder = nullptr;
@@ -635,6 +709,7 @@ class AmfEncoder final : public VideoEncoder {
 
     std::mutex m_mutex;
     std::atomic<uint32_t> m_pendingBitrateKbps{0};
+    std::atomic<uint32_t> m_bitrateKbps{0};
     amf::AMFContextPtr m_context;
     amf::AMFComponentPtr m_encoder;
     amf::AMFSurfacePtr m_roiPool[kRoiPoolSize];
@@ -642,6 +717,7 @@ class AmfEncoder final : public VideoEncoder {
     std::vector<uint32_t> m_roiValues;
     uint32_t m_roiBlockSize = 64;
     uint32_t m_roiBw = 0, m_roiBh = 0;
+    bool m_cappedVbr = true;
     bool m_foveated = false;
     bool m_roiSupported = false;
     bool m_roiActive = false;
@@ -654,7 +730,12 @@ class AmfEncoder final : public VideoEncoder {
     int m_dynBitrateTier = -1;
     uint64_t m_frames = 0;
     std::deque<uint64_t> m_pendingTs;
+    bool LastEncodeNeededMoreInput() const override {
+        return m_lastNeedMoreInput.load(std::memory_order_relaxed);
+    }
+
     bool m_forceNextKeyframe = false;
+    std::atomic<bool> m_lastNeedMoreInput{false};
 };
 
 // TASK-A66: a creatable HEVC component does not imply Main10 - older VCE generations

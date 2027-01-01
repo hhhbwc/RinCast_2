@@ -557,6 +557,7 @@ inline constexpr const char* kVrState = "vr.state";                 // idle / la
 inline constexpr const char* kStreamConfig = "stream.config";       // codec + resolution per stream
 inline constexpr const char* kServerStats = "stats.server";
 inline constexpr const char* kNotice = "notice";
+inline constexpr const char* kLogControl = "log.control";  // PC -> headset: diagnostic log record gate + verbosity level
 // Once a second while SteamVR takes poses: how long tracking packets waited on the PC before
 // the driver picked one up for a frame. "waitNs" for most of them (the circular average over
 // one vsync period), "lowNs" for the 2% that waited least (below 0: missed it), "periodNs".
@@ -578,7 +579,38 @@ inline constexpr const char* kTenBit = "tenBit";
 inline constexpr const char* kAdaptiveBitrate = "adaptiveBitrate";
 inline constexpr const char* kDesktopFps = "desktopFps";
 inline constexpr const char* kStreamProfile = "streamProfile";
-inline constexpr const char* kAll[] = {kCodec, kTenBit, kAdaptiveBitrate, kDesktopFps, kStreamProfile};
+inline constexpr const char* kGazeFoveation = "gazeFoveation";
+inline constexpr const char* kFoveaSize = "foveaSize";
+inline constexpr const char* kFoveaPeriphery = "foveaPeriphery";
+inline constexpr const char* kStreamAudio = "streamAudio";
+inline constexpr const char* kMicPassthrough = "micPassthrough";
+inline constexpr const char* kMicNoiseSuppression = "micNoiseSuppression";
+inline constexpr const char* kMicNoiseStrength = "micNoiseStrength";
+inline constexpr const char* kMicVolume = "micVolume";
+inline constexpr const char* kMicMonitor = "micMonitor";
+// Registry of every settings key that may appear in a synced-settings payload.
+// NOTE (R7 D-02): the PC (kSessionSyncedKeys in pc/streamer/src/settings.h) and the headset
+// (kKeys in headset/app/src/main/cpp/app/app.cpp) keep their own local lists and do NOT
+// consume kAll; kStreamProfile is intentionally listed here but excluded from both endpoint
+// lists (A86: picture tier is not synced). When adding/removing a synced key, update this
+// registry AND both endpoint lists together; tools/test-setting-sync.py pins the endpoint
+// lists' contents.
+inline constexpr const char* kAll[] = {
+    kCodec,
+    kTenBit,
+    kAdaptiveBitrate,
+    kDesktopFps,
+    kStreamProfile,
+    kGazeFoveation,
+    kFoveaSize,
+    kFoveaPeriphery,
+    kStreamAudio,
+    kMicPassthrough,
+    kMicNoiseSuppression,
+    kMicNoiseStrength,
+    kMicVolume,
+    kMicMonitor,
+};
 }  // namespace synced
 
 // How fast the PC moves its VR frame timing for a "slipNs": 3% of the time that passes, so a

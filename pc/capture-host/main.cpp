@@ -91,49 +91,215 @@ bool SwitchThreadToInputDesktop(std::wstring* outName = nullptr) {
     return ok;
 }
 
-void TriggerSoftwareSas() {
+// Ownership marker for the temporary SoftwareSASGeneration relaxation in TriggerSoftwareSas.
+//
+// capture-host runs inside a KILL_ON_JOB_CLOSE job and the service hard-kills it on its stop path,
+// so a kill landing between "policy relaxed" and "policy restored" left bit 0 set machine-wide for
+// good: from then on any service-context process could generate a software SAS, and the weakening
+// survived uninstall. The marker records that RinCast owns bit 0 right now; the next capture-host
+// start (SelfHealSoftwareSasPolicy) and uninstall.ps1 use it to put the bit back.
+//
+// Existence-only on purpose: no previous value is read back out of the marker, so even a forged
+// marker can only make us *clear* bit 0 (the hardening direction), never set one. It lives under
+// the service's own SCM key, where standard users get read access only and so cannot create the
+// value. When that key is absent (service not installed, e.g. a manual --probe-desktop run) the
+// marker is skipped and nothing else changes.
+constexpr const wchar_t* kServiceKeyPath = L"SYSTEM\\CurrentControlSet\\Services\\RinCastService";
+constexpr const wchar_t* kSasMarkerSubKey = L"Parameters";
+constexpr const wchar_t* kSasMarkerValue = L"SasPolicyOwned";
+constexpr const wchar_t* kSasPolicyPath = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System";
+constexpr const wchar_t* kSasPolicyValue = L"SoftwareSASGeneration";
+// KEY_WOW64_64KEY keeps both keys in the 64-bit view whatever bitness this is built as: a redirect
+// into Wow6432Node would put the policy where SendSAS does not look, and silently do nothing.
+constexpr REGSAM kReg64View = KEY_WOW64_64KEY;
+
+// Opens the service's own Parameters subkey. BUILTIN\Users get ReadKey (verified) on
+// HKLM\SYSTEM\CurrentControlSet\Services\<svc>, so a standard user can neither create the
+// subkey nor write the value: the marker cannot be forged. Returns nullptr when the service is not
+// installed - a manual --probe-desktop run must not leave a stray Services\RinCastService behind.
+HKEY OpenSasMarkerKey(bool create) {
+    HKEY svcKey = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, kServiceKeyPath, 0, KEY_QUERY_VALUE | kReg64View, &svcKey) !=
+        ERROR_SUCCESS) {
+        return nullptr;
+    }
+    HKEY key = nullptr;
+    // Open-only on the read path: RegCreateKeyExW would leave a stray empty Parameters subkey
+    // behind on every start, and the marker is only ever created by the write path.
+    const LONG status = create
+                            ? RegCreateKeyExW(svcKey, kSasMarkerSubKey, 0, nullptr, 0,
+                                              KEY_QUERY_VALUE | KEY_SET_VALUE | kReg64View, nullptr, &key, nullptr)
+                            : RegOpenKeyExW(svcKey, kSasMarkerSubKey, 0, KEY_QUERY_VALUE | kReg64View, &key);
+    RegCloseKey(svcKey);
+    return status == ERROR_SUCCESS ? key : nullptr;
+}
+
+bool SetSasPolicyMarker(bool owned) {
+    HKEY key = OpenSasMarkerKey(true);
+    if (!key) return false;  // service not installed, or the key is not writable; carry on unmarked
+    bool ok = false;
+    if (owned) {
+        const DWORD one = 1;
+        ok = RegSetValueExW(key, kSasMarkerValue, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&one), sizeof(one)) ==
+             ERROR_SUCCESS;
+    } else {
+        const LONG removed = RegDeleteValueW(key, kSasMarkerValue);
+        ok = removed == ERROR_SUCCESS || removed == ERROR_FILE_NOT_FOUND;
+    }
+    RegCloseKey(key);
+    return ok;
+}
+
+// Clears bit 0 of SoftwareSASGeneration if a previous capture-host died while it owned the bit.
+// Only ever clears, and only when our own marker says the bit is ours.
+void SelfHealSoftwareSasPolicy() {
+    HKEY markerKey = OpenSasMarkerKey(false);
+    if (!markerKey) return;
+    DWORD owned = 0;
+    DWORD type = 0;
+    DWORD size = sizeof(owned);
+    const bool marked = RegQueryValueExW(markerKey, kSasMarkerValue, nullptr, &type,
+                                         reinterpret_cast<LPBYTE>(&owned), &size) == ERROR_SUCCESS &&
+                        type == REG_DWORD && owned != 0;
+    RegCloseKey(markerKey);
+    if (!marked) return;
+
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, kSasPolicyPath, 0, KEY_QUERY_VALUE | KEY_SET_VALUE | kReg64View, &key) ==
+        ERROR_SUCCESS) {
+        DWORD value = 0;
+        type = 0;
+        size = sizeof(value);
+        if (RegQueryValueExW(key, kSasPolicyValue, nullptr, &type, reinterpret_cast<LPBYTE>(&value), &size) ==
+                ERROR_SUCCESS &&
+            type == REG_DWORD && (value & 1u) != 0) {
+            const DWORD restored = value & ~1u;
+            // 0 is the Windows default and the value is normally absent, so drop it rather than
+            // leave a 0 behind for Group Policy to fight over.
+            const LONG status = restored == 0
+                                    ? RegDeleteValueW(key, kSasPolicyValue)
+                                    : RegSetValueExW(key, kSasPolicyValue, 0, REG_DWORD,
+                                                     reinterpret_cast<const BYTE*>(&restored), sizeof(restored));
+            fwprintf(stderr,
+                     L"[WARN] CaptureHost: a previous run was killed while %ls was relaxed; restored %lu -> %lu "
+                     L"(status=%ld)\n",
+                     kSasPolicyValue, value, restored, status);
+        }
+        RegCloseKey(key);
+    }
+    SetSasPolicyMarker(false);
+}
+
+// Returns true only when Ctrl+Alt+Del really was delivered to winlogon.
+//
+// SendSAS(FALSE) is a documented no-op unless SoftwareSASGeneration allows the calling context, so
+// "we called it" is not "the user saw Ctrl+Alt+Del". The reply travels back over the input pipe and
+// the Streamer logs it as success or failure, so it has to reflect the policy state: either the
+// policy already allowed services, or our own write landed.
+bool TriggerSoftwareSas() {
     using SendSasFn = VOID(WINAPI*)(BOOL);
     HMODULE sasMod = LoadLibraryExW(L"sas.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!sasMod) return;
+    if (!sasMod) {
+        fwprintf(stderr, L"[WARN] CaptureHost: failed to load sas.dll (err=%lu)\n", GetLastError());
+        return false;
+    }
     auto fn = reinterpret_cast<SendSasFn>(GetProcAddress(sasMod, "SendSAS"));
-    if (fn) {
-        constexpr const wchar_t* kPolicyPath = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System";
-        constexpr const wchar_t* kValueName = L"SoftwareSASGeneration";
-        HKEY key = nullptr;
-        bool hadValue = false;
-        bool modified = false;
-        DWORD oldValue = 0;
-        if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, kPolicyPath, 0, nullptr, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, nullptr,
-                            &key, nullptr) == ERROR_SUCCESS) {
-            DWORD type = 0;
-            DWORD size = sizeof(oldValue);
-            if (RegQueryValueExW(key, kValueName, nullptr, &type, reinterpret_cast<LPBYTE>(&oldValue), &size) ==
-                    ERROR_SUCCESS &&
-                type == REG_DWORD) {
-                hadValue = true;
-            }
-            if (!hadValue || (oldValue & 1u) == 0) {
-                const DWORD newValue = hadValue ? (oldValue | 1u) : 1u;
-                if (RegSetValueExW(key, kValueName, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&newValue),
-                                   sizeof(newValue)) == ERROR_SUCCESS) {
-                    modified = true;
-                }
-            }
-        }
-        fn(FALSE);
-        if (key) {
-            if (modified) {
-                if (hadValue) {
-                    RegSetValueExW(key, kValueName, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&oldValue),
-                                   sizeof(oldValue));
-                } else {
-                    RegDeleteValueW(key, kValueName);
-                }
-            }
-            RegCloseKey(key);
+    if (!fn) {
+        fwprintf(stderr, L"[WARN] CaptureHost: SendSAS export not found in sas.dll\n");
+        FreeLibrary(sasMod);
+        return false;
+    }
+
+    HKEY key = nullptr;
+    bool hadValue = false;
+    bool modified = false;
+    bool markerSet = false;
+    DWORD oldValue = 0;
+    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, kSasPolicyPath, 0, nullptr, 0,
+                        KEY_QUERY_VALUE | KEY_SET_VALUE | kReg64View, nullptr, &key, nullptr) != ERROR_SUCCESS) {
+        // Read-only fallback: a Group Policy-locked key cannot be written, but it may already allow
+        // services. Guessing in either direction would make the reply the Streamer logs a lie.
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, kSasPolicyPath, 0, KEY_QUERY_VALUE | kReg64View, &key) !=
+            ERROR_SUCCESS) {
+            fwprintf(stderr,
+                     L"[WARN] CaptureHost: cannot read the %ls policy (err=%lu); reporting Ctrl+Alt+Del as failed\n",
+                     kSasPolicyValue, GetLastError());
+            key = nullptr;
         }
     }
+    if (key) {
+        DWORD type = 0;
+        DWORD size = sizeof(oldValue);
+        if (RegQueryValueExW(key, kSasPolicyValue, nullptr, &type, reinterpret_cast<LPBYTE>(&oldValue), &size) ==
+                ERROR_SUCCESS &&
+            type == REG_DWORD) {
+            hadValue = true;
+        }
+    }
+    const bool alreadyAllowed = hadValue && (oldValue & 1u) != 0;
+    if (key && !alreadyAllowed) {
+        const DWORD newValue = hadValue ? (oldValue | 1u) : 1u;
+        // Marker before the write: from this instant a hard kill leaves something that can undo us.
+        markerSet = SetSasPolicyMarker(true);
+        modified = RegSetValueExW(key, kSasPolicyValue, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&newValue),
+                                  sizeof(newValue)) == ERROR_SUCCESS;
+    }
+    const bool policyAllows = alreadyAllowed || modified;
+    if (!policyAllows) {
+        fwprintf(stderr, L"[WARN] CaptureHost: %ls could not be enabled; SendSAS will be a no-op\n",
+                 kSasPolicyValue);
+    }
+    fn(FALSE);
+    if (key) {
+        if (modified) {
+            if (hadValue) {
+                RegSetValueExW(key, kSasPolicyValue, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&oldValue),
+                               sizeof(oldValue));
+            } else {
+                RegDeleteValueW(key, kSasPolicyValue);
+            }
+        }
+        RegCloseKey(key);
+    }
+    if (markerSet) SetSasPolicyMarker(false);
     FreeLibrary(sasMod);
+    return policyAllows;
+}
+
+// Declared by capture-host.manifest (PerMonitorV2), which is what actually makes this process
+// DPI-aware before its first line runs. The call below is the belt-and-braces path, and it is
+// resolved at run time on purpose: SetProcessDpiAwarenessContext is a user32 export that only
+// exists from Windows 10 1703 on, so a static import would stop the loader from starting this
+// SYSTEM process at all on older builds - and the service would then re-launch it every <=15s
+// forever with nothing but an OutputDebugString to show for it.
+void EnablePerMonitorV2DpiAwareness() {
+    using SetDpiCtxFn = BOOL(WINAPI*)(DPI_AWARENESS_CONTEXT);
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    if (!user32) user32 = LoadLibraryExW(L"user32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!user32) {
+        fwprintf(stderr, L"[WARN] CaptureHost: user32.dll unavailable; running DPI-unaware\n");
+        return;
+    }
+    const auto fn = reinterpret_cast<SetDpiCtxFn>(GetProcAddress(user32, "SetProcessDpiAwarenessContext"));
+    if (!fn) {
+        fwprintf(stderr,
+                 L"[WARN] CaptureHost: SetProcessDpiAwarenessContext is not exported (pre-1703); relying on the "
+                 L"embedded manifest\n");
+        return;
+    }
+    SetLastError(ERROR_SUCCESS);
+    if (!fn(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) {
+        // ERROR_ACCESS_DENIED is the expected answer when the manifest already set the awareness.
+        // Anything else means GetCursorPos would hand the Streamer virtualised coordinates, and the
+        // headset cursor would drift on a display scaled above 100%.
+        const DWORD err = GetLastError();
+        if (err != ERROR_ACCESS_DENIED) {
+            fwprintf(stderr,
+                     L"[WARN] CaptureHost: SetProcessDpiAwarenessContext failed (err=%lu); cursor coordinates may "
+                     L"not match the Streamer\n",
+                     err);
+        }
+    }
 }
 
 int ProbeDesktop() {
@@ -441,6 +607,12 @@ void HandleVideoClient(HANDLE pipe, ULONG clientPid, VideoWorker* self) {
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
+    // r34 RI-08: restrict DLL search to app dir + System32 before any further load.
+    SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+    EnablePerMonitorV2DpiAwareness();
+    // Undo a SoftwareSASGeneration bit an earlier run was killed while holding, before we do
+    // anything else that could be killed too.
+    SelfHealSoftwareSasPolicy();
     std::wstring pipeShortName;
     std::wstring nonceHex;
     std::wstring userSid;
@@ -573,7 +745,7 @@ int wmain(int argc, wchar_t** argv) {
     inputHooks.sendInput = [](UINT count, const INPUT* inputs, int cbSize) {
         return UINT(SendInput(count, const_cast<INPUT*>(inputs), cbSize));
     };
-    inputHooks.sendSas = [] { TriggerSoftwareSas(); };
+    inputHooks.sendSas = [] { return TriggerSoftwareSas(); };
     RunInputPipeServer(pipe, expectedStreamer, requireSignature, expectedNonce, g_stop, inputHooks);
 
     // Join stopWatcher before closing pipe or joining threads whose handles stopWatcher may cancel.

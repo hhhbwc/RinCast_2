@@ -32,9 +32,10 @@ enum class VrDevice : uint8_t {
     QuestPro,    // seacliff  - Snapdragon XR2 (Gen 1)
     PicoNeo2,    // A7B10     - Snapdragon 845, legacy OMX, PVR backend
     PicoNeo3,    // A7H10     - Snapdragon XR2 (Gen 1)
-    Pico4,       // Phoenix / A8110 - Snapdragon XR2 (Gen 1)
-    Pico4Pro,    // A8110 Pro       - Snapdragon XR2 (Gen 1) + eye/face tracking
-    Pico4Ultra,  // A9210     - Snapdragon XR2 Gen 2
+    Pico4,            // Phoenix / A8110 - Snapdragon XR2 (Gen 1)
+    Pico4Enterprise,  // A8110-E         - Snapdragon XR2 (Gen 1) + eye/face tracking
+    Pico4Pro,         // A8110 Pro       - Snapdragon XR2 (Gen 1) + eye/face tracking
+    Pico4Ultra,       // A9210           - Snapdragon XR2 Gen 2
     HtcFocus3,   //           - Snapdragon XR2 (Gen 1)
 };
 
@@ -94,6 +95,7 @@ inline VrDevice RecognizeVrDevice(const std::string& model, const std::string& d
         return VrDevice::Pico4Ultra;
     if (any("neo 2") || any("neo2") || any("a7b10")) return VrDevice::PicoNeo2;
     if (any("neo 3") || any("neo3") || any("a7h10") || any("a6120") || any("a6150")) return VrDevice::PicoNeo3;
+    if (any("pico 4 enterprise") || any("pico4 enterprise") || any("a8110-e")) return VrDevice::Pico4Enterprise;
     if (any("pico 4 pro") || any("pico4 pro") || any("a8110 pro") || any("a8120")) return VrDevice::Pico4Pro;
     if (any("pico 4") || any("pico4") || any("a8110") || (any("pico") && any("phoenix")) || TextIs(d, "phoenix") ||
         TextIs(p, "phoenix"))
@@ -124,6 +126,7 @@ inline const char* VrDeviceName(VrDevice v) {
         case VrDevice::PicoNeo2: return "PICO Neo 2";
         case VrDevice::PicoNeo3: return "PICO Neo 3";
         case VrDevice::Pico4: return "PICO 4";
+        case VrDevice::Pico4Enterprise: return "PICO 4 Enterprise";
         case VrDevice::Pico4Pro: return "PICO 4 Pro";
         case VrDevice::Pico4Ultra: return "PICO 4 Ultra";
         case VrDevice::HtcFocus3: return "Vive Focus 3";
@@ -151,7 +154,7 @@ inline DeviceDecodeProfile DecodeProfileFor(VrDevice v) {
             // vendor media_codecs advertises for HEVC. 60 fps is the figure the pre-round-32 code
             // already reported for monterey (confidence 0: inherited from the Neo 2 class of part,
             // never measured here) - kept because an OMX pipeline is exactly what multi-slice hurts.
-            return {60, 90, 4096, 2160, 4096, 2160, true, true, true, "Quest 1", 1};
+            return {60, 72, 4096, 2160, 4096, 2160, true, true, true, "Quest 1", 1};
         case VrDevice::Quest2:
             // Snapdragon XR2 (Gen 1): 8K30/4K120 HEVC claims from Qualcomm (confidence 1), no AV1
             // block (confidence 1). Codec2, so no fps hint: multi-slice stays on.
@@ -168,11 +171,11 @@ inline DeviceDecodeProfile DecodeProfileFor(VrDevice v) {
             // names XR2 Gen 1; if a future Horizon exposes a real AV1 block the probe line in the log
             // says so and this row changes). The task brief grouped the Pro with the Gen 2 parts; the
             // published spec disagrees, and the deny is the direction that cannot break a stream.
-            return {0, 120, 0, 0, 8192, 4096, true, false, false, "Quest Pro", 1};
+            return {0, 90, 0, 0, 8192, 4096, true, false, false, "Quest Pro", 1};
         case VrDevice::PicoNeo2:
             // Verified from a Neo 2 PUI 4.1.3 /vendor/etc/media_codecs.xml (SD845 OMX): 8-bit HEVC
             // only, 4096x2304, 2'073'600 macroblocks/s = 64 fps at 3840x2160 (confidence 2).
-            return {60, 90, 4096, 2304, 4096, 2304, true, true, true, "PICO Neo 2", 2};
+            return {60, 75, 4096, 2304, 4096, 2304, true, true, true, "PICO Neo 2", 2};
         case VrDevice::PicoNeo3:
             // Snapdragon XR2 (Gen 1), 1832x1920 panel at 72/90 Hz (confidence 1), no AV1.
             return {0, 90, 0, 0, 8192, 4096, true, false, false, "PICO Neo 3", 1};
@@ -180,6 +183,10 @@ inline DeviceDecodeProfile DecodeProfileFor(VrDevice v) {
             // MEASURED on our own PICO 4: HEVC at 2688x2688 could not hold more than ~45 fps
             // (confidence 2). XR2 Gen 1 panel 2160x2160 at 72/90 Hz.
             return {45, 90, 0, 0, 8192, 4096, true, false, false, "PICO 4", 2};
+        case VrDevice::Pico4Enterprise:
+            // Same silicon and panel as the PICO 4, unmeasured (confidence 0); ordered before
+            // plain PICO 4 so A8110-E never inherits PICO 4's confidence-2 identity.
+            return {45, 90, 0, 0, 8192, 4096, true, false, false, "PICO 4 Enterprise", 0};
         case VrDevice::Pico4Pro:
             // Same silicon and panel as the PICO 4, so the same measured wall (confidence 1:
             // inherited from the PICO 4 measurement, not reproduced on a Pro).
@@ -211,6 +218,36 @@ inline int ClampFpsHint(int hint, int panelMaxFps) {
     if (hint <= 0) return 0;
     if (panelMaxFps > 0 && hint > panelMaxFps) return panelMaxFps;
     return hint;
+}
+
+// Layer 3 safety veto (pure, unit-tested by rincast-headset-tests):
+//   codecOk = probe && !deny
+//   if (av110 && !av1) av1 = true   (only after denyAv1 veto)
+//   dim = min(probe, ceiling); <= 0 falls back to fallbackWidth/fallbackHeight
+inline void ApplyDeviceDecodeVeto(const DeviceDecodeProfile& prof, bool& h264, bool& hevc, bool& hevc10,
+                                  bool& av1, bool& av110, int& maxWidth, int& maxHeight) {
+    (void)h264;
+    (void)hevc;
+    if (prof.denyHevc10) hevc10 = false;
+    if (prof.denyAv1) {
+        av1 = false;
+        av110 = false;
+    }
+    if (av110 && !av1) av1 = true;  // a 10-bit AV1 block decodes 8-bit AV1 too
+    if (prof.ceilingWidth > 0) maxWidth = std::min(maxWidth, prof.ceilingWidth);
+    if (prof.ceilingHeight > 0) maxHeight = std::min(maxHeight, prof.ceilingHeight);
+    if (maxWidth <= 0 || maxHeight <= 0) {
+        maxWidth = prof.fallbackWidth;
+        maxHeight = prof.fallbackHeight;
+    }
+}
+
+// Infer the Android decoder stack string for Hello optional extension.
+// sdk == 0 means "unknown/absent" and MUST NOT be classified as <= 29.
+inline const char* InferAndroidDecoderStack(int sdk, bool sawOmxComponent) {
+    if (sawOmxComponent || (sdk > 0 && sdk <= 29)) return "legacy-omx";
+    if (sdk >= 30) return "codec2";
+    return "unknown";
 }
 
 }  // namespace rv

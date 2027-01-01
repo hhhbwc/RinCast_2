@@ -42,8 +42,11 @@ class Connection {
                bool isServer, size_t maxDatagram);
     ~Connection();
 
-    void SetControlHandler(ControlHandler h) { m_onControl = std::move(h); }
-    void SetPacketHandler(PacketHandler h) { m_onPacket = std::move(h); }
+    // P1-2: the receive thread calls these while another thread may replace them (and a
+    // handler may re-enter Set*Handler itself), so they are copied under a mutex before
+    // the call and the lock is never held while user code runs.
+    void SetControlHandler(ControlHandler h);
+    void SetPacketHandler(PacketHandler h);
 
     // Unreliable, encrypted datagram. Thread-safe.
     bool Send(PacketType type, const void* payload, size_t size);
@@ -99,6 +102,8 @@ class Connection {
 
     bool SendRaw(PacketType type, const void* a, size_t aSize, const void* b, size_t bSize,
                  const NetAddress* destOverride = nullptr);
+    ControlHandler ControlHandlerCopy() const;
+    PacketHandler PacketHandlerCopy() const;
     void HandleControlChunk(const uint8_t* payload, size_t size);
     void HandleAck(const AckPayload& ack);
     void SendAck();
@@ -121,6 +126,7 @@ class Connection {
     uint64_t m_highestSeq = 0;
     std::bitset<2048> m_window;
 
+    mutable std::mutex m_handlerMutex;
     ControlHandler m_onControl;
     PacketHandler m_onPacket;
 
@@ -135,13 +141,16 @@ class Connection {
     uint32_t m_expectedChunk = 0;
     std::map<uint32_t, std::vector<uint8_t>> m_outOfOrder;
     std::string m_assembly;
-    uint32_t m_assemblyMessage = ~0u;
+    uint32_t m_assemblyMessage = 0;
+    bool m_assembling = false;        // P1-1: a message is mid-reassembly
+    uint16_t m_assemblyChunkCount = 0;
+    uint16_t m_expectedChunkIndex = 0;
     bool m_ackPending = false;
 
     // Timing
     std::atomic<int64_t> m_lastReceiveNs{0};
     int64_t m_lastPingNs = 0;
-    uint32_t m_pingId = 0;
+    std::atomic<uint32_t> m_pingId{0};
     // A49: written by the receive thread (HandlePong), read by the tick thread (Tick).
     // Plain doubles made that a data race (UB); Tick must not read them unlocked.
     std::atomic<double> m_srttMs{0};

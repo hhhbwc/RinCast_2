@@ -28,9 +28,9 @@ typedef CSaveData *PCSaveData;
 //-----------------------------------------------------------------------------
 
 // Parameter to workitem.
-#include <pshpack1.h>
 typedef struct _SAVEWORKER_PARAM {
     PIO_WORKITEM     WorkItem;
+    LONG             InUse;
     ULONG            ulFrameNo;
     ULONG            ulDataSize;
     PBYTE            pData;
@@ -38,7 +38,6 @@ typedef struct _SAVEWORKER_PARAM {
     KEVENT           EventDone;
 } SAVEWORKER_PARAM;
 typedef SAVEWORKER_PARAM *PSAVEWORKER_PARAM;
-#include <poppack.h>
 
 // wave file header.
 #include <pshpack1.h>
@@ -97,6 +96,7 @@ protected:
     static PDEVICE_OBJECT       m_pDeviceObject;
     static ULONG                m_ulStreamId;
     static PSAVEWORKER_PARAM    m_pWorkItems;
+    static KSPIN_LOCK           m_WorkItemsLock;
 
     BOOL                        m_fWriteDisabled;
 

@@ -616,6 +616,18 @@ try {
                issuesBefore.filter(i => i.level === 'warn').length + 1, 'the new issue is not a warning');
   check('hw_fallback_issue_visible', { before: issuesBefore.length, after: issuesAfter.map(i => i.level) });
 
+  // T2.4: the vendor encoder failed but a generic hardware MFT was found: a separate info card,
+  // distinct from the no-hardware-encoder warn card above. Language-independent on purpose.
+  await fresh(false, 1100, 1000, null);
+  const issuesVfBefore = await js(readIssues);
+  await js(`__bridge.emit({...__bridge.base, system:{...__bridge.base.system, encoder:{...__bridge.base.system.encoder, hwFallback:false, vendorFallback:true}}})`);
+  await wait(180);
+  const issuesVfAfter = await js(readIssues);
+  assert.equal(issuesVfAfter.length, issuesVfBefore.length + 1, 'vendorFallback did not add a new home-page issue');
+  assert.equal(issuesVfAfter.filter(i => i.level === 'info').length,
+               issuesVfBefore.filter(i => i.level === 'info').length + 1, 'the vendorFallback issue is not an info card');
+  check('vendor_fallback_issue_visible', { before: issuesVfBefore.length, after: issuesVfAfter.map(i => i.level) });
+
   // A96 (field case, 2026-11-24): 34 fps of a requested 72, loss 0 %, nothing dropped, a 3 ms
   // round trip, and the home page told the user to run a cable to the router. The encoder was
   // idle (4 ms) - the game needed 26 ms for a 14 ms frame. The headset already reports that

@@ -122,6 +122,10 @@ Return Value:
         {
             ntStatus = STATUS_BUFFER_TOO_SMALL;
         }
+        else if ((cbInstanceSize > 0) && (PropertyRequest->Instance == NULL))
+        {
+            ntStatus = STATUS_INVALID_PARAMETER;
+        }
         // If all parameters are OK.
         // 
         else if (PropertyRequest->ValueSize >= cbValueSize)
@@ -594,7 +598,7 @@ Return Value:
         PULONG AccessFlags = PULONG(PropertyRequest->Value);
 
         PropertyRequest->ValueSize = sizeof(ULONG);
-        *AccessFlags = KSPROPERTY_TYPE_ALL;
+        *AccessFlags = KSPROPERTY_TYPE_GET | KSPROPERTY_TYPE_BASICSUPPORT;
     }
     else
     {
@@ -733,7 +737,7 @@ Return Value:
             {
                 if (ALL_CHANNELS_ID == ulChannel)
                 {
-                    for (ULONG i=0; i<ulChannel; ++i)
+                    for (ULONG i=0; i<MaxChannels; ++i)
                     {
                         AdapterCommon->MixerVolumeWrite
                         (
@@ -752,6 +756,10 @@ Return Value:
                         VOLUME_NORMALIZE_IN_RANGE(*plVolume)
                     );
                 }
+            }
+            else
+            {
+                ntStatus = STATUS_INVALID_DEVICE_REQUEST;
             }
         }
 
@@ -840,7 +848,7 @@ Return Value:
             {
                 if (ALL_CHANNELS_ID == ulChannel)
                 {
-                    for (ULONG i=0; i<ulChannel; ++i)
+                    for (ULONG i=0; i<MaxChannels; ++i)
                     {
                         AdapterCommon->MixerMuteWrite
                         (
@@ -859,6 +867,10 @@ Return Value:
                         (*pfMute) ? TRUE : FALSE
                     );
                 }
+            }
+            else
+            {
+                ntStatus = STATUS_INVALID_DEVICE_REQUEST;
             }
         }
         
@@ -944,6 +956,10 @@ Return Value:
                         ));
                 
                 PropertyRequest->ValueSize = sizeof(ULONG);                
+            }
+            else
+            {
+                ntStatus = STATUS_INVALID_DEVICE_REQUEST;
             }
         }
 

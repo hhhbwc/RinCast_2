@@ -71,6 +71,15 @@ INPUT MouseMoveInput(LONG dx, LONG dy) {
     return in;
 }
 
+// Which hooks the fixture leaves empty, and what a present sendSas reports. Hooks are fixed when
+// the server thread starts, so each degradation case below runs its own fixture.
+struct HookConfig {
+    bool sendSasReportsFailure = false;  // sendSas present, returns false ("Ctrl+Alt+Del not delivered")
+    bool nullSendSas = false;            // sendSas left as an empty std::function
+    bool nullSwitchDesktop = false;      // switchDesktop left as an empty std::function
+    bool nullSendInput = false;          // sendInput left as an empty std::function
+};
+
 // Test double for the CaptureHost input pipe server + fake hooks. Every side effect is a
 // counter/lambda; nothing reaches the real Win32 input queue or the secure desktop.
 struct ServerFixture {
@@ -92,7 +101,8 @@ struct ServerFixture {
     int batchCalls = 0;
     std::vector<INPUT> lastInputs;
 
-    bool Start(const std::wstring& shortName, const uint8_t nonceBytes[16], bool rejectPeer = false) {
+    bool Start(const std::wstring& shortName, const uint8_t nonceBytes[16], bool rejectPeer = false,
+               const HookConfig& cfg = {}) {
         std::memcpy(nonce, nonceBytes, 16);
         fullPipe = L"\\\\.\\pipe\\" + shortName;
         const std::wstring sid = CurrentUserSidString();
@@ -108,24 +118,33 @@ struct ServerFixture {
             if (pid) *pid = clientPid;
             return true;
         };
-        hooks.switchDesktop = [this] {
-            ++switchCalls;
-            return true;
-        };
-        hooks.sendInput = [this](UINT count, const INPUT* inputs, int cbSize) -> UINT {
-            if (cbSize != int(sizeof(INPUT))) return 0;
-            ++sendCalls;
-            ++batchCalls;
-            UINT ret = count;
-            const int partial = partialFirst.load(std::memory_order_relaxed);
-            if (partial >= 0 && batchCalls == 1) ret = std::min<UINT>(UINT(partial), count);
-            if (inputs && count) {
-                lastInputs.assign(inputs, inputs + count);
-                totalInputs.fetch_add(int(count), std::memory_order_relaxed);
-            }
-            return ret;
-        };
-        hooks.sendSas = [this] { ++sasCalls; };
+        if (!cfg.nullSwitchDesktop) {
+            hooks.switchDesktop = [this] {
+                ++switchCalls;
+                return true;
+            };
+        }
+        if (!cfg.nullSendInput) {
+            hooks.sendInput = [this](UINT count, const INPUT* inputs, int cbSize) -> UINT {
+                if (cbSize != int(sizeof(INPUT))) return 0;
+                ++sendCalls;
+                ++batchCalls;
+                UINT ret = count;
+                const int partial = partialFirst.load(std::memory_order_relaxed);
+                if (partial >= 0 && batchCalls == 1) ret = std::min<UINT>(UINT(partial), count);
+                if (inputs && count) {
+                    lastInputs.assign(inputs, inputs + count);
+                    totalInputs.fetch_add(int(count), std::memory_order_relaxed);
+                }
+                return ret;
+            };
+        }
+        if (!cfg.nullSendSas) {
+            hooks.sendSas = [this, cfg] {
+                ++sasCalls;
+                return !cfg.sendSasReportsFailure;
+            };
+        }
         thread = std::thread([this, hooks] {
             RunInputPipeServer(pipe, L"C:\\nonexistent\\RinCast Streamer.exe", false, nonce, stop, hooks);
         });
@@ -153,6 +172,14 @@ struct ServerFixture {
                 CloseHandle(wake);
                 break;
             }
+            // The server may already have observed `stop` and returned. It then leaves the instance
+            // disconnected without re-arming ConnectNamedPipe, and a disconnected instance answers
+            // CreateFileW with ERROR_PIPE_BUSY forever, so this loop would burn its whole budget
+            // (~3.1 s per fixture: Sleep(2) really sleeps one 15.6 ms tick) waking a thread that is
+            // already gone. Nothing is lost by stopping early: CancelIoEx below has nothing left to
+            // cancel and join() returns at once.
+            DWORD serverExitCode = 0;
+            if (GetExitCodeThread(thread.native_handle(), &serverExitCode) && serverExitCode != STILL_ACTIVE) break;
             Sleep(2);
         }
         if (pipe != INVALID_HANDLE_VALUE) CancelIoEx(pipe, nullptr);
@@ -309,6 +336,146 @@ void TestMainScenario(ServerFixture& srv, const uint8_t nonce[16], const std::ws
     }
 }
 
+
+// P2-25 + P2-5: a hook that honestly reports failure, and a hook that is absent altogether, must
+// both come back as `reply == 0` on a pipe that keeps serving. Two regressions are locked here:
+//   * CaptureHost used to answer `reply = 1` whenever SendSAS merely returned, even though SendSAS
+//     is a documented no-op unless SoftwareSASGeneration allows the calling context - the Streamer
+//     then logged a Ctrl+Alt+Del that never reached the user.
+//   * RunInputPipeServer used to call every hook unguarded, and an empty std::function throws
+//     std::bad_function_call out of a SYSTEM process, where nothing catches it.
+void TestHookDegradation(const uint8_t nonce[16], const std::wstring& prefix) {
+    const std::vector<INPUT> two{KeyInput('J', true), KeyInput('J', false)};
+
+    // --- 1) sendSas present but returns false -> reply 0, connection stays usable. ---
+    {
+        ServerFixture srv;
+        HookConfig cfg;
+        cfg.sendSasReportsFailure = true;
+        Check(srv.Start(prefix + L"-sasfalse", nonce, /*rejectPeer=*/false, cfg), "sendSas=false server started");
+        if (srv.pipe != INVALID_HANDLE_VALUE) {
+            HANDLE c = srv.ConnectClient();
+            Check(c != INVALID_HANDLE_VALUE, "client connects to sendSas=false server");
+            if (c != INVALID_HANDLE_VALUE) {
+                uint32_t reply = 0xDEADBEEF;
+                Check(SendHandshake(c, kIpcMagic, kOpAuth, nonce, &reply) && reply == 1, "sendSas=false authOk");
+                reply = 0xDEADBEEF;
+                Check(SendSasRequest(c, 1, &reply) && reply == 0,
+                      "sendSas returning false -> reply 0 (Ctrl+Alt+Del reported as NOT delivered)");
+                Check(srv.sasCalls.load() == 1, "sendSas hook was really consulted once");
+                reply = 0xDEADBEEF;
+                Check(SendInputBatch(c, 2, two, &reply) && reply == 2,
+                      "pipe stays usable after an honest SAS failure");
+                CloseHandle(c);
+            }
+            srv.Stop();
+        }
+    }
+
+    // --- 2) sendSas absent -> reply 0, loop keeps running, no std::bad_function_call. ---
+    {
+        ServerFixture srv;
+        HookConfig cfg;
+        cfg.nullSendSas = true;
+        Check(srv.Start(prefix + L"-nullsas", nonce, /*rejectPeer=*/false, cfg), "null-sendSas server started");
+        if (srv.pipe != INVALID_HANDLE_VALUE) {
+            HANDLE c = srv.ConnectClient();
+            Check(c != INVALID_HANDLE_VALUE, "client connects to null-sendSas server");
+            if (c != INVALID_HANDLE_VALUE) {
+                uint32_t reply = 0xDEADBEEF;
+                Check(SendHandshake(c, kIpcMagic, kOpAuth, nonce, &reply) && reply == 1, "null-sendSas authOk");
+                reply = 0xDEADBEEF;
+                Check(SendSasRequest(c, 1, &reply) && reply == 0, "null sendSas -> reply 0, no throw");
+                Check(srv.sasCalls.load() == 0, "null sendSas invokes nothing");
+                // The whole point of the guard: the server loop must still be alive, so a following
+                // request on the SAME connection must still be answered. Reaching this line at all
+                // also proves the process did not abort.
+                reply = 0xDEADBEEF;
+                Check(SendInputBatch(c, 2, two, &reply) && reply == 2, "server loop survives a null sendSas");
+                Check(srv.sendCalls.load() == 1, "input after the null SAS really executed");
+                CloseHandle(c);
+            }
+            srv.Stop();
+        }
+    }
+
+    // --- 3a) switchDesktop absent, sendInput present: no throw, batch still delivered. ---
+    // The guard skips only the missing hook, so the honest reply here is the input count, not 0;
+    // asserting 0 would assert something RunInputPipeServer does not do. Case 3c is the one where a
+    // missing switchDesktop does produce reply 0 (nothing can be delivered either).
+    {
+        ServerFixture srv;
+        HookConfig cfg;
+        cfg.nullSwitchDesktop = true;
+        Check(srv.Start(prefix + L"-nullswitch", nonce, /*rejectPeer=*/false, cfg), "null-switchDesktop server started");
+        if (srv.pipe != INVALID_HANDLE_VALUE) {
+            HANDLE c = srv.ConnectClient();
+            Check(c != INVALID_HANDLE_VALUE, "client connects to null-switchDesktop server");
+            if (c != INVALID_HANDLE_VALUE) {
+                uint32_t reply = 0xDEADBEEF;
+                Check(SendHandshake(c, kIpcMagic, kOpAuth, nonce, &reply) && reply == 1, "null-switchDesktop authOk");
+                reply = 0xDEADBEEF;
+                Check(SendInputBatch(c, 1, two, &reply) && reply == 2,
+                      "null switchDesktop -> no throw, batch still delivered (reply 2)");
+                Check(srv.switchCalls.load() == 0, "null switchDesktop is never called");
+                reply = 0xDEADBEEF;
+                Check(SendSasRequest(c, 2, &reply) && reply == 1, "null-switchDesktop server still answers SAS");
+                CloseHandle(c);
+            }
+            srv.Stop();
+        }
+    }
+
+    // --- 3b) sendInput absent, switchDesktop present -> reply 0, no throw. ---
+    {
+        ServerFixture srv;
+        HookConfig cfg;
+        cfg.nullSendInput = true;
+        Check(srv.Start(prefix + L"-nullsend", nonce, /*rejectPeer=*/false, cfg), "null-sendInput server started");
+        if (srv.pipe != INVALID_HANDLE_VALUE) {
+            HANDLE c = srv.ConnectClient();
+            Check(c != INVALID_HANDLE_VALUE, "client connects to null-sendInput server");
+            if (c != INVALID_HANDLE_VALUE) {
+                uint32_t reply = 0xDEADBEEF;
+                Check(SendHandshake(c, kIpcMagic, kOpAuth, nonce, &reply) && reply == 1, "null-sendInput authOk");
+                reply = 0xDEADBEEF;
+                Check(SendInputBatch(c, 1, two, &reply) && reply == 0, "null sendInput -> reply 0, no throw");
+                Check(srv.sendCalls.load() == 0, "null sendInput invokes nothing");
+                Check(srv.switchCalls.load() >= 1, "switchDesktop still attempted around the missing sendInput");
+                reply = 0xDEADBEEF;
+                Check(SendSasRequest(c, 2, &reply) && reply == 1, "null-sendInput server still answers SAS");
+                CloseHandle(c);
+            }
+            srv.Stop();
+        }
+    }
+
+    // --- 3c) switchDesktop AND sendInput absent -> reply 0, no throw, loop alive. ---
+    {
+        ServerFixture srv;
+        HookConfig cfg;
+        cfg.nullSwitchDesktop = true;
+        cfg.nullSendInput = true;
+        Check(srv.Start(prefix + L"-nullboth", nonce, /*rejectPeer=*/false, cfg), "null-both server started");
+        if (srv.pipe != INVALID_HANDLE_VALUE) {
+            HANDLE c = srv.ConnectClient();
+            Check(c != INVALID_HANDLE_VALUE, "client connects to null-both server");
+            if (c != INVALID_HANDLE_VALUE) {
+                uint32_t reply = 0xDEADBEEF;
+                Check(SendHandshake(c, kIpcMagic, kOpAuth, nonce, &reply) && reply == 1, "null-both authOk");
+                reply = 0xDEADBEEF;
+                Check(SendInputBatch(c, 1, two, &reply) && reply == 0,
+                      "null switchDesktop + null sendInput -> reply 0, no throw");
+                Check(srv.switchCalls.load() == 0 && srv.sendCalls.load() == 0, "neither absent hook is called");
+                reply = 0xDEADBEEF;
+                Check(SendSasRequest(c, 2, &reply) && reply == 1, "null-both server still answers SAS (loop alive)");
+                CloseHandle(c);
+            }
+            srv.Stop();
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -389,6 +556,9 @@ int main() {
                   "PeerImageMatchesExpected rejects different exe in same dir");
         }
     }
+
+    // P2-25 + P2-5: hook degradation. Own fixtures, own loopback pipe names.
+    TestHookDegradation(nonce, shortName);
 
     finished.store(true, std::memory_order_relaxed);
     std::printf("rincast-input-ipc-test: %s (%d failures)\n", g_failures ? "FAILED" : "PASSED", g_failures);

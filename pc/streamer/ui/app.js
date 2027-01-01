@@ -248,6 +248,8 @@ function rangeText(el, value = Number(el.value)) {
   }
   if (unit === "pct") return `${Math.round(num * 100)}%`;
   if (unit === "pct-off") return num <= 0.005 ? t("video.fecOff") : `${Math.round(num * 100)}%`;
+  if (unit === "mps") return `${num.toFixed(1)} m/s`;
+  if (unit === "dps") return `${Math.round(num)}°/s`;
   if (unit === "deg") return `${num > 0 ? "+" : ""}${num.toFixed(1)}°`;
   if (unit === "gain") return `${num.toFixed(2)}×`;
   return `${el.value} Mbps`;
@@ -272,6 +274,7 @@ function renderFoveaValue(el, value) {
 }
 // A setting that failed says so next to itself. One that worked just stays as you left it.
 function settingError(el, text) {
+  if (!el) return;
   const host = el.closest(".check, .bar, .options") || el;
   let note = host.nextElementSibling;
   if (!note?.classList.contains("failed")) {
@@ -302,6 +305,26 @@ function commitSetting(el) {
     value = Math.max(0.2, Math.min(3, value));
     el.value = value;
   }
+  if (key === "playspaceMoveSpeed") {
+    if (!Number.isFinite(value)) value = 1.5;
+    value = Math.max(0.1, Math.min(10, value));
+    el.value = value;
+  }
+  if (key === "playspaceTurnSpeed") {
+    if (!Number.isFinite(value)) value = 90;
+    value = Math.max(15, Math.min(360, value));
+    el.value = value;
+  }
+  if (key === "logLevel") {
+    // A <select> reports its value as a string and the coercion above only covers
+    // range/number/radio, so this is the one pick on the page that has to say so.
+    // The PC clamps the same 0..2 window (Settings::FromJson), so a stray option
+    // could never be persisted - but then the UI would show a value the file does
+    // not have, so it is clamped here too.
+    const tier = Math.round(Number(value));
+    value = Number.isFinite(tier) ? Math.max(0, Math.min(2, tier)) : 1;
+    el.value = String(value);
+  }
   if (el.dataset.autoFloor) {
     const floor = Number(el.dataset.autoFloor);
     value = value <= floor + 0.005 ? 0 : Math.round(value * 100) / 100;
@@ -327,6 +350,15 @@ function commitSetting(el) {
     renderDependents();
   }
 }
+function settingValueEq(a, b) {
+  if (a === b) return true;
+  // Array/object values (oscEyeSources) are rebuilt on every commit; identity compare is
+  // always false for them, so equality must be structural (r33 P1-1).
+  if (a && b && typeof a === "object" && typeof b === "object") {
+    try { return JSON.stringify(a) === JSON.stringify(b); } catch { return false; }
+  }
+  return false;
+}
 function submitSetting(key) {
   const intent = settingIntents.get(key);
   const sent = intent.value;
@@ -337,8 +369,11 @@ function submitSetting(key) {
     const failed = r.ok === false || !r.settings;
     if (failed) settingError(intent.el, r.error || t("err.save"));
     else settingError(intent.el, "");
-    if (!failed && (intent.value !== sent || (intent.generation !== generation && confirmedSettings?.[key] !== intent.value))) submitSetting(key);
-    else settingIntents.delete(key);
+    const hasNewerEdit = !settingValueEq(intent.value, sent) || intent.generation !== generation;
+    if (hasNewerEdit && (failed || !settingValueEq(confirmedSettings?.[key], intent.value))) submitSetting(key);
+    // Only delete the intent that this in-flight request still represents; a newer
+    // commit may already have replaced it.
+    else if (settingIntents.get(key) === intent) settingIntents.delete(key);
     overlaySettings();
     if (!state) return;
     bindSettings();
@@ -367,7 +402,7 @@ function wireSetting(el) {
 $$("[data-setting]").forEach(wireSetting);
 $("#externalEyeResetBtn")?.addEventListener("click", () => {
   const btn = $("#externalEyeResetBtn");
-  const defaults = { externalEyeOffsetX: 0, externalEyeOffsetY: 0, externalEyeGainX: 1, externalEyeGainY: 1 };
+  const defaults = { externalEyeInvertX: false, externalEyeInvertY: false, externalEyeOffsetX: 0, externalEyeOffsetY: 0, externalEyeGainX: 1, externalEyeGainY: 1 };
   if (btn) settingError(btn, "");
   for (const [key, value] of Object.entries(defaults)) {
     const el = $(`[data-setting="${key}"]`) || btn;
@@ -387,6 +422,12 @@ $("#externalEyeResetBtn")?.addEventListener("click", () => {
     bindSettings();
     renderDependents();
   }
+});
+$("#oscSourceAddBtn")?.addEventListener("click", () => {
+  const next = oscSourcesFromState();
+  if (next.length >= 8) return;  // hard cap mirrors settings.cpp; the button is disabled anyway
+  next.push(oscSourceDefaults());
+  commitOscSources(next);
 });
 
 // ROUND19 T3: the autoscale ladder's read-only level line, hidden while the switch
@@ -436,6 +477,9 @@ function refreshForLanguage() {
   $("#stages").dataset.html = "";
   if (lastError?.key) $("#bannerText").textContent = t(lastError.key);
   accountKey = "";
+  // The OSC editor rows embed translated labels; without this reset a language change
+  // would keep the stale lastRenderedOscSourcesKey and skip the rebuild.
+  lastRenderedOscSourcesKey = "";
   renderHome.announced = "";
   fillLanguageOptions();
   if (state) renderAll();
@@ -514,8 +558,12 @@ function health() {
   if (!sys.encoder.backend || !(sys.encoder.hevc || sys.encoder.av1 || sys.encoder.h264)) {
     issues.push({ level: "blocked", title: t("issue.encoder.title"), text: t("issue.encoder.text") });
   } else if (sys.encoder.hwFallback) {
-    // A52: still streams, but on the software encoder - the usual reason "it got slower".
+    // No usable hardware encoder was found at all: still streams, but the picture suffers.
     issues.push({ level: "warn", title: t("issue.hwFallback.title"), text: t("issue.hwFallback.text") });
+  } else if (sys.encoder.vendorFallback) {
+    // Vendor encoder failed but a generic hardware MFT was found: still on hardware, just not
+    // the vendor's own encoder.
+    issues.push({ level: "info", title: t("issue.vendorFallback.title"), text: t("issue.vendorFallback.text") });
   }
   const serviceMissing = captureHostMissing(sys);
   if (sys.inputBlocked) {
@@ -529,7 +577,9 @@ function health() {
     issues.push({ level: "warn", title: t("issue.driver.title"), text: t("issue.driver.text"), action: t("vr.register"), run: registerDriver });
   }
   const a = sys.audioDriver;
-  if (state.settings.streamAudio && state.settings.micPassthrough && !a.active?.speaker && !a.active?.microphone && state.settings.audioDevices !== "system") {
+  if (state.settings.audioDevices !== "system" &&
+      ((state.settings.streamAudio && !a.active?.speaker) ||
+       (state.settings.micPassthrough && !a.active?.microphone))) {
     issues.push({ level: "warn", title: t("issue.audio.title"), text: t("issue.audio.text") });
   }
   const c = state.cloud;
@@ -659,7 +709,8 @@ function setActions(key, make) {
 function renderIssues(issues) {
   const list = $("#issues");
   // Rebuilt only when something changed: stats arrive every second, and the buttons must keep focus.
-  const key = JSON.stringify(issues.map((i) => [i.level, i.title, i.text]));
+  const fwPublic = state?.system?.firewall?.publicAllowed ?? null;
+  const key = JSON.stringify([fwPublic, issues.map((i) => [i.level, i.title, i.text, i.action || ""])]);
   if (list.dataset.key === key) return;
   list.dataset.key = key;
   list.replaceChildren(...issues.map((i) => {
@@ -1090,6 +1141,299 @@ function renderDependents() {
   const micBlocked = state.settings.audioDevices === "system";
   setOff($("#micRow"), micBlocked);
   setOff($("#micOpts"), micBlocked || !state.settings.micPassthrough);
+  // Log detail follows the recording switch: with no log being written there is
+  // nothing to choose a verbosity for. setOff() only reaches <input> elements, so
+  // the row's class and the select's own disabled flag are set here.
+  const logLevelRow = $("#logLevelRow");
+  if (logLevelRow) {
+    const recording = !!state.settings.recordLogs;
+    logLevelRow.classList.toggle("off", !recording);
+    const pick = logLevelRow.querySelector("select");
+    if (pick) pick.disabled = !recording;
+  }
+  const playspaceOpts = $("#playspaceOpts");
+  if (playspaceOpts) playspaceOpts.classList.toggle("off", !state.settings.playspaceEnabled);
+}
+
+// ---- Multi-source OSC eye-tracking editor ----
+function oscSourceDefaults() {
+  return { kind: "subscribe", address: "127.0.0.1", port: 9945, priority: 0, enabled: true };
+}
+function sanitizeOscSource(src) {
+  const out = { ...oscSourceDefaults(), ...(src || {}) };
+  out.kind = out.kind === "listen" ? "listen" : "subscribe";
+  // Trim outer whitespace and cap the length; NEVER silently rewrite a garbled/IPv6
+  // address to 127.0.0.1 - the editor refuses it visibly (r33 P1-2, mirrors settings.cpp).
+  // Subscribe is pinned to loopback by design (D1).
+  let address = String(out.address ?? "").trim().slice(0, 64);
+  if (out.kind === "subscribe") address = "127.0.0.1";
+  out.address = address;
+  out.addressOk = !!address && !/[\x00-\x20\x7F]/.test(address.slice(1, -1)) && /^[\x21-\x7e]+$/.test(address);
+  // Port: only a pure decimal integer inside the 32-bit range survives; the empty or
+  // garbage value falls back to 9945 like the legacy port key does, then clamps.
+  const rawPort = out.port;
+  const portNum = typeof rawPort === "string"
+    ? (/^\d+$/.test(rawPort.trim()) ? Number(rawPort.trim()) : NaN)
+    : (Number.isInteger(rawPort) ? rawPort : NaN);
+  out.port = (Number.isInteger(portNum) && Math.abs(portNum) <= 2147483647)
+    ? Math.min(65535, Math.max(1, portNum)) : 9945;
+  const rawPrio = out.priority;
+  const prioNum = typeof rawPrio === "string"
+    ? (/^-?\d+$/.test(rawPrio.trim()) ? Number(rawPrio.trim()) : NaN)
+    : (Number.isInteger(rawPrio) ? rawPrio : NaN);
+  out.priority = (Number.isInteger(prioNum) && Math.abs(prioNum) <= 2147483647)
+    ? Math.max(-1000, Math.min(1000, prioNum)) : 0;
+  out.enabled = !!out.enabled;
+  return out;
+}
+// Row-level refusal for the editor (r33 P1-2/P2): enabled Listen rows must carry a real
+// IPv4 literal and may not share a bind port with another enabled Listen row.
+function oscSourcesError(list) {
+  const ports = new Set();
+  for (const s of list) {
+    if (!s.addressOk) return "video.oscSourceErrAddress";
+    if (s.kind !== "listen" || !s.enabled) continue;
+    const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(s.address);
+    if (!m || m.slice(1).some((o) => Number(o) > 255)) return "video.oscSourceErrAddress";
+    if (ports.has(s.port)) return "video.oscSourceErrDupPort";
+    ports.add(s.port);
+  }
+  return "";
+}
+function oscSourcesFromState() {
+  const list = Array.isArray(state?.settings?.oscEyeSources) ? state.settings.oscEyeSources : [];
+  return list.map(sanitizeOscSource);
+}
+function commitOscSources(sources) {
+  const cleaned = sources.map(sanitizeOscSource);
+  const errKey = oscSourcesError(cleaned);
+  const host = $("#oscSourceList");
+  if (errKey) { settingError(host, t(errKey)); return; }
+  settingError(host, "");
+  const value = cleaned.map(({ addressOk, ...rest }) => rest);
+  const intent = settingIntents.get("oscEyeSources");
+  // Single flight (r33 P1-1): while a submit is in flight merge into the intent and let
+  // its response handler re-send the latest value; starting a second parallel submit is
+  // what made an older reply overwrite a newer save.
+  if (intent) { intent.value = value; intent.el = null; intent.generation++; }
+  else {
+    settingIntents.set("oscEyeSources", { value, el: null, generation: 0 });
+    submitSetting("oscEyeSources");
+  }
+  overlaySettings();
+  if (state) renderDependents();
+}
+// Committed sources last rendered; a per-second status push carrying no change must
+// not rebuild the rows, otherwise the focused editor loses focus and unsaved text.
+let lastRenderedOscSourcesKey = "";
+function renderOscSourceEditor() {
+  const list = $("#oscSourceList");
+  if (!list) return;
+  const sources = oscSourcesFromState();
+
+  // Capture the focused control before any rebuild: row index, field, unsaved value
+  // and selection, so a status push can hand focus back to the same field afterwards.
+  const active = document.activeElement;
+  let focus = null;
+  if (active && typeof list.contains === "function" && list.contains(active)) {
+    const rowEl = typeof active.closest === "function" ? active.closest(".osc-source-row") : null;
+    const kids = list.children && typeof list.children.length === "number" ? [...list.children] : [];
+    if (rowEl) {
+      focus = {
+        rowIndex: kids.indexOf(rowEl),
+        field: active.dataset && active.dataset.oscField || null,
+        value: active.value,
+        checked: active.checked,
+        selStart: active.selectionStart,
+        selEnd: active.selectionEnd,
+      };
+    }
+  }
+
+  const key = JSON.stringify(sources);
+  const kidCount = list.children && typeof list.children.length === "number" ? list.children.length : sources.length;
+  if (lastRenderedOscSourcesKey === key && kidCount === sources.length) {
+    return; // committed config unchanged: a status push only refreshes #oscSourceStatusList
+  }
+  const addBtn = $("#oscSourceAddBtn");
+  if (addBtn) {
+    const full = sources.length >= 8;
+    addBtn.disabled = full;
+    addBtn.title = full ? t("video.oscSourceMax") : "";
+  }
+
+  list.replaceChildren();
+  sources.forEach((src, i) => {
+    const row = document.createElement("div");
+    row.className = "osc-source-row";
+    row.dataset.oscRow = String(i);  // stable positional id for focus/Remove anchoring
+
+    const enable = document.createElement("label");
+    enable.className = "check";
+    const enableInput = document.createElement("input");
+    enableInput.type = "checkbox";
+    enableInput.dataset.oscField = "enabled";
+    enableInput.checked = src.enabled;
+    enableInput.setAttribute("aria-label", t("video.oscSourceEnabled"));
+    enableInput.addEventListener("change", () => {
+      const next = oscSourcesFromState();
+      if (!next[i]) return;
+      next[i].enabled = enableInput.checked;
+      commitOscSources(next);
+    });
+    const enableSpan = document.createElement("span");
+    enableSpan.textContent = t("video.oscSourceEnabled");
+    enable.append(enableInput, enableSpan);
+
+    const kindLabel = document.createElement("label");
+    kindLabel.className = "port-field";
+    const kindSel = document.createElement("select");
+    kindSel.className = "select";
+    kindSel.dataset.oscField = "kind";
+    kindSel.setAttribute("aria-label", t("video.oscSourceKind"));
+    const optSub = document.createElement("option");
+    optSub.value = "subscribe";
+    optSub.textContent = t("video.oscSourceSubscribe");
+    const optLis = document.createElement("option");
+    optLis.value = "listen";
+    optLis.textContent = t("video.oscSourceListen");
+    kindSel.append(optSub, optLis);
+    kindSel.value = src.kind;
+    kindSel.addEventListener("change", () => {
+      const next = oscSourcesFromState();
+      if (!next[i]) return;
+      next[i].kind = kindSel.value;
+      commitOscSources(next);
+    });
+    const kindSpan = document.createElement("span");
+    kindSpan.className = "osc-col-name";
+    kindSpan.textContent = t("video.oscSourceKind");
+    kindLabel.append(kindSpan, kindSel);
+
+    const addrLabel = document.createElement("label");
+    addrLabel.className = "port-field";
+    const addrInput = document.createElement("input");
+    addrInput.type = "text";
+    addrInput.dataset.oscField = "address";
+    addrInput.value = src.address;
+    addrInput.placeholder = "127.0.0.1";
+    addrInput.maxLength = 64;
+    addrInput.spellcheck = false;
+    addrInput.setAttribute("aria-label", t("video.oscSourceAddress"));
+    // Subscribe binds the engine to the loopback peer (D1): the field is pinned and
+    // disabled instead of silently rewriting whatever was typed.
+    if (src.kind === "subscribe") {
+      addrInput.disabled = true;
+      addrInput.title = t("video.oscSourceLoopbackNote");
+      addrInput.value = "127.0.0.1";
+    }
+    addrInput.addEventListener("change", () => {
+      const next = oscSourcesFromState();
+      if (!next[i]) return;
+      next[i].address = addrInput.value;
+      commitOscSources(next);
+    });
+    const addrSpan = document.createElement("span");
+    addrSpan.className = "osc-col-name";
+    addrSpan.textContent = t("video.oscSourceAddress");
+    addrLabel.append(addrSpan, addrInput);
+
+    const portLabel = document.createElement("label");
+    portLabel.className = "port-field";
+    const portInput = document.createElement("input");
+    portInput.type = "number";
+    portInput.dataset.oscField = "port";
+    portInput.min = 1;
+    portInput.max = 65535;
+    portInput.value = src.port;
+    portInput.setAttribute("aria-label", t("video.oscSourcePort"));
+    portInput.addEventListener("change", () => {
+      const next = oscSourcesFromState();
+      if (!next[i]) return;
+      next[i].port = portInput.value;
+      commitOscSources(next);
+    });
+    const portSpan = document.createElement("span");
+    portSpan.className = "osc-col-name";
+    portSpan.textContent = t("video.oscSourcePort");
+    portLabel.append(portSpan, portInput);
+
+    const prioLabel = document.createElement("label");
+    prioLabel.className = "port-field";
+    const prioInput = document.createElement("input");
+    prioInput.type = "number";
+    prioInput.dataset.oscField = "priority";
+    prioInput.value = src.priority;
+    prioInput.setAttribute("aria-label", t("video.oscSourcePriority"));
+    prioInput.title = t("video.oscSourcePriorityNote");
+    prioInput.addEventListener("change", () => {
+      const next = oscSourcesFromState();
+      if (!next[i]) return;
+      next[i].priority = prioInput.value;
+      commitOscSources(next);
+    });
+    const prioSpan = document.createElement("span");
+    prioSpan.className = "osc-col-name";
+    prioSpan.textContent = t("video.oscSourcePriority");
+    prioLabel.append(prioSpan, prioInput);
+
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "btn small";
+    remove.textContent = t("video.oscSourceRemove");
+    remove.dataset.oscRemove = String(i);  // positional anchor for the status push
+    remove.setAttribute("aria-label", `${t("video.oscSourceRemove")} ${i + 1}`);
+    remove.addEventListener("click", () => {
+      const next = oscSourcesFromState();
+      if (!next[i]) return;
+      next.splice(i, 1);
+      commitOscSources(next);
+    });
+
+    row.append(enable, kindLabel, addrLabel, portLabel, prioLabel, remove);
+    list.append(row);
+  });
+
+  // Hand focus back to the same field if that row still exists; keep the unsaved
+  // text and caret position (checkboxes restore their checked state) instead of
+  // overwriting with the committed value.
+  if (focus && focus.rowIndex >= 0 && focus.rowIndex < sources.length) {
+    const rowEl = list.children[focus.rowIndex];
+    const target = focus.field ? rowEl.querySelector(`[data-osc-field="${focus.field}"]`) : null;
+    if (target) {
+      if (target.type === "checkbox") target.checked = !!focus.checked;
+      else {
+        target.value = focus.value;
+        if (typeof target.setSelectionRange === "function" && !target.disabled) {
+          try { target.setSelectionRange(focus.selStart, focus.selEnd); } catch {}
+        }
+      }
+      target.focus();
+    }
+  }
+  lastRenderedOscSourcesKey = key;
+}
+function renderOscSourceStatusList() {
+  const host = $("#oscSourceStatusList");
+  if (!host) return;
+  const sources = state?.oscEye && Array.isArray(state.oscEye.sources) ? state.oscEye.sources : [];
+  host.replaceChildren();
+  // Winner first, but every source keeps its own line and its own error attribution.
+  const ordered = [...sources].sort((a, b) => (b.selected ? 1 : 0) - (a.selected ? 1 : 0));
+  ordered.forEach((s) => {
+    const line = document.createElement("small");
+    line.className = "note osc-source-status";
+    const kind = s.kind === "listen" ? t("video.oscSourceListen") : t("video.oscSourceSubscribe");
+    let text = `${kind} · :${s.port} · ${t("video.oscSourcePriority")} ${s.priority ?? 0}`;
+    if (s.bindError === 10048) text += ` · ${t("video.oscSourceErrBusy", { port: s.port })}`;
+    else if (s.bindError === 10022) text += ` · ${t("video.oscSourceErrInvalidAddr")}`;
+    else if (s.bindError) text += ` · WSA ${s.bindError}`;
+    else if (s.active) text += ` · ${Math.round(s.rateHz || 0)} Hz · ${s.lastAddress || ""}`;
+    else if (s.selected) text += ` · ${t("video.oscSourceSelected")}`;
+    else if (!s.listening) text += ` · ${t(s.kind === "listen" ? "video.oscSourceIdleListen" : "video.oscSourceIdleSubscribe")}`;
+    line.textContent = text;
+    host.append(line);
+  });
 }
 
 function renderOscEyeStatus() {
@@ -1097,6 +1441,16 @@ function renderOscEyeStatus() {
   const on = !!state.settings.externalEyeTracking;
   const opts = $("#externalEyeOpts");
   if (opts) opts.hidden = !on;
+  renderOscSourceEditor();
+  // The legacy single-source port only feeds the fallback source; once any explicit
+  // source is listed it no longer reaches the engine, so disable it to avoid confusion.
+  const legacyPort = $("#externalEyePortInput");
+  if (legacyPort) {
+    const multi = oscSourcesFromState().length > 0;
+    legacyPort.disabled = multi;
+    legacyPort.closest(".port-field")?.classList.toggle("off", multi);
+  }
+  renderOscSourceStatusList();
   const el = $("#externalEyeStatus");
   if (!el) return;
   if (!on) {
@@ -1111,7 +1465,9 @@ function renderOscEyeStatus() {
     el.classList.add("status-err");
     el.textContent = osc.bindError === 10048
       ? t("video.externalEyePortBusy", { port })
-      : `${t("video.externalEyePortBusy", { port })} (WSA ${osc.bindError})`;
+      : osc.bindError === 10022
+        ? t("video.oscSourceErrInvalidAddr")
+        : `${t("video.externalEyePortBusy", { port })} (WSA ${osc.bindError})`;
   } else if (osc.active) {
     el.classList.remove("status-err");
     el.classList.add("status-ok");
@@ -1303,6 +1659,7 @@ $("#restartSteamVR").onclick = async () => {
   if (await confirmAction(t("confirm.restartSteamvr.title"), t("confirm.restartSteamvr.text"), t("confirm.restartSteamvr.action"))) { send({ type: "restartSteamVR" }); toast(t("toast.restartSteamvr")); }
 };
 $("#openLogs").onclick = () => send({ type: "openLogs" });
+$("#resetPlayspace").onclick = () => { send({ type: "resetPlayspaceOffset" }); toast(t("playspace.resetDone")); };
 
 function renderDevices() {
   const list = $("#devices");
@@ -1502,7 +1859,7 @@ function mock(msg) {
   const audio = { speaker: false, microphone: false, microphoneFeed: false, steam: { speaker: !(demo === "problem"), microphone: !(demo === "problem") }, active: demo === "problem" ? {} : { speaker: "steam", microphone: "steam" } };
   const base = mock.base ||= {
     type: "state", version: "1.0.0", downloadUrl: "https://rincast.com/#download", downloadSite: "rincast.com",
-    settings: { pcName: "Studio PC", codec: "auto", tenBit: false, vrBitrateMbps: 200, desktopBitrateMbps: 40, adaptiveBitrate: true, autoTune: false, streamProfile: 1, profileControlsVideo: false, qualityProfileCbr: false, fillMode: false, encodeScalePct: 0, pcBitrateWins: false, fecPercent: 5, foveatedEncoding: false, foveaSize: 0.4, foveaPeriphery: 0.5, externalEyeTracking: false, externalEyeOscPort: 9945, externalEyeInvertX: false, externalEyeInvertY: false, externalEyeOffsetX: 0, externalEyeOffsetY: 0, externalEyeGainX: 1, externalEyeGainY: 1, adaptiveQuantization: true, twoPassEncoding: false, vrSlicedEncoding: false, desktopMaxHeight: 0, streamAudio: true, playOnPcToo: false, micPassthrough: true, micNoiseSuppression: 1, micNoiseStrength: 0.5, micVolume: 1.0, micMonitor: false, switchDefaultAudio: true, audioDevices: "auto", autoRegisterSteamVrDriver: true, requireApproval: true, desktopInput: true, startWithWindows: true, preventSleep: true, cloudUrl: "https://rincast.com", allowRemote: true,
+    settings: { pcName: "Studio PC", codec: "auto", tenBit: false, vrBitrateMbps: 200, desktopBitrateMbps: 40, adaptiveBitrate: true, streamProfile: 1, profileControlsVideo: false, qualityProfileCbr: false, fillMode: false, encodeScalePct: 0, pcBitrateWins: false, fecPercent: 5, foveatedEncoding: false, foveaSize: 0.4, foveaPeriphery: 0.5, externalEyeTracking: false, externalEyeOscPort: 9945, externalEyeInvertX: false, externalEyeInvertY: false, externalEyeOffsetX: 0, externalEyeOffsetY: 0, externalEyeGainX: 1, externalEyeGainY: 1, adaptiveQuantization: true, twoPassEncoding: false, vrSlicedEncoding: false, desktopMaxHeight: 0, streamAudio: true, playOnPcToo: false, micPassthrough: true, micNoiseSuppression: 1, micNoiseStrength: 0.5, micVolume: 1.0, micMonitor: false, switchDefaultAudio: true, audioDevices: "auto", autoRegisterSteamVrDriver: true, requireApproval: true, desktopInput: true, startWithWindows: true, preventSleep: true, cloudUrl: "https://rincast.com", allowRemote: true, recordLogs: true, logLevel: 1, oscEyeSources: [], playspaceEnabled: false, playspaceModifier: "ctrl+alt", playspaceMoveSpeed: 1.5, playspaceTurnSpeed: 90,
       trustedDevices: none ? [] : [{ id: "q3", name: "Quest 3", model: "Meta Quest 3", lastSeen: Date.now() / 1000 }] },
     cloud: demo === "signedout" || demo === "firstrun" ? { signedIn: false } : { signedIn: true, userName: "Sam", email: "sam@example.com", status: demo === "problem" ? "error" : "online", error: demo === "problem" ? "The server didn't answer." : "", allowRemote: true },
     system: { gpu: demo === "problem" ? "Microsoft Basic Display Adapter" : "NVIDIA GeForce RTX 5070 Ti", port: 38711, addresses: ["192.168.1.20"], vpnAddresses: demo === "vpn" ? [{ name: "Tailscale", address: "100.101.102.103" }] : [], firewall: { otherNetworksOpen: demo !== "problem", publicInUse: demo === "public", publicAllowed: false, publicUnguarded: false }, encoder: demo === "problem" ? {} : { backend: "nvenc", h264: true, hevc: true, av1: true, hevc10: true },

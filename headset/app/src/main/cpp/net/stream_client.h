@@ -164,6 +164,10 @@ class Discovery {
     // While someone's choosing a PC, also ask each address on this network directly: plenty of
     // routers and mesh systems drop broadcasts between devices. Not while streaming.
     void SetSearching(bool searching) { m_searching = searching; }
+    // Pause background LAN/USB discovery probes and subnet sweeps while asleep or backgrounded.
+    void SetPaused(bool paused) {
+        if (m_paused.exchange(paused, std::memory_order_relaxed) && !paused) m_probeNow = true;
+    }
     // A USB cable to the PC, as an Android network and its interface; 0 when there's none.
     void SetUsbNetwork(uint64_t handle, uint32_t ifIndex);
 
@@ -174,6 +178,7 @@ class Discovery {
     std::atomic<bool> m_running{false};
     std::atomic<bool> m_probeNow{true};
     std::atomic<bool> m_searching{false};
+    std::atomic<bool> m_paused{false};
     std::string m_deviceId, m_deviceName;
     std::mutex m_mutex;
     std::map<std::string, DiscoveredPc> m_pcs;

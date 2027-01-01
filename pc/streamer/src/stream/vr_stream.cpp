@@ -27,6 +27,7 @@
 #include <avrt.h>
 
 #include "../encode/encode_time_budget.h"
+#include "../encode/preset_cache.h"
 #include "../vr/vr_bridge_host.h"
 #include "rc/platform.h"
 
@@ -103,19 +104,23 @@ bool SkipMotionWait() {
     return enabled;
 }
 
+bool EnvDisabledByZero(const char* name) {
+    char text[16]{};
+    const DWORD n = GetEnvironmentVariableA(name, text, sizeof(text));
+    if (n == 0 || n >= sizeof(text)) return false;
+    size_t i = 0;
+    while (text[i] == ' ' || text[i] == '\t') ++i;
+    if (text[i] != '0') return false;
+    ++i;
+    while (text[i] == ' ' || text[i] == '\t') ++i;
+    return text[i] == '\0';
+}
+
 bool MotionIdleGateEnabled() {
     static const bool enabled = [] {
-        char text[16]{};
-        const DWORD n = GetEnvironmentVariableA("RINCAST_MOTION_IDLE_GATE", text, sizeof(text));
-        if (n == 0 || n >= sizeof(text)) return false;
-        size_t i = 0;
-        while (text[i] == ' ' || text[i] == '\t') ++i;
-        if (text[i] != '1') return false;
-        ++i;
-        while (text[i] == ' ' || text[i] == '\t') ++i;
-        if (text[i] != '\0') return false;
-        RC_LOGI("VR: motion idle-FPS gate enabled (RINCAST_MOTION_IDLE_GATE=1)");
-        return true;
+        const bool on = !EnvDisabledByZero("RINCAST_MOTION_IDLE_GATE");
+        if (on) RC_LOGI("VR: motion idle-FPS gate enabled by default (set RINCAST_MOTION_IDLE_GATE=0 to disable)");
+        return on;
     }();
     return enabled;
 }
@@ -139,17 +144,9 @@ uint32_t MotionStride() {
 
 bool EarlyJobHandoff() {
     static const bool enabled = [] {
-        char text[16]{};
-        const DWORD n = GetEnvironmentVariableA("RINCAST_EARLY_JOB_HANDOFF", text, sizeof(text));
-        if (n == 0 || n >= sizeof(text)) return false;
-        size_t i = 0;
-        while (text[i] == ' ' || text[i] == '\t') ++i;
-        if (text[i] != '1') return false;
-        ++i;
-        while (text[i] == ' ' || text[i] == '\t') ++i;
-        if (text[i] != '\0') return false;
-        RC_LOGI("VR: publishing encode job before motion readback (RINCAST_EARLY_JOB_HANDOFF=1)");
-        return true;
+        const bool on = !EnvDisabledByZero("RINCAST_EARLY_JOB_HANDOFF");
+        if (on) RC_LOGI("VR: publishing encode job before motion readback by default (RINCAST_EARLY_JOB_HANDOFF=0 to disable)");
+        return on;
     }();
     return enabled;
 }
@@ -160,6 +157,15 @@ struct EncoderLifetime {
     bool active = false;
     uint64_t drainSeq = 0;
     uint64_t drainAck = 0;
+    // P0-5: lock-free per-stage diagnostic rings parallel to VrStream::m_diagEncUs[kDiagRing],
+    // indexed by the exact same `idx` from m_diagEncIdx. Allocated once in Start() before
+    // worker threads spawn and freed in ~VrStream() via EraseEncoderLifetime(this).
+    size_t stageRingSize = 0;
+    std::unique_ptr<std::atomic<uint32_t>[]> diagEncMapUs;
+    std::unique_ptr<std::atomic<uint32_t>[]> diagEncSubUs;
+    std::unique_ptr<std::atomic<uint32_t>[]> diagEncLockUs;
+    std::unique_ptr<std::atomic<uint32_t>[]> diagEncOtherUs;
+    std::unique_ptr<std::atomic<uint32_t>[]> diagEncSlotPic;
 };
 
 std::mutex& EncoderLifetimeTableMutex() {
@@ -207,10 +213,10 @@ void VrStream::PlaceFovea(const float fovTan[2][4], uint32_t srcEyeW, uint32_t s
     const int64_t now = rc::NowNs();
     const int64_t ageNs = at ? (now - at) : 10'000'000'000LL;
     // 1) Gaze is fresh (< 800 ms): live track the eyes with One-Euro smoothing + CTU macroblock grid alignment.
-    // 2) Gaze lost/blinking briefly (800 ms .. 2000 ms): hold last placed fovea, never snap to centre.
-    // 3) Gaze lost for a long time (> 2000 ms): gracefully interpolate back to lens centre over 200 ms.
+    // 2) Gaze lost/blinking briefly (800 ms .. 4000 ms): hold last placed fovea, never snap to centre.
+    // 3) Gaze lost for a long time (> 4000 ms): gracefully interpolate back to lens centre over 200 ms.
     const bool fresh = ageNs < 800'000'000LL;
-    const bool holdGrace = m_foveaPlaced && (ageNs < 2'000'000'000LL);
+    const bool holdGrace = m_foveaPlaced && (ageNs < 4'000'000'000LL);
     const bool tracking = fresh && (g.flags != 0);
 
     const float eyeW = srcEyeW > 0 ? float(srcEyeW) : (m_config.eyeWidth > 0 ? float(m_config.eyeWidth) : 2048.0f);
@@ -231,15 +237,25 @@ void VrStream::PlaceFovea(const float fovTan[2][4], uint32_t srcEyeW, uint32_t s
     const uint32_t snapEyeW = srcEyeW > 0 ? srcEyeW : m_config.eyeWidth;
     const uint32_t snapEyeH = srcEyeH > 0 ? srcEyeH : m_config.eyeHeight;
 
+    int curMode = 0;  // 0=center, 1=track, 2=hold, 3=recenter
     if (tracking) {
         m_recenterStartNs = 0;
         m_wasTracking = true;
+        curMode = 1;
     } else if (m_wasTracking && !holdGrace) {
         if (m_recenterStartNs == 0) {
             m_recenterStartNs = now;
             std::memcpy(m_recenterFrom, m_foveaStart, sizeof(m_foveaStart));
         }
+        curMode = 3;
+    } else if (holdGrace && m_wasTracking) {
+        curMode = 2;
     }
+    if (curMode == 2 && m_foveaDiagPrevMode != 2) ++m_foveaDiagHolds;
+    if (curMode == 3 && m_foveaDiagPrevMode != 3) ++m_foveaDiagRecenters;
+    m_foveaDiagPrevMode = curMode;
+    const int64_t ageMs = at ? std::max<int64_t>(0, ageNs / 1'000'000LL) : -1;
+    if (ageMs > m_foveaDiagMaxAgeMs) m_foveaDiagMaxAgeMs = ageMs;
 
     for (int eye = 0; eye < 2; eye++) {
         // The eye's own gaze, or the other one's while it blinks.
@@ -251,14 +267,23 @@ void VrStream::PlaceFovea(const float fovTan[2][4], uint32_t srcEyeW, uint32_t s
             // UV-space One-Euro tuning: minCutoff=0.7 Hz locks +-1.5 deg sensor noise,
             // beta=12.0 pushes cutoff >30 Hz during 2.5+ UV/s saccades (<5 ms lag).
             const float rawJump = std::hypot(target[0] - m_foveaStart[eye][0], target[1] - m_foveaStart[eye][1]);
+            if (eye == 0 && rawJump > m_foveaDiagMaxJumpUv) m_foveaDiagMaxJumpUv = rawJump;
             float filteredX = target[0], filteredY = target[1];
             m_foveaFilter[eye].Filter(target[0], target[1], now, 0.7f, 12.0f, 1.5f, filteredX, filteredY);
-            const bool saccade = (rawJump > 0.08f) || (m_foveaFilter[eye].lastSpeed > 1.5f);
+            const bool rawSaccade = (rawJump > 0.08f) || (m_foveaFilter[eye].lastSpeed > 1.5f);
+            // Require two consecutive consistent frames before bypassing One-Euro and CTU hysteresis:
+            // single-frame eye-tracker blink dropouts must not snap the fovea window.
+            const bool saccade = m_saccadeGate[eye].Confirm(rawSaccade, target[0], target[1],
+                                                           m_foveaStart[eye][0], m_foveaStart[eye][1]);
             if (saccade) {
+                if (eye == 0) ++m_foveaDiagSaccades;
                 filteredX = target[0];
                 filteredY = target[1];
                 m_foveaFilter[eye].x = target[0];
                 m_foveaFilter[eye].y = target[1];
+                m_foveaFilter[eye].dx = 0.0f;
+                m_foveaFilter[eye].dy = 0.0f;
+                m_foveaFilter[eye].lastSpeed = 0.0f;
             }
 
             // 22px Schmitt trigger hysteresis around 32px HEVC CTU grid in encoded-frame pixels;
@@ -277,8 +302,10 @@ void VrStream::PlaceFovea(const float fovTan[2][4], uint32_t srcEyeW, uint32_t s
             m_foveaStart[eye][1] = rc::SnapFoveaOriginToEvenPixels(ctuY, fSize, densityY, snapEyeH);
         } else if (holdGrace) {
             // Blink or brief tracking loss: hold fovea in place to prevent twitching/flicker.
+            m_saccadeGate[eye].Reset();
         } else {
-            // Lost tracking (> 2000 ms): smooth 200 ms interpolation back to lens centre
+            m_saccadeGate[eye].Reset();
+            // Lost tracking (> 4000 ms): smooth 200 ms interpolation back to lens centre
             float center[2] = {};
             rc::FoveaSquare(fovTan[eye], nullptr, fSize, false, center);
             center[0] = rc::SnapFoveaOriginToEvenPixels(center[0], fSize, densityX, snapEyeW);
@@ -286,8 +313,10 @@ void VrStream::PlaceFovea(const float fovTan[2][4], uint32_t srcEyeW, uint32_t s
             if (m_recenterStartNs > 0 && (now - m_recenterStartNs) < 200'000'000LL) {
                 const float t = std::clamp(float(double(now - m_recenterStartNs) / 200'000'000.0), 0.0f, 1.0f);
                 const float s = t * t * (3.0f - 2.0f * t);  // smoothstep
-                m_foveaStart[eye][0] = (1.0f - s) * m_recenterFrom[eye][0] + s * center[0];
-                m_foveaStart[eye][1] = (1.0f - s) * m_recenterFrom[eye][1] + s * center[1];
+                const float interpX = (1.0f - s) * m_recenterFrom[eye][0] + s * center[0];
+                const float interpY = (1.0f - s) * m_recenterFrom[eye][1] + s * center[1];
+                m_foveaStart[eye][0] = rc::SnapFoveaOriginToEvenPixels(interpX, fSize, densityX, snapEyeW);
+                m_foveaStart[eye][1] = rc::SnapFoveaOriginToEvenPixels(interpY, fSize, densityY, snapEyeH);
             } else {
                 m_foveaStart[eye][0] = center[0];
                 m_foveaStart[eye][1] = center[1];
@@ -300,6 +329,21 @@ void VrStream::PlaceFovea(const float fovTan[2][4], uint32_t srcEyeW, uint32_t s
         start[eye][1] = m_foveaStart[eye][1];
     }
     m_foveaPlaced = true;
+    if (m_foveaDiagWindowNs == 0) {
+        m_foveaDiagWindowNs = now;
+    } else if ((now - m_foveaDiagWindowNs) >= 10'000'000'000LL) {
+        static constexpr const char* kModeNames[4] = {"center", "track", "hold", "recenter"};
+        RC_LOGD("VR fovea 10s: mode=%s, maxAge=%lld ms, holds=%u, recenters=%u, saccades=%u, maxJump=%.3f, start0=(%.3f,%.3f)",
+                kModeNames[curMode], static_cast<long long>(m_foveaDiagMaxAgeMs),
+                m_foveaDiagHolds, m_foveaDiagRecenters, m_foveaDiagSaccades, m_foveaDiagMaxJumpUv,
+                m_foveaStart[0][0], m_foveaStart[0][1]);
+        m_foveaDiagWindowNs = now;
+        m_foveaDiagMaxAgeMs = 0;
+        m_foveaDiagHolds = 0;
+        m_foveaDiagRecenters = 0;
+        m_foveaDiagSaccades = 0;
+        m_foveaDiagMaxJumpUv = 0.0f;
+    }
 }
 
 VrStream::VrStream(rc::Connection* connection, VrBridgeHost* bridge, const VrStreamConfig& config,
@@ -332,6 +376,21 @@ bool VrStream::Start() {
         std::lock_guard lock(encLife->mutex);
         encLife->active = true;
         encLife->drainAck = encLife->drainSeq;
+        if (encLife->stageRingSize != kDiagRing) {
+            encLife->diagEncMapUs = std::make_unique<std::atomic<uint32_t>[]>(kDiagRing);
+            encLife->diagEncSubUs = std::make_unique<std::atomic<uint32_t>[]>(kDiagRing);
+            encLife->diagEncLockUs = std::make_unique<std::atomic<uint32_t>[]>(kDiagRing);
+            encLife->diagEncOtherUs = std::make_unique<std::atomic<uint32_t>[]>(kDiagRing);
+            encLife->diagEncSlotPic = std::make_unique<std::atomic<uint32_t>[]>(kDiagRing);
+            for (size_t i = 0; i < kDiagRing; ++i) {
+                encLife->diagEncMapUs[i].store(0, std::memory_order_relaxed);
+                encLife->diagEncSubUs[i].store(0, std::memory_order_relaxed);
+                encLife->diagEncLockUs[i].store(0, std::memory_order_relaxed);
+                encLife->diagEncOtherUs[i].store(0, std::memory_order_relaxed);
+                encLife->diagEncSlotPic[i].store(0, std::memory_order_relaxed);
+            }
+            encLife->stageRingSize = kDiagRing;
+        }
     }
     m_running = true;
     m_sendThread = std::thread([this] { RunSender(); });
@@ -410,17 +469,31 @@ void VrStream::LogFrameFlow(int64_t now) {
         // ended (telemetry only; reads the counters the send path keeps above).
         const uint32_t end = m_diagEncIdx.load(std::memory_order_relaxed);
         const uint32_t count = std::min<uint32_t>(m_diagEncCount.exchange(0, std::memory_order_relaxed), uint32_t(kDiagRing));
-        std::vector<std::pair<uint32_t, double>> frames;  // (seq, encodeMs), window order
+        const auto encLife = FindEncoderLifetime(this);
+        const bool hasStageRings = encLife && encLife->stageRingSize == kDiagRing;
+        std::vector<SlowFrameDiagSample> frames;  // window order
         frames.reserve(count);
         VisitDiagRing(end, count, uint32_t(kDiagRing), [&](uint32_t idx) {
-            frames.emplace_back(m_diagSeqRing[idx].load(std::memory_order_relaxed),
-                                m_diagEncUs[idx].load(std::memory_order_relaxed) / 1000.0);
+            SlowFrameDiagSample sample;
+            sample.seq = m_diagSeqRing[idx].load(std::memory_order_relaxed);
+            sample.encodeMs = m_diagEncUs[idx].load(std::memory_order_relaxed) / 1000.0;
+            if (hasStageRings) {
+                sample.mapUs = encLife->diagEncMapUs[idx].load(std::memory_order_relaxed);
+                sample.submitUs = encLife->diagEncSubUs[idx].load(std::memory_order_relaxed);
+                sample.lockUs = encLife->diagEncLockUs[idx].load(std::memory_order_relaxed);
+                sample.otherUs = encLife->diagEncOtherUs[idx].load(std::memory_order_relaxed);
+                const uint32_t slotPic = encLife->diagEncSlotPic[idx].load(std::memory_order_relaxed);
+                sample.inputBufferIndex = UnpackDiagInputSlot(slotPic);
+                sample.outputBufferIndex = UnpackDiagOutputSlot(slotPic);
+                sample.picType = UnpackDiagPicType(slotPic);
+            }
+            frames.push_back(sample);
         });
         const uint32_t seqMin = m_diagSeqMin.exchange(0, std::memory_order_relaxed);
         const uint32_t seqMax = m_diagSeqMax.exchange(0, std::memory_order_relaxed);
         std::vector<double> encSorted;
         encSorted.reserve(frames.size());
-        for (auto& f : frames) encSorted.push_back(f.second);
+        for (const auto& f : frames) encSorted.push_back(f.encodeMs);
         std::sort(encSorted.begin(), encSorted.end());
         const double p50 = encSorted.empty() ? 0.0 : encSorted[size_t((encSorted.size() - 1) * 50 / 100)];
         const double p95 = encSorted.empty() ? 0.0 : encSorted[size_t((encSorted.size() - 1) * 95 / 100)];
@@ -509,8 +582,8 @@ void VrStream::LogFrameFlow(int64_t now) {
         const double convertP99 = takeDiagRingP99Ms(m_diagConvertUs, m_diagConvertIdx, m_diagConvertCount);
         const double debtP99 = takeDiagRingP99Ms(m_diagDebtUs, m_diagDebtIdx, m_diagDebtCount);
         // Read-only 1 s stage-latency snapshot exported via VideoSenderStats::stageLatency.
-        // Note: wire metadata pcEncodeEndNs intentionally keeps its existing encode-end
-        // semantics (before motion-wait/sendWait) so QueueGuard input stays unchanged.
+        // P0-4: wire metadata pcEncodeStartNs/pcEncodeEndNs are rebased in RunSender()
+        // right before m_sender.Send() so HMD downlink/QueueGuard excludes PC sendWait/sendBacklog.
         VideoSenderStats::StageLatencyMs stageLatency{};
         stageLatency.captureLockMaxMs = m_diagLock1s.samples ? double(m_diagLock1s.maxNs) / 1e6 : 0.0;
         stageLatency.convertMaxMs = m_diagConvertBlock.samples ? double(m_diagConvertBlock.maxNs) / 1e6 : 0.0;
@@ -541,7 +614,8 @@ void VrStream::LogFrameFlow(int64_t now) {
                                                                                          : overruns)
                                                         : 0;
         m_diagOverrunsPrev = overruns;
-        RC_LOGI("rc diag 1s: game %.0f/s enc %.0f/s drop %.0f/s, halfRate %s, target %u kbps, wire %.1f Mbps, "
+        // Log tier Standard: 1 Hz telemetry is Debug (util_log_filter.h); text/fields unchanged.
+        RC_LOGD("rc diag 1s: game %.0f/s enc %.0f/s drop %.0f/s, halfRate %s, target %u kbps, wire %.1f Mbps, "
                 "queue %.0f ms, qp %.1f, render %ux%u enc %ux%u%s, enc p50/p95 %.1f/%.1f ms"
                 ", sendBacklog %.1f ms, overruns %u, jobAge %.1f ms, sendAge %.1f ms%s%s%s"
                 "%s%s%s%s%s%s, overruns1s %u, motionPending %u, boundaryDebt %.1f ms, encP99 %.1f ms, sendWaitP99 %.1f ms, lockP99=%.1f ms, convP99=%.1f ms, debtP99=%.1f ms, headAng %s, headLin %s, headMove %s",
@@ -551,7 +625,12 @@ void VrStream::LogFrameFlow(int64_t now) {
                 holdPart, lockPart, convertPart, motionPart, jobReplPart, sendWaitPart, overruns1s, m_diagMotionPending,
                 boundaryDebtMs, p99, sendWaitP99, lockP99, convertP99, debtP99,
                 headAngPart, headLinPart, headMovePart);
-        RC_LOGI("rc diag 1s lost: acquire/convert/encode drops %u (drop above is queue replacement only)", lost1s);
+        // Log detail (Settings::logLevel): 1 Hz telemetry is Debug - this companion line and
+        // the `rc diag 1s:` / `rc motion 1s:` lines are all RC_LOGD, and the needles in
+        // tools/test-generation-contracts.py were updated in the same change to pin the Debug
+        // spelling with the field order unchanged. `drop above` refers to the drop field of
+        // the `rc diag 1s:` line, which the full tier keeps.
+        RC_LOGD("rc diag 1s lost: acquire/convert/encode drops %u (drop above is queue replacement only)", lost1s);
         m_diagHeadAngMaxDeg = 0.f;
         m_diagHeadLinMaxCmS = 0.f;
         m_diagHeadMoveMaxCm = 0.f;
@@ -570,8 +649,10 @@ void VrStream::LogFrameFlow(int64_t now) {
         const double newestAgeMs = ElapsedPositiveNs(now, motion.newestEnqueuedNs);
         if (rc::ShouldLogMotionDiagnostics(m_config.motionField, hasMailboxActivity,
                                           m_motionDiagStateKnown, m_motionDiagEnabled)) {
-            RC_LOGI("rc motion 1s: enabled %d, encoded %u, fields %llu, attached %llu, missing %llu, expired %llu, "
-                    "evicted %llu, cleared %llu, invalid %llu, pending %llu, oldestAge %.1f ms, newestAge %.1f ms",
+            // Log tier Standard: 1 Hz telemetry is Debug (util_log_filter.h); text/fields unchanged.
+            RC_LOGD("rc motion 1s: enabled %d, encoded %u, fields %llu, attached %llu, missing %llu, expired %llu, "
+                    "evicted %llu, cleared %llu, invalid %llu, pending %llu, oldestAge %.1f ms, newestAge %.1f ms, "
+                    "skipped %llu (pressure %llu, resetGap %llu, idle %llu, stride %llu)",
                     int(m_config.motionField), motionRequests,
                     static_cast<unsigned long long>(motionDelta(&rc::MotionMailboxStats::produced)),
                     static_cast<unsigned long long>(motionDelta(&rc::MotionMailboxStats::hits)),
@@ -580,7 +661,12 @@ void VrStream::LogFrameFlow(int64_t now) {
                     static_cast<unsigned long long>(motionDelta(&rc::MotionMailboxStats::evicted)),
                     static_cast<unsigned long long>(motionDelta(&rc::MotionMailboxStats::cleared)),
                     static_cast<unsigned long long>(motionDelta(&rc::MotionMailboxStats::invalid)),
-                    static_cast<unsigned long long>(motion.pending), oldestAgeMs / 1e6, newestAgeMs / 1e6);
+                    static_cast<unsigned long long>(motion.pending), oldestAgeMs / 1e6, newestAgeMs / 1e6,
+                    static_cast<unsigned long long>(motionDelta(&rc::MotionMailboxStats::skipped)),
+                    static_cast<unsigned long long>(motionDelta(&rc::MotionMailboxStats::skippedPressure)),
+                    static_cast<unsigned long long>(motionDelta(&rc::MotionMailboxStats::resetGap)),
+                    static_cast<unsigned long long>(motionDelta(&rc::MotionMailboxStats::skippedIdle)),
+                    static_cast<unsigned long long>(motionDelta(&rc::MotionMailboxStats::skippedStride)));
         }
         m_motionDiagStateKnown = true;
         m_motionDiagEnabled = m_config.motionField;
@@ -589,21 +675,12 @@ void VrStream::LogFrameFlow(int64_t now) {
         m_cadArrivalSamples = 0; m_cadArrivalMinNs = m_cadArrivalMaxNs = 0;
         m_cadSubmitSamples = 0; m_cadSubmitMinNs = m_cadSubmitMaxNs = 0;
         m_cadSubmitToJobSamples = 0; m_cadSubmitToJobSumNs = m_cadSubmitToJobMaxNs = 0;
-        // ROUND19 T1: sparse slow-frame trace, only under pressure, at most 8 per window.
+        // ROUND19 T1 + P0-5: sparse slow-frame trace, only under pressure, at most 8 per window.
+        // Leading "slow-frames seq=... enc=... ms" stays byte-for-byte compatible; per-stage
+        // microsecond breakdown and slot/picType for top3 slowest frames are appended at the end.
         if ((s.droppedFps > 0.0 || (periodMs > 0 && p95 > periodMs)) && !frames.empty()) {
-            std::vector<std::pair<uint32_t, double>> worst(frames);
-            std::sort(worst.begin(), worst.end(),
-                      [](const auto& a, const auto& b) { return a.second > b.second; });
-            if (worst.size() > 8) worst.resize(8);
-            std::string seqs, encs;
-            char part[48];
-            for (auto& f : worst) {
-                snprintf(part, sizeof(part), "%s%u", seqs.empty() ? "" : ",", f.first);
-                seqs += part;
-                snprintf(part, sizeof(part), "%s%.1f", encs.empty() ? "" : ",", f.second);
-                encs += part;
-            }
-            RC_LOGI("slow-frames seq=%s enc=%s ms", seqs.c_str(), encs.c_str());
+            const std::string line = FormatSlowFramesDiag(frames);
+            RC_LOGI("%s", line.c_str());
         }
     }
 
@@ -641,16 +718,20 @@ void VrStream::LogFrameFlow(int64_t now) {
         RC_LOGI("VR stale flush: %u frame(s) dropped past their display moment in this 10 s window", staleDrops);
 }
 
-void VrStream::WaitForMotionField(uint64_t frameIndex, uint64_t headsetTargetNs) {
+void VrStream::WaitForMotionField(uint64_t frameIndex, uint64_t headsetTargetNs, double encodeMs) {
     if (!frameIndex || !headsetTargetNs || m_motionResults.HasTimestamp(frameIndex, headsetTargetNs)) return;
     if (!m_motionHasPendingRead.load(std::memory_order_acquire)) return;
+    const bool jobPending = m_jobSinceNs.load(std::memory_order_relaxed) != 0;
+    const double budgetMs = rc::MotionReadbackWaitBudgetMs(m_config.fps, encodeMs, jobPending);
+    if (budgetMs <= 0.0) return;
     m_motionWaiters.fetch_add(1, std::memory_order_acq_rel);
     if (m_motionWakeEvent) SetEvent(m_motionWakeEvent);
     {
         std::unique_lock lock(m_motionSyncMutex);
-        m_motionSyncCv.wait_for(lock, std::chrono::milliseconds(5), [&] {
+        m_motionSyncCv.wait_for(lock, std::chrono::microseconds(static_cast<int64_t>(budgetMs * 1000.0)), [&] {
             return !m_running || m_motionResults.HasTimestamp(frameIndex, headsetTargetNs) ||
-                   !m_motionHasPendingRead.load(std::memory_order_acquire);
+                   !m_motionHasPendingRead.load(std::memory_order_acquire) ||
+                   m_jobSinceNs.load(std::memory_order_relaxed) != 0;
         });
     }
     m_motionWaiters.fetch_sub(1, std::memory_order_acq_rel);
@@ -697,16 +778,37 @@ int64_t VrStream::WaitForEncoder(int64_t convertAvgNs, const std::function<bool(
     // at the rate the encoder keeps up with, not frames that would be thrown away.
     const int64_t readyAt = m_encodeStartNs + m_encodeAvgNs - convertAvgNs - 1'000'000;
     const int64_t sleepUntil = std::min(readyAt, rc::NowNs() + 20'000'000);
+    bool useTimer = m_holdTimer.Valid();
     while (m_running) {
         {
             std::lock_guard lock(m_jobMutex);
             if (!m_encoding) break;  // encoder finished early: feed it immediately instead of oversleeping
         }
+        const int64_t floorNs = useTimer ? 300'000 : 1'000'000;
         const int64_t remainingNs = sleepUntil - rc::NowNs();
-        if (remainingNs < 1'000'000) break;
+        if (remainingNs < floorNs) break;
         const bool morePending = pollMotion && pollMotion();
         const int64_t remAfterNs = sleepUntil - rc::NowNs();
-        if (remAfterNs < 1'000'000) break;
+        if (remAfterNs < floorNs) break;
+        if (useTimer) {
+            const int64_t wakeTargetNs = morePending ? std::min(sleepUntil, rc::NowNs() + 1'000'000) : sleepUntil;
+            const int64_t waitNs = wakeTargetNs - rc::NowNs();
+            if (waitNs <= 300'000) {
+                while (m_running && rc::NowNs() < wakeTargetNs) YieldProcessor();
+                continue;
+            }
+            if (m_holdTimer.ArmRelativeNs(waitNs - 300'000)) {
+                const DWORD timeoutMs = DWORD(waitNs / 1'000'000) + 2u;
+                if (m_motionWakeEvent) {
+                    HANDLE handles[2] = {m_holdTimer.Handle(), m_motionWakeEvent};
+                    WaitForMultipleObjects(2, handles, FALSE, timeoutMs);
+                } else {
+                    WaitForSingleObject(m_holdTimer.Handle(), timeoutMs);
+                }
+                continue;
+            }
+            useTimer = false;  // arm failed: fall back to the coarse event wait for the rest of this hold
+        }
         const DWORD sleepMs = DWORD(morePending ? 1 : int(remAfterNs / 1'000'000));
         if (m_motionWakeEvent)
             WaitForSingleObject(m_motionWakeEvent, sleepMs);
@@ -1083,7 +1185,7 @@ void VrStream::Run() {
                 const uint32_t baseH = foveated ? m_config.foveatedEyeHeight : srcHeight;
                 // ROUND18 L2-FIX2: same helper as the foveation/coded-size metadata,
                 // so what we tell the headset is byte-for-byte what the encoder sees.
-                encWidth = rc::ScaledEncodeSize(baseW, m_config.encodeScale);
+                encWidth = std::max<uint32_t>(4u, rc::ScaledEncodeSize(baseW, m_config.encodeScale) & ~3u);
                 encHeight = rc::ScaledEncodeSize(baseH, m_config.encodeScale);
             }
             m_statSrcW.store(srcWidth, std::memory_order_relaxed);
@@ -1123,7 +1225,9 @@ void VrStream::Run() {
             }
             bool ok = true;
             ++converterGen;
-            for (auto& c : converters) ok = ok && c.Init(device, encWidth, encHeight, m_config.tenBit, true);
+            const bool amdChromaLeftAligned = m_bridge && m_bridge->VendorId() == 0x1002;
+            for (auto& c : converters)
+                ok = ok && c.Init(device, encWidth, encHeight, m_config.tenBit, true, amdChromaLeftAligned);
             if (!ok) {
                 const HRESULT remHr = device->GetDeviceRemovedReason();
                 if (FAILED(remHr)) RC_LOGE("VR color converter init: D3D11 device removed (0x%08lX)", static_cast<unsigned long>(remHr));
@@ -1232,12 +1336,14 @@ void VrStream::Run() {
             continue;
         }
 
+        bool motionResetGap = false;
         // A delayed field must stay per-frame; only the deliberate half-rate skip may span two.
         if (asyncMotion && motionReady && lastMotionFrameIndex &&
             rc::ShouldResetMotionPrevious(fs.frameIndex, lastMotionFrameIndex, motionSkipPending)) {
             motion.ResetPrevious();
             m_motionGridPrev.clear();
             lastMotionFrameIndex = 0;
+            motionResetGap = true;
         }
         motionSkipPending = false;
 
@@ -1251,6 +1357,13 @@ void VrStream::Run() {
         const int64_t convertStart = rc::NowNs();
         float foveaStart[2][2] = {};
         if (foveated) PlaceFovea(fs.fovTan, srcWidth / 2, srcHeight, encWidth / 2, encHeight, foveaStart);
+        // QP-only foveation (PC foveatedEncoding QP-map switch on, no geometric squeeze): place
+        // with 1:1 density on this Run() thread so job.foveaStart follows the live arbitrated
+        // gaze (and PlaceFovea's hold + 200 ms smoothstep recenter on FallbackCenter). Never
+        // touches coded sizes, m_config.foveaSize or job.foveated / foveation metadata.
+        if (!foveated && m_config.foveated) {
+            PlaceFovea(fs.fovTan, srcWidth / 2, srcHeight, srcWidth / 2, srcHeight, foveaStart);
+        }
         const bool converted =
             converter && (foveated ? foveator.Squeeze(ctx.Get(), tex, foveaStart) && converter->Convert(ctx.Get(), foveator.Output())
                                    : converter->Convert(ctx.Get(), tex));
@@ -1258,6 +1371,7 @@ void VrStream::Run() {
         // A delayed field keeps the source interval it measured, including a half-rate two-frame gap.
         uint64_t motionIntervalNs = 0;
         bool motionQueued = false;
+        rc::MotionSkipReason motionSkipReason = rc::MotionSkipReason::None;
         const double liveGameFps = m_lastGameFps.load(std::memory_order_relaxed);
         const double motionPressureFps = rc::EffectiveMotionPressureFps(m_config.fps, liveGameFps);
         const bool skipMotionForPressure = motionReady && rc::ShouldSkipMotionForGpuPressure(
@@ -1270,11 +1384,15 @@ void VrStream::Run() {
             lastMotionFrameIndex = 0;
             m_motionGridPrev.clear();
             motionStrideOrdinal = 0;
+            motionSkipReason = skipMotionForPressure ? rc::MotionSkipReason::Pressure : rc::MotionSkipReason::Idle;
         }
         const bool skipMotionForStride =
             converted && motionReady && !skipMotionForPressure && !skipMotionForIdle && motionStride > 1u &&
             rc::ShouldSkipMotionByStride(motionStride, motionStrideOrdinal++);
-        if (skipMotionForStride && asyncMotion) motionSkipPending = true;
+        if (skipMotionForStride) {
+            if (asyncMotion) motionSkipPending = true;
+            motionSkipReason = rc::MotionSkipReason::Stride;
+        }
         if (converted && motionReady && !skipMotionForPressure && !skipMotionForIdle && !skipMotionForStride) {
             // Hand the GPU the YUV conversion first so NVENC/AMF/MFT can start right after
             // job handoff instead of waiting behind the 6 motion-estimation compute passes.
@@ -1292,6 +1410,7 @@ void VrStream::Run() {
                 device->CreateShaderResourceView(tex, &sd, &view);
             }
             if (view) {
+                const bool hadPrevious = lastMotionFrameIndex != 0;
                 float turn[9];
                 HeadTurn(motionPose, fs.renderPose, turn);
                 motionIntervalNs = rc::ResolveMotionIntervalNs(fs.headsetTargetNs, motionPreviousTimestamp,
@@ -1303,6 +1422,8 @@ void VrStream::Run() {
                         WarnEvery5s("VR motion readback unavailable");
                     else
                         motionQueued = true;
+                } else if (!motionValid && (motionResetGap || !hadPrevious)) {
+                    motionSkipReason = rc::MotionSkipReason::ResetGap;
                 }
                 motionPose = fs.renderPose;
                 lastMotionFrameIndex = fs.frameIndex;
@@ -1310,6 +1431,12 @@ void VrStream::Run() {
                 motionPrevSubmitNs = fs.submitPcNs;
                 if (motionIntervalNs) motionLastIntervalNs = motionIntervalNs;
             }
+        }
+        if (converted && asyncMotion && !motionQueued) {
+            if (motionSkipReason == rc::MotionSkipReason::None) {
+                motionSkipReason = motionResetGap ? rc::MotionSkipReason::ResetGap : rc::MotionSkipReason::Other;
+            }
+            m_motionResults.MarkSkipped(fs.frameIndex, motionSkipReason);
         }
         // The encoder is on another thread: hand the GPU the conversion (or trailing motion work) now,
         // before releasing the keyed mutex back to the SteamVR driver.
@@ -1430,6 +1557,10 @@ void VrStream::Run() {
                 m_jobSinceNs.store(jobEnterNs, std::memory_order_relaxed);
             }
             m_jobReady.notify_one();
+            if (m_motionWaiters.load(std::memory_order_acquire) > 0) {
+                std::lock_guard lock(m_motionSyncMutex);
+                m_motionSyncCv.notify_all();
+            }
         };
         if (EarlyJobHandoff()) {
             publishJob();
@@ -1482,6 +1613,26 @@ void VrStream::RunEncoder() {
         std::call_once(logged, [hr] { RC_LOGI("VR: GPU priority for encoding %s", SUCCEEDED(hr) ? "raised" : "unchanged (refused)"); });
     }
     std::unique_ptr<VideoEncoder> encoder;
+    auto destroyEncoderGuarded = [&] {
+        if (!encoder) return;
+        std::unique_lock<std::timed_mutex> d3dGate(m_bridge->DeviceGate(), std::defer_lock);
+        int64_t shutdownWaitStartNs = 0;
+        bool warned = false;
+        while (!d3dGate.owns_lock()) {
+            if (d3dGate.try_lock() || d3dGate.try_lock_for(std::chrono::milliseconds(kVrDeviceGateBudgetMs))) break;
+            if (!m_running) {
+                const int64_t nowNs = rc::NowNs();
+                if (shutdownWaitStartNs == 0) shutdownWaitStartNs = nowNs;
+                constexpr int64_t kWarnAfterNs = 10LL * int64_t(kVrDeviceGateBudgetMs) * 1'000'000LL;
+                if (!warned && nowNs - shutdownWaitStartNs >= kWarnAfterNs) {
+                    warned = true;
+                    RC_LOGW("VR: waiting over %lld ms for device gate during encoder teardown",
+                            static_cast<long long>(kWarnAfterNs / 1'000'000LL));
+                }
+            }
+        }
+        encoder.reset();
+    };
     uint32_t encWidth = 0, encHeight = 0;
     uint32_t srcW = 0, srcH = 0;
     DXGI_FORMAT encFormat = DXGI_FORMAT_UNKNOWN;
@@ -1489,11 +1640,19 @@ void VrStream::RunEncoder() {
     uint32_t appliedKbps = 0;
     rc::StreamProfile appliedProfile = rc::StreamProfile::Balanced;
     int64_t profileAttemptNs = 0;
-    int appliedPreset = 0;
+    // AUTO dynamic governor (rc/stream_governor.h): live QP-floor override / rate gate
+    // state applied to this encoder. A fresh encoder starts at the rung defaults; a
+    // SetProfile handoff resets the floor override, same as a rebuild above.
+    uint32_t appliedQpFloorOverride = 0;
+    int64_t qpFloorAttemptNs = 0;
+    uint32_t refusedQpFloor = 0xFFFFFFFFu;
+    bool rateGateApplied = false;
+    int appliedPreset = (m_config.initialPreset >= 1 && m_config.initialPreset <= 7) ? m_config.initialPreset : 0;
     int64_t presetWindowStartNs = 0;
     std::vector<double> presetEncodeMs;
     presetEncodeMs.reserve(2048);
     rcs::PresetLatencyGate presetLatencyGate;
+    rcs::EncodeAvgEstimator encodeAvgEstimator;
     EncodedFrame out;
     std::vector<uint8_t> frameMeta;
     // MF encoders with a 1-2 frame pipeline emit startup priming outputs whose pixels come
@@ -1536,15 +1695,10 @@ void VrStream::RunEncoder() {
         }
         m_jobTaken.notify_one();
         if (!job.yuv) {
-            std::unique_lock<std::timed_mutex> d3dGate(m_bridge->DeviceGate(), std::defer_lock);
-            while (!d3dGate.owns_lock()) {
-                if (d3dGate.try_lock()) break;
-                if (d3dGate.try_lock_for(std::chrono::milliseconds(kVrDeviceGateBudgetMs))) break;
-            }
             nextEncodeSeq = 0;
             pendingMeta.clear();
             firstJobMeta.reset();
-            encoder.reset();
+            destroyEncoderGuarded();
             encWidth = 0;
             encHeight = 0;
             srcW = 0;
@@ -1564,10 +1718,12 @@ void VrStream::RunEncoder() {
         std::unique_lock<std::timed_mutex> d3dGate(m_bridge->DeviceGate(), std::defer_lock);
         if (!d3dGate.try_lock() && !d3dGate.try_lock_for(std::chrono::milliseconds(kVrDeviceGateBudgetMs))) {
             WarnEvery5s("VR frame dropped: the capture thread kept the graphics device for over 100 ms");
+            NoteVrEncoderGateTimeout(rc::NowNs());
             std::lock_guard lock(m_jobMutex);
             m_encoding = nullptr;
             continue;
         }
+        rcs::ResetVrEncoderGateTimeout(m_encGateBlockedSinceNs, m_encGateBlockedCount);
         // A62: the NVENC backend caches nvEncRegisterResource per input texture pointer.
         // Those registrations live exactly as long as the converter outputs do, so the
         // encoder must be rebuilt whenever the converters were rebuilt - and they are
@@ -1600,8 +1756,10 @@ void VrStream::RunEncoder() {
             ec.sliceCount = (m_config.sliceCount > 1 && ec.bitrateKbps >= 40000) ? m_config.sliceCount : 1;
             ec.cappedVbr = m_config.cappedVbr;
             ec.fillMode = m_config.fillMode;
+            ec.maxFrameKb = m_config.maxFrameKb;
             if (appliedPreset > 0) ec.preset = appliedPreset;
             // Release the previous NVENC session and its registered D3D11 resources before opening a new one.
+            m_encoderSelfHealRequested.store(false, std::memory_order_relaxed);
             nextEncodeSeq = 0;
             pendingMeta.clear();
             firstJobMeta.reset();
@@ -1613,6 +1771,8 @@ void VrStream::RunEncoder() {
                         CodecName(ec.codec), ec.tenBit ? " 10-bit" : "", ec.width, ec.height, ec.fps, appliedPreset);
             }
             presetLatencyGate = rcs::PresetLatencyGate{};
+            encodeAvgEstimator.Reset();
+            m_encodeAvgNs.store(0, std::memory_order_relaxed);
             presetEncodeMs.clear();
             presetWindowStartNs = 0;
             // The stats path reads these from any thread; the encoder is local to
@@ -1621,6 +1781,11 @@ void VrStream::RunEncoder() {
             m_statEncH.store(ec.height, std::memory_order_relaxed);
             appliedKbps = ec.bitrateKbps;
             appliedProfile = liveProfile;
+            if (encoder) m_pendingProfile.store(int(liveProfile), std::memory_order_relaxed);
+            appliedQpFloorOverride = 0;
+            refusedQpFloor = 0xFFFFFFFFu;
+            qpFloorAttemptNs = 0;
+            rateGateApplied = false;
             m_sender.RequestKeyframe();
             if (!encoder) {
                 const HRESULT remHr = device->GetDeviceRemovedReason();
@@ -1640,10 +1805,29 @@ void VrStream::RunEncoder() {
             profileAttemptNs = profileNow;
             if (encoder->SetProfile(liveProfile)) {
                 appliedProfile = liveProfile;
+                appliedQpFloorOverride = 0;
+                m_pendingProfile.store(int(liveProfile), std::memory_order_relaxed);
             } else {
                 const auto q = rc::ProfileParams(liveProfile);
                 RC_LOGW("VR: encoder refused profile rung %d (QP floor %u, VBV %u%%); keeping the old profile, no rebuild",
                         m_liveProfile.load(std::memory_order_relaxed), q.minQp, q.vbvFramesPercent);
+            }
+        }
+
+        // AUTO dynamic governor (rc/stream_governor.h): the session thread publishes the
+        // QP-floor override and the rate gate through atomics; they land on the live
+        // encoder here, retried at most once a second like the rung handoff.
+        const bool wantRateGate = m_rateGateOpen.load(std::memory_order_relaxed);
+        if (wantRateGate != rateGateApplied && encoder->SetRateGate(wantRateGate)) rateGateApplied = wantRateGate;
+        const uint32_t wantQpFloor = m_qpFloorOverride.load(std::memory_order_relaxed);
+        if (wantQpFloor != appliedQpFloorOverride && (!qpFloorAttemptNs || profileNow - qpFloorAttemptNs >= 1'000'000'000LL)) {
+            qpFloorAttemptNs = profileNow;
+            if (encoder->SetQpFloor(wantQpFloor)) {
+                appliedQpFloorOverride = wantQpFloor;
+                refusedQpFloor = 0xFFFFFFFFu;
+            } else if (refusedQpFloor != wantQpFloor) {
+                refusedQpFloor = wantQpFloor;
+                RC_LOGW("VR: encoder refused dynamic QP floor %u; keeping the rung default floor", wantQpFloor);
             }
         }
 
@@ -1674,12 +1858,59 @@ void VrStream::RunEncoder() {
                                        : 1.0f;
             encoder->SetDynamicFoveation(job.foveaStart, F, densityX, densityY, appliedKbps);
         } else if (m_config.foveated) {
-            encoder->SetFoveation(job.fovTan);
+            // QP-only foveation on an unsqueezed frame: job.foveaStart is 1:1 UV placed on
+            // Run(), so density 1.0 maps [a, a + F] straight to encoded UV. NVENC takes
+            // pic.qpDeltaMap = m_qpMap.data() per frame (no reconfigure/IDR/rebuild) and AMF
+            // uploads the matching ROI surface; MF's default SetDynamicFoveation is a no-op.
+            encoder->SetDynamicFoveation(job.foveaStart, m_config.foveaSize, 1.0f, 1.0f, appliedKbps);
         }
         const bool keyframe = m_sender.BeginFrame(*encoder);
         const int64_t encStart = rc::NowNs();
         const bool selfHeal = m_encoderSelfHealRequested.exchange(false, std::memory_order_acq_rel);
+        auto makePendingEncoded = [&](int64_t encodeEndNs) {
+            PendingEncoded pending;
+            rc::VrFrameMetadata meta{};
+            meta.trackingTimestampNs = job.headsetTargetNs;
+            std::memcpy(meta.renderPose.orientation, job.renderOrientation, sizeof(job.renderOrientation));
+            std::memcpy(meta.renderPose.position, job.renderPosition, sizeof(job.renderPosition));
+            std::memcpy(meta.fovTan, job.fovTan, sizeof(job.fovTan));
+            meta.ipd = shared->config.ipd;
+            meta.eyeWidth = job.srcWidth / 2;
+            meta.eyeHeight = job.srcHeight;
+            meta.pcSubmitNs = job.submitPcNs;
+            meta.pcEncodeStartNs = encStart;
+            meta.pcEncodeEndNs = encodeEndNs;
+            pending.meta.assign(reinterpret_cast<const uint8_t*>(&meta),
+                                reinterpret_cast<const uint8_t*>(&meta) + sizeof(meta));
+            if (job.foveated) {
+                rc::VrFoveationMetadata fm{};
+                std::memcpy(fm.foveaStart, job.foveaStart, sizeof(fm.foveaStart));
+                pending.meta.insert(pending.meta.end(), reinterpret_cast<const uint8_t*>(&fm),
+                                    reinterpret_cast<const uint8_t*>(&fm) + sizeof(fm));
+            }
+            pending.frameIndex = job.frameIndex;
+            pending.headsetTargetNs = job.headsetTargetNs;
+            pending.motionQueued = job.motionQueued;
+            pending.predictedDisplayPcNs = job.predictedDisplayPcNs;
+            pending.predictedDisplayExact = job.predictedDisplayExact;
+            pending.predictedDisplayClockValid = job.predictedDisplayClockValid;
+            pending.predictedDisplayTrackHit = job.predictedDisplayTrackHit;
+            pending.submitToJobNs = job.submitToJobNs;
+            pending.lockWaitNs = job.lockWaitNs;
+            pending.holdNs = job.holdNs;
+            pending.convertBlockNs = job.convertBlockNs;
+            pending.motionReadNs = job.motionReadNs;
+            return pending;
+        };
         if (selfHeal || !encoder->Encode(job.yuv.Get(), keyframe, out)) {
+            if (!selfHeal && encoder->LastEncodeNeededMoreInput()) {
+                // Keep encodeSeq and pendingMeta aligned with the encoder's internal frame counter.
+                PendingEncoded pending = makePendingEncoded(rc::NowNs());
+                pending.encodeSeq = nextEncodeSeq++;
+                pendingMeta.push_back(std::move(pending));
+                if (!firstJobMeta.has_value()) firstJobMeta = pendingMeta.back();
+                continue;
+            }
             if (selfHeal) {
                 RC_LOGW("VR encode: self-healing encoder after prolonged device-gate stall");
             } else {
@@ -1696,15 +1927,16 @@ void VrStream::RunEncoder() {
         }
         const int64_t encEnd = rc::NowNs();
         const bool recovery = m_sender.TakeRecovery();
+        int presetToPersist = 0;
         m_flowEncoded++;
         m_diagEncoded.fetch_add(1, std::memory_order_relaxed);
         m_statQp.store(encoder->AverageQp(), std::memory_order_relaxed);
         m_flowEncodeNs += encEnd - encStart;
-        const int64_t encodeAvg = m_encodeAvgNs;
-        m_encodeAvgNs = encodeAvg ? (encodeAvg * 7 + (encEnd - encStart)) / 8 : encEnd - encStart;
+        m_encodeAvgNs = encodeAvgEstimator.Observe(encEnd - encStart);
 
         if (std::strcmp(encoder->Name(), "NVENC") == 0) {
             if (!presetWindowStartNs) presetWindowStartNs = encStart;
+            // Use full wall encode time so blocking driver time inside nvEncEncodePicture is counted.
             presetEncodeMs.push_back(rc::NsToMs(encEnd - encStart));
             if (encEnd - presetWindowStartNs >= 5'000'000'000LL) {
                 const double p50Ms = rcs::Median(presetEncodeMs);
@@ -1715,6 +1947,7 @@ void VrStream::RunEncoder() {
                             appliedPreset, next);
                     if (!encoder->LowerPreset()) {
                         RC_LOGW("VR: NVENC preset reconfiguration refused; rebuilding encoder once at P%d", next);
+                        presetToPersist = next;
                         appliedPreset = next;
                         nextEncodeSeq = 0;
                         pendingMeta.clear();
@@ -1723,6 +1956,7 @@ void VrStream::RunEncoder() {
                         presetEncodeMs.clear();
                         presetWindowStartNs = 0;
                     } else {
+                        presetToPersist = next;
                         appliedPreset = next;
                         presetEncodeMs.clear();
                         presetWindowStartNs = encEnd;
@@ -1736,6 +1970,11 @@ void VrStream::RunEncoder() {
         // Encode and any NVENC rebuild are done. Release the device before packet send
         // so the next capture can acquire; holding it across send stalled AcquireSync.
         d3dGate.unlock();
+
+        if (presetToPersist > 0) {
+            // Disk I/O for the learned preset happens outside the device gate so capture never blocks on it.
+            rcs::SaveCachedNvencPreset(DataDir() / L"nvenc_preset_cache.json", m_config.presetCacheKey, presetToPersist);
+        }
 
         PendingEncoded encoded;
         {
@@ -1792,10 +2031,10 @@ void VrStream::RunEncoder() {
         }
         frameMeta = std::move(matched.meta);
         if (m_config.motionField && matched.motionQueued && !SkipMotionWait())
-            WaitForMotionField(matched.frameIndex, matched.headsetTargetNs);
+            WaitForMotionField(matched.frameIndex, matched.headsetTargetNs, rc::NsToMs(encEnd - encStart));
         bool motionRejectedOversize = false;
         rc::AttachMotionField(m_config.motionField, m_motionResults, matched.frameIndex, matched.headsetTargetNs,
-                              frameMeta, &motionRejectedOversize);
+                              frameMeta, &motionRejectedOversize, matched.motionQueued);
         if (motionRejectedOversize)
             WarnEvery5s("VR motion field omitted: metadata exceeds the uint16 wire limit");
         m_diagMotionRequests.fetch_add(1, std::memory_order_release);
@@ -1824,7 +2063,7 @@ void VrStream::RunEncoder() {
             std::unique_lock lock(m_sendMutex);
             m_sendCv.wait(lock, [this] { return !m_running || !m_send; });
             if (!m_running) break;
-            send.sendWaitNs = rc::NowNs() - sendWaitStart;
+            send.sendWaitNs = std::max<int64_t>(0, rc::NowNs() - sendWaitStart);
             const uint32_t idx = uint32_t(m_diagSendWaitIdx.fetch_add(1, std::memory_order_relaxed) % kDiagRing);
             m_diagSendWaitUs[idx].store(uint32_t(send.sendWaitNs / 1000), std::memory_order_relaxed);
             m_diagSendWaitCount.fetch_add(1, std::memory_order_relaxed);
@@ -1832,12 +2071,20 @@ void VrStream::RunEncoder() {
             out.data = std::move(m_spareBitstream);
             frameMeta = std::move(m_spareMeta);
             out.data.clear();
+            out.mapUs = 0;
+            out.submitUs = 0;
+            out.lockUs = 0;
+            out.otherUs = 0;
+            out.inputBufferIndex = 0;
+            out.outputBufferIndex = 0;
+            out.picType = 0;
             frameMeta.clear();
             // A79 phase M: stamp the send-slot entry moment at the slot's only fill point.
             m_sendSinceNs.store(rc::NowNs(), std::memory_order_relaxed);
         }
         m_sendCv.notify_all();
     }
+    destroyEncoderGuarded();
     {
         std::lock_guard lock(m_jobMutex);
         m_encoding = nullptr;
@@ -1849,8 +2096,12 @@ void VrStream::RunSender() {
     DWORD taskIndex = 0;
     HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIndex);
     if (mmcss) AvSetMmThreadPriority(mmcss, AVRT_PRIORITY_HIGH);
+    const auto encLife = FindEncoderLifetime(this);
     bool firstSent = false;
     int64_t socketRefusedProbeUntilNs = 0;
+    // AUTO loop C: the queue brake line override applied to this sender. 0 = the rung's
+    // own targetQueueMs; tracked here so the guard is only reconfigured when it moves.
+    double appliedQueueTargetMs = 0.0;
     while (m_running) {
         // A87/A99: VideoSender::m_guard is not locked, so the tier's new queue-brake
         // line is installed here on the sender's own thread. The encoder thread reads
@@ -1862,6 +2113,16 @@ void VrStream::RunSender() {
             // line confirms the sender actually consumed the queued brake change.
             RC_LOGI("VR: queue brake retargeted in place to rung %d (target %.0f ms, no stream rebuild)",
                     pendingProfile, rc::ProfileParams(rc::ProfileFromId(pendingProfile)).targetQueueMs);
+        }
+        // AUTO loop C: the queue brake line follows the device's idle queue (dynamic
+        // targetQueueMs). 0 = back to the rung's own target; applied on the sender thread
+        // because the guard config is not thread-safe.
+        const double wantQueueTargetMs = m_queueTargetOverrideMs.load(std::memory_order_relaxed);
+        if (std::fabs(wantQueueTargetMs - appliedQueueTargetMs) > 1e-6) {
+            appliedQueueTargetMs = wantQueueTargetMs;
+            m_sender.SetTargetQueueMsOverride(wantQueueTargetMs);
+            RC_LOGI("VR: queue brake line retargeted in place to %.1f ms (dynamic, %s, no stream rebuild)",
+                    wantQueueTargetMs, wantQueueTargetMs > 0.0 ? "device idle queue + rung headroom" : "rung default");
         }
         SendJob send;
         {
@@ -1987,6 +2248,16 @@ void VrStream::RunSender() {
             }
             continue;
         }
+        // P0-4: rebase wire encode timestamps to the actual wire-dispatch moment right before
+        // Send(), separating WaitForMotionField/sendWait/sendBacklog from HMD downlink and
+        // DelayTracker queueDelayMs while preserving encode duration and pcSubmitNs.
+        if (send.meta.size() >= sizeof(rc::VrFrameMetadata)) {
+            rc::VrFrameMetadata wireMeta{};
+            std::memcpy(&wireMeta, send.meta.data(), sizeof(wireMeta));
+            rc::RebaseFrameTimestampsForSend(wireMeta.pcEncodeStartNs, wireMeta.pcEncodeEndNs,
+                                             rc::NowNs(), m_sender.SendBacklogNs());
+            std::memcpy(send.meta.data(), &wireMeta, sizeof(wireMeta));
+        }
         if (!m_sender.Send(send.frame, send.meta.data(), uint16_t(send.meta.size()), send.flags, send.encodeMs, send.recovery)) {
             const SendFailureKind fail = m_sender.LastSendFailure();
             if (fail == SendFailureKind::Stopping) break;
@@ -2013,6 +2284,15 @@ void VrStream::RunSender() {
             const uint32_t idx = uint32_t(m_diagEncIdx.fetch_add(1, std::memory_order_relaxed) % kDiagRing);
             m_diagEncUs[idx].store(uint32_t(send.encodeMs * 1000.0 + 0.5), std::memory_order_relaxed);
             m_diagSeqRing[idx].store(send.frameIndex, std::memory_order_relaxed);
+            if (encLife && encLife->stageRingSize == kDiagRing) {
+                encLife->diagEncMapUs[idx].store(send.frame.mapUs, std::memory_order_relaxed);
+                encLife->diagEncSubUs[idx].store(send.frame.submitUs, std::memory_order_relaxed);
+                encLife->diagEncLockUs[idx].store(send.frame.lockUs, std::memory_order_relaxed);
+                encLife->diagEncOtherUs[idx].store(send.frame.otherUs, std::memory_order_relaxed);
+                encLife->diagEncSlotPic[idx].store(
+                    PackDiagSlotPic(send.frame.inputBufferIndex, send.frame.outputBufferIndex, send.frame.picType),
+                    std::memory_order_relaxed);
+            }
             m_diagEncCount.fetch_add(1, std::memory_order_relaxed);
             // Per-frame boundary-debt sample for the true 1 s debt P99.
             const uint32_t dIdx = uint32_t(m_diagDebtIdx.fetch_add(1, std::memory_order_relaxed) % kDiagRing);
@@ -2026,6 +2306,17 @@ void VrStream::RunSender() {
         }
     }
     if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
+}
+
+void VrStream::NoteVrEncoderGateTimeout(int64_t nowNs) {
+    if (!m_running) return;
+    int64_t blockedMs = 0;
+    if (rcs::NoteVrEncoderGateTimeout(nowNs, m_encGateBlockedSinceNs, m_encSelfHealLastNs, m_encGateBlockedCount,
+                                      &blockedMs)) {
+        RC_LOGW("VR encode: device gate stayed blocked for %lld ms; scheduling encoder self-heal",
+                static_cast<long long>(blockedMs));
+        m_encoderSelfHealRequested.store(true, std::memory_order_release);
+    }
 }
 
 }  // namespace rcs

@@ -57,6 +57,8 @@ func newEnvWith(t *testing.T, tune func(*Config), realLimits bool) *testEnv {
 		s.pollLimiter = NewRateLimiter(1000, time.Minute)
 		s.connectLimiter = NewRateLimiter(1000, time.Minute)
 		s.pcLimiter = NewRateLimiter(1000, time.Minute)
+		s.approveLimiter = NewRateLimiter(1000, time.Minute)
+		s.configLimiter = NewRateLimiter(1000, time.Minute)
 	}
 	ts := httptest.NewServer(s.Routes())
 	t.Cleanup(ts.Close)
@@ -163,9 +165,15 @@ func TestFullFlow(t *testing.T) {
 	login := e.call("POST", "/auth/login", "", map[string]any{"email": "ana@example.com", "password": "hunter2hunter2", "deviceKind": "pc", "deviceId": "pc-1"}, 200)
 	pcToken := login["accessToken"].(string)
 
-	// Refresh rotates the token; the old one stops working.
+	// Refresh rotates the token. Since round 15 (P1-5) the just-rotated token stays
+	// redeemable for a short grace window and returns the SAME new pair, so a lost
+	// response or a duplicate converges instead of signing the device out. A replay
+	// after the window is what gets treated as theft (TestRefreshReuseAfterGrace).
 	ref := e.call("POST", "/auth/refresh", "", map[string]any{"refreshToken": reg["refreshToken"]}, 200)
-	e.call("POST", "/auth/refresh", "", map[string]any{"refreshToken": reg["refreshToken"]}, 401)
+	again := e.call("POST", "/auth/refresh", "", map[string]any{"refreshToken": reg["refreshToken"]}, 200)
+	if again["refreshToken"] != ref["refreshToken"] {
+		t.Fatalf("grace-window retry did not converge on the same pair: %v vs %v", again["refreshToken"], ref["refreshToken"])
+	}
 	if ref["accessToken"] == "" {
 		t.Fatal("missing access token")
 	}
@@ -331,6 +339,22 @@ func TestDeleteAccount(t *testing.T) {
 	e.call("DELETE", "/me", "", map[string]any{"password": "hunter2hunter2"}, 401)
 	e.call("GET", "/me", tok, nil, 200)
 
+	// A PC that is long-polling when the account goes away has to hear "unlinked"
+	// on the presence it is parked on: PushAndDrop queues the final event and
+	// retires the entry under one lock, so the waiter drains it instead of seeing
+	// an empty batch and reading the next 404 as "re-register".
+	type pollRes struct {
+		status int
+		body   map[string]any
+		err    error
+	}
+	parked := make(chan pollRes, 1)
+	go func() {
+		code, body, err := e.callRaw("GET", "/pcs/pc-1/events?wait=5", tok, nil)
+		parked <- pollRes{status: code, body: body, err: err}
+	}()
+	time.Sleep(150 * time.Millisecond)
+
 	e.call("DELETE", "/me", webTok, map[string]any{"password": "hunter2hunter2"}, 200)
 
 	// Everything is gone: sign-in, refresh, and the access token still in hand.
@@ -349,13 +373,29 @@ func TestDeleteAccount(t *testing.T) {
 	}
 
 	// The linked PC is told, and forgets its addresses.
-	evs := e.hub.WaitEvents("pc-1", 0, nil)
-	if len(evs) != 1 || evs[0].Type != "unlinked" {
-		t.Fatalf("expected unlinked event, got %v", evs)
+	var got pollRes
+	select {
+	case got = <-parked:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for the parked PC to hear unlinked")
+	}
+	if got.err != nil {
+		t.Fatalf("events poll failed: %v", got.err)
+	}
+	if got.status != 200 {
+		t.Fatalf("GET /pcs/pc-1/events?wait=5: status %d (want 200): %v", got.status, got.body)
+	}
+	evs, _ := got.body["events"].([]any)
+	if len(evs) != 1 || evs[0].(map[string]any)["type"] != "unlinked" {
+		t.Fatalf("parked PC did not hear unlinked: %v", got.body)
 	}
 	if a := e.hub.LocalAddrs("pc-1"); len(a) != 0 {
 		t.Fatalf("addresses kept: %v", a)
 	}
+	// A PC that was not parked learns it on its next request instead: the device
+	// token no longer resolves, so it is told to sign in again rather than reading
+	// the 404 as "re-register".
+	e.call("GET", "/pcs/pc-1/events", tok, nil, 401)
 
 	if pcs := e.call("GET", "/pcs", other["accessToken"].(string), nil, 200)["pcs"].([]any); len(pcs) != 1 {
 		t.Fatalf("other account's PC affected: %v", pcs)
@@ -532,6 +572,10 @@ func TestChangePasswordRevokesOtherSessions(t *testing.T) {
 	reg := e.call("POST", "/auth/register", "", map[string]any{"email": "ana@example.com", "password": "hunter2hunter2"}, 201)
 	other := e.call("POST", "/auth/login", "", map[string]any{"email": "ana@example.com", "password": "hunter2hunter2", "deviceKind": "headset", "deviceId": "hs-1"}, 200)
 	u, _ := e.store.UserByEmail("ana@example.com")
+	now := time.Now().UTC()
+	if err := e.store.AddHeadset(&Headset{ID: "hs-1", UserID: u.ID, Name: "HS 1", CreatedAt: now, LastSeenAt: now}, maxHeadsetsPerUser); err != nil {
+		t.Fatal(err)
+	}
 	stolen := e.accessToken(u, time.Now().Add(-time.Minute))
 
 	// The session id survives rotation, so this still counts as the same session.
@@ -671,31 +715,70 @@ func TestLimiterStaysBounded(t *testing.T) {
 }
 
 func TestClientIP(t *testing.T) {
-	trusted := &Server{cfg: Config{TrustProxy: true}}
-	direct := &Server{}
-	req := func(headers ...string) *http.Request {
+	// P1-2: X-Forwarded-For is honoured only when the direct TCP peer is inside a
+	// trusted proxy CIDR. Loopback is trusted by default; a configured CIDR extends
+	// that; an untrusted peer's XFF is ignored entirely (no forged-IP rate-limit
+	// bypass), and an empty allowlist trusts nobody.
+	trusted := &Server{trustedProxies: parseTrustedProxies([]string{"10.0.0.0/8"})}
+	def := &Server{trustedProxies: parseTrustedProxies(nil)} // loopback only
+	none := &Server{trustedProxies: nil}                    // trust nobody
+
+	req := func(remote string, headers ...string) *http.Request {
 		r := httptest.NewRequest("GET", "/", nil)
-		r.RemoteAddr = "10.0.0.1:1234"
+		r.RemoteAddr = remote
 		for _, h := range headers {
 			r.Header.Add("X-Forwarded-For", h)
 		}
 		return r
 	}
 	for _, tc := range []struct {
+		name    string
 		s       *Server
+		remote  string
 		headers []string
 		want    string
 	}{
-		{direct, nil, "10.0.0.1"},
-		{direct, []string{"1.2.3.4"}, "10.0.0.1"},
-		{trusted, nil, "10.0.0.1"},
-		{trusted, []string{"6.6.6.6, 1.2.3.4"}, "1.2.3.4"},
-		{trusted, []string{"6.6.6.6", "1.2.3.4"}, "1.2.3.4"}, // a forged first header must not win
+		// Untrusted peer: forged XFF ignored, the peer address is used.
+		{"default untrusted peer", def, "10.0.0.1:1234", []string{"1.2.3.4"}, "10.0.0.1"},
+		{"empty allowlist ignores even loopback", none, "127.0.0.1:1234", []string{"1.2.3.4"}, "127.0.0.1"},
+		// Trusted proxy CIDR: the right-most (proxy-appended) entry wins.
+		{"trusted cidr single header", trusted, "10.0.0.1:1234", []string{"6.6.6.6, 1.2.3.4"}, "1.2.3.4"},
+		{"trusted cidr forged first header", trusted, "10.0.0.1:1234", []string{"6.6.6.6", "1.2.3.4"}, "1.2.3.4"},
+		// Loopback is trusted by default (the shipped Apache-on-loopback deployment).
+		{"loopback trusted by default", def, "127.0.0.1:1234", []string{"6.6.6.6, 9.9.9.9"}, "9.9.9.9"},
+		// A peer outside the configured CIDR is not trusted even when a CIDR is set.
+		{"peer outside configured cidr", trusted, "192.168.1.1:1234", []string{"1.2.3.4"}, "192.168.1.1"},
+		// No XFF: the peer address, trusted or not.
+		{"trusted no xff", trusted, "10.0.0.1:1234", nil, "10.0.0.1"},
+		{"default no xff", def, "127.0.0.1:1234", nil, "127.0.0.1"},
 	} {
-		if got := tc.s.clientIP(req(tc.headers...)); got != tc.want {
-			t.Fatalf("clientIP(%v) = %q, want %q", tc.headers, got, tc.want)
+		if got := tc.s.clientIP(req(tc.remote, tc.headers...)); got != tc.want {
+			t.Fatalf("%s: clientIP(remote=%s, %v) = %q, want %q", tc.name, tc.remote, tc.headers, got, tc.want)
 		}
 	}
+	// peerIsTrustedProxy drives the decision.
+	if !def.peerIsTrustedProxy("127.0.0.1:5555") {
+		t.Fatal("loopback should be trusted by default")
+	}
+	if def.peerIsTrustedProxy("8.8.8.8:5555") {
+		t.Fatal("a public peer must not be trusted by default")
+	}
+	if !trusted.peerIsTrustedProxy("10.1.2.3:5555") {
+		t.Fatal("configured CIDR peer should be trusted")
+	}
+	if none.peerIsTrustedProxy("127.0.0.1:5555") {
+		t.Fatal("empty allowlist must trust nobody")
+	}
+	// Loopback is always in the parsed set, even alongside configured CIDRs.
+	for _, n := range parseTrustedProxies([]string{"10.0.0.0/8"}) {
+		if n.Contains(net.ParseIP("127.0.0.1")) {
+			return // found loopback
+		}
+	}
+	t.Fatal("parseTrustedProxies did not include loopback")
+}
+
+func TestLimitKeyGrouping(t *testing.T) {
 	if limitKey("2001:db8:1:2:aaaa::1") != limitKey("2001:db8:1:2:bbbb::9") {
 		t.Fatal("addresses in one /64 should share a limit")
 	}
@@ -740,10 +823,7 @@ func TestLoginBackoff(t *testing.T) {
 
 	// It wears off, and a successful sign-in clears the count.
 	expire := func() {
-		b := e.s.loginBackoff
-		b.mu.Lock()
-		b.fails[backoffKey("ana@example.com")].until = time.Time{}
-		b.mu.Unlock()
+		e.s.loginBackoff.expireAllForTest("ana@example.com")
 	}
 	expire()
 	if c, _, _ := login("ana@example.com", "hunter2hunter2"); c != 200 {
@@ -755,12 +835,13 @@ func TestLoginBackoff(t *testing.T) {
 		}
 	}
 
-	// A failure right after a long block extends it, up to the maximum.
+	// A failure right after a long block extends it, up to the maximum. All from one
+	// source, so this exercises the per-(email, source) escalation (P1-3).
 	b := NewLoginBackoff()
 	var longest time.Duration
 	for i := 0; i < loginFreeAttempts+12; i++ {
-		b.Fail("x@example.com")
-		if w := b.Wait("x@example.com"); w > longest {
+		b.Fail("x@example.com", "1.2.3.4")
+		if w := b.Wait("x@example.com", "1.2.3.4"); w > longest {
 			longest = w
 		}
 	}
@@ -882,7 +963,12 @@ func TestEmailValidation(t *testing.T) {
 func TestNameLengthsBounded(t *testing.T) {
 	e := newEnv(t)
 	long := strings.Repeat("é", 500)
-	reg := e.call("POST", "/auth/register", "", map[string]any{"email": strings.Repeat("a", 100) + "@example.com", "password": "hunter2hunter2", "deviceId": long, "deviceName": long}, 201)
+	// r33 P3: register now validates the deviceId charset, so the oversized-id
+	// fixture must use an otherwise-legal id; illegal characters are rejected (400).
+	if res := e.call("POST", "/auth/register", "", map[string]any{"email": "idchars@example.com", "password": "hunter2hunter2", "deviceId": long}, 400); res["error"] != "invalid_device_id" {
+		t.Fatalf("non-ASCII deviceId: unexpected %v", res)
+	}
+	reg := e.call("POST", "/auth/register", "", map[string]any{"email": strings.Repeat("a", 100) + "@example.com", "password": "hunter2hunter2", "deviceId": strings.Repeat("x", 500), "deviceName": long}, 201)
 	user := reg["user"].(map[string]any)
 	if n := utf8.RuneCountInString(user["name"].(string)); n > 64 {
 		t.Fatalf("default name has %d characters", n)
@@ -1139,27 +1225,30 @@ func TestForwardedForWarning(t *testing.T) {
 	var logged bytes.Buffer
 	defer log.SetOutput(log.Writer())
 	log.SetOutput(&logged)
-	const warning = "-trust-proxy is off"
+	const warning = "not a trusted proxy"
 
-	send := func(e *testEnv, forwarded string) {
-		req, _ := http.NewRequest("GET", e.srv.URL+"/api/v1/health", nil)
+	// call runs one request through securityHeaders with a loopback peer, using a
+	// recorder (no server goroutine, so no data race on the Server fields).
+	call := func(s *Server, forwarded string) {
+		r := httptest.NewRequest("GET", "/api/v1/health", nil)
+		r.RemoteAddr = "127.0.0.1:5555"
 		if forwarded != "" {
-			req.Header.Set("X-Forwarded-For", forwarded)
+			r.Header.Set("X-Forwarded-For", forwarded)
 		}
-		res, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		res.Body.Close()
+		s.securityHeaders(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(200)
+		})).ServeHTTP(httptest.NewRecorder(), r)
 	}
 
-	e := newEnv(t)
-	send(e, "")
+	// A server that trusts no proxy: any X-Forwarded-For is ignored and the operator
+	// is told once (P1-2). The client-supplied value is never logged.
+	none := &Server{trustedProxies: nil}
+	call(none, "")
 	if strings.Contains(logged.String(), warning) {
 		t.Fatal("warned without the header")
 	}
-	send(e, "1.2.3.4")
-	send(e, "<forged>")
+	call(none, "1.2.3.4")
+	call(none, "<forged>")
 	if n := strings.Count(logged.String(), warning); n != 1 {
 		t.Fatalf("warned %d times: %s", n, logged.String())
 	}
@@ -1167,10 +1256,12 @@ func TestForwardedForWarning(t *testing.T) {
 		t.Fatalf("logged a client-supplied value: %s", logged.String())
 	}
 
+	// Default (loopback trusted): the loopback peer IS a trusted proxy, so the header
+	// is honoured and there is nothing to warn about.
 	logged.Reset()
-	send(newEnvWith(t, func(c *Config) { c.TrustProxy = true }, false), "1.2.3.4")
+	call(&Server{trustedProxies: parseTrustedProxies(nil)}, "1.2.3.4")
 	if strings.Contains(logged.String(), warning) {
-		t.Fatal("warned with -trust-proxy on")
+		t.Fatal("warned when the peer is a trusted proxy")
 	}
 }
 

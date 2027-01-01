@@ -22,7 +22,9 @@
 #include "rc/auto_tune.h"
 #include "rc/autoscale.h"
 #include "rc/connection.h"
+#include "rc/device_tune.h"
 #include "rc/protocol.h"
+#include "rc/stream_governor.h"
 
 namespace rcs {
 
@@ -39,6 +41,11 @@ struct ClientCaps {
     uint32_t recommendedEyeWidth = 1832, recommendedEyeHeight = 1920;  // 100% of the resolution: the panel (the runtime's recommended size before 1.2.0)
     float fovTan[2][4] = {{1.0f, 0.9f, 0.95f, 1.1f}, {0.9f, 1.0f, 0.95f, 1.1f}};
     float ipd = 0.063f;
+    // Phase 2 Track A: optional Hello extensions (absent on old APKs -> safe defaults).
+    uint32_t panelWidth = 0;
+    uint32_t panelHeight = 0;
+    int32_t androidSdk = 0;
+    rc::DecoderStack decoderStack = rc::DecoderStack::Unknown;
 };
 
 struct ClientStreamSettings {
@@ -134,6 +141,14 @@ class ClientSession : public std::enable_shared_from_this<ClientSession> {
 
     void SendServerInfo();
     void SendMonitors();
+    // The PC's diagnostic-log gate and verbosity tier as one control message
+    // (rc::msg::kLogControl): {"record": bool, "level": 0 minimal / 1 standard /
+    // 2 full}. Sent from the end of SendServerInfo(), so it goes out once when the
+    // session comes up (the worker's greet) and again for every settings change -
+    // OnSettingsChanged enqueues the coalescing "_serverInfo" that lands there. That
+    // is what makes the headset's own file log, the one it relays back over kHmdLog,
+    // be written at the tier the user picked here.
+    void SendLogControl();
     void StartDesktop(const json& m);
     void StopDesktop();
     // Tears old desktop streams down off the session worker thread: DesktopStream::Stop joins
@@ -202,6 +217,8 @@ class ClientSession : public std::enable_shared_from_this<ClientSession> {
     json OwnedSettingsJson(json* revisions = nullptr);
 
     std::unique_ptr<rc::Connection> m_connection;
+    // Network thread only: newest accepted headset sampleTimeNs, used to discard late UDP packets.
+    uint64_t m_lastTrackingSampleNs = 0;
     // Network thread only: how long each tracking packet waited for SteamVR to take a pose,
     // reported to the headset once a second (rc::msg::kVrPoseWait).
     std::vector<int64_t> m_poseWaits;
@@ -216,6 +233,11 @@ class ClientSession : public std::enable_shared_from_this<ClientSession> {
         size_t bytes = 0;
         bool warned = false;
         bool done = false;
+        // Tail of the last chunk that ended mid-line. The headset cuts its chunks on a
+        // UTF-8 character boundary (rc::HmdLogBoundary), not on a newline, so the tier
+        // filter cannot judge a line until its start has arrived (util_log_filter.h).
+        // Bounded there, and dropped with the sink if the run ends without a "final".
+        std::string carry;
     };
     std::mutex m_hmdLogsMutex;
     std::map<std::string, HmdLogSink> m_hmdLogs;
@@ -245,6 +267,17 @@ class ClientSession : public std::enable_shared_from_this<ClientSession> {
     // settings snapshot each time.
     std::atomic<bool> m_inputAllowed{true};
     std::atomic<int64_t> m_lastExternalGazeNs{0};
+    std::atomic<int64_t> m_lastBuiltinGazeNs{0};
+    // Live eye-gaze arbitration cache. m_eyeGazeMutex is a leaf lock guarding m_builtinGaze
+    // and m_externalGaze (and the timestamps written alongside them inside it): take it alone
+    // and release it before locking m_mutex, never the reverse, and never call SettingsStore or
+    // App while holding it. m_externalEyeAllowed mirrors Settings::externalEyeTracking so gaze
+    // packet paths never snapshot the settings store under m_mutex.
+    std::mutex m_eyeGazeMutex;
+    rc::GazePayload m_builtinGaze{};
+    rc::GazePayload m_externalGaze{};
+    std::atomic<bool> m_externalEyeAllowed{false};
+    void ReevaluateEyeGaze(int64_t nowNs);
     void ApplyInputSetting(bool announce);
     // While the headset may type, it is told when the input method of the window in front
     // changes (rc::msg::kImeState).
@@ -282,6 +315,13 @@ class ClientSession : public std::enable_shared_from_this<ClientSession> {
     int64_t m_autoSignalLogNs = 0;  // the 30 s AUTO: signals cadence
     int64_t m_decodeBoundSinceNs = 0;        // continuous decode-over-budget streak for in-place Quality -> Balanced relief
     int64_t m_decodeProfileHoldUntilNs = 0;  // suppress ProfileUp back into Quality after a decode-bound step-down
+    // AUTO dynamic governor (rc/stream_governor.h): QP floor / rate gate / queue brake
+    // line follow the live telemetry. The three below are what was last handed to m_vr;
+    // 0 / false / 0.0 mean the rung default applies.
+    rc::StreamGovernor m_governor;
+    uint32_t m_governorAppliedQpFloor = 0;
+    bool m_governorAppliedRateGate = false;
+    double m_governorAppliedQueueMs = 0.0;
     // The synced settings the PC currently owns (key -> the value it pushed). The
     // headset takes a key back by sending a different value for it.
     std::map<std::string, json> m_ownedSettings;
@@ -304,6 +344,14 @@ class ClientSession : public std::enable_shared_from_this<ClientSession> {
     std::string m_vrProducer;
     std::string m_vrApp;
     std::atomic<int64_t> m_steamVrLaunchNs{0};
+    // SteamVR compositor watchdog (session worker thread only). After a long GPU/sync stall
+    // SteamVR's own watchdog can kill vrcompositor.exe while vrserver/vrmonitor stay up:
+    // IsRunning() still reports true and the bridge still names SteamVR as producer, so
+    // LaunchSteamVr() has nothing to restart and the launch timer ends in a dead end. These
+    // track how long the compositor has been missing and bound the automatic restarts.
+    int64_t m_vrCompositorMissingSinceNs = 0;
+    int64_t m_vrAutoRestartWindowNs = 0;
+    int m_vrAutoRestartCount = 0;
     // Matching SteamVR's resolution: the size the VR stream was started for, a new one
     // SteamVR has rendered at since, for how many ticks (s) it held, and when the stream
     // last restarted to follow one.

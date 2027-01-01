@@ -62,6 +62,8 @@ bool IsProcessRunning(const wchar_t* exeName);
 class ScopedCoInit {
    public:
     explicit ScopedCoInit(DWORD model = COINIT_MULTITHREADED) { m_hr = CoInitializeEx(nullptr, model); }
+    ScopedCoInit(const ScopedCoInit&) = delete;
+    ScopedCoInit& operator=(const ScopedCoInit&) = delete;
     ~ScopedCoInit() {
         if (SUCCEEDED(m_hr)) CoUninitialize();
     }

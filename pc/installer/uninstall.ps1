@@ -162,6 +162,21 @@ function Test-AdminOnlyProgramDataTree([string]$Path) {
 $trustedAdminDir = $isAdmin -and (-not [string]::IsNullOrWhiteSpace($installDir)) -and
     (Test-Path -LiteralPath (Join-Path $installDir '.rincast-install')) -and (Test-AdminOnlyPathAcl $installDir)
 
+# RinCast Capture sets bit 0 ("Services") of SoftwareSASGeneration while it forwards
+# Ctrl+Alt+Del and puts it straight back afterwards. It runs inside a KILL_ON_JOB_CLOSE job, so a
+# hard kill inside that window leaves the bit set machine-wide. CaptureHost records that it owns
+# the bit in a value under its own service key; SCM deletes that key together with the service, so
+# the marker has to be read before the uninstall below.
+$sasMarkerPath = 'HKLM:\SYSTEM\CurrentControlSet\Services\RinCastService\Parameters'
+$sasOwned = $false
+if ($isAdmin) {
+    try {
+        $sasOwned = ((Get-ItemProperty -LiteralPath $sasMarkerPath -Name SasPolicyOwned -ErrorAction Stop).SasPolicyOwned -eq 1)
+    } catch {
+        $sasOwned = $false
+    }
+}
+
 if ($isAdmin) {
     $serviceExe = Join-Path $installDir 'RinCast Service.exe'
     $serviceUninstalled = $false
@@ -219,6 +234,25 @@ if ($vrRunning) {
         $vrRemaining | Stop-Process -Force -ErrorAction SilentlyContinue
         $null = Wait-ProcessesExit -Names $vrNames -TimeoutSeconds 8
     }
+}
+
+if ($isAdmin -and $sasOwned) {
+    # Every RinCast process is stopped above, so nothing can re-relax the policy while we restore.
+    $sasPolicyPath = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+    try {
+        $sasCurrent = [int](Get-ItemProperty -LiteralPath $sasPolicyPath -Name SoftwareSASGeneration -ErrorAction Stop).SoftwareSASGeneration
+        $sasRestored = $sasCurrent -band (-bnot 1)
+        if ($sasRestored -eq 0) {
+            # 0 is the Windows default (the value is normally absent), so drop it entirely.
+            Remove-ItemProperty -LiteralPath $sasPolicyPath -Name SoftwareSASGeneration -ErrorAction SilentlyContinue
+        } else {
+            Set-ItemProperty -LiteralPath $sasPolicyPath -Name SoftwareSASGeneration -Value $sasRestored
+        }
+        Warn 'Restored the SoftwareSASGeneration policy that RinCast Capture had left relaxed.'
+    } catch {
+        Warn "Could not restore SoftwareSASGeneration ($($_.Exception.Message)); check HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System."
+    }
+    Remove-ItemProperty -LiteralPath $sasMarkerPath -Name SasPolicyOwned -ErrorAction SilentlyContinue
 }
 
 $audioRestoreFailed = $false
@@ -299,8 +333,19 @@ if ($isAdmin) {
         $steamXr = if ($steam) {
             try { [System.IO.Path]::GetFullPath((Join-Path $steam 'steamapps\common\SteamVR\steamxr_win64.json')) } catch { $null }
         }
-        if ($steamXr -and (Test-Path -LiteralPath $steamXr) -and (Test-AdminOnlyPathAcl $steamXr)) {
+        # Test-AdminOnlyPathAcl already returns $false for a missing/blank path, so the first
+        # branch is "verified", the second is exactly "exists but failed the ACL/reparse check",
+        # and the else is "no candidate SteamVR manifest at all".
+        if ($steamXr -and (Test-AdminOnlyPathAcl $steamXr)) {
             Set-ItemProperty -LiteralPath $xr -Name ActiveRuntime -Value $steamXr
+        } elseif ($steamXr -and (Test-Path -LiteralPath $steamXr)) {
+            # Refusing to *write* the unverified path is right; leaving the deleted RinCast
+            # manifest *in* ActiveRuntime is not. $manifest was removed from AvailableRuntimes
+            # above and $installDir is deleted below, so an unchanged ActiveRuntime would dangle
+            # and every OpenXR app would fail with XR_ERROR_RUNTIME_FAILURE with no UI repair.
+            # "No active runtime" is recoverable from SteamVR/Meta settings; a dangling one is not.
+            Remove-ItemProperty -LiteralPath $xr -Name ActiveRuntime -ErrorAction SilentlyContinue
+            Warn "Cleared HKLM OpenXR ActiveRuntime instead of pointing it at $steamXr, which failed the admin-only ACL/reparse check; re-select your preferred OpenXR runtime in SteamVR/Meta settings."
         } else {
             Remove-ItemProperty -LiteralPath $xr -Name ActiveRuntime -ErrorAction SilentlyContinue
         }

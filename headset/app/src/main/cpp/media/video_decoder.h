@@ -43,6 +43,9 @@ struct DecoderCaps {
     int maxFpsAtMaxRes = 0;
     // Which model the table matched, for the log and the settings page ("generic" if unnamed).
     const char* deviceClass = "generic";
+    // Phase 2 Track A: optional Hello extensions (safe defaults keep video_decoder_v4l2.cpp compiling).
+    int androidSdk = 0;
+    const char* decoderStack = "unknown";
 };
 
 // A connection's hello has to reflect what the headset can decode *now*: an OS update, a revoked
@@ -145,6 +148,11 @@ class VideoDecoder {
 
     // Statistics (thread-safe).
     double AverageDecodeMs();
+    // Exclusive decode duration (ms) for frames queued with ahead == 0 (no internal pipeline backlog).
+    double AverageExclusiveDecodeMs();
+    // Lowest MediaCodec configuration tier to attempt on Init (0..2); remembers failed vendor tiers.
+    void SetMinTier(int tier) { m_minTier = std::clamp(tier, 0, 2); }
+    int SelectedTier() const { return m_selectedTier.load(std::memory_order_relaxed); }
     // The slowest decode since the last call.
     double TakeMaxDecodeMs() {
         std::lock_guard lock(m_statsMutex);
@@ -195,8 +203,6 @@ class VideoDecoder {
     ANativeWindow* m_window = nullptr;
     int m_readerMaxImages = 8;
     int m_consecutiveInputStalls = 0;
-    // Output drop and stall watchdog state.
-    std::atomic<int64_t> m_pendingSinceNs{0};
 #else
     // V4L2: OUTPUT buffers carry the bitstream in, CAPTURE buffers the pictures out. Each picture
     // buffer is exported as a dmabuf and imported into EGL once (per-frame imports crash the
@@ -244,11 +250,14 @@ class VideoDecoder {
     std::atomic<int64_t> m_configuredNs{0};   // Configure() returned true
     std::atomic<int64_t> m_fedNs{0};          // last queueInputBuffer that carried bitstream
     std::atomic<int64_t> m_firstFedNs{0};     // first queueInputBuffer that carried bitstream (set-once)
+    std::atomic<int64_t> m_pendingSinceNs{0}; // earliest un-decoded input timestamp
     std::atomic<int64_t> m_progressNs{0};     // last output buffer that carried a picture (size != 0)
     std::atomic<int64_t> m_firstPictureNs{0}; // first output buffer that carried a picture (set-once)
     std::atomic<uint32_t> m_polled{0};        // Latch() calls: the consumer is asking
     std::atomic<uint32_t> m_readable{0};      // Latch() calls that got an image out of the reader
     std::atomic<int64_t> m_lastReadableNs{0}; // last Latch() call that got an image out of the reader
+    std::atomic<int64_t> m_firstPollNs{0};    // first Latch() call after configure (set-once)
+    std::atomic<int64_t> m_unreadableSinceNs{0};  // first picture out after the last readable one; cleared by a successful Latch()
     std::atomic<bool> m_watchdogSuspended{false};
     std::atomic<int64_t> m_watchdogResumedNs{0};
     void CheckDecoderStall(int64_t nowNs);    // Fail() on a verdict; free of charge while healthy
@@ -298,8 +307,16 @@ class VideoDecoder {
     std::mutex m_statsMutex;
     double m_decodeMsSum = 0, m_decodeMsMax = 0;
     int m_decodeCount = 0;
+    double m_exclDecodeMsSum = 0;
+    int m_exclDecodeCount = 0;
+    std::atomic<int> m_selectedTier{-1};
+    int m_minTier = 0;
     std::function<void(double)> m_decodeSampleSink;  // R3: set before Init, read by the output thread
-    std::map<int64_t, int64_t> m_inputTimes;  // pts -> queued time
+    struct InputTiming {
+        int64_t queuedNs = 0;
+        uint32_t ahead = 0;
+    };
+    std::map<int64_t, InputTiming> m_inputTimes;  // pts -> queued time & queue depth ahead
     inline static bool s_compatPlain = false;
 };
 

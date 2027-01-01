@@ -260,3 +260,20 @@ To build the same files locally, run `build-all.ps1 -Package`. It writes
 `RinCast-<version>-windows-x64.zip`, `RinCast-<version>.apk`, the versioned server
 binaries and `SHA256SUMS.txt` to `dist`. It needs the signing variables above, or
 `-DebugApk` for a test build.
+
+### Package layout and unpacking
+
+The `windows-x64.zip` packs a single top-level `RinCast/` folder; every entry below it keeps its
+relative path (`driver/...`, `ui/...`, `install.ps1`, ...). Entry names use forward slashes (`/`) —
+the zip is built entry by entry with `System.IO.Compression`, the way `build-all.ps1` does it.
+
+When unpacking a release package on Windows, preserve the directory tree:
+
+```powershell
+Expand-Archive -Path .\RinCast-<version>-windows-x64.zip -DestinationPath .\RinCast-dist
+```
+
+Do not strip the `RinCast/` top folder or flatten the tree, and when repacking do not add an extra
+wrapper directory above it. `Compress-Archive` / `CreateFromDirectory` write backslashes into the
+entry names, which other unzip tools do not treat as folders — keep the entry-by-entry
+`System.IO.Compression` packing from `build-all.ps1`.

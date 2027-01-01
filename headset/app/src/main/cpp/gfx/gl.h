@@ -17,6 +17,7 @@ class Program {
     Program& operator=(const Program&) = delete;
 
     bool Build(const char* vertex, const char* fragment, const char* name);
+    void Reset();
     void Use() const { glUseProgram(m_id); }
     GLint Uniform(const char* name) const { return glGetUniformLocation(m_id, name); }
     GLuint Id() const { return m_id; }
@@ -57,5 +58,7 @@ void GlCheck(const char* where);
 
 // Shared fullscreen/quad vertex array (4 vertices, triangle strip, no buffers).
 GLuint EmptyVao();
+// Releases the shared quad VAO; call while the GL context is still current (App::Shutdown).
+void ResetEmptyVao();
 
 }  // namespace rv

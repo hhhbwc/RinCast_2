@@ -112,6 +112,9 @@ constexpr int NextLowerAdaptiveFec(int current, int floorPercent) {
 inline AdaptiveFecResult AdaptiveFecStep(AdaptiveFecState& state, double lossAvg, double windowLossRate,
                                          uint32_t windowFragmentsLost, uint32_t windowFramesLost,
                                          uint32_t windowFragmentsRecovered, int64_t nowNs) {
+    // Snapshot before the lazy Init so the 0 -> startupPercent transition is reported
+    // as changed (callers reconfigure the packetizer on changed).
+    const int prev = state.currentPercent;
     if (!state.initialized) state.Init(state.basePercent, nowNs);
 
     // Rebase timestamps on clock rollback so startup guard, holds, and decay timers cannot stall.
@@ -123,7 +126,6 @@ inline AdaptiveFecResult AdaptiveFecStep(AdaptiveFecState& state, double lossAvg
         state.holdUntilNs = nowNs;
     }
 
-    const int prev = state.currentPercent;
     const bool anyLoss = (windowFragmentsLost > 0) || (windowFramesLost > 0) || (windowLossRate > 0.0);
     if (anyLoss) state.lastLossNs = nowNs;
 

@@ -18,6 +18,7 @@ string(STRIP "${RINCAST_VERSION}" RINCAST_VERSION)
 
 add_executable(rincast-frame
   ${RC_APP}/app/app.cpp
+  ${RC_APP}/app/file_log.cpp
   ${RC_APP}/app/screens.cpp
   ${RC_APP}/app/settings.cpp
   ${RC_APP}/app/strings.cpp
@@ -50,6 +51,7 @@ add_executable(rincast-frame
   ${RC_APP}/headsets/pico/pico_body.cpp
   ${RC_APP}/headsets/pico/pico_face.cpp
   ${RC_APP}/headsets/androidxr/androidxr_headset.cpp
+  ${RC_APP}/headsets/htc/htc_headset.cpp
   ${RC_APP}/stb_impl.cpp
 )
 target_include_directories(rincast-frame PRIVATE ${RC_APP} ${RC_ROOT}/third_party ${RC_ROOT}/third_party/openxr)

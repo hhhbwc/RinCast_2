@@ -116,7 +116,8 @@ void PicoFace::Stop() {
 }
 
 bool PicoFace::Read(XrContext& xr, XrTime time, rc::FaceTrackingPayload& out) {
-    if (!m_supported) return false;
+    out = {};
+    if (!m_supported || xr.Session() == XR_NULL_HANDLE) return false;
     if (!m_face) {
         // Fails until the permissions are granted.
         if (m_retryFrames-- > 0) return false;
@@ -179,7 +180,6 @@ bool PicoFace::Read(XrContext& xr, XrTime time, rc::FaceTrackingPayload& out) {
     data.faceExpressionWeights = weights;
     XrFacialSimulationDataGetInfoBD info{XR_TYPE_FACIAL_SIMULATION_DATA_GET_INFO_BD};
     info.time = time;
-    out = {};
     const XrResult gr = m_get(m_face, &info, &data);
     if (XR_FAILED(gr)) {
         if (gr == XR_ERROR_HANDLE_INVALID) {

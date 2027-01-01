@@ -105,6 +105,7 @@ class MicPlayer {
     std::atomic<bool> m_available{false};
     bool m_driftSmoothEnabled = false;  // smooth jitter drift correction, default off
     uint32_t m_lastSeq = 0;
+    int64_t m_lastPacketNs = 0;
     // Application-layer mic redundancy: off unless RINCAST_MIC_REDUNDANCY is set.
     bool m_redundancyEnabled = false;
     rc::MicRedundancyCache m_redundancy;

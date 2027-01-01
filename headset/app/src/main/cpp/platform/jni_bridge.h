@@ -54,9 +54,13 @@ class Platform {
     };
     static VideoDecoderCapsResult VideoDecoderCaps();
     static void Speak(const std::string& text);  // needs a text-to-speech engine on the headset
+    // Opens an https:// URL in the headset's browser (update release page).
+    static void OpenUrl(const std::string& url);
     // Blocking; call from worker threads only.
     static HttpResult Http(const std::string& method, const std::string& url, const std::string& body,
                            const std::string& bearer, int timeoutMs);
+    static void CancelHttp();
+    static void ResetHttpCancel();
 };
 
 #ifdef __ANDROID__

@@ -77,7 +77,7 @@ struct NvencLib {
     static NvencLib& Get() {
         static NvencLib lib = [] {
             NvencLib l;
-            l.module = LoadLibraryW(L"nvEncodeAPI64.dll");
+            l.module = LoadLibraryExW(L"nvEncodeAPI64.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
             if (!l.module) return l;
             auto cleanup = [&] {
                 if (l.module) {
@@ -191,6 +191,9 @@ class NvencEncoder final : public VideoEncoder {
     // The rolling 5 s window the ENC 5s line already summarises - read, never reset here.
     // Invalid NVENC samples never enter this mean; no valid sample => -1 (unknown).
     float AverageQp() const override { return m_cachedAvgQp.load(std::memory_order_relaxed); }
+    // Lock/wait duration of the most recent encoded frame (ms), stripping ReconfigureRate,
+    // Register/Map, and memcpy overhead from PresetLatencyGate (-1 if none yet).
+    double LastEncodeGpuWaitMs() const override { return m_lastGpuWaitMs; }
 
     bool Init(ID3D11Device* device, const EncoderConfig& config) override {
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -229,16 +232,34 @@ class NvencEncoder final : public VideoEncoder {
         // so high-res 90 Hz 10-bit streams on single-engine GPUs start in budget instead of
         // stuttering through a mid-session P3 -> P2 rebuild.
         const int engines = GetCap(m_encoder, codec, NV_ENC_CAPS_NUM_ENCODER_ENGINES);
+        const uint64_t pixels = uint64_t(m_config.width) * m_config.height;
+        const double nominalFps = m_config.fps > 0.0f ? double(m_config.fps) : 90.0;
+        const double pixelsPerSec = double(pixels) * nominalFps;
+        const bool highThroughput = pixelsPerSec >= 600e6;
+        // Two or more NVENC engines encode one frame in strips together: roughly halves
+        // the encode time of large VR frames.
+        // Strips cut vertical intra/motion prediction, so avoid them in the 30-60 Mbps mid-bitrate
+        // regime unless pixel throughput exceeds single-engine headroom.
+        // Compute split before choosing the initial preset so dual-NVENC GPUs only get the
+        // multi-engine throughput discount when split-frame encoding is actually enabled.
+        const bool split = m_config.splitFrame && engines > 1 &&
+                           m_config.codec != rc::VideoCodec::H264 &&
+                           pixels >= 2560ull * 1440 &&
+                           (m_config.bitrateKbps >= 60000 || (m_config.bitrateKbps >= 30000 && highThroughput));
         static const GUID* const kPresets[] = {
             nullptr,
             &NV_ENC_PRESET_P1_GUID, &NV_ENC_PRESET_P2_GUID, &NV_ENC_PRESET_P3_GUID,
             &NV_ENC_PRESET_P4_GUID, &NV_ENC_PRESET_P5_GUID, &NV_ENC_PRESET_P6_GUID,
             &NV_ENC_PRESET_P7_GUID,
         };
-        const int autoPresetNum = ChooseInitialNvencPreset(m_config.desktop, isModernRtx, engines,
+        // Record whether the preset came from the user before the loop below overwrites
+        // m_config.preset with the chosen level; the split fallback must honor an explicit
+        // preset and only re-run the automatic choice against a single engine.
+        const bool userPreset = m_config.preset > 0 && m_config.preset <= 7;
+        const int autoPresetNum = ChooseInitialNvencPreset(m_config.desktop, isModernRtx, split ? engines : 1,
                                                            m_config.width, m_config.height, m_config.fps, m_config.tenBit);
         const GUID autoPreset = *kPresets[std::clamp(autoPresetNum, 1, 7)];
-        const GUID preset = m_config.preset > 0 && m_config.preset <= 7 ? *kPresets[m_config.preset] : autoPreset;
+        GUID preset = userPreset ? *kPresets[m_config.preset] : autoPreset;
         for (int i = 1; i <= 7; ++i) {
             if (preset == *kPresets[i]) m_config.preset = i;
         }
@@ -258,148 +279,160 @@ class NvencEncoder final : public VideoEncoder {
             DestroyLocked();
             return false;
         }
-        m_encodeConfig = presetConfig.presetCfg;
-        m_encodeConfig.version = NV_ENC_CONFIG_VER;
-        m_encodeConfig.gopLength = NVENC_INFINITE_GOPLENGTH;
-        m_encodeConfig.frameIntervalP = 1;
-        auto& rc = m_encodeConfig.rcParams;
-        // CBR spent the whole budget even on a still menu: rate control drove QP down
-        // until the frame was big enough, and the needless bytes queued on the way to
-        // the headset. VBR with maxBitRate == the ceiling lets a simple frame cost what
-        // it costs and still lets a complex one use the full budget. See stream_profile.h.
-        m_cappedVbr = m_config.cappedVbr;
-        rc.rateControlMode = m_cappedVbr ? NV_ENC_PARAMS_RC_VBR : NV_ENC_PARAMS_RC_CBR;
-        const uint64_t pixels = uint64_t(m_config.width) * m_config.height;
-        const double nominalFps = m_config.fps > 0.0f ? double(m_config.fps) : 90.0;
-        const double pixelsPerSec = double(pixels) * nominalFps;
-        const bool highThroughput = pixelsPerSec >= 600e6;
-        // Keep single-pass in VR: quarter-res two-pass adds ~1.5-2.5 ms encode latency that VR
-        // needs for render headroom and Wi-Fi jitter, even with a second NVENC engine (the user's
-        // explicit twoPass setting still opts in). Desktop streams already set twoPass = !cheapEncode,
-        // so honoring m_config.twoPass directly ensures cheapEncode actually disables two-pass on RTX.
-        rc.multiPass = m_config.twoPass ? NV_ENC_TWO_PASS_QUARTER_RESOLUTION : NV_ENC_MULTI_PASS_DISABLED;
-        ApplyBitrate(m_config.bitrateKbps);
-        rc.zeroReorderDelay = 1;
-        rc.enableAQ = m_config.adaptiveQuant ? 1 : 0;
-        if (rc.enableAQ) {
-            // Lower spatial AQ slightly when foveated delta-QP is active to avoid over-quantizing
-            // dark peripheral gradients. Temporal AQ is desktop-only: in VR ULTRA_LOW_LATENCY with
-            // zero reorder delay and no lookahead it adds GPU time or fails the first encoder init
-            // (costing a session re-open), so VR keeps spatial AQ alone.
-            rc.aqStrength = m_config.foveated ? 6u : 8u;
-            const bool canTemporalAq = m_config.desktop && GetCap(m_encoder, codec, NV_ENC_CAPS_SUPPORT_TEMPORAL_AQ) != 0;
-            rc.enableTemporalAQ = canTemporalAq ? 1 : 0;
-        } else {
-            rc.aqStrength = 0;
-            rc.enableTemporalAQ = 0;
-        }
-        // The QP floor is the "spend less on a simple picture" half of capped VBR.
-        // Rate control cannot lower QP past it, so a still menu stays small even
-        // though averageBitRate still offers the whole ceiling to a complex frame.
-        const uint32_t qpMaxLimit = CodecQpMaxLimit(m_config.codec);
-        const int minQp = m_config.vbrMinQp < 0 ? int(rc::ProfileParams(m_config.profile).minQp) : m_config.vbrMinQp;
-        uint32_t appliedMinQp = 0;
-        if (m_cappedVbr && minQp > 0) {
-            rc.enableMinQP = 1;
-            appliedMinQp = ScaleQpForCodec(uint32_t(minQp), m_config.codec);
-            rc.minQP.qpInterP = rc.minQP.qpInterB = rc.minQP.qpIntra = appliedMinQp;
-        }
-        // Mild maxQP ceiling under capped VBR prevents sudden blocky collapse during fast head turns
-        // while preserving normal VBV rate control headroom.
-        if (m_cappedVbr) {
-            const uint32_t maxQp = std::clamp<uint32_t>(
-                std::max<uint32_t>(CodecDefaultMaxQp(m_config.codec), appliedMinQp > 0 ? appliedMinQp : 1u),
-                1u, qpMaxLimit);
-            rc.enableMaxQP = 1;
-            rc.maxQP.qpInterP = rc.maxQP.qpInterB = rc.maxQP.qpIntra = maxQp;
-        }
-
-        // Two or more NVENC engines encode one frame in strips together: roughly halves
-        // the encode time of large VR frames.
-        // Strips cut vertical intra/motion prediction, so avoid them in the 30-60 Mbps mid-bitrate
-        // regime unless pixel throughput exceeds single-engine headroom.
-        const bool split = m_config.splitFrame && engines > 1 &&
-                           m_config.codec != rc::VideoCodec::H264 &&
-                           pixels >= 2560ull * 1440 &&
-                           (m_config.bitrateKbps >= 60000 || (m_config.bitrateKbps >= 30000 && highThroughput));
         const bool useSlices = m_config.sliceCount > 1 && !m_config.desktop && m_config.bitrateKbps >= 40000 && !split;
         // Loss recovery: keep a few older frames as references so a loss can be answered
         // by invalidating the lost ones instead of sending a keyframe (5-10x the size).
         // H.264 decoders on Android cope badly with the resulting frame-number gaps, and
         // multi-slice HEVC can tear on non-IDR reference invalidation (force IDR instead).
-        // Gate on actual `useSlices` rather than raw `sliceCount` so dual-NVENC split mode
-        // and <40 Mbps streams keep reference invalidation active.
+        // Split-frame dual-NVENC is also held off RPI until a real-device A/B validates the
+        // combination (r33 T2.4, conservative): it degrades to the same keyframe recovery.
         m_canInvalidate = NvencCanUseRefInvalidation(
-            m_config.codec, useSlices,
+            m_config.codec, useSlices, split,
             GetCap(m_encoder, codec, NV_ENC_CAPS_SUPPORT_REF_PIC_INVALIDATION) != 0);
-        const bool useTwoRefs = m_canInvalidate && (m_config.preset >= 3 || engines > 1) && kDpbFrames >= 2;
-        m_blockSize = m_config.codec == rc::VideoCodec::H264 ? 16 : m_config.codec == rc::VideoCodec::HEVC ? 32 : 64;
-        if (m_config.foveated) rc.qpMapMode = NV_ENC_QP_MAP_DELTA;
-
+        bool useTwoRefs = m_canInvalidate && (m_config.preset >= 3 || engines > 1) && kDpbFrames >= 2;
         const NV_ENC_BIT_DEPTH depth = m_config.tenBit ? NV_ENC_BIT_DEPTH_10 : NV_ENC_BIT_DEPTH_8;
-        switch (m_config.codec) {
-            case rc::VideoCodec::H264: {
-                auto& h = m_encodeConfig.encodeCodecConfig.h264Config;
-                h.repeatSPSPPS = 1;
-                h.idrPeriod = NVENC_INFINITE_GOPLENGTH;
-                h.sliceMode = useSlices ? 3 : 0;
-                h.sliceModeData = useSlices ? uint32_t(m_config.sliceCount) : 0;
-                h.h264VUIParameters.videoSignalTypePresentFlag = 1;
-                h.h264VUIParameters.videoFormat = NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;
-                h.h264VUIParameters.videoFullRangeFlag = 0;
-                h.h264VUIParameters.colourDescriptionPresentFlag = 1;
-                h.h264VUIParameters.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
-                h.h264VUIParameters.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
-                h.h264VUIParameters.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT709;
-                m_encodeConfig.profileGUID = NV_ENC_H264_PROFILE_HIGH_GUID;
-                break;
+        uint32_t appliedMinQp = 0;
+
+        // Rebuild m_encodeConfig from the preset baseline plus every override below. Shared by
+        // the initial setup and the split fallback, where the automatic preset may move once
+        // split-frame encoding is dropped and a fresh preset config must be queried again.
+        auto applyPresetConfig = [&]() {
+            m_encodeConfig = presetConfig.presetCfg;
+            m_encodeConfig.version = NV_ENC_CONFIG_VER;
+            m_encodeConfig.gopLength = NVENC_INFINITE_GOPLENGTH;
+            m_encodeConfig.frameIntervalP = 1;
+            auto& rc = m_encodeConfig.rcParams;
+            // CBR spent the whole budget even on a still menu: rate control drove QP down
+            // until the frame was big enough, and the needless bytes queued on the way to
+            // the headset. VBR with maxBitRate == the ceiling lets a simple frame cost what
+            // it costs and still lets a complex one use the full budget. See stream_profile.h.
+            m_cappedVbr = m_config.cappedVbr;
+            rc.rateControlMode = m_cappedVbr ? NV_ENC_PARAMS_RC_VBR : NV_ENC_PARAMS_RC_CBR;
+            // Keep single-pass in VR: quarter-res two-pass adds ~1.5-2.5 ms encode latency that VR
+            // needs for render headroom and Wi-Fi jitter, even with a second NVENC engine (the user's
+            // explicit twoPass setting still opts in). Desktop streams already set twoPass = !cheapEncode,
+            // so honoring m_config.twoPass directly ensures cheapEncode actually disables two-pass on RTX.
+            rc.multiPass = m_config.twoPass ? NV_ENC_TWO_PASS_QUARTER_RESOLUTION : NV_ENC_MULTI_PASS_DISABLED;
+            ApplyBitrate(m_config.bitrateKbps);
+            rc.zeroReorderDelay = 1;
+            rc.enableAQ = m_config.adaptiveQuant ? 1 : 0;
+            if (rc.enableAQ) {
+                // Spatial AQ shifts bits INTO flat/dark low-variance areas to reduce banding,
+                // so lowering strength 8 -> 6 when foveated delta-QP is active slightly reduces
+                // spatial AQ push while delta-QP carries the gaze-aligned weighting. Temporal AQ
+                // is desktop-only: in VR ULTRA_LOW_LATENCY it risks extra GPU time or a failed
+                // first encoder init (costing a session re-open), so VR keeps spatial AQ alone.
+                rc.aqStrength = m_config.foveated ? 6u : 8u;
+                const bool canTemporalAq = m_config.desktop && GetCap(m_encoder, codec, NV_ENC_CAPS_SUPPORT_TEMPORAL_AQ) != 0;
+                rc.enableTemporalAQ = canTemporalAq ? 1 : 0;
+            } else {
+                rc.aqStrength = 0;
+                rc.enableTemporalAQ = 0;
             }
-            case rc::VideoCodec::HEVC: {
-                auto& h = m_encodeConfig.encodeCodecConfig.hevcConfig;
-                h.repeatSPSPPS = 1;
-                h.idrPeriod = NVENC_INFINITE_GOPLENGTH;
-                h.sliceMode = useSlices ? 3 : 0;
-                h.sliceModeData = useSlices ? uint32_t(m_config.sliceCount) : 0;
-                h.inputBitDepth = depth;
-                h.outputBitDepth = depth;
-                if (m_config.foveated) h.maxCUSize = NV_ENC_HEVC_CUSIZE_32x32;  // the QP map is per 32x32 CTB
-                if (m_canInvalidate) {
-                    h.maxNumRefFramesInDPB = kDpbFrames;
-                    h.numRefL0 = useTwoRefs ? NV_ENC_NUM_REF_FRAMES_2 : NV_ENC_NUM_REF_FRAMES_1;
-                }
-                h.hevcVUIParameters.videoSignalTypePresentFlag = 1;
-                h.hevcVUIParameters.videoFormat = NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;
-                h.hevcVUIParameters.videoFullRangeFlag = 0;
-                h.hevcVUIParameters.colourDescriptionPresentFlag = 1;
-                h.hevcVUIParameters.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
-                h.hevcVUIParameters.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
-                h.hevcVUIParameters.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT709;
-                m_encodeConfig.profileGUID = m_config.tenBit ? NV_ENC_HEVC_PROFILE_MAIN10_GUID : NV_ENC_HEVC_PROFILE_MAIN_GUID;
-                break;
+            // The QP floor is the "spend less on a simple picture" half of capped VBR.
+            // Rate control cannot lower QP past it, so a still menu stays small even
+            // though averageBitRate still offers the whole ceiling to a complex frame.
+            const uint32_t qpMaxLimit = CodecQpMaxLimit(m_config.codec);
+            const int minQp = m_config.vbrMinQp < 0 ? int(rc::ProfileParams(m_config.profile).minQp) : m_config.vbrMinQp;
+            appliedMinQp = 0;
+            if (m_cappedVbr && minQp > 0) {
+                rc.enableMinQP = 1;
+                appliedMinQp = ScaleQpForCodec(uint32_t(minQp), m_config.codec);
+                rc.minQP.qpInterP = rc.minQP.qpInterB = rc.minQP.qpIntra = appliedMinQp;
             }
-            case rc::VideoCodec::AV1: {
-                auto& a = m_encodeConfig.encodeCodecConfig.av1Config;
-                a.repeatSeqHdr = 1;
-                a.idrPeriod = NVENC_INFINITE_GOPLENGTH;
-                a.inputBitDepth = depth;
-                a.outputBitDepth = depth;
-                a.colorPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
-                a.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
-                a.matrixCoefficients = NV_ENC_VUI_MATRIX_COEFFS_BT709;
-                a.colorRange = 0;
-                a.chromaFormatIDC = 1;
-                if (useSlices) {
-                    a.numTileRows = 2;
-                    a.numTileColumns = 1;
-                }
-                if (m_canInvalidate) {
-                    a.maxNumRefFramesInDPB = kDpbFrames;
-                    a.numFwdRefs = useTwoRefs ? NV_ENC_NUM_REF_FRAMES_2 : NV_ENC_NUM_REF_FRAMES_1;
-                }
-                m_encodeConfig.profileGUID = NV_ENC_AV1_PROFILE_MAIN_GUID;
-                break;
+            // Mild maxQP ceiling under capped VBR prevents sudden blocky collapse during fast head turns
+            // while preserving normal VBV rate control headroom.
+            if (m_cappedVbr) {
+                const uint32_t maxQp = std::clamp<uint32_t>(
+                    std::max<uint32_t>(CodecDefaultMaxQp(m_config.codec), appliedMinQp > 0 ? appliedMinQp : 1u),
+                    1u, qpMaxLimit);
+                rc.enableMaxQP = 1;
+                rc.maxQP.qpInterP = rc.maxQP.qpInterB = rc.maxQP.qpIntra = maxQp;
             }
-        }
+            m_blockSize = m_config.codec == rc::VideoCodec::H264 ? 16 : m_config.codec == rc::VideoCodec::HEVC ? 32 : 64;
+            if (m_config.foveated) rc.qpMapMode = NV_ENC_QP_MAP_DELTA;
+
+            switch (m_config.codec) {
+                case rc::VideoCodec::H264: {
+                    auto& h = m_encodeConfig.encodeCodecConfig.h264Config;
+                    h.repeatSPSPPS = 1;
+                    h.idrPeriod = NVENC_INFINITE_GOPLENGTH;
+                    h.sliceMode = useSlices ? 3 : 0;
+                    h.sliceModeData = useSlices ? uint32_t(m_config.sliceCount) : 0;
+                    h.h264VUIParameters.videoSignalTypePresentFlag = 1;
+                    h.h264VUIParameters.videoFormat = NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;
+                    h.h264VUIParameters.videoFullRangeFlag = 0;
+                    h.h264VUIParameters.colourDescriptionPresentFlag = 1;
+                    h.h264VUIParameters.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
+                    h.h264VUIParameters.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
+                    h.h264VUIParameters.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT709;
+                    // psUV samples each 2x2 block at its centre (0.5, 0.5); signal
+                    // chroma_sample_location_type = 1 (centre, ITU-T Annex E) instead of
+                    // the default top-left type 0, which adds a half-pixel colour bias.
+                    h.h264VUIParameters.chromaSampleLocationFlag = 1;
+                    h.h264VUIParameters.chromaSampleLocationTop = 1;
+                    h.h264VUIParameters.chromaSampleLocationBot = 1;
+                    m_encodeConfig.profileGUID = NV_ENC_H264_PROFILE_HIGH_GUID;
+                    break;
+                }
+                case rc::VideoCodec::HEVC: {
+                    auto& h = m_encodeConfig.encodeCodecConfig.hevcConfig;
+                    h.repeatSPSPPS = 1;
+                    h.idrPeriod = NVENC_INFINITE_GOPLENGTH;
+                    h.sliceMode = useSlices ? 3 : 0;
+                    h.sliceModeData = useSlices ? uint32_t(m_config.sliceCount) : 0;
+                    h.inputBitDepth = depth;
+                    h.outputBitDepth = depth;
+                    if (m_config.foveated) h.maxCUSize = NV_ENC_HEVC_CUSIZE_32x32;  // the QP map is per 32x32 CTB
+                    if (m_canInvalidate) {
+                        h.maxNumRefFramesInDPB = kDpbFrames;
+                        h.numRefL0 = useTwoRefs ? NV_ENC_NUM_REF_FRAMES_2 : NV_ENC_NUM_REF_FRAMES_1;
+                    }
+                    h.hevcVUIParameters.videoSignalTypePresentFlag = 1;
+                    h.hevcVUIParameters.videoFormat = NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;
+                    h.hevcVUIParameters.videoFullRangeFlag = 0;
+                    h.hevcVUIParameters.colourDescriptionPresentFlag = 1;
+                    h.hevcVUIParameters.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
+                    h.hevcVUIParameters.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
+                    h.hevcVUIParameters.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT709;
+                    // psUV samples each 2x2 block at its centre (0.5, 0.5); signal
+                    // chroma_sample_location_type = 1 (centre, ITU-T Annex E) instead of
+                    // the default top-left type 0, which adds a half-pixel colour bias.
+                    h.hevcVUIParameters.chromaSampleLocationFlag = 1;
+                    h.hevcVUIParameters.chromaSampleLocationTop = 1;
+                    h.hevcVUIParameters.chromaSampleLocationBot = 1;
+                    m_encodeConfig.profileGUID = m_config.tenBit ? NV_ENC_HEVC_PROFILE_MAIN10_GUID : NV_ENC_HEVC_PROFILE_MAIN_GUID;
+                    break;
+                }
+                case rc::VideoCodec::AV1: {
+                    auto& a = m_encodeConfig.encodeCodecConfig.av1Config;
+                    a.repeatSeqHdr = 1;
+                    a.idrPeriod = NVENC_INFINITE_GOPLENGTH;
+                    a.inputBitDepth = depth;
+                    a.outputBitDepth = depth;
+                    a.colorPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
+                    a.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
+                    a.matrixCoefficients = NV_ENC_VUI_MATRIX_COEFFS_BT709;
+                    a.colorRange = 0;
+                    a.chromaFormatIDC = 1;
+                    // AV1 has no centre-siting enum: 0=unknown, 1=collocated between two
+                    // samples, 2=co-located with luma(0,0). 1 is the conventional 4:2:0
+                    // siting closest to the block-centre (0.5,0.5) sampling used by psUV.
+                    a.chromaSamplePosition = 1;
+                    if (useSlices) {
+                        a.numTileRows = 2;
+                        a.numTileColumns = 1;
+                    }
+                    if (m_canInvalidate) {
+                        a.maxNumRefFramesInDPB = kDpbFrames;
+                        a.numFwdRefs = useTwoRefs ? NV_ENC_NUM_REF_FRAMES_2 : NV_ENC_NUM_REF_FRAMES_1;
+                    }
+                    m_encodeConfig.profileGUID = NV_ENC_AV1_PROFILE_MAIN_GUID;
+                    break;
+                }
+            }
+        };
+        applyPresetConfig();
 
         m_init = {};
         m_init.version = NV_ENC_INITIALIZE_PARAMS_VER;
@@ -430,6 +463,36 @@ class NvencEncoder final : public VideoEncoder {
             RC_LOGW("NVENC: initialize with split=1 failed (%d): %s; retrying without split",
                     int(st), LastErrorString(api, m_encoder));
             if (!reopenSession()) return false;
+            // The automatic preset was picked with the split engine count in mind; once split
+            // forced mode is unavailable, re-evaluate it against a single engine. An explicit
+            // user preset is kept untouched. Only when the level actually moves do we re-query
+            // the preset baseline against the reopened session and rebuild the encode config.
+            if (!userPreset) {
+                const int fallbackPresetNum = ChooseInitialNvencPreset(
+                    m_config.desktop, isModernRtx, 1,
+                    m_config.width, m_config.height, m_config.fps, m_config.tenBit);
+                const GUID fallbackPreset = *kPresets[std::clamp(fallbackPresetNum, 1, 7)];
+                if (fallbackPreset != preset) {
+                    preset = fallbackPreset;
+                    int fallbackLevel = 0;
+                    for (int i = 1; i <= 7; ++i) {
+                        if (preset == *kPresets[i]) fallbackLevel = i;
+                    }
+                    m_config.preset = fallbackLevel;
+                    presetConfig = {};
+                    presetConfig.version = NV_ENC_PRESET_CONFIG_VER;
+                    presetConfig.presetCfg.version = NV_ENC_CONFIG_VER;
+                    if (api.nvEncGetEncodePresetConfigEx(m_encoder, codec, preset, tuning, &presetConfig) !=
+                        NV_ENC_SUCCESS) {
+                        RC_LOGE("NVENC: preset re-query failed after split fallback (codec unsupported?)");
+                        DestroyLocked();
+                        return false;
+                    }
+                    useTwoRefs = m_canInvalidate && (m_config.preset >= 3 || engines > 1) && kDpbFrames >= 2;
+                    applyPresetConfig();
+                    m_init.presetGUID = preset;
+                }
+            }
             m_init.splitEncodeMode = NV_ENC_SPLIT_AUTO_MODE;
             st = api.nvEncInitializeEncoder(m_encoder, &m_init);
         }
@@ -453,10 +516,12 @@ class NvencEncoder final : public VideoEncoder {
             m_encodeConfig.rcParams.enableTemporalAQ = 0;
             st = api.nvEncInitializeEncoder(m_encoder, &m_init);
         }
+        bool twoRefsFailed = false;
         if (st != NV_ENC_SUCCESS && useTwoRefs) {
             RC_LOGW("NVENC: initialize with 2 ref frames failed (%d): %s; retrying with 1 ref frame",
                     int(st), LastErrorString(api, m_encoder));
             if (!reopenSession()) return false;
+            twoRefsFailed = true;
             if (m_config.codec == rc::VideoCodec::HEVC) {
                 m_encodeConfig.encodeCodecConfig.hevcConfig.numRefL0 = NV_ENC_NUM_REF_FRAMES_1;
             } else if (m_config.codec == rc::VideoCodec::AV1) {
@@ -468,6 +533,13 @@ class NvencEncoder final : public VideoEncoder {
             RC_LOGW("NVENC: initialize with %d slices failed (%d): %s; retrying single-slice",
                     m_config.sliceCount, int(st), LastErrorString(api, m_encoder));
             if (!reopenSession()) return false;
+            // Dropping multi-slice removes the only RPI blocker: re-evaluate reference
+            // invalidation and the ref-frame allocation against the active single-slice mode.
+            m_canInvalidate = NvencCanUseRefInvalidation(
+                m_config.codec, false, split,
+                GetCap(m_encoder, codec, NV_ENC_CAPS_SUPPORT_REF_PIC_INVALIDATION) != 0);
+            const bool fallbackUseTwoRefs = !twoRefsFailed &&
+                m_canInvalidate && (m_config.preset >= 3 || engines > 1) && kDpbFrames >= 2;
             switch (m_config.codec) {
                 case rc::VideoCodec::H264:
                     m_encodeConfig.encodeCodecConfig.h264Config.sliceMode = 0;
@@ -476,10 +548,20 @@ class NvencEncoder final : public VideoEncoder {
                 case rc::VideoCodec::HEVC:
                     m_encodeConfig.encodeCodecConfig.hevcConfig.sliceMode = 0;
                     m_encodeConfig.encodeCodecConfig.hevcConfig.sliceModeData = 0;
+                    if (m_canInvalidate) {
+                        m_encodeConfig.encodeCodecConfig.hevcConfig.maxNumRefFramesInDPB = kDpbFrames;
+                        m_encodeConfig.encodeCodecConfig.hevcConfig.numRefL0 =
+                            fallbackUseTwoRefs ? NV_ENC_NUM_REF_FRAMES_2 : NV_ENC_NUM_REF_FRAMES_1;
+                    }
                     break;
                 case rc::VideoCodec::AV1:
                     m_encodeConfig.encodeCodecConfig.av1Config.numTileRows = 0;
                     m_encodeConfig.encodeCodecConfig.av1Config.numTileColumns = 0;
+                    if (m_canInvalidate) {
+                        m_encodeConfig.encodeCodecConfig.av1Config.maxNumRefFramesInDPB = kDpbFrames;
+                        m_encodeConfig.encodeCodecConfig.av1Config.numFwdRefs =
+                            fallbackUseTwoRefs ? NV_ENC_NUM_REF_FRAMES_2 : NV_ENC_NUM_REF_FRAMES_1;
+                    }
                     break;
             }
             st = api.nvEncInitializeEncoder(m_encoder, &m_init);
@@ -516,6 +598,8 @@ class NvencEncoder final : public VideoEncoder {
         m_baseMaxQP = m_encodeConfig.rcParams.maxQP;
         m_idrQpBoost = 0;
         m_normalIdrStreak = 0;
+        m_lastGpuWaitMs = -1.0;
+        m_preQpDeltaMinUnsupported = false;
         m_split = m_init.splitEncodeMode == NV_ENC_SPLIT_AUTO_FORCED_MODE;
         m_foveated = m_encodeConfig.rcParams.qpMapMode == NV_ENC_QP_MAP_DELTA;
         NV_ENC_CREATE_BITSTREAM_BUFFER bb{};
@@ -557,14 +641,42 @@ class NvencEncoder final : public VideoEncoder {
         return true;
     }
 
+    static uint8_t MapNvencPicType(NV_ENC_PIC_TYPE type) {
+        switch (type) {
+            case NV_ENC_PIC_TYPE_IDR: return uint8_t(EncodePicType::IDR);
+            case NV_ENC_PIC_TYPE_I: return uint8_t(EncodePicType::I);
+            case NV_ENC_PIC_TYPE_P: return uint8_t(EncodePicType::P);
+            case NV_ENC_PIC_TYPE_B: return uint8_t(EncodePicType::B);
+            case NV_ENC_PIC_TYPE_BI: return uint8_t(EncodePicType::BI);
+            case NV_ENC_PIC_TYPE_SKIPPED: return uint8_t(EncodePicType::Skip);
+            default: return uint8_t(EncodePicType::Unknown);
+        }
+    }
+
+    static uint32_t ElapsedUs(int64_t startNs, int64_t endNs) {
+        if (endNs <= startNs) return 0u;
+        const uint64_t us = uint64_t(endNs - startNs) / 1000u;
+        return us > std::numeric_limits<uint32_t>::max() ? std::numeric_limits<uint32_t>::max() : uint32_t(us);
+    }
+
     bool Encode(ID3D11Texture2D* input, bool forceKeyframe, EncodedFrame& out) override {
         std::lock_guard<std::mutex> lockGuard(m_mutex);
+        const int64_t encodeEnterNs = rc::NowNs();
         out.data.clear();
         out.keyframe = false;
+        out.mapUs = 0;
+        out.submitUs = 0;
+        out.lockUs = 0;
+        out.otherUs = 0;
+        out.inputBufferIndex = 0;
+        out.outputBufferIndex = 0;
+        out.picType = 0;
         if (!input || !m_encoder || !m_initialized || !m_bitstream) return false;
         TrackFrameInterval();
         auto& api = NvencLib::Get().api;
-        NV_ENC_REGISTERED_PTR reg = Register(input);
+        const int64_t mapStartNs = rc::NowNs();
+        uint8_t inputSlot = 0;
+        NV_ENC_REGISTERED_PTR reg = Register(input, &inputSlot);
         if (!reg) {
             if (forceKeyframe) m_forceNextIdr = true;
             return false;
@@ -582,6 +694,9 @@ class NvencEncoder final : public VideoEncoder {
                 return false;
             }
             ScopedUnmap unmapGuard{api, m_encoder, map.mappedResource};
+            const int64_t mapEndNs = rc::NowNs();
+            out.mapUs = ElapsedUs(mapStartNs, mapEndNs);
+            out.inputBufferIndex = inputSlot;
 
             NV_ENC_PIC_PARAMS pic{};
             pic.version = NV_ENC_PIC_PARAMS_VER;
@@ -604,9 +719,28 @@ class NvencEncoder final : public VideoEncoder {
                     pic.qpDeltaMapSize = uint32_t(m_qpMap.size());
                 }
             }
+            bool usePreQpMin = false;
+            // ENC-1: on decoders with a measured maxFrameKb ceiling, keep minQP post-delta
+            // so negative fovea center deltas cannot push frameAvgQP below qpFloorMin.
+            if (pic.qpDeltaMap && m_encodeConfig.rcParams.enableMinQP && m_dynFoveaValid &&
+                m_dynCenterDelta < 0 && !m_preQpDeltaMinUnsupported && !idr && m_config.maxFrameKb == 0) {
+                pic.encodePicFlags |= NV_ENC_PIC_FLAG_PREQPDELTAMINQP;
+                usePreQpMin = true;
+            }
             const int64_t submitStart = rc::NowNs();
             NVENCSTATUS st = api.nvEncEncodePicture(m_encoder, &pic);
+            if (st == NV_ENC_ERR_INVALID_PARAM && usePreQpMin) {
+                // Sticky fallback if an older driver rejects PREQPDELTAMINQP: retry once cleanly
+                // without resetting the session or advancing m_frameCount.
+                pic.encodePicFlags &= ~NV_ENC_PIC_FLAG_PREQPDELTAMINQP;
+                st = api.nvEncEncodePicture(m_encoder, &pic);
+                if (st == NV_ENC_SUCCESS) {
+                    m_preQpDeltaMinUnsupported = true;
+                    RC_LOGW("NVENC: driver rejected NV_ENC_PIC_FLAG_PREQPDELTAMINQP; sticky fallback enabled");
+                }
+            }
             const int64_t submitEnd = rc::NowNs();
+            out.submitUs = ElapsedUs(submitStart, submitEnd);
             ok = st == NV_ENC_SUCCESS;
             if (ok) {
                 // Only advance m_frameCount once NVENC accepts the frame into its DPB,
@@ -630,6 +764,10 @@ class NvencEncoder final : public VideoEncoder {
                     } else {
                         m_statSubmitNs += submitEnd - submitStart;
                         m_statGpuWaitNs += lockEnd - submitEnd;
+                        m_lastGpuWaitMs = double(lockEnd - submitEnd) / 1e6;
+                        out.lockUs = ElapsedUs(submitEnd, lockEnd);
+                        out.outputBufferIndex = 0;
+                        out.picType = MapNvencPicType(lock.pictureType);
                         out.data.assign(p, p + lock.bitstreamSizeInBytes);
                         const bool isIntra =
                             lock.pictureType == NV_ENC_PIC_TYPE_IDR || lock.pictureType == NV_ENC_PIC_TYPE_I;
@@ -730,6 +868,11 @@ class NvencEncoder final : public VideoEncoder {
                 m_normalIdrStreak = 0;
             }
         }
+        if (ok) {
+            const uint32_t totalUs = ElapsedUs(encodeEnterNs, rc::NowNs());
+            const uint64_t accountedUs = uint64_t(out.mapUs) + uint64_t(out.submitUs) + uint64_t(out.lockUs);
+            out.otherUs = totalUs > accountedUs ? uint32_t(totalUs - accountedUs) : 0u;
+        }
         return ok;
     }
 
@@ -817,11 +960,73 @@ class NvencEncoder final : public VideoEncoder {
         return true;
     }
 
+    bool SetRateGate(bool open) override {
+        m_rateGateOpen.store(open, std::memory_order_relaxed);
+        return true;
+    }
+
+    bool SetQpFloor(uint32_t qpFloor) override {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (!m_encoder || !m_initialized || !m_cappedVbr || !m_baseEnableMinQP) return false;
+        if (!m_requestedKbps.load(std::memory_order_relaxed)) return false;
+        const uint32_t defaultQp = rc::ProfileParams(m_config.profile).minQp;
+        const uint32_t want = qpFloor ? std::clamp<uint32_t>(qpFloor, 1u, 24u) : defaultQp;
+        const int64_t now = rc::NowNs();
+        const auto plan = RatePlan(m_config.profile, now);
+        auto candidateConfig = m_encodeConfig;
+        const uint32_t qp = ScaleQpForCodec(want, m_config.codec);
+        const uint32_t qpMaxLimit = CodecQpMaxLimit(m_config.codec);
+        candidateConfig.rcParams.minQP.qpInterP = qp;
+        candidateConfig.rcParams.minQP.qpInterB = qp;
+        candidateConfig.rcParams.minQP.qpIntra = std::min<uint32_t>(qp + m_idrQpBoost, qpMaxLimit);
+        if (candidateConfig.rcParams.enableMaxQP) {
+            candidateConfig.rcParams.maxQP.qpInterP =
+                std::max<uint32_t>(m_baseMaxQP.qpInterP, candidateConfig.rcParams.minQP.qpInterP);
+            candidateConfig.rcParams.maxQP.qpInterB =
+                std::max<uint32_t>(m_baseMaxQP.qpInterB, candidateConfig.rcParams.minQP.qpInterB);
+            candidateConfig.rcParams.maxQP.qpIntra =
+                std::max<uint32_t>(m_baseMaxQP.qpIntra, candidateConfig.rcParams.minQP.qpIntra);
+        }
+        ApplyBudget(candidateConfig, plan);
+        candidateConfig.rcParams.vbvInitialDelay =
+            rc::ClampVbvInitialDelay(candidateConfig.rcParams.vbvInitialDelay, plan.budget.vbvBufferSize);
+        auto candidateInit = m_init;
+        candidateInit.frameRateNum = plan.rateNum;
+        candidateInit.frameRateDen = 1000;
+        candidateInit.encodeConfig = &candidateConfig;
+        auto& api = NvencLib::Get().api;
+        const bool ok = rc::ApplyEncoderRateTransaction(m_rateState, plan, now, [&] {
+            NV_ENC_RECONFIGURE_PARAMS re{};
+            re.version = NV_ENC_RECONFIGURE_PARAMS_VER;
+            re.reInitEncodeParams = candidateInit;
+            return api.nvEncReconfigureEncoder(m_encoder, &re) == NV_ENC_SUCCESS;
+        });
+        if (!ok) {
+            RC_LOGW("NVENC: dynamic QP-floor reconfigure to %u refused (%s); keeping the old floor",
+                    want, LastErrorString(api, m_encoder));
+            return false;
+        }
+        m_config.bitrateKbps = plan.requestedKbps;
+        m_baseEnableMinQP = 1;
+        m_baseMinQP.qpInterP = qp;
+        m_baseMinQP.qpInterB = qp;
+        m_baseMinQP.qpIntra = qp;
+        m_encodeConfig = candidateConfig;
+        m_init = candidateInit;
+        m_init.encodeConfig = &m_encodeConfig;
+        RC_LOGI("NVENC: dynamic QP floor retuned to %u in place (no session reset), profile %d, VBV %.2f Mbit",
+                want, int(m_config.profile), double(plan.budget.vbvBufferSize) / 1e6);
+        return true;
+    }
+
     bool InvalidateAfter(uint64_t timestamp) override {
         std::lock_guard<std::mutex> lock(m_mutex);
         if (!m_encoder || !m_initialized || !m_canInvalidate || m_frameCount == 0) return false;
         // The good frame must still be in the DPB, and not from before the last intra frame.
-        if (timestamp < m_lastIntraTs || timestamp >= m_frameCount || m_frameCount - 1 - timestamp >= kDpbFrames)
+        // timestamp == m_frameCount - 1 is the newest encoded frame: there is no frame after
+        // it to invalidate, so the empty loop below must not be reported as a success.
+        if (timestamp < m_lastIntraTs || timestamp >= m_frameCount - 1 ||
+            m_frameCount - 1 - timestamp >= kDpbFrames)
             return false;
         auto& api = NvencLib::Get().api;
         for (uint64_t t = timestamp + 1; t < m_frameCount; t++)
@@ -849,17 +1054,10 @@ class NvencEncoder final : public VideoEncoder {
                              float densityX, float densityY, uint32_t bitrateKbps) override {
         std::lock_guard<std::mutex> lock(m_mutex);
         if (!m_foveated || !foveaStart || m_config.width == 0 || m_config.height == 0) return;
-        // Bitrate-adaptive delta-QP: strongest in 40..100 Mbps bit-starved regime,
-        // tapered in 100..160 Mbps, disabled above 160 Mbps to avoid dark-gradient banding.
-        const int qpScale = int(CodecQpScale(m_config.codec));
+        // Bitrate-adaptive delta-QP via shared helper (rc/fovea_qp.h): <=100 Mbps -2/+5,
+        // 100..160 Mbps -1/+3, >160 Mbps center-only -1/0 (no peripheral positive bias).
         int centerDelta = 0, edgeDelta = 0;
-        if (bitrateKbps <= 100000) {
-            centerDelta = -2 * qpScale;
-            edgeDelta = 5 * qpScale;
-        } else if (bitrateKbps <= 160000) {
-            centerDelta = -1 * qpScale;
-            edgeDelta = 3 * qpScale;
-        }
+        rc::NvencFoveaQpDeltas(bitrateKbps, m_config.codec == rc::VideoCodec::AV1, centerDelta, edgeDelta);
         if (m_dynFoveaValid && std::memcmp(foveaStart, m_dynFoveaStart, sizeof(m_dynFoveaStart)) == 0 &&
             m_dynFoveaSize == foveaSize && m_dynDensityX == densityX && m_dynDensityY == densityY &&
             m_dynCenterDelta == centerDelta && m_dynEdgeDelta == edgeDelta) {
@@ -937,10 +1135,18 @@ class NvencEncoder final : public VideoEncoder {
                               m_config.fps > 0 && realFps < double(m_config.fps) * 0.85;
         const bool fillOn = m_fillGate.Update(pressure, now);
         const uint32_t requestedKbps = m_requestedKbps.load(std::memory_order_relaxed);
-        return rc::PlanEncoderRate(requestedKbps, m_config.fps, m_config.desktop, startup, m_rateTracker,
-                                   m_rateState.applied.rateNum, m_cappedVbr ? avgPct : 100,
-                                   m_cappedVbr ? q.vbvFramesPercent : kLegacyVbvFramesPercent,
-                                   fillOn && !cadenceFill, cadenceFill);
+        const auto plan = rc::PlanEncoderRate(requestedKbps, m_config.fps, m_config.desktop, startup, m_rateTracker,
+                                              m_rateState.applied.rateNum, m_cappedVbr ? avgPct : 100,
+                                              m_cappedVbr ? q.vbvFramesPercent : kLegacyVbvFramesPercent,
+                                              fillOn && !cadenceFill, cadenceFill, m_config.maxFrameKb);
+        if (!m_rateGateOpen.load(std::memory_order_relaxed)) return plan;
+        // AUTO loop B (rc/stream_governor.h): the session opened the rate gate after 5 s
+        // of calm signals; the fill rung may now go down to kFpsLadder[0] and VBV is
+        // sized on that rung so the per-frame budget stays inside the bucket.
+        return rc::PlanEncoderRateGated(requestedKbps, m_config.fps, m_config.desktop, startup, m_rateTracker,
+                                         m_rateState.applied.rateNum, m_cappedVbr ? avgPct : 100,
+                                         m_cappedVbr ? q.vbvFramesPercent : kLegacyVbvFramesPercent,
+                                         fillOn && !cadenceFill, cadenceFill, m_config.maxFrameKb);
     }
 
     static void ApplyBudget(NV_ENC_CONFIG& config, const rc::EncoderRatePlan& plan) {
@@ -1007,9 +1213,22 @@ class NvencEncoder final : public VideoEncoder {
         // RateTracker::RealFps() = 1e9 / fastIntervalNs（fps_ladder.h），即 Encode 入口
         // 间隔的快速 EMA。偏低 ⇒ 存在约 1e9/X ns 的入口空隙（上游停顿），不能读成
         // 「只编出 X 帧」；产出率看同窗的 rc diag 1s enc/s 与 ENC 5s 行。
-        RC_LOGI("NVENC: %.1f fps measured, encoder rate %.1f fps, max %u kbps, VBV %.2f Mbit, reconfig %.1f ms",
-                m_rateTracker.RealFps(m_config.fps), double(plan.rateNum) / 1000.0,
-                plan.budget.maxBitrate / 1000, double(plan.budget.vbvBufferSize) / 1e6, reconfigMs);
+        const double capBits = (m_config.maxFrameKb > 0 && plan.rateNum > 0)
+                                   ? double(m_config.maxFrameKb) * 8000.0 * (double(plan.rateNum) / 1000.0)
+                                   : 0.0;
+        const bool frameCapActive = capBits > 0.0 && capBits < double(plan.requestedKbps) * 1000.0 &&
+                                    plan.budget.maxBitrate == uint32_t(capBits);
+        if (frameCapActive) {
+            RC_LOGI("NVENC: %.1f fps measured, encoder rate %.1f fps, max %u kbps, VBV %.2f Mbit, reconfig %.1f ms "
+                    "(frame cap %u KB, ceiling %u kbps)",
+                    m_rateTracker.RealFps(m_config.fps), double(plan.rateNum) / 1000.0,
+                    plan.budget.maxBitrate / 1000, double(plan.budget.vbvBufferSize) / 1e6, reconfigMs,
+                    m_config.maxFrameKb, plan.requestedKbps);
+        } else {
+            RC_LOGI("NVENC: %.1f fps measured, encoder rate %.1f fps, max %u kbps, VBV %.2f Mbit, reconfig %.1f ms",
+                    m_rateTracker.RealFps(m_config.fps), double(plan.rateNum) / 1000.0,
+                    plan.budget.maxBitrate / 1000, double(plan.budget.vbvBufferSize) / 1e6, reconfigMs);
+        }
     }
 
     void TrackFrameInterval() {
@@ -1026,9 +1245,10 @@ class NvencEncoder final : public VideoEncoder {
     // The caller guarantees that an encoder outlives only the input textures it was
     // created for: rebuilding the textures rebuilds the encoder (VrStream::RunEncoder).
     // Holding a ComPtr in m_registered also prevents ABA while an entry is cached.
-    NV_ENC_REGISTERED_PTR Register(ID3D11Texture2D* tex) {
+    NV_ENC_REGISTERED_PTR Register(ID3D11Texture2D* tex, uint8_t* outSlotIndex = nullptr) {
         if (auto it = m_registered.find(tex); it != m_registered.end()) {
             it->second.lastUsedSeq = ++m_regUseSeq;
+            if (outSlotIndex) *outSlotIndex = it->second.slotIndex;
             return it->second.ptr;
         }
         ComPtr<ID3D11Device> texDevice;
@@ -1044,13 +1264,17 @@ class NvencEncoder final : public VideoEncoder {
                     desc.Width, desc.Height, m_config.width, m_config.height);
             return nullptr;
         }
+        uint8_t slotIndex = 0;
         if (m_registered.size() >= kMaxRegisteredResources) {
             auto victim = m_registered.begin();
             for (auto it = m_registered.begin(); it != m_registered.end(); ++it) {
                 if (it->second.lastUsedSeq < victim->second.lastUsedSeq) victim = it;
             }
+            slotIndex = victim->second.slotIndex;
             if (m_encoder) NvencLib::Get().api.nvEncUnregisterResource(m_encoder, victim->second.ptr);
             m_registered.erase(victim);
+        } else {
+            slotIndex = m_nextRegSlot++;
         }
         NV_ENC_REGISTER_RESOURCE r{};
         r.version = NV_ENC_REGISTER_RESOURCE_VER;
@@ -1076,7 +1300,8 @@ class NvencEncoder final : public VideoEncoder {
             RC_LOGE("NVENC: register resource failed");
             return nullptr;
         }
-        m_registered[tex] = {tex, r.registeredResource, ++m_regUseSeq};
+        m_registered[tex] = {tex, r.registeredResource, ++m_regUseSeq, slotIndex};
+        if (outSlotIndex) *outSlotIndex = slotIndex;
         return r.registeredResource;
     }
 
@@ -1087,6 +1312,7 @@ class NvencEncoder final : public VideoEncoder {
         }
         m_registered.clear();
         m_regUseSeq = 0;
+        m_nextRegSlot = 0;
     }
 
     void DestroyLocked() {
@@ -1110,6 +1336,7 @@ class NvencEncoder final : public VideoEncoder {
         } else {
             m_registered.clear();
             m_regUseSeq = 0;
+            m_nextRegSlot = 0;
         }
         m_device.Reset();
         m_initialized = false;
@@ -1121,6 +1348,8 @@ class NvencEncoder final : public VideoEncoder {
         m_lastIntraTs = 0;
         m_idrQpBoost = 0;
         m_normalIdrStreak = 0;
+        m_lastGpuWaitMs = -1.0;
+        m_preQpDeltaMinUnsupported = false;
         m_baseEnableMinQP = 0;
         m_baseMinQP = {};
         m_baseEnableMaxQP = 0;
@@ -1166,8 +1395,9 @@ class NvencEncoder final : public VideoEncoder {
             const uint32_t baseIntra = m_baseEnableMinQP ? m_baseMinQP.qpIntra : (22u * qpScale);
             candidateConfig.rcParams.enableMinQP = 1;
             if (!m_baseEnableMinQP) {
-                candidateConfig.rcParams.minQP.qpInterP = 1;
-                candidateConfig.rcParams.minQP.qpInterB = 1;
+                const uint32_t interFloor = m_config.maxFrameKb > 0 ? ScaleQpForCodec(8u, m_config.codec) : 1u;
+                candidateConfig.rcParams.minQP.qpInterP = interFloor;
+                candidateConfig.rcParams.minQP.qpInterB = interFloor;
             } else {
                 candidateConfig.rcParams.minQP = m_baseMinQP;
             }
@@ -1196,17 +1426,20 @@ class NvencEncoder final : public VideoEncoder {
         re.version = NV_ENC_RECONFIGURE_PARAMS_VER;
         re.reInitEncodeParams = candidateInit;
         auto& api = NvencLib::Get().api;
+        const int64_t reconfigStart = rc::NowNs();
         const NVENCSTATUS st = api.nvEncReconfigureEncoder(m_encoder, &re);
+        const double reconfigMs = double(rc::NowNs() - reconfigStart) / 1e6;
         if (st == NV_ENC_SUCCESS) {
             m_idrQpBoost = nextBoost;
             m_encodeConfig = candidateConfig;
             m_init = candidateInit;
             m_init.encodeConfig = &m_encodeConfig;
-            RC_LOGW("NVENC: IDR QP boost %s (boost=%u, minQP.qpIntra=%u, enableMinQP=%u)",
+            RC_LOGW("NVENC: IDR QP boost %s (boost=%u, minQP.qpIntra=%u, enableMinQP=%u, reconfigMs=%.2f)",
                     nextBoost > 0 ? "raised" : "restored", m_idrQpBoost,
-                    m_encodeConfig.rcParams.minQP.qpIntra, m_encodeConfig.rcParams.enableMinQP);
+                    m_encodeConfig.rcParams.minQP.qpIntra, m_encodeConfig.rcParams.enableMinQP, reconfigMs);
         } else {
-            RC_LOGW("NVENC: IDR QP boost reconfigure failed (%d): %s", int(st), LastErrorString(api, m_encoder));
+            RC_LOGW("NVENC: IDR QP boost reconfigure failed (%d, reconfigMs=%.2f): %s", int(st), reconfigMs,
+                    LastErrorString(api, m_encoder));
         }
     }
 
@@ -1221,9 +1454,11 @@ class NvencEncoder final : public VideoEncoder {
         ComPtr<ID3D11Texture2D> texture;
         NV_ENC_REGISTERED_PTR ptr = nullptr;
         uint64_t lastUsedSeq = 0;
+        uint8_t slotIndex = 0;
     };
     std::map<ID3D11Texture2D*, RegisteredResource> m_registered;
     uint64_t m_regUseSeq = 0;
+    uint8_t m_nextRegSlot = 0;
     uint64_t m_frameCount = 0;
     bool m_hasEncodedFrame = false;
     // Set when a submitted frame never reached the wire (lock failure, empty bitstream,
@@ -1234,6 +1469,7 @@ class NvencEncoder final : public VideoEncoder {
     int64_t m_lastEncodeNs = 0;
     int64_t m_streamStartNs = 0;
     std::atomic<uint32_t> m_requestedKbps{0};
+    std::atomic<bool> m_rateGateOpen{false};  // AUTO loop B: fill ladder may go below FillFloorRung while the path is calm
     rc::EncoderRateTracker m_rateTracker;
     rc::EncoderRateState m_rateState;
     // L17 fill-mode hysteresis, encode thread only: 5 s sustained pressure before the
@@ -1257,6 +1493,8 @@ class NvencEncoder final : public VideoEncoder {
     // for "the engine is at 13% but the frame took 10 ms".
     int64_t m_statSubmitNs = 0;
     int64_t m_statGpuWaitNs = 0;
+    double m_lastGpuWaitMs = -1.0;
+    bool m_preQpDeltaMinUnsupported = false;
     bool m_canInvalidate = false;
     bool m_split = false;
     bool m_foveated = false;
@@ -1299,10 +1537,13 @@ bool NvencProbe(ID3D11Device* device, EncoderCaps& caps) {
         return false;
     }
     guids.resize(count);
+    GUID hevcGuid{};
+    GUID av1Guid{};
     for (const auto& g : guids) {
         if (g == NV_ENC_CODEC_H264_GUID) caps.h264 = true;
         if (g == NV_ENC_CODEC_HEVC_GUID) {
             caps.hevc = true;
+            hevcGuid = g;
             caps.hevc10 = GetCap(enc, g, NV_ENC_CAPS_SUPPORT_10BIT_ENCODE) != 0;
             const int mw = GetCap(enc, g, NV_ENC_CAPS_WIDTH_MAX);
             const int mh = GetCap(enc, g, NV_ENC_CAPS_HEIGHT_MAX);
@@ -1311,9 +1552,15 @@ bool NvencProbe(ID3D11Device* device, EncoderCaps& caps) {
         }
         if (g == NV_ENC_CODEC_AV1_GUID) {
             caps.av1 = true;
+            av1Guid = g;
             caps.av110 = GetCap(enc, g, NV_ENC_CAPS_SUPPORT_10BIT_ENCODE) != 0;
         }
     }
+    // P1-1: probe reference-picture invalidation per codec GUID. The NVENC RPI capability is
+    // codec-GUID scoped: the HEVC and AV1 encoder GUIDs report it independently, so an
+    // AV1-only GPU or a HEVC+AV1 card must not inherit the other codec's answer.
+    if (caps.hevc) caps.hevcRpi = GetCap(enc, hevcGuid, NV_ENC_CAPS_SUPPORT_REF_PIC_INVALIDATION) != 0;
+    if (caps.av1) caps.av1Rpi = GetCap(enc, av1Guid, NV_ENC_CAPS_SUPPORT_REF_PIC_INVALIDATION) != 0;
     api.nvEncDestroyEncoder(enc);
     const bool supported = caps.h264 || caps.hevc || caps.av1;
     if (supported) caps.backend = "nvenc";

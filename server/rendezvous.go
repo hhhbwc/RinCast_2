@@ -18,16 +18,38 @@ import (
 //	  -> {"op":"registered","self":"<observed ip:port>","peer":"<first peer addr>","peers":[..]}
 //	{"op":"ping","pad":"<filler>"} -> {"op":"pong","self":"<observed ip:port>"}
 //
-// UDP sources can be spoofed, so nobody can use this server to bounce more bytes
-// at a victim than they send: "pong" and "error" are only sent when they are no
-// larger than the request. A ping therefore needs padding (100 bytes in total
-// are enough for any address), and each source gets a limited number of datagrams.
+// UDP sources can be spoofed. Every reply to an UNAUTHENTICATED datagram is
+// size-bounded: "pong" and "error" go out only when they are no larger than the
+// request, so a spoofer cannot use this server to bounce more bytes at a victim
+// than they send. A ping therefore needs padding (100 bytes in total are enough
+// for any address), and each source gets a limited number of datagrams.
+//
+// The "registered" success reply is the one documented exception (P2-1): it can
+// carry up to 2*maxCandidates peer endpoints (~1.7 KB) in answer to a ~100-byte
+// register. It is not a usable reflector, because it is emitted only after
+// RegisterEndpoint verifies the session's HMAC token — which needs an
+// authenticated account, an online PC and a POST /connect — and the per-source
+// datagram limit still caps the reply rate. Making it size-bounded as well would
+// require registrants to pad their register to the reply size, a client protocol
+// change. Note the per-source limit charges the *observed* source, so a spoofer
+// can also spend a victim's datagram budget; that is inherent to UDP.
 //
 // "peers" lists the endpoints the server observed the other side sending from
 // (IPv4 and, when the client reached the server over IPv6, IPv6) followed by
 // the candidates the other side reported itself (LAN addresses, global IPv6
 // addresses, router port mappings). Whenever one side registers, the other side
 // receives an updated "registered" message too, so both start punching at once.
+//
+// Replay (P2-19): the register datagram carries session+token in the clear with no
+// nonce, timestamp or counter, and RegisterEndpoint is idempotent, so a captured
+// (session, role, token) can be replayed for the session's ~2 min idle life to read
+// the peer's observed endpoints/candidates or occupy an Observed[role] slot. The
+// cheap server-side fix — deriving a per-datagram token as
+// HMAC(tokenKey, sessionID||role||unixMinute) and accepting the current and previous
+// minute — requires the PC and headset clients to compute the same rotating token,
+// so it is a coordinated client protocol change, not something the server can do
+// alone. Whether a replay yields a stream depends on the PC<->headset media path
+// authenticating with connectSecret, which is client-side and out of scope here.
 type Rendezvous struct {
 	conn    *net.UDPConn
 	hub     *Hub

@@ -1,12 +1,14 @@
 #include "vr_bridge_host.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <limits>
 #include <utility>
 
 #include "../settings.h"
+#include "playspace_math.h"
 #include "rc/platform.h"
 #include "rc/protocol.h"
 #include "rc/stream_profile.h"
@@ -59,17 +61,46 @@ bool VrBridgeHost::Start(const rcvr::BridgeNames& names) {
     const bool hadValidMagic =
         alreadyExists && shared->magic == rcvr::kMagic && shared->version == rcvr::kVersion;
     const LONG prevConfigGen = hadValidMagic ? shared->configGeneration : 0;
-    std::memset(shared, 0, sizeof(rcvr::Shared));
-    shared->latestReadySlot = -1;
-    // Preserve monotonic configGeneration across Streamer restarts while an OpenVR
-    // driver still holds the mapping open so texture generation never resets to match.
-    shared->configGeneration =
-        (hadValidMagic && prevConfigGen >= 0 && prevConfigGen < (std::numeric_limits<LONG>::max)())
-            ? (prevConfigGen + 1)
-            : 0;
-    MemoryBarrier();
-    shared->version = rcvr::kVersion;
-    shared->magic = rcvr::kMagic;
+    if (hadValidMagic) {
+        // Preserve seqlock-protected snapshots and slot atomic states while an
+        // external producer may still map the shared memory; reset only host-owned
+        // metadata fields.
+        InterlockedExchange64(&shared->streamerHeartbeatNs, 0);
+        InterlockedExchange(&shared->headsetConnected, 0);
+        std::memset(&shared->config, 0, sizeof(shared->config));
+        std::memset(shared->textureNames, 0, sizeof(shared->textureNames));
+        shared->textureWidth = 0;
+        shared->textureHeight = 0;
+        shared->textureFormat = 0;
+        InterlockedExchange64(&shared->vsyncEpochNs, 0);
+        InterlockedExchange(&shared->recenterCount, 0);
+        // Single-instance consumer takeover: no reader from a dead streamer can still
+        // hold a slot in kSlotReading, so reclaim them before CreateTextures runs.
+        for (auto& slot : shared->slots) {
+            InterlockedCompareExchange(&slot.state, rcvr::kSlotFree, rcvr::kSlotReading);
+        }
+        InterlockedExchange64(&shared->latestReadySlot, -1);
+        InterlockedExchange64(&shared->trackingSeqlock, 0);
+        InterlockedExchange64(&shared->bodySeqlock, 0);
+        InterlockedExchange64(&shared->handSeqlock[0], 0);
+        InterlockedExchange64(&shared->handSeqlock[1], 0);
+        // Preserve monotonic configGeneration across Streamer restarts while an OpenVR
+        // driver still holds the mapping open so texture generation never resets to match.
+        shared->configGeneration =
+            (prevConfigGen >= 0 && prevConfigGen < (std::numeric_limits<LONG>::max)())
+                ? (prevConfigGen + 1)
+                : 0;
+        MemoryBarrier();
+        shared->version = rcvr::kVersion;
+        shared->magic = rcvr::kMagic;
+    } else {
+        std::memset(shared, 0, sizeof(rcvr::Shared));
+        shared->latestReadySlot = -1;
+        shared->configGeneration = 0;
+        MemoryBarrier();
+        shared->version = rcvr::kVersion;
+        shared->magic = rcvr::kMagic;
+    }
     frameEvent = CreateEventW(nullptr, FALSE, FALSE, names.frameReady);
     trackingEvent = CreateEventW(nullptr, FALSE, FALSE, names.trackingEvent);
     if (!frameEvent || !trackingEvent) {
@@ -127,6 +158,11 @@ bool VrBridgeHost::Start(const rcvr::BridgeNames& names) {
     }
 
     InterlockedExchange64(&shared->streamerHeartbeatNs, rcvr::QpcNowNs());
+    {
+        std::lock_guard lock(m_playspaceMutex);
+        m_playspace = {};
+        rcvr::WritePlayspace(shared, m_playspace);
+    }
     m_running = true;
     m_thread = std::thread([this] { HeartbeatLoop(); });
     RC_LOGI("VR bridge ready on %s", m_gpu.name.c_str());
@@ -136,6 +172,18 @@ bool VrBridgeHost::Start(const rcvr::BridgeNames& names) {
 void VrBridgeHost::Stop() {
     m_running = false;
     if (m_thread.joinable()) m_thread.join();
+    {
+        std::lock_guard lock(m_playspaceMutex);
+        m_playspace = {};
+        if (m_shared) rcvr::WritePlayspace(m_shared, m_playspace);
+    }
+    if (m_skipSharedReleaseOnStop.load(std::memory_order_relaxed)) {
+        // A retired VrStream outlived the shutdown timeout; leave shared GPU/memory handles intact
+        // until imminent process exit so the still-running thread cannot dereference freed memory.
+        RC_LOGW("VR bridge stop: retired stream still alive; skipping shared resource release for safe exit");
+        ClearTrackingCache();
+        return;
+    }
     {
         std::lock_guard lock(m_mutex);
         m_hapticsRead = 0;
@@ -210,10 +258,17 @@ bool VrBridgeHost::CreateTextures(uint32_t width, uint32_t height, bool tenBit) 
         }
     }
     for (int i = 0; i < rcvr::kFrameSlots; i++) {
+        wcscpy_s(m_shared->textureNames[i], newNames[i]);
+    }
+    MemoryBarrier();
+    m_shared->textureWidth = width;
+    m_shared->textureHeight = height;
+    m_shared->textureFormat = format;
+    MemoryBarrier();
+    for (int i = 0; i < rcvr::kFrameSlots; i++) {
         if (m_textureHandles[i]) CloseHandle(m_textureHandles[i]);
         m_textureHandles[i] = newHandles[i];
         m_textures[i] = std::move(newTextures[i]);
-        wcscpy_s(m_shared->textureNames[i], newNames[i]);
         // A reader that already took this slot must finish against the old texture.
         // Clearing Reading here lets a new producer publish, and the old reader's
         // later free then wipes that publish.
@@ -223,10 +278,7 @@ bool VrBridgeHost::CreateTextures(uint32_t width, uint32_t height, bool tenBit) 
             if (InterlockedCompareExchange(&m_shared->slots[i].state, rcvr::kSlotFree, cur) == cur) break;
         }
     }
-    m_shared->textureWidth = width;
-    m_shared->textureHeight = height;
-    m_shared->textureFormat = format;
-    m_shared->latestReadySlot = -1;
+    InterlockedExchange64(&m_shared->latestReadySlot, -1);
     return true;
 }
 
@@ -252,6 +304,20 @@ bool VrBridgeHost::Configure(const rcvr::DisplayConfig& config, bool tenBit, boo
         config.eyeWidth > (std::numeric_limits<uint32_t>::max)() / 2)
         return false;
     rcvr::DisplayConfig c = config;
+    if (!std::isfinite(c.refreshRate) || c.refreshRate < 0.f ||
+        (c.refreshRate > 0.f && (c.refreshRate < 30.f || c.refreshRate > 240.f)))
+        return false;
+    if (c.refreshRate == 0.f) c.refreshRate = 72.f;
+    if (!std::isfinite(c.ipd) || c.ipd < 0.f || (c.ipd > 0.f && (c.ipd < 0.040f || c.ipd > 0.090f)))
+        return false;
+    if (c.ipd == 0.f) c.ipd = 0.063f;
+    for (int e = 0; e < 2; e++) {
+        for (int k = 0; k < 4; k++) {
+            const float v = c.fovTan[e][k];
+            if (!std::isfinite(v) || v < 0.f || (v > 0.f && (v < 0.1f || v > 10.f))) return false;
+            if (v == 0.f) c.fovTan[e][k] = 1.0f;
+        }
+    }
     {
         std::lock_guard lock(m_mutex);
         if (!m_shared) return false;
@@ -351,6 +417,45 @@ void VrBridgeHost::PublishBody(const rcvr::BodySnapshot& snapshot) {
 void VrBridgeHost::PublishHand(int hand, const rcvr::HandSnapshot& snapshot) {
     std::lock_guard lock(m_mutex);
     if (m_shared) rcvr::WriteHand(m_shared, hand, snapshot);
+}
+
+void VrBridgeHost::SetPlayspaceOffset(const rcvr::PlayspaceOffset& offset) {
+    const rcvr::PlayspaceOffset clean = rcvr::SanitizePlayspaceOffset(offset);
+    std::lock_guard lock(m_playspaceMutex);
+    m_playspace = clean;
+    if (m_shared) rcvr::WritePlayspace(m_shared, m_playspace);
+}
+
+void VrBridgeHost::AddPlayspaceDelta(float dx, float dy, float dz, float dYawRad) {
+    if (!std::isfinite(dx)) dx = 0.f;
+    if (!std::isfinite(dy)) dy = 0.f;
+    if (!std::isfinite(dz)) dz = 0.f;
+    if (!std::isfinite(dYawRad)) dYawRad = 0.f;
+    std::lock_guard lock(m_playspaceMutex);
+    // Sanitize stored state before std::clamp: std::clamp(NaN, lo, hi) returns NaN
+    // unchanged, so an already-corrupted member would otherwise stay NaN forever.
+    m_playspace = rcvr::SanitizePlayspaceOffset(m_playspace);
+    // Clamp after accumulating so a stuck key or a runaway hold can never grow
+    // the offset unbounded; ResetPlayspaceOffset still zeroes it instantly.
+    const float delta[3] = {dx, dy, dz};
+    for (int i = 0; i < 3; i++) {
+        m_playspace.offset[i] = std::clamp(m_playspace.offset[i] + delta[i],
+                                           -rcvr::kPlayspaceMaxOffsetM,
+                                           rcvr::kPlayspaceMaxOffsetM);
+    }
+    m_playspace.yawRad = rcvr::NormalizeYawRad(m_playspace.yawRad + dYawRad);
+    if (m_shared) rcvr::WritePlayspace(m_shared, m_playspace);
+}
+
+void VrBridgeHost::ResetPlayspaceOffset() {
+    std::lock_guard lock(m_playspaceMutex);
+    m_playspace = {};
+    if (m_shared) rcvr::WritePlayspace(m_shared, m_playspace);
+}
+
+rcvr::PlayspaceOffset VrBridgeHost::GetPlayspaceOffset() const {
+    std::lock_guard lock(m_playspaceMutex);
+    return m_playspace;
 }
 
 void VrBridgeHost::Recenter() {
@@ -492,6 +597,12 @@ void VrBridgeHost::HeartbeatLoop() {
         InterlockedExchange64(&m_shared->vsyncEpochNs, m_epochBaseNs + int64_t(phaseNs));
         if (now - lastBeat > 100'000'000LL) {
             InterlockedExchange64(&m_shared->streamerHeartbeatNs, now);
+            rcvr::PlayspaceOffset psCopy{};
+            {
+                std::lock_guard psLock(m_playspaceMutex);
+                psCopy = m_playspace;
+            }
+            rcvr::WritePlayspace(m_shared, psCopy);
             lastBeat = now;
         }
         if (now - lastProducerCheck > 500'000'000LL) {

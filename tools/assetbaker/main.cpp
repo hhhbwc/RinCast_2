@@ -28,6 +28,7 @@
 #include <map>
 #include <set>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -228,59 +229,147 @@ static bool SyncCharsetFile(const std::string& path, const std::string& existing
     return out.good();
 }
 
+// The set of codepoints a target covers. Either a charset file (raw UTF-8, one character per
+// entry) or a baked atlas' text.json, whose "glyphs" keys are the codepoints the atlas has.
+// The keyboard's charset.txt is deleted once its atlas is baked (tools/keyboard-assets/build.sh),
+// so text.json is the only checked-in record of what assets/keyboard/text.png can draw.
+static bool EndsWithJson(const std::string& path) {
+    return path.size() >= 5 && path.compare(path.size() - 5, 5, ".json") == 0;
+}
+
+// The cell map of a baked atlas, and how its keys name what they hold:
+//   ui/text.json, keyboard/text.json -> "glyphs", keyed by decimal codepoint
+//   keyboard/emoji.json              -> "emoji",  keyed by the emoji's own UTF-8 text
+//   keyboard/icons.json              -> "cells",  keyed by an ASCII icon name (contributes nothing)
+// Text keys are decoded codepoint by codepoint, so a toned or ZWJ emoji covers the variation
+// selector and skin-tone modifier it is built from -- correctly: those are never drawn alone.
+static bool ReadCoveredSet(const std::string& path, std::set<uint32_t>& covered) {
+    std::string raw;
+    if (!ReadTextFile(path, raw)) {
+        std::fprintf(stderr, "ERROR: cannot read %s\n", path.c_str());
+        return false;
+    }
+    if (!EndsWithJson(path)) {
+        for (uint32_t cp : ExtractNonAsciiFromCharset(raw)) covered.insert(cp);
+        return true;
+    }
+    try {
+        const json atlas = json::parse(raw);  // named, so it outlives the items() proxy below
+        const json* cells = nullptr;
+        for (const char* name : {"glyphs", "emoji", "cells"})
+            if (atlas.contains(name) && atlas[name].is_object()) {
+                cells = &atlas[name];
+                break;
+            }
+        if (!cells) throw std::runtime_error("no \"glyphs\", \"emoji\" or \"cells\" map");
+        for (const auto& cell : cells->items()) {
+            const std::string& key = cell.key();
+            if (!key.empty() && key.find_first_not_of("0123456789") == std::string::npos) {
+                covered.insert(static_cast<uint32_t>(std::stoul(key)));
+                continue;
+            }
+            for (size_t i = 0; i < key.size();) covered.insert(NextCodepoint(key, i));
+        }
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "ERROR: cannot read %s as a baked atlas: %s\n", path.c_str(), e.what());
+        return false;
+    }
+    return true;
+}
+
+// Sources first, then the coverage targets. A "--" separator lets several targets be given: the
+// keyboard needs both assets/keyboard/text.json (the keycaps) and assets/keyboard/emoji.json (the
+// keys that set emoji = true). Without a separator the last argument is the single target, which
+// is the original two-argument invocation, unchanged.
+//
+// Every file that can put a literal on screen belongs in the source list. Scanning app/strings.cpp
+// alone left keyboard/*.cpp and app/screens.cpp unguarded, so a non-ASCII literal added there lost
+// its glyph silently.
 static int CheckCharsetCmd(int argc, char** argv) {
-    if (argc != 4) {
-        std::printf("usage: assetbaker --check-charset <strings.cpp> <charset file>\n");
+    int sep = argc;
+    for (int i = 2; i < argc; i++)
+        if (std::string(argv[i]) == "--") {
+            sep = i;
+            break;
+        }
+    const bool split = sep != argc;
+    const int sourceEnd = split ? sep : argc - 1;      // one past the last source
+    const int firstTarget = split ? sep + 1 : argc - 1;  // the coverage targets start here
+    if (argc < 4 || sourceEnd <= 2 || firstTarget >= argc) {
+        std::printf("usage: assetbaker --check-charset <source.cpp> [<source.cpp>...] [--]"
+                    " <charset file | text.json> [...]\n");
         return 1;
     }
-    const std::string stringsPath = argv[2], charsetPath = argv[3];
-    std::string stringsSrc, charsetRaw;
-    if (!ReadTextFile(stringsPath, stringsSrc)) {
-        std::fprintf(stderr, "ERROR: cannot read %s\n", stringsPath.c_str());
-        return 1;
+    std::set<uint32_t> covered;
+    std::string targets;
+    for (int i = firstTarget; i < argc; i++) {
+        if (!ReadCoveredSet(argv[i], covered)) return 1;
+        if (!targets.empty()) targets += ", ";
+        targets += argv[i];
     }
-    if (!ReadTextFile(charsetPath, charsetRaw)) {
-        std::fprintf(stderr, "ERROR: cannot read %s\n", charsetPath.c_str());
-        return 1;
+    size_t required = 0;
+    bool failed = false;
+    for (int i = 2; i < sourceEnd; i++) {
+        const std::string stringsPath = argv[i];
+        std::string stringsSrc;
+        if (!ReadTextFile(stringsPath, stringsSrc)) {
+            std::fprintf(stderr, "ERROR: cannot read %s\n", stringsPath.c_str());
+            return 1;
+        }
+        const auto want = ExtractNonAsciiFromCpp(stringsSrc);
+        required += want.size();
+        const auto missing = FindMissingCodepoints(want, covered);
+        std::printf("charset check: %zu non-ASCII in %s\n", want.size(), stringsPath.c_str());
+        if (!missing.empty()) {
+            PrintMissingReport(stderr, stringsPath, targets, missing);
+            failed = true;
+        }
     }
-    const auto required = ExtractNonAsciiFromCpp(stringsSrc);
-    const auto covered = ExtractNonAsciiFromCharset(charsetRaw);
-    const auto missing = FindMissingCodepoints(required, covered);
-    std::printf("charset check: %zu non-ASCII in %s, %zu in %s\n", required.size(), stringsPath.c_str(),
-                covered.size(), charsetPath.c_str());
-    if (!missing.empty()) {
-        PrintMissingReport(stderr, stringsPath, charsetPath, missing);
-        return 1;
-    }
-    std::printf("OK: charset covers 100%% of non-ASCII characters (0 missing)\n");
+    if (failed) return 1;
+    std::printf("OK: %zu covered codepoint(s) from %s cover 100%% of the non-ASCII characters in %d"
+                " source file(s) (%zu distinct), 0 missing\n",
+                covered.size(), targets.c_str(), sourceEnd - 2, required);
     return 0;
 }
 
 static int SyncCharsetCmd(int argc, char** argv) {
-    if (argc != 4) {
-        std::printf("usage: assetbaker --sync-charset <strings.cpp> <charset file>\n");
+    if (argc < 4) {
+        std::printf("usage: assetbaker --sync-charset <source.cpp> [<source.cpp>...] <charset file>\n");
         return 1;
     }
-    const std::string stringsPath = argv[2], charsetPath = argv[3];
-    std::string stringsSrc, charsetRaw;
-    if (!ReadTextFile(stringsPath, stringsSrc)) {
-        std::fprintf(stderr, "ERROR: cannot read %s\n", stringsPath.c_str());
+    const std::string charsetPath = argv[argc - 1];
+    if (EndsWithJson(charsetPath)) {
+        std::fprintf(stderr, "ERROR: --sync-charset writes a charset file; %s is a baked atlas\n",
+                     charsetPath.c_str());
         return 1;
     }
+    std::string charsetRaw;
     ReadTextFile(charsetPath, charsetRaw);  // missing file starts empty
-    const auto required = ExtractNonAsciiFromCpp(stringsSrc);
-    const auto covered = ExtractNonAsciiFromCharset(charsetRaw);
-    const auto missing = FindMissingCodepoints(required, covered);
+    auto covered = ExtractNonAsciiFromCharset(charsetRaw);
+    std::set<uint32_t> missing;
+    size_t required = 0;
+    for (int i = 2; i < argc - 1; i++) {
+        const std::string stringsPath = argv[i];
+        std::string stringsSrc;
+        if (!ReadTextFile(stringsPath, stringsSrc)) {
+            std::fprintf(stderr, "ERROR: cannot read %s\n", stringsPath.c_str());
+            return 1;
+        }
+        const auto want = ExtractNonAsciiFromCpp(stringsSrc);
+        required += want.size();
+        for (uint32_t cp : FindMissingCodepoints(want, covered)) missing.insert(cp);
+    }
     if (missing.empty()) {
-        std::printf("charset sync: already 100%% covered (%zu non-ASCII characters)\n", required.size());
+        std::printf("charset sync: already 100%% covered (%zu non-ASCII characters)\n", required);
         return 0;
     }
-    if (!SyncCharsetFile(charsetPath, charsetRaw, missing)) {
+    const std::vector<uint32_t> add(missing.begin(), missing.end());  // (a set is already sorted)
+    if (!SyncCharsetFile(charsetPath, charsetRaw, add)) {
         std::fprintf(stderr, "ERROR: cannot write %s\n", charsetPath.c_str());
         return 1;
     }
-    std::printf("charset sync: added %zu missing character(s) to %s:", missing.size(), charsetPath.c_str());
-    for (uint32_t cp : missing) std::printf(" %s", FormatCodepoint(cp).c_str());
+    std::printf("charset sync: added %zu missing character(s) to %s:", add.size(), charsetPath.c_str());
+    for (uint32_t cp : add) std::printf(" %s", FormatCodepoint(cp).c_str());
     std::printf("\n");
     return 0;
 }
@@ -431,8 +520,8 @@ int main(int argc, char** argv) {
     if (pos.size() < 4 || pos.size() > 5) {
         std::printf(
             "usage: assetbaker <inter ttf dir> <MaterialSymbols.ttf> <codepoints> <out dir> [charset file] [--strings <strings.cpp>] [--update-charset]\n"
-            "       assetbaker --check-charset <strings.cpp> <charset file>\n"
-            "       assetbaker --sync-charset <strings.cpp> <charset file>\n"
+            "       assetbaker --check-charset <source.cpp> [<source.cpp>...] [--] <charset file | text.json> [...]\n"
+            "       assetbaker --sync-charset <source.cpp> [<source.cpp>...] <charset file>\n"
             "       assetbaker --face <out dir> <charset file> <font> [fallback font...]\n");
         return 1;
     }

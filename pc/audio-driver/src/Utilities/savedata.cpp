@@ -56,6 +56,7 @@ Abstract:
 // Statics
 //=============================================================================
 ULONG CSaveData::m_ulStreamId = 0;
+KSPIN_LOCK CSaveData::m_WorkItemsLock;
 
 #pragma code_seg("PAGE")
 //=============================================================================
@@ -88,7 +89,9 @@ CSaveData::CSaveData()
     m_DataHeader.dwData           = DATA_TAG;
     m_DataHeader.dwDataLength     = 0;
 
+    RtlZeroMemory(&m_FileName, sizeof(m_FileName));
     RtlZeroMemory(&m_objectAttributes, sizeof(m_objectAttributes));
+    KeInitializeSpinLock(&m_FrameInUseSpinLock);
 } // CSaveData
 
 //=============================================================================
@@ -98,16 +101,23 @@ CSaveData::~CSaveData()
 
     DPF_ENTER(("[CSaveData::~CSaveData]"));
 
+    // Drain any outstanding save-frame workers before tearing down the
+    // buffers and members that those workers reference.
+    WaitAllWorkItems();
+
     // Update the wave header in data file with real file size.
     //
     if(m_pFilePtr)
     {
+        ULONG64 fileSize = (m_pFilePtr->QuadPart > 0) ? (ULONG64)m_pFilePtr->QuadPart : 0;
+        ULONG64 headerSize = (ULONG64)sizeof(m_FileHeader) +
+                             m_FileHeader.dwFormatLength +
+                             (ULONG64)sizeof(m_DataHeader);
+
         m_FileHeader.dwFileSize =
-            (DWORD) m_pFilePtr->QuadPart - 2 * sizeof(DWORD);
-        m_DataHeader.dwDataLength = (DWORD) m_pFilePtr->QuadPart -
-                                     sizeof(m_FileHeader)        -
-                                     m_FileHeader.dwFormatLength -
-                                     sizeof(m_DataHeader);
+            (fileSize >= 2 * sizeof(DWORD)) ? (DWORD)(fileSize - 2 * sizeof(DWORD)) : 0;
+        m_DataHeader.dwDataLength =
+            (fileSize >= headerSize) ? (DWORD)(fileSize - headerSize) : 0;
 
         if (STATUS_SUCCESS == KeWaitForSingleObject
             (
@@ -331,6 +341,7 @@ CSaveData::FileWriteHeader(void)
         if (!NT_SUCCESS(ntStatus))
         {
             DPF(D_TERSE, ("[CSaveData::FileWriteHeader : Write File Header Error]"));
+            return ntStatus;
         }
 
         m_pFilePtr->QuadPart += sizeof(m_FileHeader);
@@ -347,6 +358,7 @@ CSaveData::FileWriteHeader(void)
         if (!NT_SUCCESS(ntStatus))
         {
             DPF(D_TERSE, ("[CSaveData::FileWriteHeader : Write Format Error]"));
+            return ntStatus;
         }
 
         m_pFilePtr->QuadPart += m_FileHeader.dwFormatLength;
@@ -363,6 +375,7 @@ CSaveData::FileWriteHeader(void)
         if (!NT_SUCCESS(ntStatus))
         {
             DPF(D_TERSE, ("[CSaveData::FileWriteHeader : Write Data Header Error]"));
+            return ntStatus;
         }
 
         m_pFilePtr->QuadPart += sizeof(m_DataHeader);
@@ -410,30 +423,34 @@ CSaveData::GetNewWorkItem
     void
 )
 {
-    LARGE_INTEGER               timeOut = { 0 };
-    NTSTATUS                    ntStatus;
+    if (m_pWorkItems == NULL)
+    {
+        return NULL;
+    }
+
+    PSAVEWORKER_PARAM pParam = NULL;
+    KIRQL oldIrql;
+
+    KeAcquireSpinLock(&m_WorkItemsLock, &oldIrql);
 
     for (int i = 0; i < MAX_WORKER_ITEM_COUNT; i++)
     {
-        ntStatus =
-            KeWaitForSingleObject
-            (
-                &m_pWorkItems[i].EventDone,
-                Executive,
-                KernelMode,
-                FALSE,
-                &timeOut
-            );
-        if (STATUS_SUCCESS == ntStatus)
+        if (m_pWorkItems[i].WorkItem == NULL)
         {
-            if (m_pWorkItems[i].WorkItem)
-                return &(m_pWorkItems[i]);
-            else
-                return NULL;
+            continue;
+        }
+
+        if (0 == m_pWorkItems[i].InUse)
+        {
+            m_pWorkItems[i].InUse = 1;
+            KeResetEvent(&m_pWorkItems[i].EventDone);
+            pParam = &m_pWorkItems[i];
+            break;
         }
     }
 
-    return NULL;
+    KeReleaseSpinLock(&m_WorkItemsLock, oldIrql);
+    return pParam;
 } // GetNewWorkItem
 #pragma code_seg("PAGE")
 
@@ -455,7 +472,7 @@ CSaveData::Initialize
 
     DPF_ENTER(("[CSaveData::Initialize]"));
 
-    m_ulStreamId++;
+    InterlockedIncrement((LONG*)&m_ulStreamId);
 
     RtlInitUnicodeString(&fileName, DEFAULT_FILE_FOLDER1);
     InitializeObjectAttributes(
@@ -581,9 +598,9 @@ CSaveData::Initialize
     }
 
     // Initialize the spinlock to synchronize access to the frames
+    // (initialized in the constructor so WaitAllWorkItems is safe even if
+    // Initialize() was never called).
     //
-    KeInitializeSpinLock ( &m_FrameInUseSpinLock ) ;
-
     // Initialize the file mutex
     //
     KeInitializeMutex( &m_FileSync, 1 ) ;
@@ -656,6 +673,8 @@ CSaveData::InitializeWorkItems
         return ntStatus;
     }
 
+    KeInitializeSpinLock(&m_WorkItemsLock);
+
     m_pWorkItems = (PSAVEWORKER_PARAM)
         ExAllocatePool2
         (
@@ -665,14 +684,18 @@ CSaveData::InitializeWorkItems
         );
     if (m_pWorkItems)
     {
+        RtlZeroMemory(m_pWorkItems, sizeof(SAVEWORKER_PARAM) * MAX_WORKER_ITEM_COUNT);
+
         for (int i = 0; i < MAX_WORKER_ITEM_COUNT; i++)
         {
 
             m_pWorkItems[i].WorkItem = IoAllocateWorkItem(DeviceObject);
             if(m_pWorkItems[i].WorkItem == NULL)
             {
+              DestroyWorkItems();
               return STATUS_INSUFFICIENT_RESOURCES;
             }
+            m_pWorkItems[i].InUse = 0;
             KeInitializeEvent
             (
                 &m_pWorkItems[i].EventDone,
@@ -690,7 +713,7 @@ CSaveData::InitializeWorkItems
 } // InitializeWorkItems
 
 //=============================================================================
-
+#pragma code_seg()
 IO_WORKITEM_ROUTINE SaveFrameWorkerCallback;
 
 VOID
@@ -701,8 +724,6 @@ SaveFrameWorkerCallback
 )
 {
     UNREFERENCED_PARAMETER(pDeviceObject);
-
-    PAGED_CODE();
 
     ASSERT(Context);
 
@@ -740,14 +761,25 @@ SaveFrameWorkerCallback
                 pSaveData->FileWrite(pParam->pData, pParam->ulDataSize);
                 pSaveData->FileClose();
             }
-            InterlockedExchange( (LONG *)&(pSaveData->m_fFrameUsed[pParam->ulFrameNo]), FALSE );
 
             KeReleaseMutex( &pSaveData->m_FileSync, FALSE );
         }
+
+        InterlockedExchange( (LONG *)&(pSaveData->m_fFrameUsed[pParam->ulFrameNo]), FALSE );
     }
 
+    // Release the slot and signal completion under the work-item lock so a
+    // waiter that observes EventDone cannot race with this worker touching
+    // pParam, and so a concurrent GetNewWorkItem cannot reset the event before
+    // this worker finishes signalling.
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&CSaveData::m_WorkItemsLock, &oldIrql);
+    pParam->InUse = 0;
     KeSetEvent(&pParam->EventDone, 0, FALSE);
+    KeReleaseSpinLock(&CSaveData::m_WorkItemsLock, oldIrql);
 } // SaveFrameWorkerCallback
+
+#pragma code_seg("PAGE")
 
 //=============================================================================
 NTSTATUS
@@ -779,52 +811,80 @@ CSaveData::SetDataFormat
 
     if (pwfx)
     {
-        // Free the previously allocated waveformat
-        if (m_waveFormat)
+        ULONG       pwfxOffset = (ULONG)((PBYTE)pwfx - (PBYTE)pDataFormat);
+        ULONG       copySize;
+        PWAVEFORMATEX newFormat;
+
+        // Validate the fixed header before dereferencing any WAVEFORMATEX
+        // fields of the source format.
+        if ((pDataFormat->FormatSize < pwfxOffset) ||
+            ((pDataFormat->FormatSize - pwfxOffset) < sizeof(PCMWAVEFORMAT)))
         {
-            ExFreePoolWithTag(m_waveFormat, SAVEDATA_POOLTAG1);
+            return STATUS_INVALID_PARAMETER;
         }
 
-        m_waveFormat = (PWAVEFORMATEX)
-            ExAllocatePool2
-            (
-                POOL_FLAG_NON_PAGED,
-                (pwfx->wFormatTag == WAVE_FORMAT_PCM) ?
-                sizeof( PCMWAVEFORMAT ) :
-                sizeof( WAVEFORMATEX ) + pwfx->cbSize,
-                SAVEDATA_POOLTAG1
-            );
-
-        if(m_waveFormat)
+        if (pwfx->wFormatTag == WAVE_FORMAT_PCM)
         {
-            RtlCopyMemory( m_waveFormat,
-                           pwfx,
-                           (pwfx->wFormatTag == WAVE_FORMAT_PCM) ?
-                           sizeof( PCMWAVEFORMAT ) :
-                           sizeof( WAVEFORMATEX ) + pwfx->cbSize);
+            copySize = sizeof(PCMWAVEFORMAT);
         }
         else
         {
+            if ((pDataFormat->FormatSize - pwfxOffset) < sizeof(WAVEFORMATEX))
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            copySize = sizeof(WAVEFORMATEX) + pwfx->cbSize;
+            if ((pDataFormat->FormatSize - pwfxOffset) < copySize)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+        }
+
+        newFormat = (PWAVEFORMATEX)
+            ExAllocatePool2
+            (
+                POOL_FLAG_NON_PAGED,
+                copySize,
+                SAVEDATA_POOLTAG1
+            );
+
+        if (newFormat == NULL)
+        {
             ntStatus = STATUS_INSUFFICIENT_RESOURCES;
+        }
+        else
+        {
+            RtlCopyMemory(newFormat, pwfx, copySize);
+
+            if (m_waveFormat)
+            {
+                ExFreePoolWithTag(m_waveFormat, SAVEDATA_POOLTAG1);
+            }
+            m_waveFormat = newFormat;
         }
     }
     return ntStatus;
 } // SetDataFormat
 
 //=============================================================================
+#pragma code_seg()
 NTSTATUS
 CSaveData::SetMaxWriteSize
 (
     _In_ ULONG ulMaxWriteSize
 )
 {
-    PAGED_CODE();
-    
     NTSTATUS    ntStatus    = STATUS_SUCCESS;
     ULONG       bufferSize  = 0;
     PBYTE       buffer      = NULL;
  
     DPF_ENTER(("[CSaveData::SetMaxWriteSize]"));
+
+    if (ulMaxWriteSize == 0)
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
 
     // 
     // Compute new buffer size.
@@ -855,28 +915,52 @@ CSaveData::SetMaxWriteSize
     }
 
     //
-    // Free old one.
+    // Detach the old buffer under the frame lock so concurrent WriteData calls
+    // stop using it, then drain all in-flight work items that may still hold
+    // pointers into it before freeing it at PASSIVE_LEVEL.
     //
-    if (m_pDataBuffer)
     {
-        ExFreePoolWithTag(m_pDataBuffer, SAVEDATA_POOLTAG4);
-        m_pDataBuffer = NULL;
-    }
+        PBYTE oldBuffer = NULL;
+        KIRQL oldIrql;
 
-    //
-    // Init new buffer settings.
-    //
-    m_pDataBuffer  = buffer;
-    m_ulBufferSize = bufferSize;
-    m_ulFrameSize  = ulMaxWriteSize;
+        KeAcquireSpinLock(&m_FrameInUseSpinLock, &oldIrql);
+        oldBuffer = m_pDataBuffer;
+        m_pDataBuffer = NULL;
+        m_ulBufferSize = 0;
+        m_ulFrameSize = 0;
+        KeReleaseSpinLock(&m_FrameInUseSpinLock, oldIrql);
+
+        WaitAllWorkItems();
+
+        if (oldBuffer)
+        {
+            ExFreePoolWithTag(oldBuffer, SAVEDATA_POOLTAG4);
+        }
+
+        KeAcquireSpinLock(&m_FrameInUseSpinLock, &oldIrql);
+        m_pDataBuffer = buffer;
+        m_ulBufferSize = bufferSize;
+        m_ulFrameSize = ulMaxWriteSize;
+        m_ulBufferOffset = 0;
+        m_ulFrameIndex = 0;
+        if (m_fFrameUsed)
+        {
+            for (ULONG i = 0; i < m_ulFrameCount; i++)
+            {
+                m_fFrameUsed[i] = FALSE;
+            }
+        }
+        KeReleaseSpinLock(&m_FrameInUseSpinLock, oldIrql);
+    }
     
     ntStatus = STATUS_SUCCESS;
 
 Done:
     return ntStatus;
-} // SetDataFormat
+} // SetMaxWriteSize
 
 //=============================================================================
+#pragma code_seg("PAGE")
 void
 CSaveData::ReadData
 (
@@ -912,12 +996,16 @@ CSaveData::SaveFrame
         pParam->ulFrameNo = ulFrameNo;
         pParam->ulDataSize = ulDataSize;
         pParam->pData = m_pDataBuffer + ulFrameNo * m_ulFrameSize;
-        KeResetEvent(&pParam->EventDone);
         IoQueueWorkItem(pParam->WorkItem, SaveFrameWorkerCallback,
                         CriticalWorkQueue, (PVOID)pParam);
     }
+    else if (m_fFrameUsed != NULL)
+    {
+        // The frame was dropped; release the slot so it does not stay stuck.
+        InterlockedExchange((LONG *)&(m_fFrameUsed[ulFrameNo]), FALSE);
+    }
 } // SaveFrame
-#pragma code_seg("PAGE")
+#pragma code_seg()
 //=============================================================================
 void
 CSaveData::WaitAllWorkItems
@@ -925,18 +1013,33 @@ CSaveData::WaitAllWorkItems
     void
 )
 {
-    PAGED_CODE();
-
     DPF_ENTER(("[CSaveData::WaitAllWorkItems]"));
 
-    // Save the last partially-filled frame
-    if (m_ulBufferOffset > m_ulFrameIndex * m_ulFrameSize)
+    if (m_pWorkItems == NULL)
     {
-        ULONG size;
-        
-        size = m_ulBufferOffset - m_ulFrameIndex * m_ulFrameSize;
-        SaveFrame(m_ulFrameIndex, size);
+        return;
     }
+
+    // Snapshot the frame state and queue the last partially-filled frame
+    // under the frame lock so this cannot race with WriteData/SetMaxWriteSize.
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&m_FrameInUseSpinLock, &oldIrql);
+    if ((m_pDataBuffer != NULL) &&
+        (m_fFrameUsed != NULL) &&
+        (m_ulFrameSize != 0) &&
+        (m_ulBufferOffset > m_ulFrameIndex * m_ulFrameSize))
+    {
+        ULONG size = m_ulBufferOffset - m_ulFrameIndex * m_ulFrameSize;
+
+        InterlockedExchange((LONG *)&(m_fFrameUsed[m_ulFrameIndex]), TRUE);
+        SaveFrame(m_ulFrameIndex, size);
+
+        // Advance to the start of the next frame so a later WaitAllWorkItems()
+        // (or subsequent WriteData) does not save the same partial frame twice.
+        m_ulFrameIndex = (m_ulFrameIndex + 1) % m_ulFrameCount;
+        m_ulBufferOffset = m_ulFrameIndex * m_ulFrameSize;
+    }
+    KeReleaseSpinLock(&m_FrameInUseSpinLock, oldIrql);
     
     for (int i = 0; i < MAX_WORKER_ITEM_COUNT; i++)
     {
@@ -950,6 +1053,12 @@ CSaveData::WaitAllWorkItems
             NULL
         );
     }
+
+    // Barrier: every worker signals EventDone while holding m_WorkItemsLock
+    // (after its last touch of pParam), so completing an acquire/release on
+    // that lock guarantees no worker is still inside its critical section.
+    KeAcquireSpinLock(&m_WorkItemsLock, &oldIrql);
+    KeReleaseSpinLock(&m_WorkItemsLock, oldIrql);
 } // WaitAllWorkItems
 
 #pragma code_seg()
@@ -981,21 +1090,29 @@ CSaveData::WriteData
         return;
     }
 
+    // Hold the frame lock across the whole offset update and copy so that
+    // concurrent writers and SetMaxWriteSize cannot race on the buffer state.
+    // Validity checks and the frame-size clamp run under the lock because
+    // SetMaxWriteSize can detach or resize the buffer concurrently.
+    KeAcquireSpinLock(&m_FrameInUseSpinLock, &oldIrql);
+
+    if ((m_pDataBuffer == NULL) || (m_fFrameUsed == NULL) || (m_ulFrameSize == 0))
+    {
+        KeReleaseSpinLock(&m_FrameInUseSpinLock, oldIrql);
+        return;
+    }
+
     // The logic below assumes that write size is <= than frame size.
     if (ulByteCount > m_ulFrameSize)
     {
         ulByteCount = m_ulFrameSize;
     }
-        
-    // Check to see if this frame is available.
-    KeAcquireSpinLock(&m_FrameInUseSpinLock, &oldIrql);
+
     if (!m_fFrameUsed[m_ulFrameIndex])
     {
-        KeReleaseSpinLock(&m_FrameInUseSpinLock, oldIrql );
-
         ULONG ulWriteBytes = ulByteCount;
 
-        if( (m_ulBufferSize - m_ulBufferOffset) < ulWriteBytes )
+        if ((m_ulBufferSize - m_ulBufferOffset) < ulWriteBytes)
         {
             ulWriteBytes = m_ulBufferSize - m_ulBufferOffset;
         }
@@ -1026,10 +1143,8 @@ CSaveData::WriteData
         // Write the left over if the next frame is available.
         if (ulWriteBytes != ulByteCount)
         {
-            KeAcquireSpinLock(&m_FrameInUseSpinLock, &oldIrql );
             if (!m_fFrameUsed[m_ulFrameIndex])
             {
-                KeReleaseSpinLock(&m_FrameInUseSpinLock, oldIrql );
                 RtlCopyMemory
                 (
                     m_pDataBuffer + m_ulBufferOffset,
@@ -1041,7 +1156,6 @@ CSaveData::WriteData
             }
             else
             {
-                KeReleaseSpinLock(&m_FrameInUseSpinLock, oldIrql);
                 DPF(D_BLAB, ("[Frame overflow, next frame is in use]"));
             }
         }
@@ -1053,9 +1167,9 @@ CSaveData::WriteData
     }
     else
     {
-        KeReleaseSpinLock(&m_FrameInUseSpinLock, oldIrql );
         DPF(D_BLAB, ("[Frame %d is in use]", m_ulFrameIndex));
     }
+    KeReleaseSpinLock(&m_FrameInUseSpinLock, oldIrql);
 
 } // WriteData
 

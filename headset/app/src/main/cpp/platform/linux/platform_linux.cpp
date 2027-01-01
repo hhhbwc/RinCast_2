@@ -42,9 +42,12 @@ std::mutex g_logMutex;
 
 void LogSink(rc::LogLevel level, const char* message) {
     static const char* names[] = {"D", "I", "W", "E"};
-    char stamp[32];
+    char stamp[32] = "00:00:00";
     const std::time_t now = std::time(nullptr);
-    std::strftime(stamp, sizeof(stamp), "%H:%M:%S", std::localtime(&now));
+    std::tm local{};
+    if (localtime_r(&now, &local)) {
+        std::strftime(stamp, sizeof(stamp), "%H:%M:%S", &local);
+    }
     std::lock_guard lock(g_logMutex);
     std::fprintf(stderr, "[%s] %s\n", names[int(level)], message);
     if (g_log) {
@@ -53,9 +56,49 @@ void LogSink(rc::LogLevel level, const char* message) {
     }
 }
 
+constexpr size_t kMaxHttpResponseBytes = 16 * 1024 * 1024;  // 16 MiB
+
+bool StartsWithIcase(const std::string& s, const char* prefix) {
+    for (size_t i = 0; prefix[i] != '\0'; ++i) {
+        if (i >= s.size()) return false;
+        unsigned char a = static_cast<unsigned char>(s[i]);
+        unsigned char b = static_cast<unsigned char>(prefix[i]);
+        if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = static_cast<unsigned char>(b - 'A' + 'a');
+        if (a != b) return false;
+    }
+    return true;
+}
+
+bool IsLoopbackHttpHost(const std::string& url) {
+    // Caller guarantees url starts with "http://" (7 chars).
+    const size_t hostStart = 7;
+    const size_t hostEnd = url.find_first_of("/?#", hostStart);
+    const std::string authority =
+        url.substr(hostStart, hostEnd == std::string::npos ? std::string::npos : hostEnd - hostStart);
+    if (authority.empty() || authority.find('@') != std::string::npos) return false;
+    std::string host;
+    if (authority.front() == '[') {
+        const size_t close = authority.find(']');
+        if (close == std::string::npos) return false;
+        if (close + 1 < authority.size() && authority[close + 1] != ':') return false;
+        host = authority.substr(0, close + 1);
+    } else {
+        host = authority.substr(0, authority.find(':'));
+    }
+    for (char& c : host) {
+        if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+    }
+    return host == "localhost" || host == "127.0.0.1" || host == "[::1]";
+}
+
 size_t Collect(char* data, size_t size, size_t count, void* user) {
-    static_cast<std::string*>(user)->append(data, size * count);
-    return size * count;
+    if (size != 0 && count > kMaxHttpResponseBytes / size) return 0;
+    const size_t bytes = size * count;
+    auto* out = static_cast<std::string*>(user);
+    if (bytes > kMaxHttpResponseBytes || out->size() > kMaxHttpResponseBytes - bytes) return 0;
+    out->append(data, bytes);
+    return bytes;
 }
 
 }  // namespace
@@ -119,6 +162,16 @@ void Platform::Speak(const std::string&) {}
 HttpResult Platform::Http(const std::string& method, const std::string& url, const std::string& body,
                           const std::string& bearer, int timeoutMs) {
     HttpResult result;
+    const bool isHttps = StartsWithIcase(url, "https://");
+    const bool isHttp = !isHttps && StartsWithIcase(url, "http://");
+    if (!isHttps && !isHttp) {
+        RC_LOGW("Platform::Http rejected unsupported URL scheme");
+        return result;
+    }
+    if (!bearer.empty() && !isHttps && !IsLoopbackHttpHost(url)) {
+        RC_LOGW("Platform::Http refused Bearer token over non-HTTPS URL");
+        return result;
+    }
     CURL* curl = curl_easy_init();
     if (!curl) return result;
     curl_slist* headers = nullptr;
@@ -149,5 +202,9 @@ HttpResult Platform::Http(const std::string& method, const std::string& url, con
     curl_easy_cleanup(curl);
     return result;
 }
+
+void Platform::CancelHttp() {}
+
+void Platform::ResetHttpCancel() {}
 
 }  // namespace rv

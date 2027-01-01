@@ -18,6 +18,7 @@
 #include "net/stream_server.h"
 #include "util.h"
 #include "vr/osc_eye_receiver.h"
+#include "vr/playspace_hotkey.h"
 #include "vr/vr_bridge_host.h"
 
 namespace rcs {
@@ -38,6 +39,7 @@ class App {
     GameLibrary& Games() { return m_games; }
     const GpuInfo& Gpu() const { return m_gpu; }
     const EncoderCaps& Caps() const { return m_caps; }
+    bool OscEyeActive() const { return m_oscEye.Status().active; }
     std::string Version() const;
     void SetSupervised(bool on) { m_supervised = on; }
     bool Supervised() const { return m_supervised; }
@@ -77,6 +79,7 @@ class App {
 
     StreamServer m_server;
     VrBridgeHost m_bridge;
+    PlayspaceHotkey m_playspaceHotkey;
     OscEyeReceiver m_oscEye;
     CloudClient m_cloud;
     std::mutex m_firewallMutex;

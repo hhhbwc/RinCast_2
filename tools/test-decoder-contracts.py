@@ -66,6 +66,26 @@ def extract_function(source: str, signature: str) -> str:
     return ""
 
 
+def extract_block(source: str, marker: str) -> str:
+    """Brace-match the block that follows `marker`; returns the body (without the outer braces)."""
+    idx = source.find(marker)
+    if idx < 0:
+        return ""
+    open_brace = source.find("{", idx)
+    if open_brace < 0:
+        return ""
+    depth = 0
+    for i in range(open_brace, len(source)):
+        ch = source[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return source[open_brace + 1:i]
+    return ""
+
+
 def accepts_crop(source: str) -> bool:
     code = compact(source)
     return (
@@ -148,6 +168,24 @@ def accepts_configure_fail_cleanup(source: str) -> bool:
     )
 
 
+# The four Qualcomm Codec2 extension keys that may live in the Tier-0 Qualcomm block.
+# vendor.rtc-ext-dec-low-latency.enable is an Exynos H.264 key (per Moonlight MediaCodecHelper.java),
+# NOT a Qualcomm XR2 key: it must never appear in this block or anywhere in the decoder source.
+QTI_VENDOR_KEYS = (
+    "vendor.qti-ext-dec-low-latency.enable",
+    "vendor.qti-ext-dec-picture-order.enable",
+    "vendor.qti-ext-dec-info-misr.disable",
+    "vendor.qti-ext-dec-instant-decode.enable",
+)
+RTC_EXT_KEY = "vendor.rtc-ext-dec-low-latency.enable"
+QTI_VENDOR_GATE = "if (tier == 0 && isQualcomm && !isLegacyOmx && !s_compatPlain)"
+
+
+def _segment_after(block: str, marker: str) -> str:
+    idx = block.find(marker)
+    return block[idx:] if idx >= 0 else ""
+
+
 def accepts_tier0_qti_sw_exynos(source: str) -> bool:
     code = compact(source)
     return (
@@ -162,9 +200,80 @@ def accepts_tier0_qti_sw_exynos(source: str) -> bool:
         and "constfloatopRateMul=(tier==0&&!isMediatek&&!isExynos)?2.0f:1.0f;" in code
         and "constint32_topRate=(tier==0&&isQualcomm)?std::max<int32_t>(240,int32_t(m_fps*opRateMul+0.5f)):int32_t(m_fps*opRateMul+0.5f);" in code
         and "elseif(isLegacyOmx&&isQualcomm){constint32_topRate=(tier==0)?std::max<int32_t>(240,int32_t(m_fps*2.0f+0.5f)):int32_t(m_fps+0.5f);" in code
-        and "if(tier==0&&isQualcomm&&!s_compatPlain){"
+        and "if(tier==0&&isQualcomm&&!isLegacyOmx&&!s_compatPlain){"
         in code
-        and 'AMediaFormat_setInt32(fmt,"vendor.rtc-ext-dec-low-latency.enable",1);' in code
+        and RTC_EXT_KEY not in code
+    )
+
+
+def accepts_tier0_vendor_peel(source: str) -> bool:
+    code = compact(source)
+    block = compact(extract_block(source, QTI_VENDOR_GATE))
+    if not block:
+        return False
+    # Every QTI vendor key must be owned by this Qualcomm block (present in it, and nowhere else
+    # outside it).
+    for key in QTI_VENDOR_KEYS:
+        if f'"{key}"' not in block:
+            return False
+        if code.count(f'"{key}"') != block.count(f'"{key}"'):
+            return False
+    # The Exynos rtc-ext key is forbidden inside the Qualcomm block and in the source overall.
+    if RTC_EXT_KEY in block or RTC_EXT_KEY in code:
+        return False
+    # Moonlight tryNumber-style peel: peel 0 keeps all keys, peel 1 drops the misc pair, peel 2 keeps
+    # only picture-order, peel 3 sends no vendor key.
+    if '"vendor.qti-ext-dec-picture-order.enable",1' not in _segment_after(block, "if(peel<=2)"):
+        return False
+    if '"vendor.qti-ext-dec-low-latency.enable",1' not in _segment_after(block, "if(peel<=1)"):
+        return False
+    misc_seg = _segment_after(block, "if(peel==0)")
+    if '"vendor.qti-ext-dec-info-misr.disable",1' not in misc_seg:
+        return False
+    if '"vendor.qti-ext-dec-instant-decode.enable",1' not in misc_seg:
+        return False
+    # The peel retry itself must live outside the key block: 4 Tier-0 peel attempts, then Tier 1/2.
+    return (
+        "const int peelCount = (tier == 0) ? 4 : 1;" in source
+        and "for (int peel = 0; peel < peelCount && !ok; ++peel)" in source
+        and "ok = tryConfigure(tier, peel);" in source
+        and "auto tryConfigure = [&](int tier, int peel) -> bool {" in source
+    )
+
+
+def accepts_rewound_stats_reset(source: str) -> bool:
+    input_loop = compact(extract_function(source, "void VideoDecoder::InputLoop()"))
+    if not input_loop:
+        return False
+    seg = _segment_after(input_loop, "if(frameIndexRewound)")
+    return (
+        "m_inputTimes.clear();" in seg
+        and "m_decodeMsSum=0;" in seg
+        and "m_decodeCount=0;" in seg
+        and "m_exclDecodeMsSum=0;" in seg
+        and "m_exclDecodeCount=0;" in seg
+    )
+
+
+def accepts_texture_unified(source: str) -> bool:
+    latch = compact(extract_function(source, "bool VideoDecoder::Latch("))
+    if not latch:
+        return False
+    return (
+        "glBindTexture(GL_TEXTURE_EXTERNAL_OES,Texture());" in latch
+        and "PublishTextureGeometry(Texture(),int(desc.width),int(desc.height),nextCrop);" in latch
+        and "m_texture" not in latch
+    )
+
+
+def accepts_tier_fallback_log(source: str) -> bool:
+    code = compact(source)
+    # The Tier-to-Tier fallback diagnostic string is pinned by the headset diagnostic logging
+    # contract (test-diagnostic-logging-contracts.py); the Tier-0 peel retry keeps its own log between
+    # attempts, but the whole-tier fallback must still print the original format.
+    return (
+        "Tier%dfailed,fallingbacktoTier%d" in code
+        and "Tier%dpeel%dfailed,tryingnextattempt" in code
     )
 
 
@@ -219,6 +328,18 @@ def main() -> int:
         return 1
     if not accepts_tier0_qti_sw_exynos(source):
         print("FAIL: VideoDecoder Tier-0 missing QtiLowLatencyDecoderName, IsSoftwareDecoderName, or Exynos 2.0f operating-rate guard")
+        return 1
+    if not accepts_tier0_vendor_peel(source):
+        print("FAIL: VideoDecoder Tier-0 vendor-key peel missing QTI key/block ownership, rtc-ext ban, peel gates, or retry loop")
+        return 1
+    if not accepts_rewound_stats_reset(source):
+        print("FAIL: VideoDecoder InputLoop does not reset decode-time sums/counts on frame-index rewind")
+        return 1
+    if not accepts_texture_unified(source):
+        print("FAIL: VideoDecoder Latch does not bind/publish through Texture() uniformly")
+        return 1
+    if not accepts_tier_fallback_log(source):
+        print("FAIL: VideoDecoder missing Tier fallback diagnostic string or Tier-0 peel retry log")
         return 1
     if not accepts_audio_callbacks_and_null_guard(audio_source):
         print("FAIL: AudioPlayer missing self && self->m_enabled ErrorCallback guard or !data PushPacket guard")
@@ -305,13 +426,89 @@ def main() -> int:
                                                       "int32_t(m_fps * opRateMul + 0.5f)", 1)),
         ("tier0:qcom-omx-oprate", source.replace("std::max<int32_t>(240, int32_t(m_fps * 2.0f + 0.5f))",
                                                  "int32_t(m_fps + 0.5f)", 1)),
-        ("tier0:qcom-omx-vendor-ll", source.replace("if (tier == 0 && isQualcomm && !s_compatPlain)",
-                                                    "if (tier == 0 && isQualcomm && !isLegacyOmx && !s_compatPlain)", 1)),
-        ("tier0:qcom-rtc-ll", source.replace('AMediaFormat_setInt32(fmt, "vendor.rtc-ext-dec-low-latency.enable", 1);',
-                                             "", 1)),
+        ("tier0:qcom-omx-vendor-ll-ungated", source.replace("if (tier == 0 && isQualcomm && !isLegacyOmx && !s_compatPlain)",
+                                                    "if (tier == 0 && isQualcomm && !s_compatPlain)", 1)),
+        ("tier0:qcom-omx-vendor-ll-inverted", source.replace("if (tier == 0 && isQualcomm && !isLegacyOmx && !s_compatPlain)",
+                                                    "if (tier == 0 && isQualcomm && isLegacyOmx && !s_compatPlain)", 1)),
     ]
     for label, mutated in tier0_mutations:
         if mutated == source or accepts_tier0_qti_sw_exynos(mutated):
+            print(f"FAIL: {label} mutation was not rejected")
+            return 1
+
+    peel_inject = (
+        QTI_VENDOR_GATE + " {\n"
+        + "                AMediaFormat_setInt32(fmt, \"" + RTC_EXT_KEY + "\", 1);"
+    )
+    peel_mutations = [
+        ("peel:rtc-ext-injected", source.replace(QTI_VENDOR_GATE + " {", peel_inject, 1)),
+        ("peel:qti-ll-drop", source.replace('AMediaFormat_setInt32(fmt, "vendor.qti-ext-dec-low-latency.enable", 1);',
+                                            "", 1)),
+        ("peel:picture-order-gate", source.replace("if (peel <= 2)", "if (peel <= 1)", 1)),
+        ("peel:qti-ll-gate", source.replace("if (peel <= 1)", "if (peel == 0)", 1)),
+        ("peel:misc-info-misr-drop", source.replace(
+            'AMediaFormat_setInt32(fmt, "vendor.qti-ext-dec-info-misr.disable", 1);', "", 1)),
+        ("peel:misc-instant-drop", source.replace(
+            'AMediaFormat_setInt32(fmt, "vendor.qti-ext-dec-instant-decode.enable", 1);', "", 1)),
+        ("peel:peel-count-one", source.replace("const int peelCount = (tier == 0) ? 4 : 1;",
+                                               "const int peelCount = 1;", 1)),
+        ("peel:flatten-attempt", source.replace("ok = tryConfigure(tier, peel);",
+                                                "ok = tryConfigure(tier, 0);", 1)),
+    ]
+    for label, mutated in peel_mutations:
+        if mutated == source or accepts_tier0_vendor_peel(mutated):
+            print(f"FAIL: {label} mutation was not rejected")
+            return 1
+
+    rewound_tuple = (
+        "m_decodeMsSum = 0;\n                m_decodeCount = 0;\n"
+        "                m_exclDecodeMsSum = 0;\n                m_exclDecodeCount = 0;"
+    )
+    rewound_mutations = [
+        ("rewound:decode-sum-drop", source.replace(
+            rewound_tuple,
+            "m_decodeCount = 0;\n                m_exclDecodeMsSum = 0;\n                m_exclDecodeCount = 0;", 1)),
+        ("rewound:count-drop", source.replace(
+            rewound_tuple,
+            "m_decodeMsSum = 0;\n                m_exclDecodeMsSum = 0;\n                m_exclDecodeCount = 0;", 1)),
+        ("rewound:excl-sum-drop", source.replace(
+            rewound_tuple,
+            "m_decodeMsSum = 0;\n                m_decodeCount = 0;\n                m_exclDecodeCount = 0;", 1)),
+        ("rewound:excl-count-drop", source.replace(
+            rewound_tuple,
+            "m_decodeMsSum = 0;\n                m_decodeCount = 0;\n                m_exclDecodeMsSum = 0;", 1)),
+        ("rewound:condition-drop", source.replace("if (frameIndexRewound)", "if (false)", 1)),
+    ]
+    for label, mutated in rewound_mutations:
+        if mutated == source or accepts_rewound_stats_reset(mutated):
+            print(f"FAIL: {label} mutation was not rejected")
+            return 1
+
+    texture_mutations = [
+        ("texture:bind-member", source.replace("glBindTexture(GL_TEXTURE_EXTERNAL_OES, Texture());",
+                                               "glBindTexture(GL_TEXTURE_EXTERNAL_OES, m_texture);", 1)),
+        ("texture:publish-member", source.replace("PublishTextureGeometry(Texture(),",
+                                                  "PublishTextureGeometry(m_texture,", 1)),
+    ]
+    for label, mutated in texture_mutations:
+        if mutated == source or accepts_texture_unified(mutated):
+            print(f"FAIL: {label} mutation was not rejected")
+            return 1
+
+    fallback_statement = (
+        'RC_LOGW("Decoder %s %dx%d: Tier %d failed, falling back to Tier %d", Mime(m_codec), m_width, '
+        "m_height,\n                    tier, tier + 1);"
+    )
+    peel_statement = (
+        'RC_LOGW("Decoder %s %dx%d: Tier %d peel %d failed, trying next attempt", Mime(m_codec), m_width,\n'
+        "                        m_height, tier, peel);"
+    )
+    fallback_log_mutations = [
+        ("fallback-log:tier-drop", source.replace(fallback_statement, "", 1)),
+        ("fallback-log:peel-drop", source.replace(peel_statement, "", 1)),
+    ]
+    for label, mutated in fallback_log_mutations:
+        if mutated == source or accepts_tier_fallback_log(mutated):
             print(f"FAIL: {label} mutation was not rejected")
             return 1
 
@@ -345,6 +542,10 @@ def main() -> int:
         + 2
         + len(cfg_fail_mutations)
         + len(tier0_mutations)
+        + len(peel_mutations)
+        + len(rewound_mutations)
+        + len(texture_mutations)
+        + len(fallback_log_mutations)
         + len(audio_mutations)
         + len(main_act_mutations)
     )

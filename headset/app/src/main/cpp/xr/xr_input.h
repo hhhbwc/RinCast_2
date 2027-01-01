@@ -16,6 +16,8 @@ namespace rv {
 struct HandInput {
     bool active = false;        // controller or tracked hand present
     bool isHand = false;        // tracked hand (no controller)
+    bool handLost = false;      // isHand, but its joints weren't tracked this frame: hand mode riding out a dropout
+    bool releaseController = false;  // hand mode timed out without a controller: send disconnected, not a frozen pose
     bool held = false;          // a controller in this hand while its fingers are tracked too
     bool aimValid = false;
     bool gripValid = false;
@@ -38,10 +40,18 @@ struct HandInput {
 
 class XrInput {
    public:
+    XrInput() = default;
+    ~XrInput() { Shutdown(); }
+    XrInput(const XrInput&) = delete;
+    XrInput& operator=(const XrInput&) = delete;
+    XrInput(XrInput&&) = delete;
+    XrInput& operator=(XrInput&&) = delete;
+
     bool Init(XrContext& xr, const std::vector<ControllerProfile>& profiles);
 #ifdef RINCAST_PICO_LEGACY
     bool Init(PicoLegacyBackend& xr, const std::vector<ControllerProfile>& profiles);
 #endif
+    void Shutdown();
     // Sync actions and locate poses at `time` (pass a future time for prediction).
     void Update(XrTime time);
     // Locate grip poses at another time (used for the stream's predicted poses).
@@ -76,6 +86,7 @@ class XrInput {
     void UpdateHandTracking(XrTime time);
 
     XrContext* m_xr = nullptr;
+    XrInstance m_instance = XR_NULL_HANDLE;
 #ifdef RINCAST_PICO_LEGACY
     PicoLegacyBackend* m_legacy = nullptr;
 #endif
@@ -116,6 +127,10 @@ class XrInput {
     XrSession m_handSwitchSession = XR_NULL_HANDLE;
     bool m_haveLastControllerPose[2] = {false, false};
     Pose m_lastControllerPose[2] = {};
+    // Last clean controller frame of each hand (before any hand-profile suppression), replayed
+    // while a hand profile has no hand joints and the policy says holdController.
+    HandInput m_lastGoodController[2]{};
+    bool m_haveLastGoodController[2] = {false, false};
     // What the log was last told of each hand's mode, so a change between the controller and the
     // bare hand is written once, with its reason.
     bool m_handModeLogged[2] = {false, false};

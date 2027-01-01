@@ -1,7 +1,7 @@
 #include "app.h"
+#include "https_url.h"
 #include "vr/face_share.h"
 #include "net/firewall.h"
-
 #include <shellapi.h>
 #include <timeapi.h>
 #include <winsvc.h>
@@ -21,6 +21,7 @@
 #include "rc/protocol.h"
 #include "session/client_session.h"
 #include "settings.h"
+#include "util_log_filter.h"  // the three log-detail tiers behind Settings::logLevel
 #include "version.h"
 #include "vr/steamvr.h"
 
@@ -30,25 +31,120 @@ namespace rcs {
 
 namespace {
 
+constexpr size_t kMaxStreamerLogBytes = 64 * 1024 * 1024;
+constexpr int64_t kLogReopenBackoffNs = 5'000'000'000LL;
+
 std::mutex g_logFileMutex;
 std::ofstream g_logFile;
 std::filesystem::path g_logPath;
+size_t g_logBytes = 0;
+int64_t g_logReopenAfterNs = 0;
+int64_t g_logRotateAfterNs = 0;
 std::atomic<bool> g_recordLogs{true};
+// Settings::logLevel, live: 0 minimal / 1 standard / 2 full (util_log_filter.h).
+// Separate from g_recordLogs on purpose - the switch says whether there is a file at
+// all, the tier says what may go into it. Standard until App::Init reads the setting,
+// so the lines logged before that are filtered by the default rather than by nothing.
+std::atomic<int> g_logLevel{logfilter::kDetailStandard};
+
+// Build the engine source list from persisted settings. An empty oscEyeSources list keeps
+// the legacy behavior: a single Subscribe to 127.0.0.1:externalEyeOscPort.
+std::vector<OscEyeSourceConfig> BuildOscEyeSources(const Settings& s) {
+    std::vector<OscEyeSourceConfig> out;
+    if (s.oscEyeSources.empty()) {
+        OscEyeSourceConfig src;
+        src.id = "primary";
+        src.mode = OscTransportMode::Subscribe;
+        src.port = static_cast<uint16_t>(std::clamp(s.externalEyeOscPort, 1, 65535));
+        src.priority = 0;
+        src.enabled = s.externalEyeTracking;
+        src.bindAddress = "127.0.0.1";
+        out.push_back(std::move(src));
+        return out;
+    }
+    out.reserve(s.oscEyeSources.size());
+    int index = 0;
+    for (const auto& src : s.oscEyeSources) {
+        OscEyeSourceConfig cfg;
+        cfg.id = "src" + std::to_string(index++);
+        cfg.mode = src.kind == "listen" ? OscTransportMode::Listen : OscTransportMode::Subscribe;
+        cfg.port = src.port;
+        cfg.priority = src.priority;
+        cfg.enabled = s.externalEyeTracking && src.enabled;
+        cfg.bindAddress = src.address.empty() ? "127.0.0.1" : src.address;
+        out.push_back(std::move(cfg));
+    }
+    return out;
+}
+
+// Per-source diagnosis for the Web UI; mirrors OscEyeSourceStatus fields the page renders.
+json OscEyeSourcesStatusJson(const std::vector<OscEyeSourceStatus>& sources) {
+    json arr = json::array();
+    for (const auto& s : sources) {
+        arr.push_back({{"id", s.id},
+                       {"kind", s.mode == OscTransportMode::Listen ? "listen" : "subscribe"},
+                       {"port", s.port},
+                       {"priority", s.priority},
+                       {"enabled", s.enabled},
+                       {"listening", s.listening},
+                       {"active", s.active},
+                       {"selected", s.selected},
+                       {"bindError", s.bindError},
+                       {"localPort", s.localPort},
+                       {"rateHz", s.rateHz},
+                       {"lastNormX", s.lastNormX},
+                       {"lastNormY", s.lastNormY},
+                       {"lastAddress", s.lastAddress},
+                       {"unrecognizedPackets", s.unrecognizedPackets},
+                       {"subscribeCount", s.subscribeCount},
+                       {"unsubscribeCount", s.unsubscribeCount},
+                       {"bindAttempts", s.bindAttempts},
+                       {"bindCount", s.bindCount},
+                       {"rebindCount", s.rebindCount},
+                       {"lastPacketNs", s.lastPacketNs},
+                       {"lastGazeNs", s.lastGazeNs}});
+    }
+    return arr;
+}
 
 void OpenStreamerLogLocked(bool rotate) {
     if (g_logPath.empty()) return;
+    const int64_t nowNs = rc::NowNs();
     std::error_code ec;
     std::filesystem::create_directories(g_logPath.parent_path(), ec);
+    bool truncate = false;
     if (rotate) {
         // Keep three previous runs. Two restarts used to erase the freeze that the
         // next live test needed, because streamer.previous.log was overwritten.
         const auto dir = g_logPath.parent_path();
-        std::filesystem::remove(dir / L"streamer.previous3.log", ec);
-        std::filesystem::rename(dir / L"streamer.previous2.log", dir / L"streamer.previous3.log", ec);
-        std::filesystem::rename(dir / L"streamer.previous.log", dir / L"streamer.previous2.log", ec);
-        std::filesystem::rename(g_logPath, dir / L"streamer.previous.log", ec);
+        std::error_code rotEc;
+        std::filesystem::remove(dir / L"streamer.previous3.log", rotEc);
+        rotEc.clear();
+        std::filesystem::rename(dir / L"streamer.previous2.log", dir / L"streamer.previous3.log", rotEc);
+        rotEc.clear();
+        std::filesystem::rename(dir / L"streamer.previous.log", dir / L"streamer.previous2.log", rotEc);
+        rotEc.clear();
+        std::filesystem::rename(g_logPath, dir / L"streamer.previous.log", rotEc);
+        // Truncate and reset the byte counter only when the old log was moved aside or absent.
+        // If rename() fails (e.g. Windows sharing lock), append to the existing log and defer rotation.
+        std::error_code existsEc;
+        const bool missing = !std::filesystem::exists(g_logPath, existsEc) && !existsEc;
+        if (!rotEc || missing) {
+            truncate = true;
+            g_logBytes = 0;
+            g_logRotateAfterNs = 0;
+        } else {
+            ec.clear();
+            const auto sz = std::filesystem::file_size(g_logPath, ec);
+            g_logBytes = ec ? 0 : size_t(sz);
+            g_logRotateAfterNs = nowNs + kLogReopenBackoffNs;
+        }
+    } else {
+        const auto sz = std::filesystem::file_size(g_logPath, ec);
+        g_logBytes = ec ? 0 : size_t(sz);
     }
-    g_logFile.open(g_logPath, std::ios::out | (rotate ? std::ios::trunc : std::ios::app));
+    g_logFile.open(g_logPath, std::ios::out | (truncate ? std::ios::trunc : std::ios::app));
+    g_logReopenAfterNs = g_logFile.is_open() ? 0 : nowNs + kLogReopenBackoffNs;
 }
 
 void CloseStreamerLog() {
@@ -57,6 +153,8 @@ void CloseStreamerLog() {
         g_logFile.flush();
         g_logFile.close();
     }
+    g_logReopenAfterNs = 0;
+    g_logRotateAfterNs = 0;
 }
 
 void PruneOldHmdLogs(const std::filesystem::path& logsDir, size_t keep = 20) {
@@ -80,6 +178,11 @@ void FileLogSink(rc::LogLevel level, const char* message) {
     static const char* names[] = {"DEBUG", "INFO ", "WARN ", "ERROR"};
     const char* text = message ? message : "";
     const int idx = std::clamp(int(level), 0, 3);
+    // Log detail (Settings::logLevel) decides before anything is formatted, so a line
+    // the user asked not to keep costs one relaxed load and one prefix walk. Minimal
+    // keeps Warn/Error plus the session milestones; standard keeps Info and up, which
+    // drops the per-second telemetry now that those lines log at Debug; full keeps all.
+    if (!logfilter::KeepsOwnLine(g_logLevel.load(std::memory_order_relaxed), level, text)) return;
     if (g_recordLogs.load(std::memory_order_relaxed)) {
         const auto now = std::chrono::system_clock::now();
         const std::time_t t = std::chrono::system_clock::to_time_t(now);
@@ -89,12 +192,20 @@ void FileLogSink(rc::LogLevel level, const char* message) {
         std::strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tm);
         std::lock_guard lock(g_logFileMutex);
         if (g_recordLogs.load(std::memory_order_relaxed)) {
-            if (!g_logFile.is_open()) OpenStreamerLogLocked(false);
-            if (g_logFile) g_logFile << ts << " " << names[idx] << " " << text << "\n" << std::flush;
+            if (!g_logFile.is_open() && rc::NowNs() >= g_logReopenAfterNs) OpenStreamerLogLocked(false);
+            if (g_logFile) {
+                g_logFile << ts << " " << names[idx] << " " << text << "\n" << std::flush;
+                g_logBytes += std::strlen(ts) + 1 + 5 + 1 + std::strlen(text) + 1;
+                if (g_logBytes >= kMaxStreamerLogBytes && rc::NowNs() >= g_logRotateAfterNs) {
+                    g_logFile.close();
+                    OpenStreamerLogLocked(true);
+                }
+            }
         }
+        // Held to the same threshold and recording gate as the file.
+        OutputDebugStringA(text);
+        OutputDebugStringA("\n");
     }
-    OutputDebugStringA(text);
-    OutputDebugStringA("\n");
 }
 
 std::wstring CurrentExePath() {
@@ -111,6 +222,21 @@ json FirewallStatusToJson(const firewall::Status& fw) {
             {"publicUnguarded", fw.publicUnguarded},
             {"usbAdapter", fw.usbAdapter},
             {"usbOpen", fw.usbOpen}};
+}
+
+PlayspaceHotkeyConfig BuildPlayspaceConfig(const Settings& s) {
+    PlayspaceHotkeyConfig cfg{};
+    cfg.enabled = s.playspaceEnabled;
+    if (s.playspaceModifier == "ctrl+shift") {
+        cfg.modifier = PlayspaceModifier::CtrlShift;
+    } else if (s.playspaceModifier == "alt+shift") {
+        cfg.modifier = PlayspaceModifier::AltShift;
+    } else {
+        cfg.modifier = PlayspaceModifier::CtrlAlt;
+    }
+    cfg.moveSpeedMps = s.playspaceMoveSpeed;
+    cfg.turnSpeedDegPerSec = s.playspaceTurnSpeed;
+    return cfg;
 }
 
 bool IsRinCastServiceAutoStart() {
@@ -159,6 +285,7 @@ bool App::Init() {
     SettingsStore::Get().Load(false);
     const Settings settings = SettingsStore::Get().Snapshot();
     g_recordLogs.store(settings.recordLogs, std::memory_order_relaxed);
+    g_logLevel.store(logfilter::ClampDetail(settings.logLevel), std::memory_order_relaxed);
     g_logPath = DataDir() / L"logs" / L"streamer.log";
     if (settings.recordLogs) {
         PruneOldHmdLogs(g_logPath.parent_path(), 20);
@@ -238,13 +365,20 @@ bool App::Init() {
         CloseStreamerLog();
         return false;
     }
+    m_oscEye.SetSessionActive(false);
     m_oscEye.SetCallback([this](const rc::GazePayload& g) {
         if (auto session = m_server.ActiveSession()) session->OnExternalGaze(g);
     });
-    m_oscEye.Configure(settings.externalEyeTracking, static_cast<uint16_t>(settings.externalEyeOscPort),
-                       settings.externalEyeInvertX, settings.externalEyeInvertY,
-                       settings.externalEyeOffsetX, settings.externalEyeOffsetY,
-                       settings.externalEyeGainX, settings.externalEyeGainY);
+    m_oscEye.ConfigureSources(BuildOscEyeSources(settings),
+                              settings.externalEyeInvertX, settings.externalEyeInvertY,
+                              settings.externalEyeOffsetX, settings.externalEyeOffsetY,
+                              settings.externalEyeGainX, settings.externalEyeGainY);
+    m_playspaceHotkey.SetDeltaCallback(
+        [this](float dx, float dy, float dz, float dYawRad) {
+            m_bridge.AddPlayspaceDelta(dx, dy, dz, dYawRad);
+        },
+        [this]() { return m_bridge.GetPlayspaceOffset().yawRad; });
+    m_playspaceHotkey.Configure(BuildPlayspaceConfig(settings));
     m_cloud.Start(&m_server);
     steamvr::WatchForcedDriver();
 
@@ -276,16 +410,19 @@ void App::Shutdown() {
     // Restore Windows default audio devices first so a tight service-stop timeout
     // never leaves the PC stranded on virtual streaming endpoints.
     audio::RestoreDefaults();
+    m_playspaceHotkey.Stop();
     m_oscEye.Stop();
     m_cloud.Stop();
     // Stop active sessions (and their VrStream threads) before unmapping VrBridgeHost
     // shared memory and closing FrameEvent, so no VR thread dereferences unmapped memory.
-    m_bridge.SetHapticHandler(nullptr);
-    m_server.Stop();
-    m_bridge.Stop();
     for (auto& task : toJoin) {
         if (task.thread.joinable()) task.thread.join();
     }
+    m_bridge.SetHapticHandler(nullptr);
+    m_server.Stop();
+    m_bridge.SetSkipSharedReleaseOnStop(RetirePool::Global().Live() != 0);
+    m_bridge.Stop();
+    audio::RestoreDefaults();  // final sweep after sessions stop so no concurrent SwitchDefaults survives
     m_sleepPrevented = false;
     SetThreadExecutionState(ES_CONTINUOUS);
     timeEndPeriod(1);
@@ -417,6 +554,7 @@ void App::AudioMeterLoop() {
 void App::OnSessionStarted(ClientSession* session) {
     m_streaming = true;
     UpdateAudioMeter();
+    m_oscEye.SetSessionActive(true);
     // A19 audit #13: the PC answered the approval prompt, but the wearer was still
     // showing "waiting for approval" with no idea the PC had clicked. The asking
     // device has no session of its own until now, so the answer goes out on the one
@@ -450,8 +588,7 @@ void App::OnSessionStarted(ClientSession* session) {
             // Approved locally (or via the account): remember it.
             s.trustedDevices.push_back({session->DeviceId(), session->DeviceName(), session->Model(), now, now, session->DeviceKey()});
         })) {
-        RC_LOGW("Failed to remember trusted device; skipping connected UI and sleep state");
-        return;
+        RC_LOGW("Failed to remember trusted device; proceeding with live session UI state");
     }
     {
         std::lock_guard lock(m_uiMutex);
@@ -463,6 +600,7 @@ void App::OnSessionStarted(ClientSession* session) {
 void App::OnSessionEnded(ClientSession* session, const std::string& reason) {
     m_streaming = false;
     UpdateAudioMeter();
+    m_oscEye.SetSessionActive(false);
     FaceShare::Get().Clear();
     PushUi({{"type", "session"}, {"connected", false}, {"reason", reason}, {"deviceName", session->DeviceName()}});
 }
@@ -504,7 +642,8 @@ json App::StateJson() {
           {"os", WindowsVersion()},
           {"encoder",
            {{"backend", m_caps.backend}, {"h264", m_caps.h264}, {"hevc", m_caps.hevc}, {"av1", m_caps.av1},
-            {"hevc10", m_caps.hevc10}, {"hwFallback", m_caps.hwFallback}}},
+            {"hevc10", m_caps.hevc10}, {"hwFallback", m_caps.hwFallback}, {"vendorFallback", m_caps.vendorFallback},
+            {"hevcRpi", m_caps.hevcRpi}, {"av1Rpi", m_caps.av1Rpi}}},
           {"steamvr",
            {{"installed", svr.has_value()}, {"running", steamvr::IsRunning()},
             {"driverRegistered", steamvr::IsDriverRegistered()}}},
@@ -540,7 +679,8 @@ json App::StateJson() {
                        {"lastNormX", osc.lastNormX},
                        {"lastNormY", osc.lastNormY},
                        {"lastAddress", osc.lastAddress},
-                       {"unrecognizedPackets", osc.unrecognizedPackets}};
+                       {"unrecognizedPackets", osc.unrecognizedPackets},
+                       {"sources", OscEyeSourcesStatusJson(m_oscEye.SourceStatuses())}};
     return state;
 }
 
@@ -605,6 +745,7 @@ void App::Tick() {
             std::lock_guard lock(m_uiMutex);
             m_pendingApproval = nullptr;
             m_approvedNotice.erase(asking);  // nobody will start a session for it (A19 #13)
+            m_noRemember.erase(asking);
         }
         PushUi({{"type", "approvalEnded"}});
     }
@@ -620,6 +761,7 @@ void App::Tick() {
         SetThreadExecutionState(ES_CONTINUOUS);
         m_sleepPrevented = false;
     }
+    m_oscEye.SetSessionActive(m_server.ActiveSession() != nullptr);
     const OscEyeStatus osc = m_oscEye.Status();
     if (osc.enabled) {
         PushUi({{"type", "oscEye"},
@@ -633,7 +775,8 @@ void App::Tick() {
                   {"lastNormX", osc.lastNormX},
                   {"lastNormY", osc.lastNormY},
                   {"lastAddress", osc.lastAddress},
-                  {"unrecognizedPackets", osc.unrecognizedPackets}}}});
+                  {"unrecognizedPackets", osc.unrecognizedPackets},
+                  {"sources", OscEyeSourcesStatusJson(m_oscEye.SourceStatuses())}}}});
     }
 }
 
@@ -657,15 +800,26 @@ std::string App::ApplySettingSideEffects(const json& changed) {
         }
     }
     if (changed.contains("pcName") || changed.contains("allowRemote") || changed.contains("cloudUrl")) m_cloud.Wake();
-    if (changed.contains("externalEyeTracking") || changed.contains("externalEyeOscPort") ||
-        changed.contains("externalEyeInvertX") || changed.contains("externalEyeInvertY") ||
-        changed.contains("externalEyeOffsetX") || changed.contains("externalEyeOffsetY") ||
-        changed.contains("externalEyeGainX") || changed.contains("externalEyeGainY")) {
+    if (changed.contains("playspaceEnabled") || changed.contains("playspaceModifier") ||
+        changed.contains("playspaceMoveSpeed") || changed.contains("playspaceTurnSpeed")) {
+        m_playspaceHotkey.Configure(BuildPlayspaceConfig(SettingsStore::Get().Snapshot()));
+    }
+    const bool oscTransportChanged = changed.contains("externalEyeTracking") || changed.contains("externalEyeOscPort") ||
+                                     changed.contains("oscEyeSources");
+    const bool oscCalChanged = changed.contains("externalEyeInvertX") || changed.contains("externalEyeInvertY") ||
+                               changed.contains("externalEyeOffsetX") || changed.contains("externalEyeOffsetY") ||
+                               changed.contains("externalEyeGainX") || changed.contains("externalEyeGainY");
+    if (oscTransportChanged || oscCalChanged) {
         const Settings s = SettingsStore::Get().Snapshot();
-        m_oscEye.Configure(s.externalEyeTracking, static_cast<uint16_t>(s.externalEyeOscPort),
-                           s.externalEyeInvertX, s.externalEyeInvertY,
-                           s.externalEyeOffsetX, s.externalEyeOffsetY,
-                           s.externalEyeGainX, s.externalEyeGainY);
+        if (oscTransportChanged) {
+            m_oscEye.ConfigureSources(BuildOscEyeSources(s), s.externalEyeInvertX, s.externalEyeInvertY,
+                                      s.externalEyeOffsetX, s.externalEyeOffsetY,
+                                      s.externalEyeGainX, s.externalEyeGainY);
+        } else {
+            m_oscEye.UpdateCalibration(s.externalEyeInvertX, s.externalEyeInvertY,
+                                       s.externalEyeOffsetX, s.externalEyeOffsetY,
+                                       s.externalEyeGainX, s.externalEyeGainY);
+        }
         const OscEyeStatus osc = m_oscEye.Status();
         PushUi({{"type", "oscEye"},
                 {"oscEye",
@@ -678,7 +832,8 @@ std::string App::ApplySettingSideEffects(const json& changed) {
                   {"lastNormX", osc.lastNormX},
                   {"lastNormY", osc.lastNormY},
                   {"lastAddress", osc.lastAddress},
-                  {"unrecognizedPackets", osc.unrecognizedPackets}}}});
+                  {"unrecognizedPackets", osc.unrecognizedPackets},
+                  {"sources", OscEyeSourcesStatusJson(m_oscEye.SourceStatuses())}}}});
     }
     if (auto session = m_server.ActiveSession()) {
         session->OnSettingsChanged(changed);
@@ -699,6 +854,14 @@ std::string App::ApplySettingSideEffects(const json& changed) {
             changed.contains("desktopMaxHeight") || changed.contains("desktopFps"))
             session->OnStreamProfileChanged();
     }
+    // Log detail is a PC-local key: not in the rebuild condition above (nothing about the
+    // picture changes) and not a synced setting, so there is no ownership to move. The
+    // g_logLevel store lives in the setSettings handler next to g_recordLogs - before this
+    // function runs - so the double-failure early return above can never skip it. The headset
+    // learns the value through `session->OnSettingsChanged(changed)` (just above) -> coalescing
+    // "_serverInfo" -> ClientSession::SendServerInfo -> SendLogControl (rc::msg::kLogControl).
+    // No log line of its own here: LogPcSettingsDiff already says "PC setting changed:
+    // logLevel = 1 -> 0", which is on the minimal tier's milestone whitelist.
     return error;
 }
 
@@ -745,6 +908,12 @@ void App::HandleUiMessage(const std::string& text) {
         const bool rec = SettingsStore::Get().Snapshot().recordLogs;
         g_recordLogs.store(rec, std::memory_order_relaxed);
         if (!rec) CloseStreamerLog();
+        // Truly symmetric with g_recordLogs above: publish the PERSISTED value (not the request
+        // value) before ApplySettingSideEffects, so its rare double-failure early return cannot
+        // leave settings.json, the headset and this sink on different tiers, and a JSON float or
+        // string that FromJson swallows cannot skip the publish (review P2-5 + round-2 P2-c).
+        g_logLevel.store(logfilter::ClampDetail(SettingsStore::Get().Snapshot().logLevel),
+                         std::memory_order_relaxed);
         const std::string error = ApplySettingSideEffects(changes);
         // Same overlay as StateJson: headset-owned keys must not snap back to the
         // PC's saved values just because the user toggled an unrelated setting.
@@ -770,6 +939,7 @@ void App::HandleUiMessage(const std::string& text) {
             if (type == "approve") {
                 m_approvedNotice.insert(id);
                 if (!remember) m_noRemember.insert(id);
+                else m_noRemember.erase(id);
             }
             m_pendingApproval = nullptr;
         }
@@ -887,15 +1057,25 @@ void App::HandleUiMessage(const std::string& text) {
             RC_LOGW("Refusing openLogs under SYSTEM context");
             return;
         }
-        ShellExecuteW(nullptr, L"open", (DataDir() / L"logs").c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        std::error_code ec;
+        const auto logDir = DataDir() / L"logs";
+        std::filesystem::create_directories(logDir, ec);
+        ShellExecuteW(nullptr, L"open", logDir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     } else if (type == "openUrl") {
         if (IsRunningAsSystem()) {
             RC_LOGW("Refusing openUrl under SYSTEM context");
             return;
         }
         const std::string url = m.value("url", "");
-        if (url.rfind("https://", 0) == 0 || url.rfind("http://", 0) == 0)
+        // R11 A11-02: every out-of-webview link is https (SteamVR store page, kDownloadUrl);
+        // keep plain http out of ShellExecuteW.
+        if (RcIsHttpsUrlWithHost(url))
             ShellExecuteW(nullptr, L"open", Widen(url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        else
+            RC_LOGW("Refusing openUrl without an https:// prefix");
+    } else if (type == "resetPlayspaceOffset") {
+        m_bridge.ResetPlayspaceOffset();
+        reply({{"ok", true}});
     } else if (type == "setAudioMeter") {
         SetAudioMeterWanted(m.contains("on") && m["on"].is_boolean() && m["on"].get<bool>());
     }

@@ -79,6 +79,10 @@ class Keyboard {
     void OpenPicker(const std::string& page);
     // Its first size, back in front of you and level (the settings' reset).
     void ResetPlace();
+    // Cancels active touch/ray slots, modifier locks, and repeating/pending key state.
+    void CancelAllInput();
+    // Releases keyboard GL textures while the EGL context is still current.
+    void Shutdown();
 
    private:
     struct Item {
@@ -116,8 +120,12 @@ class Keyboard {
     void Layout();
     void Draw(UiRenderer& R, float time);
     void DrawKeys(UiRenderer& R);
-    void DrawText(UiRenderer& R, const std::string& text, float x, float y, float px, const Color& c, bool left = false);
-    float FitFont(UiRenderer& R, const std::string& text, float px, float maxW);
+    // `face` is the keyboard's own by default: its atlas is what every keycap label is baked
+    // against. The bar's tooltips pass Face::Medium, because they are localized and the UI's atlas
+    // is the one that covers all seven of strings.cpp's tables.
+    void DrawText(UiRenderer& R, const std::string& text, float x, float y, float px, const Color& c, bool left = false,
+                  Face face = Face::Keys);
+    float FitFont(UiRenderer& R, const std::string& text, float px, float maxW, Face face = Face::Keys);
     void DrawIcon(UiRenderer& R, const std::string& kind, float cx, float cy, float s, const Color& c);
     void DrawEmoji(UiRenderer& R, const std::string& e, float cx, float cy, float size);
     void DrawOverlays(UiRenderer& R, float now);
@@ -149,7 +157,7 @@ class Keyboard {
     void Sound(bool big);
 
     // ---- sending (type_text, the virtual keyboard's taps)
-    void Tap(uint16_t vk, bool withMods, bool withShift);
+    void Tap(uint16_t vk, bool withMods, bool withShift, bool forceShift = false);
     void Combo(std::initializer_list<uint16_t> keys);
     bool TapCharVk(const std::string& c, bool mods);  // one character as a virtual key; false if it has none
     void TypeText(const std::string& s);

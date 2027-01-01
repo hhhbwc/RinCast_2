@@ -7,6 +7,7 @@ import json
 import math
 import re
 import struct
+import subprocess
 import sys
 import traceback
 import zlib
@@ -17,6 +18,22 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
 SOURCE = ROOT / "headset/app/src/main/cpp/gfx/scene.cpp"
+
+# Historical coordinate regressions that the checks below must reject. Kept in one list so
+# --mutate and --selftest can never drift apart.
+MUTATIONS = ["gsr-old", "gsr-wrong-taps", "gsr-old-column",
+             "external-old", "external-no-seam",
+             "external-one-half-seam", "external-no-mid-guard",
+             "external-global-ufield", "kept-global-ufield",
+             "moved-old-aniso-clamp", "moved-no-x2-clamp",
+             "external-no-y-half-texel"]
+
+# Mutations --mutate accepts but --selftest cannot assert as rejected: no fixture drives
+# uCrop.z toward 0, so the clamp() eyeMid guard (min/max against eyeMid) is not observable
+# here. Kept runnable above; excluded from the selftest with an explicit NOTE.
+SELFTEST_NOT_ASSERTED = {
+    "external-no-mid-guard": "no fixture drives uCrop.z toward 0, so eyeMin>eyeMax is never exercised",
+}
 
 FIXED_GSR_HELPER = """highp vec4 GatherEye(highp vec2 uv, float eye) {
     highp float width = uViewport.z;
@@ -72,21 +89,46 @@ OLD_GSR_STD = "float std = 2.181818 / sum;"
 FIXED_EXTERNAL_BOUNDS = """    float eyeMin = cropMin.x + eye * 1.5 * uHalfTexel.x;
     float eyeMax = cropMax.x - (1.0 - eye) * 1.5 * uHalfTexel.x;
     float eyeMid = 0.5 * (cropMin.x + cropMax.x);
-    sampleUv.x = clamp(sampleUv.x, min(eyeMin, eyeMid), max(eyeMax, eyeMid));"""
+    float yMin = uCrop.y + uHalfTexel.y;
+    float yMax = uCrop.y + uCrop.w - uHalfTexel.y;
+    float yMid = uCrop.y + 0.5 * uCrop.w;
+    sampleUv.x = clamp(sampleUv.x, min(eyeMin, eyeMid), max(eyeMax, eyeMid));
+    sampleUv.y = clamp(sampleUv.y, min(yMin, yMid), max(yMax, yMid));"""
 OLD_EXTERNAL_BOUNDS = """    float eyeMin = max(cropMin.x, eye * 0.5 + uHalfTexel.x);
     float eyeMax = min(cropMax.x, 0.5 + eye * 0.5 - uHalfTexel.x);
-    sampleUv.x = clamp(sampleUv.x, eyeMin, eyeMax);"""
+    float eyeMid = 0.5 * (cropMin.x + cropMax.x);
+    float yMin = uCrop.y + uHalfTexel.y;
+    float yMax = uCrop.y + uCrop.w - uHalfTexel.y;
+    float yMid = uCrop.y + 0.5 * uCrop.w;
+    sampleUv.x = clamp(sampleUv.x, eyeMin, eyeMax);
+    sampleUv.y = clamp(sampleUv.y, min(yMin, yMid), max(yMax, yMid));"""
 NO_SEAM_BOUNDS = """    float eyeMin = cropMin.x;
     float eyeMax = cropMax.x;
-    sampleUv.x = clamp(sampleUv.x, eyeMin, eyeMax);"""
+    float eyeMid = 0.5 * (cropMin.x + cropMax.x);
+    float yMin = uCrop.y + uHalfTexel.y;
+    float yMax = uCrop.y + uCrop.w - uHalfTexel.y;
+    float yMid = uCrop.y + 0.5 * uCrop.w;
+    sampleUv.x = clamp(sampleUv.x, eyeMin, eyeMax);
+    sampleUv.y = clamp(sampleUv.y, min(yMin, yMid), max(yMax, yMid));"""
 # Mutation: A6's 1.0-halfTexel inner seam — green on the symmetric crop, red on the
 # one-sided-padding fixture (25% left-eye bleed at the right eye's seam column).
 ONE_HALF_SEAM_BOUNDS = """    float eyeMin = cropMin.x + eye * uHalfTexel.x;
     float eyeMax = cropMax.x - (1.0 - eye) * uHalfTexel.x;
-    sampleUv.x = clamp(sampleUv.x, eyeMin, eyeMax);"""
+    float eyeMid = 0.5 * (cropMin.x + cropMax.x);
+    float yMin = uCrop.y + uHalfTexel.y;
+    float yMax = uCrop.y + uCrop.w - uHalfTexel.y;
+    float yMid = uCrop.y + 0.5 * uCrop.w;
+    sampleUv.x = clamp(sampleUv.x, eyeMin, eyeMax);
+    sampleUv.y = clamp(sampleUv.y, min(yMin, yMid), max(yMax, yMid));"""
 NO_MID_GUARD_BOUNDS = """    float eyeMin = cropMin.x + eye * 1.5 * uHalfTexel.x;
     float eyeMax = cropMax.x - (1.0 - eye) * 1.5 * uHalfTexel.x;
-    sampleUv.x = clamp(sampleUv.x, eyeMin, eyeMax);"""
+    float eyeMid = 0.5 * (cropMin.x + cropMax.x);
+    float yMin = uCrop.y + uHalfTexel.y;
+    float yMax = uCrop.y + uCrop.w - uHalfTexel.y;
+    float yMid = uCrop.y + 0.5 * uCrop.w;
+    sampleUv.x = clamp(sampleUv.x, eyeMin, eyeMax);
+    sampleUv.y = clamp(sampleUv.y, min(yMin, yMid), max(yMax, yMid));"""
+
 FIXED_MOTION_UFIELD = "    vec2 motionUv = vec2(eye * 0.5 + (uv.x - eye * 0.5) * uField.x, uv.y * uField.y);"
 GLOBAL_MOTION_UFIELD = "    vec2 motionUv = uv * uField;"
 FIXED_ISOTROPIC_CLAMP = """    vec2 eyeDelta = vec2(delta.x * 2.0, delta.y);
@@ -125,6 +167,15 @@ def extract_shaders() -> tuple[str, str, str, str, str, str, str]:
     )
 
 
+def replace_checked(text: str, old: str, new: str, tag: str) -> str:
+    # A raw replace that matches nothing would silently turn a mutation into a no-op
+    # (the compact check above tolerates whitespace drift that str.replace does not).
+    out = text.replace(old, new)
+    if out == text:
+        raise RuntimeError(f"{tag} mutation did not change source (stale raw anchor)")
+    return out
+
+
 def apply_mutations(gsr: str, external: str, kept: str, mutations: list[str]) -> tuple[str, str, str]:
     for mutation in mutations:
         if mutation == "gsr-old":
@@ -140,21 +191,13 @@ def apply_mutations(gsr: str, external: str, kept: str, mutations: list[str]) ->
                 raise RuntimeError("gsr-old-column mutation requires the fixed GatherEye")
             gsr = gsr.replace(FIXED_GSR_HELPER, GSR_OLD_COLUMN_HELPER)
         elif mutation == "external-old":
-            if compact_glsl(FIXED_EXTERNAL_BOUNDS) not in compact_glsl(external):
-                raise RuntimeError("external-old mutation requires the fixed crop bounds")
-            external = external.replace(FIXED_EXTERNAL_BOUNDS, OLD_EXTERNAL_BOUNDS)
+            external = replace_checked(external, FIXED_EXTERNAL_BOUNDS, OLD_EXTERNAL_BOUNDS, mutation)
         elif mutation == "external-no-seam":
-            if compact_glsl(FIXED_EXTERNAL_BOUNDS) not in compact_glsl(external):
-                raise RuntimeError("external-no-seam mutation requires the fixed crop bounds")
-            external = external.replace(FIXED_EXTERNAL_BOUNDS, NO_SEAM_BOUNDS)
+            external = replace_checked(external, FIXED_EXTERNAL_BOUNDS, NO_SEAM_BOUNDS, mutation)
         elif mutation == "external-one-half-seam":
-            if compact_glsl(FIXED_EXTERNAL_BOUNDS) not in compact_glsl(external):
-                raise RuntimeError("external-one-half-seam mutation requires the fixed crop bounds")
-            external = external.replace(FIXED_EXTERNAL_BOUNDS, ONE_HALF_SEAM_BOUNDS)
+            external = replace_checked(external, FIXED_EXTERNAL_BOUNDS, ONE_HALF_SEAM_BOUNDS, mutation)
         elif mutation == "external-no-mid-guard":
-            if compact_glsl(FIXED_EXTERNAL_BOUNDS) not in compact_glsl(external):
-                raise RuntimeError("external-no-mid-guard mutation requires the fixed crop bounds")
-            external = external.replace(FIXED_EXTERNAL_BOUNDS, NO_MID_GUARD_BOUNDS)
+            external = replace_checked(external, FIXED_EXTERNAL_BOUNDS, NO_MID_GUARD_BOUNDS, mutation)
         elif mutation == "external-global-ufield":
             if compact_glsl(FIXED_MOTION_UFIELD) not in compact_glsl(external):
                 raise RuntimeError("external-global-ufield mutation requires per-eye motionUv")
@@ -658,10 +701,13 @@ def reference_blit_ext_gsr(texture: np.ndarray, crop: tuple[float, float, float,
     half_x = 0.5 / width
     output = np.empty((out_height, out_width, 4), dtype=np.float32)
 
+    def luma(rgb: np.ndarray) -> float:
+        return float(rgb[0]) * 0.2126 + float(rgb[1]) * 0.7152 + float(rgb[2]) * 0.0722
+
     def tap(ix: int, iy: int, i_min: int, i_max: int, j_min: int, j_max: int) -> float:
         tx = int(clamp(ix, i_min, i_max))
         ty = int(clamp(iy, j_min, j_max))
-        return float(texture[ty, tx, 1])
+        return luma(texture[ty, tx, :3])
 
     for y in range(out_height):
         for x in range(out_width):
@@ -714,7 +760,7 @@ def reference_blit_ext_gsr(texture: np.ndarray, crop: tuple[float, float, float,
                 px = math.floor(img_x)
                 py = math.floor(img_y)
                 pl = (img_x - px, img_y - py)
-                c = float(col[1])
+                c = luma(col[:3])
                 ly = tap(px, py, i_min, i_max, j_min, j_max)
                 lz = tap(px, py - 1, i_min, i_max, j_min, j_max)
                 edge_vote = abs(lz - ly) + abs(c - ly) + abs(c - lz)
@@ -1072,15 +1118,55 @@ def write_png(path: Path, rgb: np.ndarray) -> None:
     path.write_bytes(png)
 
 
+def selftest_mutations(out_dir: Path, label: str) -> int:
+    """Re-run the pipeline once per mutation and require every one to be rejected.
+
+    A mutation counts as caught only when the child run exits non-zero AND wrote a
+    report with status FAILED (a crash before the report is written is not a catch).
+    """
+    out_root = out_dir / "selftest"
+    missed = []
+    for mutation in MUTATIONS:
+        if mutation in SELFTEST_NOT_ASSERTED:
+            print(f"NOTE mutation {mutation} not asserted: {SELFTEST_NOT_ASSERTED[mutation]}")
+            continue
+        sub_label = f"{label}-mut-{mutation}"
+        cmd = [sys.executable, str(Path(__file__).resolve()), "--mutate", mutation,
+               "--label", sub_label, "--out", str(out_root)]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        except Exception as error:  # noqa: BLE001 - any failure to run is a test failure
+            print(f"FAIL mutation {mutation} could not run: {type(error).__name__}: {error}")
+            missed.append(mutation)
+            continue
+        report_path = out_root / f"{sub_label}.json"
+        caught = False
+        if proc.returncode != 0 and report_path.exists():
+            try:
+                report = json.loads(report_path.read_text(encoding="utf-8"))
+                caught = report.get("status") == "FAILED" and report.get("mutations") == [mutation]
+            except Exception:  # noqa: BLE001
+                caught = False
+        if caught:
+            print(f"PASS mutation {mutation} rejected (exit {proc.returncode})")
+        else:
+            print(f"FAIL mutation {mutation} NOT rejected (exit {proc.returncode})")
+            missed.append(mutation)
+    if missed:
+        print(f"FAIL: shader mutation selftest: {len(missed)}/{len(MUTATIONS)} mutations not rejected: "
+              f"{', '.join(missed)}")
+        return 1
+    asserted = len(MUTATIONS) - len(SELFTEST_NOT_ASSERTED)
+    print(f"PASS: shader mutation selftest: {asserted}/{asserted} asserted historical regressions rejected "
+          f"({len(SELFTEST_NOT_ASSERTED)} known-not-asserted)")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--mutate", action="append", default=[],
-                        choices=["gsr-old", "gsr-wrong-taps", "gsr-old-column",
-                                 "external-old", "external-no-seam",
-                                 "external-one-half-seam", "external-no-mid-guard",
-                                 "external-global-ufield", "kept-global-ufield",
-                                 "moved-old-aniso-clamp", "moved-no-x2-clamp",
-                                 "external-no-y-half-texel"])
+    parser.add_argument("--mutate", action="append", default=[], choices=MUTATIONS)
+    parser.add_argument("--selftest", action="store_true",
+                        help="after the baseline passes, run every --mutate variant and require rejection")
     parser.add_argument("--label", default="current")
     parser.add_argument("--out", type=Path, default=ROOT / "build/evidence/shader-pixels")
     args = parser.parse_args()
@@ -1455,7 +1541,11 @@ def main() -> int:
                       f"legacy_bad_widths={item['legacy_bad_even_widths_4_8192']}")
         print(f"REPORT {report_path}")
         print(f"CONTEXT {context.version} | {context.renderer} | {context.glsl}")
-        return 0 if all(item["passed"] for item in results) else 1
+        if not all(item["passed"] for item in results):
+            return 1
+        if args.selftest:
+            return selftest_mutations(out_dir, args.label)
+        return 0
     finally:
         context.close()
 
@@ -1466,4 +1556,5 @@ if __name__ == "__main__":
     except Exception as error:
         traceback.print_exc()
         print(f"ERROR {type(error).__name__}: {error}", file=sys.stderr)
-        sys.exit(2)
+        # R11 E11-03: 2 is the gate's SKIP code; a crash must read as FAIL.
+        sys.exit(1)

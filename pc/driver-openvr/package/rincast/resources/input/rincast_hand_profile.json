@@ -51,6 +51,10 @@
     {
       "app_key": "application.generated.unity.vrchat.exe",
       "binding_url": "vrchat_bindings_rincast_hand.json"
+    },
+    {
+      "app_key": "openvr.component.vrcompositor",
+      "binding_url": "vrcompositor_bindings_rincast_hand.json"
     }
   ]
 }

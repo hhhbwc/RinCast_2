@@ -292,9 +292,12 @@ bool Ui::Radio(const char* id, const Rect& r, const std::string& label, bool sel
         m_r.Circle(box.x + 18.f, box.y + box.h * 0.5f, 4.2f, theme::kAccent);
     }
     if (!note.empty()) {
-        const float tw = m_r.Measure(label, 21, face);
-        const float tx = box.x + (box.w - tw) * 0.5f + (dot ? 8.f : 0.f);
-        m_r.TextIn(label, {tx, box.y, tw + 2, box.h}, 21, fg, face);
+        const float noteW = m_r.Measure(note, 20, Face::Medium) + 20.f;
+        const float labelLeft = dot ? 26.f : 12.f;
+        const float labelMaxW = std::max(1.f, box.w - labelLeft - noteW);
+        const float tw = std::min(m_r.Measure(label, 21, face), labelMaxW);
+        const float tx = box.x + labelLeft + std::max(0.f, (labelMaxW - tw) * 0.5f);
+        m_r.TextIn(label, {tx, box.y, labelMaxW, box.h}, 21, fg, face);
         m_r.TextIn(note, {box.x, box.y, box.w - 12, box.h}, 20, theme::kMuted, Face::Medium, Align::Right);
     } else {
         // The label stays centred in the chip but keeps clear of the dot when it has to shrink.
@@ -420,17 +423,17 @@ float Ui::BeginScroll(const char* id, const Rect& r, float contentHeight, bool d
     float& offset = ScrollMap()[key];
     if (m_p.hovering && r.Contains(m_p.pos)) offset += m_p.scroll;
     // Drag to scroll. A press that turns into a drag no longer clicks what it started on.
-    if (dragToScroll && m_p.pressed && m_p.hovering && r.Contains(m_p.pos)) {
+    if (dragToScroll && m_active == 0 && m_p.pressed && m_p.hovering && r.Contains(m_p.pos)) {
         m_scrollDrag = key;
         m_scrollDragY = m_p.pos.y;
         m_scrollDragDistance = 0;
         m_scrolling = false;
     }
     if (m_scrollDrag == key) {
-        if (!dragToScroll || (m_scrolling && m_active != 1)) {
+        if (!dragToScroll || (m_scrolling && m_active != 1) || (!m_scrolling && m_active != 0 && m_active != 1)) {
             m_scrollDrag = 0;
             m_scrolling = false;
-        } else if (m_p.down && m_p.hovering) {
+        } else if (m_p.down && std::isfinite(m_p.pos.y)) {
             const float delta = m_scrollDragY - m_p.pos.y;
             m_scrollDragY = m_p.pos.y;
             // How far the ray got from the press, not the path it shook along.
@@ -472,8 +475,10 @@ float Ui::BeginScroll(const char* id, const Rect& r, float contentHeight, bool d
         }
         if (m_scrollBarDrag == key) {
             if (m_p.down && m_active == (key ^ 0x534252ULL)) {
-                const float t = Clamp01((m_p.pos.y - r.y - m_scrollBarGrabOffset) / travel);
-                offset = t * maxOffset;
+                if (std::isfinite(m_p.pos.y)) {
+                    const float t = Clamp01((m_p.pos.y - r.y - m_scrollBarGrabOffset) / travel);
+                    offset = t * maxOffset;
+                }
             } else {
                 m_scrollBarDrag = 0;
             }

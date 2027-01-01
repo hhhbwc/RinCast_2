@@ -60,6 +60,16 @@ GL_MUTATIONS = {
                               "float sharpenScale = 1.0;"),
     "blitextgsr-sharpen-hardcoded": ("blit_gsr", "float sharpenScale = clamp(uSharpen, 0.0, 1.0) * 2.0;",
                                      "float sharpenScale = 1.0;"),
+    "blitextgsr-green-only-tap": (
+        "blit_gsr",
+        "return dot(texture(uTex, uv).rgb, vec3(0.2126, 0.7152, 0.0722));",
+        "return texture(uTex, uv).g;",
+    ),
+    "blitextgsr-green-only-center": (
+        "blit_gsr",
+        "float c = dot(col, vec3(0.2126, 0.7152, 0.0722));",
+        "float c = col.g;",
+    ),
 }
 
 # Static mutations rewrite the parsed C++ text before the wiring checks run.
@@ -68,10 +78,10 @@ STATIC_MUTATIONS = {
     "drop-gsr-sharpen-bind": ("scene", 'glUniform1f(m_gsr.Uniform("uSharpen"), m_vrSharpen);', ""),
     "drop-blitextgsr-sharpen-bind": ("scene", 'glUniform1f(m_blitExtGsr.Uniform("uSharpen"), m_vrSharpen);', ""),
     "drop-vibrance-bind": ("scene", 'glUniform1f(m_blitExt.Uniform("uVibrance"), vibrance);', ""),
-    "gate-reintroduces-layer-settings": ("app", "const float effectiveSharpen = (m_stats.mbps == 0 || m_stats.mbps >= 35)",
-                                         "const float effectiveSharpen = (!m_xr.LayerSettings() && (m_stats.mbps == 0 || m_stats.mbps >= 35))"),
-    "gate-reintroduces-upscale-block": ("app", "const float effectiveSharpen = (m_stats.mbps == 0 || m_stats.mbps >= 35)",
-                                        "const float effectiveSharpen = (!m_vrUpscaled && (m_stats.mbps == 0 || m_stats.mbps >= 35))"),
+    "gate-reintroduces-layer-settings": ("app", "const float effectiveSharpen = m_vrSharpenBitrateOk ? rawSharpen : 0.0f;",
+                                         "const float effectiveSharpen = (!m_xr.LayerSettings() && m_vrSharpenBitrateOk) ? rawSharpen : 0.0f;"),
+    "gate-reintroduces-upscale-block": ("app", "const float effectiveSharpen = m_vrSharpenBitrateOk ? rawSharpen : 0.0f;",
+                                        "const float effectiveSharpen = (!m_vrUpscaled && m_vrSharpenBitrateOk) ? rawSharpen : 0.0f;"),
     "copy-renamed": ("strings", '{"vr.darkGamma", "Shadow depth"}', '{"vr.darkGamma", "Dark boost"}'),
     "copy-renamed-zh": ("strings", '{"vr.darkGamma", "暗部加深"}', '{"vr.darkGamma", "暗部增强"}'),
     "desktop-blit-uses-stereo": (
@@ -99,8 +109,23 @@ STATIC_MUTATIONS = {
     ),
     "ext-moved-scales-invtexsize-by-crop": (
         "scene",
+        "ApplyCasExtAt(sampleUv, casLo, casHi, uInvTexSize, uSharpen * foveaWeight * damp)",
+        "ApplyCasExtAt(sampleUv, casLo, casHi, uInvTexSize * uCrop.zw, uSharpen * foveaWeight * damp)",
+    ),
+    "kept-moved-cas-ignores-jump-damp": (
+        "scene",
+        "ApplyCas2D(uTex, vec2(uv.x, 1.0 - uv.y), uInvTexSize, uSharpen * foveaWeight * damp)",
+        "ApplyCas2D(uTex, vec2(uv.x, 1.0 - uv.y), uInvTexSize, uSharpen * foveaWeight)",
+    ),
+    "ext-moved-cas-ignores-jump-damp": (
+        "scene",
+        "ApplyCasExtAt(sampleUv, casLo, casHi, uInvTexSize, uSharpen * foveaWeight * damp)",
         "ApplyCasExtAt(sampleUv, casLo, casHi, uInvTexSize, uSharpen * foveaWeight)",
-        "ApplyCasExtAt(sampleUv, casLo, casHi, uInvTexSize * uCrop.zw, uSharpen * foveaWeight)",
+    ),
+    "drop-blitext-dither-offset-bind": (
+        "scene",
+        '    BindDitherOffset(m_blitExt);',
+        '',
     ),
     "render-eyes-drops-scissor-reset": ("app", "glDisable(GL_SCISSOR_TEST);", "/* glDisable(GL_SCISSOR_TEST); */"),
     "render-eyes-drops-depth-mask": ("app", "glDepthMask(GL_TRUE);", "/* glDepthMask(GL_TRUE); */"),
@@ -363,6 +388,37 @@ def run_effect_assertions(coord, runner, source: dict[str, str], limits: dict[st
     check(out, "EFFECT-13-blitextgsr-sharpen-live-and-monotone",
           bgsr_d25 > 0.01 and bgsr_d100 > bgsr_d25 + 0.01,
           f"kBlitExtGsrFs max |delta vs 0|: at 0.25={bgsr_d25:.5f}, at 1.0={bgsr_d100:.5f}")
+
+    # A2: green channel stays 0.5 everywhere (so a green-channel-only tap sees a flat field), while
+    # Rec.709 luma steps from 0.382 (left) to 0.618 (right). True-luma SGSR must sharpen the luma
+    # step (dark side darker, bright side brighter) and leave the flat far-left interior untouched.
+    # Step sits at input x=8 (inside the left eye, away from the x=16 eye seam where SGSR clamps taps).
+    equal_green = np.zeros((8, 32, 4), dtype=np.float32)
+    equal_green[:, :8] = (0.10, 0.5, 0.05, 1.0)
+    equal_green[:, 8:] = (0.90, 0.5, 0.95, 1.0)
+    gpu_eg = runner.texture(32, 8, equal_green)
+
+    def draw_eg_luma(sharpen: float) -> np.ndarray:
+        runner.set4f(blit_gsr_prog, "uRect", (0.0, 0.0, 1.0, 1.0))
+        runner.set4f(blit_gsr_prog, "uCrop", (0.0, 0.0, 1.0, 1.0))
+        runner.set1i(blit_gsr_prog, "uFoveated", 0)
+        runner.set1i(blit_gsr_prog, "uFoveaDebug", 0)
+        runner.set1i(blit_gsr_prog, "uTex", 0)
+        runner.set2f(blit_gsr_prog, "uInvTexSize", 1.0 / 32.0, 1.0 / 8.0)
+        runner.set1f(blit_gsr_prog, "uSharpen", sharpen)
+        runner.set1f(blit_gsr_prog, "uVibrance", 0.0)
+        runner.set1f(blit_gsr_prog, "uDarkGamma", 0.0)
+        rgb = runner.render(blit_gsr_prog, 64, 16, [(0, gpu_eg)])[:, :, :3]
+        return rgb[:, :, 0] * 0.2126 + rgb[:, :, 1] * 0.7152 + rgb[:, :, 2] * 0.0722
+
+    eg_0, eg_1 = draw_eg_luma(0.0), draw_eg_luma(1.0)
+    left_drop = float(np.max(eg_0[:, 13:16] - eg_1[:, 13:16]))
+    right_lift = float(np.max(eg_1[:, 16:19] - eg_0[:, 16:19]))
+    flat_drift = float(np.max(np.abs(eg_1[:, 4:13] - eg_0[:, 4:13])))
+    check(out, "EFFECT-14-blitextgsr-uses-rec709-luma-not-green",
+          left_drop > 0.003 and right_lift > 0.003 and flat_drift < 1e-3,
+          f"equal-green luma edge: dark-side drop={left_drop:.5f}, bright-side lift={right_lift:.5f}, "
+          f"flat-interior drift={flat_drift:.6f}")
     return out
 
 
@@ -442,13 +498,14 @@ def run_wiring_checks(texts: dict[str, str], limits: dict[str, float]) -> tuple[
           f"programs without kColorGradeFs: {grade_free} (only KeepVideo, the GSR intermediate, is allowed)")
 
     app_text = texts[str(APP)]
-    eff_line = re.search(r'const float effectiveSharpen = ([^;]+);', app_text, re.S)
-    eff_expr = eff_line.group(1) if eff_line else ""
-    sharpen_unblocked = (bool(eff_expr) and "!m_vrUpscaled" not in eff_expr and
-                         "!m_xr.LayerSettings()" not in eff_expr and
-                         "s.layerFlags = XR_COMPOSITION_LAYER_SETTINGS_NORMAL_SHARPENING_BIT_FB;" not in app_text)
+    eff_exprs = re.findall(r'const float effectiveSharpen = ([^;]+);', app_text, re.S)
+    sharpen_unblocked = (
+        len(eff_exprs) == 2
+        and all(expr.strip() and "!m_vrUpscaled" not in expr and "!m_xr.LayerSettings()" not in expr for expr in eff_exprs)
+        and "s.layerFlags = XR_COMPOSITION_LAYER_SETTINGS_NORMAL_SHARPENING_BIT_FB;" not in app_text
+    )
     check(out, "WIRING-04-effective-sharpen-unblocked", sharpen_unblocked,
-          f"effectiveSharpen must not be blocked by m_vrUpscaled/LayerSettings or duplicated by FB flag")
+          f"effectiveSharpen ({len(eff_exprs)}/2 sites) must not be blocked by m_vrUpscaled/LayerSettings or duplicated by FB flag")
 
     dark_labels = [m.group(1) for m in re.finditer(r'\{"vr\.darkGamma",\s*"([^"]+)"\}', texts[str(STRINGS)])]
     bad_dark = [v for v in dark_labels if v not in DARK_GAMMA_EXPECTED_LABELS]
@@ -456,7 +513,7 @@ def run_wiring_checks(texts: dict[str, str], limits: dict[str, float]) -> tuple[
           f"vr.darkGamma labels ({len(dark_labels)}/7): unexpected={bad_dark or 'none'}")
 
     latch_video = _compact(_extract_function(app_text, "void App::LatchVideo("))
-    mon_idx = latch_video.find("m_monitorFresh[id]=false;")
+    mon_idx = latch_video.find("if(w->layerBacked){")
     mon_block = latch_video[mon_idx:] if mon_idx >= 0 else ""
     mono_pos = mon_block.find(
         "m_scene.BlitExternalMono(fbo,texture.texture,sc.width,sc.height,texture.crop,texture.width,texture.height);"
@@ -481,11 +538,16 @@ def run_wiring_checks(texts: dict[str, str], limits: dict[str, float]) -> tuple[
         and "invSize*uCrop.zw" not in cas_ext_chunk
     )
     moved_inv_ok = (
-        "ApplyCasExtAt(sampleUv,casLo,casHi,uInvTexSize,uSharpen*foveaWeight)" in ext_moved_chunk
+        "ApplyCasExtAt(sampleUv,casLo,casHi,uInvTexSize,uSharpen*foveaWeight*damp)" in ext_moved_chunk
         and "uInvTexSize*uCrop.zw" not in ext_moved_chunk
     )
+    kept_moved_chunk = _compact(source.get("kKeptMovedFs", ""))
+    cas_damp_ok = (
+        "uSharpen*foveaWeight*damp" in kept_moved_chunk
+        and moved_inv_ok
+    )
     check(out, "WIRING-07-keepvideo-src-dims-and-cas-invsize",
-          keep_with_src >= 2 and not keep_without_src and cas_inv_ok and moved_inv_ok,
+          keep_with_src >= 2 and not keep_without_src and cas_inv_ok and moved_inv_ok and cas_damp_ok,
           f"KeepVideo(srcW,srcH)={keep_with_src} missing_src={keep_without_src} "
           f"ApplyCasExt_invSize_direct={cas_inv_ok} kExternalMovedFs_uInvTexSize_direct={moved_inv_ok}")
 
@@ -534,6 +596,32 @@ def run_wiring_checks(texts: dict[str, str], limits: dict[str, float]) -> tuple[
     check(out, "WIRING-10-latch-video-idle-keyframe-poll",
           idle_poll_ok,
           f"LatchVideo_polls_NeedsKeyframe_and_requests={idle_poll_ok}")
+
+    luma_tap_ok = (
+        "dot(texture(uTex,uv).rgb,vec3(0.2126,0.7152,0.0722))" in blit_gsr_src
+        and "dot(col,vec3(0.2126,0.7152,0.0722))" in blit_gsr_src
+    )
+    dither_src_ok = (
+        "uniform highp vec2 uDitherOffset;" in scene
+        and "RcIgn(gl_FragCoord.xy + uDitherOffset)" in scene
+        and "RcIgn(gl_FragCoord.xy + highp vec2(17.0, 59.0) + uDitherOffset)" in scene
+    )
+    dither_programs = [
+        ("m_blitExt", "BlitExternal"), ("m_blitExtMono", "BlitExternalMono"),
+        ("m_blitExtGsr", "BlitExternalUpscaled"), ("m_gsr", "DrawKeptUpscaled"),
+        ("m_kept", "DrawKept"), ("m_keptMoved", "DrawKeptMoved"),
+        ("m_externalMoved", "DrawExternalMoved"),
+    ]
+    missing_dither = []
+    for prog, method in dither_programs:
+        body = _extract_function(scene, f"SceneRenderer::{method}(")
+        bind = f"BindDitherOffset({prog});"
+        if scene.count(bind) != 1 or bind not in body:
+            missing_dither.append(f"{prog}@{method}")
+    check(out, "WIRING-11-cas-damp-gsr-luma-and-dither-offset",
+          cas_damp_ok and luma_tap_ok and dither_src_ok and not missing_dither,
+          f"cas_damp={cas_damp_ok} gsr_rec709={luma_tap_ok} dither_src={dither_src_ok} "
+          f"missing_dither_bind={missing_dither or 'none'}")
 
     for entry in REGISTER:
         absent = [token for path, token in entry["text"] if token not in texts[str(path)]]
@@ -720,4 +808,5 @@ if __name__ == "__main__":
     except Exception as error:
         traceback.print_exc()
         print(f"ERROR {type(error).__name__}: {error}", file=sys.stderr)
-        sys.exit(2)
+        # R11 E11-03: 2 is the gate's SKIP code; a crash must read as FAIL.
+        sys.exit(1)

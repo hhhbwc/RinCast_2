@@ -1,6 +1,8 @@
 #include "file_log.h"
 
+#ifdef __ANDROID__
 #include <android/log.h>
+#endif
 
 #include <atomic>
 #include <cstdio>
@@ -9,6 +11,7 @@
 #include <string>
 
 #include "rc/platform.h"
+#include "log_policy.h"
 #include "util/file_log_rotation.h"
 
 namespace rv {
@@ -25,6 +28,11 @@ std::string g_runId;     // "YYYYMMDD-HHMMSS" at StartFileLog
 size_t g_written = 0;
 std::atomic<uint32_t> g_generation{0};
 
+// PC-driven log policy ("log.control"): until the PC says otherwise the defaults
+// are the legacy behavior - record everything, no level filter (log_policy.h).
+std::atomic<bool> g_logRecord{kDefaultLogRecord};
+std::atomic<int> g_logLevel{kDefaultLogLevel};
+
 const char* LevelTag(rc::LogLevel level) {
     switch (level) {
         case rc::LogLevel::Debug: return "D";
@@ -35,6 +43,7 @@ const char* LevelTag(rc::LogLevel level) {
     return "?";
 }
 
+#ifdef __ANDROID__
 android_LogPriority Prio(rc::LogLevel level) {
     switch (level) {
         case rc::LogLevel::Debug: return ANDROID_LOG_DEBUG;
@@ -44,6 +53,7 @@ android_LogPriority Prio(rc::LogLevel level) {
     }
     return ANDROID_LOG_INFO;
 }
+#endif
 
 void Stamp(char* out, size_t size) {
     timespec ts{};
@@ -58,7 +68,8 @@ void Stamp(char* out, size_t size) {
 void WriteHeaderLocked() {
     char stamp[40];
     Stamp(stamp, sizeof(stamp));
-    std::fprintf(g_file, "=== RinCast headset log started %s ===\n", stamp);
+    const int n = std::fprintf(g_file, "=== RinCast headset log started %s ===\n", stamp);
+    if (n > 0) g_written += size_t(n);
     std::fflush(g_file);
 }
 
@@ -71,21 +82,38 @@ void RotateLocked() {
     g_file = std::fopen(g_path.c_str(), "a");
     g_written = 0;
     g_generation.fetch_add(1, std::memory_order_release);
-    if (g_file) WriteHeaderLocked();
+    if (g_file) {
+        WriteHeaderLocked();
+    } else {
+        g_path.clear();
+    }
 }
 
 void Sink(rc::LogLevel level, const char* message) {
     const char* msg = message ? message : "";
-    std::lock_guard lock(g_mutex);
-    if (g_file) {
-        char stamp[40];
-        Stamp(stamp, sizeof(stamp));
-        const int n = std::fprintf(g_file, "[%s] [%s] %s\n", stamp, LevelTag(level), msg);
-        if (n > 0) g_written += size_t(n);
-        std::fflush(g_file);  // crash evidence beats write throughput here
-        if (g_written >= kRotateBytes) RotateLocked();
+    // PC takeover ("log.control"): recording off, or a line below the level
+    // threshold, skips the file only. The open handle stays open - skipping the
+    // write keeps the read cursor of the kHmdLog pump (App::PumpHmdLog) and the
+    // rotation accounting intact, so re-enabling record resumes exactly where
+    // the file stopped growing. logcat/stderr below keep receiving every line:
+    // they cost no user storage and on-device debugging stays complete.
+    if (g_logRecord.load(std::memory_order_relaxed) &&
+        ShouldWriteLogLine(g_logLevel.load(std::memory_order_relaxed), level)) {
+        std::lock_guard lock(g_mutex);
+        if (g_file) {
+            char stamp[40];
+            Stamp(stamp, sizeof(stamp));
+            const int n = std::fprintf(g_file, "[%s] [%s] %s\n", stamp, LevelTag(level), msg);
+            if (n > 0) g_written += size_t(n);
+            std::fflush(g_file);  // crash evidence beats write throughput here
+            if (g_written >= kRotateBytes) RotateLocked();
+        }
     }
+#ifdef __ANDROID__
     __android_log_write(Prio(level), "RinCast", msg);
+#else
+    std::fprintf(stderr, "[%s] %s\n", LevelTag(level), msg);
+#endif
 }
 
 }  // namespace
@@ -129,6 +157,11 @@ std::string FileLogRunId() {
 
 uint32_t FileLogGeneration() {
     return g_generation.load(std::memory_order_acquire);
+}
+
+void FileLogSetPolicy(bool record, int level) {
+    g_logRecord.store(record, std::memory_order_relaxed);
+    g_logLevel.store(ClampLogLevel(level), std::memory_order_relaxed);
 }
 
 }  // namespace rv

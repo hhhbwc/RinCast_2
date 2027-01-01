@@ -2,6 +2,7 @@
 // unit tests. Pure functions: no Android or filesystem dependencies.
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <string>
 
@@ -12,6 +13,7 @@ namespace rc {
 // character start: a continuation byte where a lead is expected counts as one
 // replaceable byte, an overlong or out-of-range lead as well.
 inline size_t HmdLogBoundary(const char* buf, size_t n) {
+    if (!buf || n == 0) return 0;
     size_t i = 0;
     while (i < n) {
         const unsigned char c = static_cast<unsigned char>(buf[i]);
@@ -19,7 +21,37 @@ inline size_t HmdLogBoundary(const char* buf, size_t n) {
         if ((c & 0xE0) == 0xC0 && c >= 0xC2) seqLen = 2;
         else if ((c & 0xF0) == 0xE0) seqLen = 3;
         else if ((c & 0xF8) == 0xF0 && c <= 0xF4) seqLen = 4;
-        if (i + seqLen > n) break;
+        if (seqLen == 1) {
+            ++i;
+            continue;
+        }
+        // Validate the same way HmdLogText does: a lead byte only starts a character if
+        // its continuation bytes (and the overlong/surrogate range) are valid. An invalid
+        // lead is one replaceable byte, so the boundary must not jump over it.
+        const size_t avail = std::min(seqLen, n - i);
+        bool validPrefix = true;
+        for (size_t k = 1; k < avail; ++k) {
+            const unsigned char ck = static_cast<unsigned char>(buf[i + k]);
+            if ((ck & 0xC0) != 0x80) {
+                validPrefix = false;
+                break;
+            }
+            if (k == 1) {
+                if (seqLen == 3 && ((c == 0xE0 && ck < 0xA0) || (c == 0xED && ck >= 0xA0))) {
+                    validPrefix = false;
+                    break;
+                }
+                if (seqLen == 4 && ((c == 0xF0 && ck < 0x90) || (c == 0xF4 && ck >= 0x90))) {
+                    validPrefix = false;
+                    break;
+                }
+            }
+        }
+        if (!validPrefix) {
+            ++i;
+            continue;
+        }
+        if (i + seqLen > n) break;  // complete character does not fit yet: stop before it
         i += seqLen;
     }
     return i;

@@ -3,6 +3,7 @@
 #include "rc/audio_resampler.h"
 #include "rc/audio_aec.h"
 #include "rc/mic_gate.h"
+#include "rc/mic_redundancy.h"
 
 #include <algorithm>
 #include <chrono>
@@ -240,6 +241,11 @@ AudioAvSyncConfig MakeAvSyncConfig(bool lowLatencyPath) {
 #ifdef __ANDROID__
 
 bool AudioPlayer::Start(bool lowLatencyPath) {
+    std::lock_guard joinLock(m_restartJoinMutex);
+    m_stopRequested.store(true, std::memory_order_release);
+    if (m_restartThread.joinable()) m_restartThread.join();
+    m_restarting.store(false, std::memory_order_release);
+    m_stopRequested.store(false, std::memory_order_release);
     std::lock_guard lock(m_mutex);
     m_lowLatencyPath = lowLatencyPath;
     m_enabled = true;
@@ -247,16 +253,30 @@ bool AudioPlayer::Start(bool lowLatencyPath) {
     m_restart = false;
     m_recovery.Reset();
     m_avSync.Reset(lowLatencyPath ? 18 : 30, MakeAvSyncConfig(lowLatencyPath));
+    // Every StartLocked() failure leaves m_stream null; arm retry backoff without changing return StartLocked().
+    struct StartFailureGuard {
+        AudioPlayer* self;
+        ~StartFailureGuard() {
+            if (!self->m_stream) self->m_recovery.OnRestartResult(rc::NowNs(), false);
+        }
+    } failGuard{this};
     return StartLocked();
 }
 
 void AudioPlayer::Stop() {
+    std::lock_guard joinLock(m_restartJoinMutex);
+    m_stopRequested.store(true, std::memory_order_release);
+    {
+        std::lock_guard lock(m_mutex);
+        m_enabled = false;
+        m_monitorEnabled.store(false, std::memory_order_release);
+        m_restart = false;
+    }
+    if (m_restartThread.joinable()) m_restartThread.join();
+    m_restarting.store(false, std::memory_order_release);
     std::lock_guard lock(m_mutex);
-    m_enabled = false;
-    m_monitorEnabled.store(false, std::memory_order_release);
     StopLocked();
     DrainMonitorRing();
-    m_restart = false;
     m_recovery.Reset();
     m_avSyncEnabled = false;
     m_avSync.Reset(m_lowLatencyPath ? 18 : 30, MakeAvSyncConfig(m_lowLatencyPath));
@@ -267,19 +287,15 @@ bool AudioPlayer::Running() const {
     return m_stream != nullptr;
 }
 
-bool AudioPlayer::StartLocked() {
-    if (!m_enabled) return false;
-    StopLocked();
-    m_restart.store(false);
-    m_lastSeq = 0;
-    if (!m_decoder.Init(rc::kAudioSampleRate, 2)) return false;
-    ConfigureJitterLocked();
-    DrainMonitorRing();
+AAudioStream* AudioPlayer::OpenAndStartStream(bool lowLatencyPath, bool driftSmoothEnabled,
+                                              const std::atomic<bool>* stopRequested, int32_t* outInitialXRuns) {
+    if (outInitialXRuns) *outInitialXRuns = 0;
+    if (stopRequested && stopRequested->load(std::memory_order_acquire)) return nullptr;
     AAudioStreamBuilder* b = nullptr;
     const aaudio_result_t bRes = AAudio_createStreamBuilder(&b);
     if (bRes != AAUDIO_OK || !b) {
         RC_LOGE("AudioPlayer: AAudio_createStreamBuilder failed: %s", AAudio_convertResultToText(bRes));
-        return false;
+        return nullptr;
     }
     AAudioStreamBuilder_setDirection(b, AAUDIO_DIRECTION_OUTPUT);
     AAudioStreamBuilder_setPerformanceMode(b, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
@@ -291,54 +307,79 @@ bool AudioPlayer::StartLocked() {
     rc::android_compat::AudioSetContentType(b, AAUDIO_CONTENT_TYPE_MOVIE);
     AAudioStreamBuilder_setDataCallback(b, Callback, this);
     AAudioStreamBuilder_setErrorCallback(b, ErrorCallback, this);
-    aaudio_result_t r = AAudioStreamBuilder_openStream(b, &m_stream);
+    AAudioStream* stream = nullptr;
+    aaudio_result_t r = AAudioStreamBuilder_openStream(b, &stream);
     if (r != AAUDIO_OK ||
-        (m_stream && (AAudioStream_getFormat(m_stream) != AAUDIO_FORMAT_PCM_I16 ||
-                      AAudioStream_getChannelCount(m_stream) != 2 ||
-                      AAudioStream_getSampleRate(m_stream) != int32_t(rc::kAudioSampleRate)))) {
-        if (r == AAUDIO_OK && m_stream) {
+        (stream && (AAudioStream_getFormat(stream) != AAUDIO_FORMAT_PCM_I16 ||
+                    AAudioStream_getChannelCount(stream) != 2 ||
+                    AAudioStream_getSampleRate(stream) != int32_t(rc::kAudioSampleRate)))) {
+        if (r == AAUDIO_OK && stream) {
             RC_LOGW("AAudio low-latency output opened with format=%d channels=%d rate=%d "
                     "(want format=%d channels=2 rate=%u), retrying without low-latency mode",
-                    int(AAudioStream_getFormat(m_stream)), int(AAudioStream_getChannelCount(m_stream)),
-                    int(AAudioStream_getSampleRate(m_stream)), int(AAUDIO_FORMAT_PCM_I16), rc::kAudioSampleRate);
-            AAudioStream_close(m_stream);
-            m_stream = nullptr;
+                    int(AAudioStream_getFormat(stream)), int(AAudioStream_getChannelCount(stream)),
+                    int(AAudioStream_getSampleRate(stream)), int(AAUDIO_FORMAT_PCM_I16), rc::kAudioSampleRate);
+            AAudioStream_close(stream);
+            stream = nullptr;
         } else {
             RC_LOGW("AAudio low-latency output open failed (%s), retrying without low-latency mode",
                     AAudio_convertResultToText(r));
         }
+        if (stopRequested && stopRequested->load(std::memory_order_acquire)) {
+            AAudioStreamBuilder_delete(b);
+            return nullptr;
+        }
         AAudioStreamBuilder_setPerformanceMode(b, AAUDIO_PERFORMANCE_MODE_NONE);
-        r = AAudioStreamBuilder_openStream(b, &m_stream);
+        r = AAudioStreamBuilder_openStream(b, &stream);
     }
     AAudioStreamBuilder_delete(b);
-    if (r != AAUDIO_OK || !m_stream) {
+    if (r != AAUDIO_OK || !stream) {
         RC_LOGE("AAudio output open failed: %s", AAudio_convertResultToText(r));
-        m_stream = nullptr;
-        return false;
+        return nullptr;
     }
-    const aaudio_format_t actualFmt = AAudioStream_getFormat(m_stream);
-    const int32_t actualCh = AAudioStream_getChannelCount(m_stream);
-    const int32_t actualRate = AAudioStream_getSampleRate(m_stream);
+    if (stopRequested && stopRequested->load(std::memory_order_acquire)) {
+        AAudioStream_close(stream);
+        return nullptr;
+    }
+    const aaudio_format_t actualFmt = AAudioStream_getFormat(stream);
+    const int32_t actualCh = AAudioStream_getChannelCount(stream);
+    const int32_t actualRate = AAudioStream_getSampleRate(stream);
     if (actualFmt != AAUDIO_FORMAT_PCM_I16 || actualCh != 2 || actualRate != int32_t(rc::kAudioSampleRate)) {
         RC_LOGE("AudioPlayer: unexpected AAudio format=%d channels=%d rate=%d", int(actualFmt), int(actualCh),
                 int(actualRate));
-        AAudioStream_close(m_stream);
-        m_stream = nullptr;
-        return false;
+        AAudioStream_close(stream);
+        return nullptr;
     }
-    const int32_t framesPerBurst = AAudioStream_getFramesPerBurst(m_stream);
-    if (framesPerBurst > 0) AAudioStream_setBufferSizeInFrames(m_stream, framesPerBurst * 2);
-    const aaudio_result_t startRes = AAudioStream_requestStart(m_stream);
+    const int32_t framesPerBurst = AAudioStream_getFramesPerBurst(stream);
+    if (framesPerBurst > 0) AAudioStream_setBufferSizeInFrames(stream, framesPerBurst * 2);
+    if (stopRequested && stopRequested->load(std::memory_order_acquire)) {
+        AAudioStream_close(stream);
+        return nullptr;
+    }
+    const aaudio_result_t startRes = AAudioStream_requestStart(stream);
     if (startRes != AAUDIO_OK) {
         RC_LOGE("AAudioStream_requestStart failed: %s", AAudio_convertResultToText(startRes));
-        AAudioStream_close(m_stream);
-        m_stream = nullptr;
-        return false;
+        AAudioStream_close(stream);
+        return nullptr;
     }
-    m_lastXRunCount = AAudioStream_getXRunCount(m_stream);
+    if (outInitialXRuns) *outInitialXRuns = AAudioStream_getXRunCount(stream);
     RC_LOGI("AudioPlayer: AAudio started (rate=%d burst=%d buf=%d perfMode=%d lowLatency=%d driftSmooth=%d)",
-            AAudioStream_getSampleRate(m_stream), framesPerBurst, AAudioStream_getBufferSizeInFrames(m_stream),
-            int(AAudioStream_getPerformanceMode(m_stream)), int(m_lowLatencyPath), int(m_driftSmoothEnabled));
+            AAudioStream_getSampleRate(stream), framesPerBurst, AAudioStream_getBufferSizeInFrames(stream),
+            int(AAudioStream_getPerformanceMode(stream)), int(lowLatencyPath), int(driftSmoothEnabled));
+    return stream;
+}
+
+bool AudioPlayer::StartLocked() {
+    if (!m_enabled) return false;
+    StopLocked();
+    m_restart.store(false);
+    m_lastSeq = 0;
+    if (!m_decoder.Init(rc::kAudioSampleRate, 2)) return false;
+    ConfigureJitterLocked();
+    DrainMonitorRing();
+    int32_t initialXRuns = 0;
+    m_stream = OpenAndStartStream(m_lowLatencyPath, m_driftSmoothEnabled, nullptr, &initialXRuns);
+    if (!m_stream) return false;
+    m_lastXRunCount = initialXRuns;
     return true;
 }
 
@@ -347,6 +388,69 @@ void AudioPlayer::StopLocked() {
         AAudioStream_requestStop(m_stream);
         AAudioStream_close(m_stream);
         m_stream = nullptr;
+    }
+}
+
+void AudioPlayer::RestartWorker() {
+    struct FinishGuard {
+        AudioPlayer* self;
+        AAudioStream* unowned = nullptr;
+        ~FinishGuard() {
+            if (unowned) {
+                AAudioStream_requestStop(unowned);
+                AAudioStream_close(unowned);
+            }
+            self->m_restarting.store(false, std::memory_order_release);
+        }
+    } finish{this};
+
+    // Phase 1: detach the old stream under lock so closing it never stalls render or UDP threads.
+    AAudioStream* oldStream = nullptr;
+    {
+        std::lock_guard lock(m_mutex);
+        if (m_stopRequested.load(std::memory_order_acquire) || !m_enabled) return;
+        oldStream = m_stream;
+        m_stream = nullptr;
+        m_restart.store(false);
+        m_lastSeq = 0;
+    }
+
+    // Phase 2: stop/close oldStream outside m_mutex; once closed, its callbacks cannot touch m_jitter/m_monitorRing.
+    if (oldStream) {
+        AAudioStream_requestStop(oldStream);
+        AAudioStream_close(oldStream);
+    }
+    if (m_stopRequested.load(std::memory_order_acquire) || !m_enabled.load(std::memory_order_acquire)) return;
+
+    // Phase 3: rebuild decoder/jitter/monitor state with no active callback and PushPacket gated by m_restarting.
+    bool lowLatencyPath = false;
+    bool driftSmoothEnabled = false;
+    {
+        std::lock_guard lock(m_mutex);
+        if (m_stopRequested.load(std::memory_order_acquire) || !m_enabled) return;
+        if (!m_decoder.Init(rc::kAudioSampleRate, 2)) {
+            m_recovery.OnRestartResult(rc::NowNs(), false);
+            return;
+        }
+        ConfigureJitterLocked();
+        DrainMonitorRing();
+        lowLatencyPath = m_lowLatencyPath;
+        driftSmoothEnabled = m_driftSmoothEnabled;
+    }
+
+    // Phase 4: open and start the replacement stream outside m_mutex.
+    int32_t initialXRuns = 0;
+    finish.unowned = OpenAndStartStream(lowLatencyPath, driftSmoothEnabled, &m_stopRequested, &initialXRuns);
+
+    // Phase 5: install the new stream (or defer cleanup to FinishGuard outside m_mutex if stopped).
+    std::lock_guard lock(m_mutex);
+    if (!m_stopRequested.load(std::memory_order_acquire) && m_enabled && finish.unowned) {
+        m_stream = finish.unowned;
+        finish.unowned = nullptr;
+        m_lastXRunCount = initialXRuns;
+        m_recovery.OnRestartResult(rc::NowNs(), true);
+    } else if (!m_stopRequested.load(std::memory_order_acquire) && m_enabled) {
+        m_recovery.OnRestartResult(rc::NowNs(), false);
     }
 }
 
@@ -395,6 +499,11 @@ pa_simple* OpenPulse(pa_stream_direction_t direction, int channels, const char* 
 }  // namespace
 
 bool AudioPlayer::Start(bool lowLatencyPath) {
+    std::lock_guard joinLock(m_restartJoinMutex);
+    m_stopRequested.store(true, std::memory_order_release);
+    if (m_restartThread.joinable()) m_restartThread.join();
+    m_restarting.store(false, std::memory_order_release);
+    m_stopRequested.store(false, std::memory_order_release);
     std::lock_guard lock(m_mutex);
     m_lowLatencyPath = lowLatencyPath;
     m_enabled = true;
@@ -402,16 +511,30 @@ bool AudioPlayer::Start(bool lowLatencyPath) {
     m_restart = false;
     m_recovery.Reset();
     m_avSync.Reset(lowLatencyPath ? 18 : 30, MakeAvSyncConfig(lowLatencyPath));
+    // Every StartLocked() failure leaves m_stream null; arm retry backoff without changing return StartLocked().
+    struct StartFailureGuard {
+        AudioPlayer* self;
+        ~StartFailureGuard() {
+            if (!self->m_stream) self->m_recovery.OnRestartResult(rc::NowNs(), false);
+        }
+    } failGuard{this};
     return StartLocked();
 }
 
 void AudioPlayer::Stop() {
+    std::lock_guard joinLock(m_restartJoinMutex);
+    m_stopRequested.store(true, std::memory_order_release);
+    {
+        std::lock_guard lock(m_mutex);
+        m_enabled = false;
+        m_monitorEnabled.store(false, std::memory_order_release);
+        m_restart = false;
+    }
+    if (m_restartThread.joinable()) m_restartThread.join();
+    m_restarting.store(false, std::memory_order_release);
     std::lock_guard lock(m_mutex);
-    m_enabled = false;
-    m_monitorEnabled.store(false, std::memory_order_release);
     StopLocked();
     DrainMonitorRing();
-    m_restart = false;
     m_recovery.Reset();
     m_avSyncEnabled = false;
     m_avSync.Reset(m_lowLatencyPath ? 18 : 30, MakeAvSyncConfig(m_lowLatencyPath));
@@ -422,6 +545,12 @@ bool AudioPlayer::Running() const {
     return m_stream != nullptr;
 }
 
+void* AudioPlayer::OpenAndStartStream(bool, bool, const std::atomic<bool>* stopRequested, int32_t* outInitialXRuns) {
+    if (outInitialXRuns) *outInitialXRuns = 0;
+    if (stopRequested && stopRequested->load(std::memory_order_acquire)) return nullptr;
+    return OpenPulse(PA_STREAM_PLAYBACK, 2, "PC audio", 20);
+}
+
 bool AudioPlayer::StartLocked() {
     if (!m_enabled) return false;
     StopLocked();
@@ -430,10 +559,19 @@ bool AudioPlayer::StartLocked() {
     if (!m_decoder.Init(rc::kAudioSampleRate, 2)) return false;
     ConfigureJitterLocked();
     DrainMonitorRing();
-    m_stream = OpenPulse(PA_STREAM_PLAYBACK, 2, "PC audio", 20);
+    m_stream = OpenAndStartStream(m_lowLatencyPath, m_driftSmoothEnabled, nullptr, nullptr);
     if (!m_stream) return false;
+    void* stream = m_stream;
     m_running = true;
-    m_thread = std::thread([this] { Run(); });
+    try {
+        m_thread = std::thread([this, stream] { Run(stream); });
+    } catch (...) {
+        // Thread creation failed: release the opened stream and hand the retry back to Start()'s guard.
+        m_running = false;
+        pa_simple_free(static_cast<pa_simple*>(m_stream));
+        m_stream = nullptr;
+        return false;
+    }
     return true;
 }
 
@@ -446,14 +584,80 @@ void AudioPlayer::StopLocked() {
     }
 }
 
-void AudioPlayer::Run() {
+void AudioPlayer::RestartWorker() {
+    struct FinishGuard {
+        AudioPlayer* self;
+        void* unowned = nullptr;
+        ~FinishGuard() {
+            if (unowned) pa_simple_free(static_cast<pa_simple*>(unowned));
+            self->m_restarting.store(false, std::memory_order_release);
+        }
+    } finish{this};
+
+    void* oldStream = nullptr;
+    std::thread oldThread;
+    {
+        std::lock_guard lock(m_mutex);
+        if (m_stopRequested.load(std::memory_order_acquire) || !m_enabled) return;
+        oldStream = m_stream;
+        m_stream = nullptr;
+        m_running = false;
+        oldThread = std::move(m_thread);
+        m_restart.store(false);
+        m_lastSeq = 0;
+    }
+
+    if (oldThread.joinable()) oldThread.join();
+    if (oldStream) pa_simple_free(static_cast<pa_simple*>(oldStream));
+    if (m_stopRequested.load(std::memory_order_acquire) || !m_enabled.load(std::memory_order_acquire)) return;
+
+    bool lowLatencyPath = false;
+    bool driftSmoothEnabled = false;
+    {
+        std::lock_guard lock(m_mutex);
+        if (m_stopRequested.load(std::memory_order_acquire) || !m_enabled) return;
+        if (!m_decoder.Init(rc::kAudioSampleRate, 2)) {
+            m_recovery.OnRestartResult(rc::NowNs(), false);
+            return;
+        }
+        ConfigureJitterLocked();
+        DrainMonitorRing();
+        lowLatencyPath = m_lowLatencyPath;
+        driftSmoothEnabled = m_driftSmoothEnabled;
+    }
+
+    finish.unowned = OpenAndStartStream(lowLatencyPath, driftSmoothEnabled, &m_stopRequested, nullptr);
+
+    std::lock_guard lock(m_mutex);
+    if (!m_stopRequested.load(std::memory_order_acquire) && m_enabled && finish.unowned) {
+        void* stream = finish.unowned;
+        m_stream = stream;
+        finish.unowned = nullptr;
+        m_running = true;
+        try {
+            m_thread = std::thread([this, stream] { Run(stream); });
+        } catch (...) {
+            // Thread creation failed: roll the replacement stream back and report a failed restart.
+            m_running = false;
+            pa_simple_free(static_cast<pa_simple*>(m_stream));
+            m_stream = nullptr;
+            m_recovery.OnRestartResult(rc::NowNs(), false);
+            return;
+        }
+        m_recovery.OnRestartResult(rc::NowNs(), true);
+    } else if (!m_stopRequested.load(std::memory_order_acquire) && m_enabled) {
+        m_recovery.OnRestartResult(rc::NowNs(), false);
+    }
+}
+
+void AudioPlayer::Run(void* stream) {
     constexpr int kFrames = 480;  // 10 ms
     int16_t out[kFrames * 2];
     while (m_running) {
         m_jitter.Pop(out, kFrames);
         MixAndLimitOutput(out, kFrames);
         int error = 0;
-        if (pa_simple_write(static_cast<pa_simple*>(m_stream), out, sizeof(out), &error) < 0) {
+        if (pa_simple_write(static_cast<pa_simple*>(stream), out, sizeof(out), &error) < 0) {
             RC_LOGW("PulseAudio: playback stopped: %s", pa_strerror(error));
             m_restart = true;
             break;
@@ -573,34 +777,54 @@ void AudioPlayer::ConfigureJitterLocked() {
 int AudioPlayer::BufferedMs() { return m_jitter.BufferedFrames() * 1000 / int(rc::kAudioSampleRate); }
 
 void AudioPlayer::PollRestart() {
-    std::lock_guard lock(m_mutex);
-    if (!m_enabled) return;
-    if (m_restart.exchange(false)) m_recovery.Schedule();
-    const bool running = (m_stream != nullptr);
-    if (running && !m_recovery.retryPending) return;
-    const int64_t now = rc::NowNs();
-    if (!m_recovery.ShouldAttemptRestart(now, running)) return;
-    const bool started = StartLocked();
-    m_recovery.OnRestartResult(now, started);
+    if (!m_enabled.load(std::memory_order_acquire)) return;
+    if (m_restarting.load(std::memory_order_acquire)) return;
+    std::unique_lock joinLock(m_restartJoinMutex, std::try_to_lock);
+    if (!joinLock.owns_lock()) return;
+    if (!m_enabled.load(std::memory_order_acquire)) return;
+    if (m_restarting.load(std::memory_order_acquire)) return;
+    if (m_restartThread.joinable()) m_restartThread.join();
+    bool needSpawn = false;
+    {
+        std::lock_guard lock(m_mutex);
+        if (!m_enabled) return;
+        if (m_restart.exchange(false)) m_recovery.Schedule();
+        const bool running = (m_stream != nullptr);
+        if (running && !m_recovery.retryPending) return;
+        const int64_t now = rc::NowNs();
+        if (!m_recovery.ShouldAttemptRestart(now, running)) return;
+        m_restarting.store(true, std::memory_order_release);
+        needSpawn = true;
+    }
+    if (needSpawn) {
+        try {
+            m_restartThread = std::thread([this] { RestartWorker(); });
+        } catch (...) {
+            std::lock_guard lock(m_mutex);
+            m_restarting.store(false, std::memory_order_release);
+            if (!m_stopRequested.load(std::memory_order_acquire) && m_enabled) {
+                m_recovery.OnRestartResult(rc::NowNs(), false);
+            }
+        }
+    }
 }
 
 void AudioPlayer::PushPacket(const uint8_t* data, size_t size) {
     if (!data || size < sizeof(rc::AudioPacketHeader)) return;
     if (size == sizeof(rc::AudioPacketHeader)) return;
+    if (size - sizeof(rc::AudioPacketHeader) > 4000) return;
+    if (m_restarting.load(std::memory_order_acquire)) return;
     rc::AudioPacketHeader h;
     std::memcpy(&h, data, sizeof(h));
+    if (h.stream != uint8_t(rc::AudioStream::PcToHeadset)) return;
+    if (h.channels < 1 || h.channels > 2) return;
+    if (h.frameSamples < 120 || h.frameSamples > 5760) return;
     int16_t pcm[5760 * 2];
     std::lock_guard lock(m_mutex);
     if (!m_enabled) return;
-    if (m_restart.exchange(false)) m_recovery.Schedule();
-    const bool running = (m_stream != nullptr);
-    if (!running || m_recovery.retryPending) {
-        const int64_t now = rc::NowNs();
-        if (!m_recovery.ShouldAttemptRestart(now, running)) return;
-        const bool started = StartLocked();
-        m_recovery.OnRestartResult(now, started);
-        if (!started) return;
-    }
+    if (m_restart.load(std::memory_order_relaxed)) return;
+    if (m_restarting.load(std::memory_order_acquire)) return;
+    if (!m_stream || m_recovery.retryPending) return;
     if (!m_pcAudioEnabled.load(std::memory_order_acquire)) return;
     // Too late (a newer packet was already played): playing it now would scramble the
     // sound. A big jump back means the PC restarted its stream.
@@ -797,11 +1021,15 @@ bool MicCapture::StartImpl(PacketSink sink) {
         RC_LOGE("MicCapture: AAudioStream_requestStart failed: %s", AAudio_convertResultToText(startRes));
         {
             std::lock_guard<std::mutex> lk(m_streamDiagMutex);
-            AAudioStream_close(m_stream);
-            m_stream = nullptr;
+            if (m_stream) {
+                AAudioStream_requestStop(m_stream);
+                AAudioStream_close(m_stream);
+                m_stream = nullptr;
+            }
         }
         StopWorker();
         m_ring.Reset();
+        m_pending.clear();
         return false;
     }
     return true;
@@ -855,7 +1083,7 @@ void MicCapture::WorkerLoop() {
             continue;
         }
         std::unique_lock<std::mutex> lk(m_workerWakeMutex);
-        m_workerWakeCv.wait_for(lk, std::chrono::milliseconds(2), [this] {
+        m_workerWakeCv.wait_for(lk, std::chrono::milliseconds(5), [this] {
             return !m_workerRunning.load(std::memory_order_acquire) || m_ring.AvailableFrames() > 0;
         });
     }
@@ -949,7 +1177,10 @@ bool MicCapture::StartImpl(PacketSink sink) {
     m_hasPrevRedund = false;
     m_prevRedundBytes = 0;
     m_stream = OpenPulse(PA_STREAM_RECORD, 1, "Microphone", 10);
-    if (!m_stream) return false;
+    if (!m_stream) {
+        m_pending.clear();
+        return false;
+    }
     m_rate = int(rc::kAudioSampleRate);
     m_channels = 1;
     m_float = false;
@@ -963,8 +1194,18 @@ bool MicCapture::StartImpl(PacketSink sink) {
     m_pending.reserve(1920);
     m_micRedundancy = IsMicRedundancyEnabled();
     RC_LOGI("Microphone: 48 kHz mono through PulseAudio (redundancy=%d)", int(m_micRedundancy));
+    void* stream = m_stream;
     m_running = true;
-    m_thread = std::thread([this] { Run(); });
+    try {
+        m_thread = std::thread([this, stream] { Run(stream); });
+    } catch (...) {
+        // Thread creation failed: free the capture handle here and clear m_stream, so
+        // StopImpl's `if (m_stream)` guard can never free the same pa_simple twice.
+        m_running = false;
+        pa_simple_free(static_cast<pa_simple*>(stream));
+        m_stream = nullptr;
+        return false;
+    }
     return true;
 }
 
@@ -989,12 +1230,12 @@ void MicCapture::StopImpl(bool disableAndReset) {
     m_pending.clear();
 }
 
-void MicCapture::Run() {
+void MicCapture::Run(void* stream) {
     constexpr int kFrames = 480;  // 10 ms
     int16_t in[kFrames];
     while (m_running) {
         int error = 0;
-        if (pa_simple_read(static_cast<pa_simple*>(m_stream), in, sizeof(in), &error) < 0) {
+        if (pa_simple_read(static_cast<pa_simple*>(stream), in, sizeof(in), &error) < 0) {
             RC_LOGW("PulseAudio: microphone stopped: %s", pa_strerror(error));
             if (m_enabled.load()) ScheduleRestart();
             break;
@@ -1339,7 +1580,8 @@ void MicCapture::OnSamples(const void* audio, int32_t frames) {
 #ifdef __ANDROID__
             ++m_diagTxPkts;
 #endif
-            if (m_micRedundancy && sizeof(rc::AudioPacketHeader) + size_t(n) <= m_prevRedundPacket.size()) {
+            if (m_micRedundancy && size_t(n) <= rc::MicRedundancyCache::kMaxPayload &&
+                sizeof(rc::AudioPacketHeader) + size_t(n) <= m_prevRedundPacket.size()) {
                 rc::AudioPacketHeader r = h;
                 r.stream = uint8_t(rc::AudioStream::MicToPcRedundancy);
                 std::memcpy(m_prevRedundPacket.data(), &r, sizeof(r));

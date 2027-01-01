@@ -153,7 +153,8 @@ inline PaceMode UpdateLinkPolicy(LinkPolicyState& s, const LinkPolicyInput& in, 
     // ticks (raw rate - no smoothing lag, no link signal). Anti-flap: a switch
     // due within 2 s of the last real one dwells, counters kept, not cleared.
     if (s.mode == PaceMode::Full && s.slowGameTicks >= kEnterTicks) {
-        if (s.lastSwitchNs && nowNs - s.lastSwitchNs < 2'000'000'000LL) {  // rule 8, RinCast's own
+        if (s.lastSwitchNs && nowNs >= s.lastSwitchNs &&
+            nowNs - s.lastSwitchNs < 2'000'000'000LL) {  // rule 8, RinCast's own
             s.lastReason = PaceReason::Dwelling;
             return s.mode;
         }
@@ -165,7 +166,8 @@ inline PaceMode UpdateLinkPolicy(LinkPolicyState& s, const LinkPolicyInput& in, 
     // Back to Full: the game held the exit line for kExitTicks consecutive
     // ticks. Same anti-flap: dwell, keep the counters.
     if (s.mode == PaceMode::HalfWithGeneration && s.recoveredTicks >= kExitTicks) {
-        if (s.lastSwitchNs && nowNs - s.lastSwitchNs < 2'000'000'000LL) {  // rule 8
+        if (s.lastSwitchNs && nowNs >= s.lastSwitchNs &&
+            nowNs - s.lastSwitchNs < 2'000'000'000LL) {  // rule 8
             s.lastReason = PaceReason::Dwelling;
             return s.mode;
         }

@@ -10,6 +10,10 @@ Requirements:
      - 7 language tables (kEn, kZhCN, kZhTW, kDe, kEs, kFr, kJa) have 100% identical key sets (missing = 0).
      - Placeholders {...} match kEn 100% across all languages.
      - 100% of non-ASCII characters across all 7 tables are covered in charset.txt (missing = 0).
+  3. Keyboard label/tooltip faces (r33 P1: localized bars drew with Face::Keys and rendered blank):
+     - The face keyboard.cpp selects for bar labels and tooltips is derived from the source, never assumed.
+     - Every kb.tip.* string, in all 7 languages, is covered 100% by the atlas of EVERY face that
+       selection can pick; the emoji empty-state message rows must resolve to the UI atlas (no fallback).
 """
 
 import json
@@ -294,6 +298,102 @@ def main():
     for lang, table in hmd_tables.items():
         if lang != "kEn":
             errors += mojibake_problems(table, f"Headset strings.cpp '{lang}'")
+
+    # ---------------- 6. Keyboard face selection vs atlas coverage ----------------
+    # The keyboard's own atlas (Face::Keys -> assets/keyboard/text.json) has NO fallback:
+    # Font::Glyph in ui_renderer.cpp returns nullptr for a character Keys is missing, so a
+    # translated label drawn with the wrong face renders as blank space on the headset (the r33
+    # P1: the emoji tabs' empty-state rows and the skin-tone tooltip vanished in zh/ja). Which
+    # face each draw path picks is DERIVED from the sources below - if the selection code moves
+    # or changes shape this test fails loudly instead of trusting a hardcoded face name.
+    gfx_dir = os.path.join(repo_root, "headset", "app", "src", "main", "cpp")
+    with open(os.path.join(gfx_dir, "gfx", "ui_renderer.h"), "r", encoding="utf-8") as f:
+        face_idx = dict(re.findall(r"(\w+)\s*=\s*(\d+)", re.search(r"enum class Face \{([^}]*)\}", f.read()).group(1)))
+    with open(os.path.join(gfx_dir, "gfx", "ui_renderer.cpp"), "r", encoding="utf-8") as f:
+        uir_src = f.read()
+    # Face index -> atlas json path, from the glyph-slot assignments that follow each ReadText.
+    slot_path = {}
+    for m in re.finditer(r'ReadText\("([^"]+text\.json)"\)', uir_src):
+        tail = uir_src[m.end():]
+        nxt = re.search(r'ReadText\("[^"]+\.json"\)', tail)
+        if nxt:
+            tail = tail[:nxt.start()]
+        for slot in set(re.findall(r"m_glyphs\[(\d)\]", tail)):
+            if slot in slot_path and slot_path[slot] != m.group(1):
+                errors.append(f"ui_renderer.cpp: glyph slot {slot} fed by two atlases ({slot_path[slot]}, {m.group(1)})")
+            slot_path[slot] = m.group(1)
+
+    def atlas_codepoints(rel_asset_path):
+        with open(os.path.join(repo_root, "headset", "app", "src", "main", "assets", rel_asset_path),
+                  "r", encoding="utf-8") as f:
+            return set(json.load(f).get("glyphs", {}).keys())
+
+    face_atlas = {}
+    for name, idx in face_idx.items():
+        if idx not in slot_path:
+            errors.append(f"ui_renderer: face '{name}' (index {idx}) has no derivable atlas path - re-check the loader")
+        else:
+            face_atlas[name] = atlas_codepoints(slot_path[idx])
+
+    with open(os.path.join(gfx_dir, "keyboard", "keyboard.cpp"), "r", encoding="utf-8") as f:
+        kb_src = f.read()
+    with open(os.path.join(gfx_dir, "keyboard", "kb_layout.cpp"), "r", encoding="utf-8") as f:
+        kbl_src = f.read()
+
+    def uncovered(keys, faces, origin):
+        for key in sorted(keys):
+            for face in faces:
+                cps = face_atlas.get(face)
+                if cps is None:
+                    continue  # already reported above
+                for lang, table in hmd_tables.items():
+                    if key not in table:
+                        continue  # key-set mismatch already reported in section 2
+                    missing = {c for c in table[key] if ord(c) > 32 and str(ord(c)) not in cps}
+                    if missing:
+                        errors.append(
+                            f"{origin}: '{key}' ({lang}) has {len(missing)} character(s) missing from Face::{face}'s "
+                            f"atlas {slot_path.get(face_idx.get(face), '?')} - it renders blank on the headset: "
+                            + " ".join(f"{c}(U+{ord(c):04X})" for c in sorted(missing, key=ord)))
+
+    # Bar labels: k.bar keys draw with (uiFace ? A : B). The emoji empty-state rows must set uiFace,
+    # so their localized sentences resolve to the UI atlas; without it they would draw with B.
+    bar_sel = re.search(r"const Face labelFace = k\.uiFace \? Face::(\w+) : Face::(\w+);", kb_src)
+    if not bar_sel:
+        errors.append("keyboard.cpp: bar labelFace selection not found - the face contract changed shape")
+    else:
+        msg_lam = re.search(r"auto message = \[&\]\(const char\* text\) \{([\s\S]*?)\};", kbl_src)
+        msg_keys = set(re.findall(r'message\(Tr\("([^"]+)"\)\)', kbl_src))
+        if not msg_lam or not msg_keys:
+            errors.append("kb_layout.cpp: emoji empty-state message() not found - the face contract changed shape")
+        elif not re.search(r"\.uiFace\s*=\s*true", msg_lam.group(1)):
+            errors.append(
+                "kb_layout.cpp: message() rows are localized sentences but do not set uiFace=true; "
+                f"they would draw with Face::{bar_sel.group(2)}, whose atlas has no CJK fallback")
+        else:
+            uncovered(msg_keys, [bar_sel.group(1)], "kb_layout message bar label")
+            print(f"Keyboard bar-label face: uiFace -> Face::{bar_sel.group(1)}; "
+                  f"{len(msg_keys)} message key(s) covered 100% in 7 languages")
+
+    # Tooltips: k.tip text is drawn with tipFace. Any conditional here reintroduces the r33 bug for
+    # whichever branch a non-bar key hits, so every selectable face must cover every kb.tip.* value.
+    tip_sel = re.search(r"const Face tipFace = ([^;]+);", kb_src)
+    if not tip_sel:
+        errors.append("keyboard.cpp: tooltip tipFace selection not found - the face contract changed shape")
+    else:
+        tip_expr = tip_sel.group(1).strip()
+        simple = re.fullmatch(r"Face::(\w+)", tip_expr)
+        if simple:
+            tip_faces = [simple.group(1)]
+        else:
+            ternary = re.search(r"\?\s*Face::(\w+)\s*:\s*Face::(\w+)", tip_expr)
+            if not ternary:
+                errors.append(f"keyboard.cpp: unrecognizable tipFace expression '{tip_expr}'")
+                tip_faces = []
+            else:
+                tip_faces = [ternary.group(1), ternary.group(2)]
+        uncovered({k for k in hmd_tables.get("kEn", {}) if k.startswith("kb.tip.")}, tip_faces, "kb.tip tooltip")
+        print(f"Keyboard tooltip face: {tip_expr}; all kb.tip.* keys covered 100% in {len(tip_faces)} selectable face(s)")
 
     # ---------------- Report ----------------
     if errors:

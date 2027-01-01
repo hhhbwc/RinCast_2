@@ -70,7 +70,7 @@ echo    device = %DEVID%
 
 echo.
 echo [3/4] Dumping headset logcat ^(may take 10-30s^)...
-adb -s %DEVID% logcat -d > "%OUT%\hmd-logcat.txt" 2>&1
+adb -s "%DEVID%" logcat -d > "%OUT%\hmd-logcat.txt" 2>&1
 echo    saved hmd-logcat.txt
 
 echo.

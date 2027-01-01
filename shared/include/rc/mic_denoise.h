@@ -14,7 +14,7 @@ namespace rc {
 // on int16_t PCM output.
 inline float SoftLimitSample(float x, float knee = 0.85f) {
     if (!std::isfinite(x)) return 0.f;
-    const float k = std::clamp(knee, 0.1f, 0.99f);
+    const float k = std::isfinite(knee) ? std::clamp(knee, 0.1f, 0.99f) : 0.85f;
     const float ax = std::fabs(x);
     if (ax <= k) return x;
     const float headroom = 1.0f - k;
@@ -74,6 +74,11 @@ class MicDenoiseDd {
                 const float s = frame480[i];
                 frame480[i] = std::isfinite(s) ? std::clamp(s, -1e9f, 1e9f) : 0.f;
             }
+            // Bypass must not leave stale denoiser history behind: drop the OLA tail and
+            // noise estimates, and keep the overlap input aligned with what actually went
+            // out so re-enabling the suppressor cannot inject old audio.
+            Reset();
+            std::memcpy(m_prevIn.data(), frame480 + kHopSize, kHopSize * sizeof(float));
             m_lastMeanGainDb = 0.f;
             m_lastSpeechProb = 0.f;
             return;

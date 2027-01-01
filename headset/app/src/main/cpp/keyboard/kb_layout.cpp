@@ -1,23 +1,62 @@
 #include "kb_layout.h"
 
 #include <algorithm>
+#include <mutex>
 #include <numeric>
 #include <stdexcept>
 
+#include "app/strings.h"
 #include "nlohmann/json.hpp"
 #include "platform/assets.h"
 #include "rc/platform.h"
+
+// Every keycap label below is upstream BetterFrame's English, verbatim, and none of it goes
+// through rv::Tr(): "Enter", "Shift", "Tab", "Favorites", "Skin tone", and so on. That is
+// deliberate. A keycap label doubles as the text the keyboard's own atlas is baked from --
+// tools/keyboard-assets/export.py notes the same literals into charset.txt -- so translating a
+// label without re-baking assets/keyboard/text.png would blank the keycap: ui_renderer.cpp
+// returns no glyph at all for a character the Keys face is missing.
+//
+// The localized labels are the exception, and there are exactly two kinds of them. The top bar's
+// tooltips go through Tr() at the end of BarItems below. The emoji tabs' empty-state rows go
+// through Tr() in EmojiRows' message() lambda; they are bars, not keycaps, and both carry
+// kb.tip.* keys and are marked so they draw with the UI's face instead of the keyboard's atlas.
+// Neither kind is baked into the keyboard's atlas: the UI's own face (Face::Medium), whose atlas
+// assets/ui/text.png covers all seven of strings.cpp's tables, draws them. Their keys are
+// kb.tip.*, and the two entries tools/test-headset-layer-contracts.py pins verbatim keep
+// BetterFrame's English in the initializer and pick up the translation in that same pass (see the
+// comment there). What decides the face for each is keyboard.cpp: tooltips unconditionally, bars
+// by Key::uiFace -- and tools/test-i18n-integrity.py asserts the chosen face's atlas really covers
+// every character of every translation, so a kb.tip.* string can never render blank again.
+//
+// Localizing a keycap label still means one change that does all four: add kb.* keys to all seven
+// tables in headset/app/src/main/cpp/app/strings.cpp, route the labels through Tr(), add the
+// translated labels to export.py's note([...]) list and re-run tools/keyboard-assets/build.sh, and
+// update the assertions in tools/test-headset-layer-contracts.py that pin BarItems' exact text
+// (check_keyboard_round8_fixes and check_keyboard_ime_badge).
 
 namespace rv::kb {
 
 using json = nlohmann::ordered_json;  // (the accent sets' order matters: the key shows the next one's first letter)
 
+namespace {
+
+// Bytes in the UTF-8 sequence starting at s[i], clamped to what is actually there. Chars() and
+// Length() both step with this, so they cannot disagree -- the old Length() counted
+// non-continuation bytes instead, which skipped a lone 0x80..0xBF that Chars() emitted as a
+// character of its own.
+size_t SeqLen(const std::string& s, size_t i) {
+    const unsigned char b = static_cast<unsigned char>(s[i]);
+    const size_t n = b < 0x80 ? 1 : (b >> 5) == 6 ? 2 : (b >> 4) == 14 ? 3 : (b >> 3) == 30 ? 4 : 1;
+    return std::min(n, s.size() - i);
+}
+
+}  // namespace
+
 std::vector<std::string> Chars(const std::string& s) {
     std::vector<std::string> out;
     for (size_t i = 0; i < s.size();) {
-        const unsigned char b = static_cast<unsigned char>(s[i]);
-        const size_t n = b < 0x80 ? 1 : (b >> 5) == 6 ? 2 : (b >> 4) == 14 ? 3 : (b >> 3) == 30 ? 4 : 1;
-        const size_t step = std::min(n, s.size() - i);
+        const size_t step = SeqLen(s, i);
         out.push_back(s.substr(i, step));
         i += step;
     }
@@ -26,7 +65,7 @@ std::vector<std::string> Chars(const std::string& s) {
 
 size_t Length(const std::string& s) {
     size_t n = 0;
-    for (unsigned char c : s) n += (c & 0xC0) != 0x80;
+    for (size_t i = 0; i < s.size(); i += SeqLen(s, i)) n++;
     return n;
 }
 
@@ -106,7 +145,10 @@ float Sum(const Row& r) {
     for (const Key& k : r) s += k.w;
     return s;
 }
-Row operator+(Row a, const Row& b) {
+// Two rows end to end. A named function rather than an operator+: a non-member operator+ for
+// std::vector<Key> sits in Key's ADL set, so any generic or template code in this TU that added
+// two std::vector<Key> would pick it up without asking for it.
+Row Concat(Row a, const Row& b) {
     a.insert(a.end(), b.begin(), b.end());
     return a;
 }
@@ -191,7 +233,18 @@ Data& Data::Get() {
 }
 
 bool Data::Load(const Assets& assets) {
+    // Data::Get() is thread-safe (a magic static); the load behind it was not. Two callers
+    // arriving together would each json::parse the ~1 MB asset and one would run clearAll() over
+    // 30 members underneath the other. There is one caller today (keyboard.cpp's init), but
+    // nothing here should depend on that. A mutex rather than std::call_once so that a failed
+    // load can still be retried by a later call.
+    static std::mutex loadLock;
+    const std::lock_guard<std::mutex> lock(loadLock);
     if (!m_langs.empty()) return true;  // (once, only set after full load succeeds)
+    return LoadImpl(assets);
+}
+
+bool Data::LoadImpl(const Assets& assets) {
     auto clearAll = [&] {
         m_langs.clear();
         m_byCode.clear();
@@ -225,6 +278,13 @@ bool Data::Load(const Assets& assets) {
         m_marks.clear();
         m_alpha.clear();
         m_digit.clear();
+        pitchMinimal = kPitchMinimalDefault;
+        pitchFull = kPitchFullDefault;
+        pitchAdvanced = kPitchAdvancedDefault;
+        scale = kScaleDefault;
+        distance = kDistanceDefault;
+        drop = kDropDefault;
+        tilt = kTiltDefault;
     };
     try {
         const json d = json::parse(assets.ReadText("keyboard/data.json"));
@@ -272,7 +332,12 @@ bool Data::Load(const Assets& assets) {
             if ((!L.kana && !L.flick && L.rows.size() < 3) || (L.reformat && L.rows.size() < 3)) {
                 throw std::runtime_error("langs[].rows must have at least 3 rows for " + L.code);
             }
-            m_byCode[L.code] = m_langs.size();
+            // Overwriting would leave the earlier language unreachable through Language() and
+            // HasLang() while it still occupied a slot, and every group naming it would quietly
+            // resolve to the later one. The checks either side of this all throw; so does this.
+            if (!m_byCode.emplace(L.code, m_langs.size()).second) {
+                throw std::runtime_error("duplicate language code " + L.code);
+            }
             m_langs.push_back(std::move(L));
         }
         const auto& groups = d.at("groups");
@@ -384,13 +449,20 @@ bool Data::Load(const Assets& assets) {
         const auto& pm = requirePitch("pitch_minimal");
         const auto& pf = requirePitch("pitch_full");
         const auto& pa = requirePitch("pitch_advanced");
-        pitchMinimal = {pm[0].get<float>(), pm[1].get<float>()};
-        pitchFull = {pf[0].get<float>(), pf[1].get<float>()};
-        pitchAdvanced = {pa[0].get<float>(), pa[1].get<float>()};
-        scale = def.at("scale");
-        distance = def.at("distance");
-        drop = def.at("drop");
-        tilt = def.at("tilt");
+        // Locals first, committed after the last def.at() has succeeded: a data.json with a valid
+        // pitch_* but no "scale" must not leave the singleton half-updated.
+        const std::array<float, 2> nextPitchMinimal{pm[0].get<float>(), pm[1].get<float>()};
+        const std::array<float, 2> nextPitchFull{pf[0].get<float>(), pf[1].get<float>()};
+        const std::array<float, 2> nextPitchAdvanced{pa[0].get<float>(), pa[1].get<float>()};
+        const float nextScale = def.at("scale"), nextDistance = def.at("distance");
+        const float nextDrop = def.at("drop"), nextTilt = def.at("tilt");
+        pitchMinimal = nextPitchMinimal;
+        pitchFull = nextPitchFull;
+        pitchAdvanced = nextPitchAdvanced;
+        scale = nextScale;
+        distance = nextDistance;
+        drop = nextDrop;
+        tilt = nextTilt;
     } catch (const std::exception& e) {
         clearAll();
         RC_LOGE("Keyboard: data.json: %s", e.what());
@@ -558,7 +630,8 @@ std::vector<Row> Data::FlickRows() const {
                       Icon(side, "emoji", "emoji")};
     const Row right = {Icon(side, "back", "backspace"), Icon(side, "right", "right"), Space(side), Enter(side)};
     std::vector<Row> out;
-    for (size_t i = 0; i < rows.size() && i < 4; i++) out.push_back(Row{left[i]} + rows[i] + Row{right[i]});
+    for (size_t i = 0; i < rows.size() && i < 4; i++)
+        out.push_back(Concat(Concat(Row{left[i]}, rows[i]), Row{right[i]}));
     return out;
 }
 
@@ -572,17 +645,20 @@ std::vector<Row> Data::TopRows(const std::optional<std::vector<Pair>>& num, bool
     Row digits = num ? Syms(*num)
                      : Syms({{"1", "!"}, {"2", "@"}, {"3", "#"}, {"4", "$"}, {"5", "%"}, {"6", "^"}, {"7", "&"},
                              {"8", "*"}, {"9", "("}, {"0", ")"}});
-    return {f, Syms({topleft}) + digits + Syms(after0) + Row{Icon(2, "back", "backspace")}};
+    return {f, Concat(Concat(Concat(Syms({topleft}), digits), Syms(after0)),
+                      Row{Icon(2, "back", "backspace")})};
 }
 
 Row Data::BottomFull(const std::string& bottomrow) const {
     const Row arrows = {Icon(1.1f, "left", "left"), Icon(1.1f, "up", "up"), Icon(1.1f, "down", "down"),
                         Icon(1.1f, "right", "right")};
     if (bottomrow == "laptop")  // like a laptop: Ctrl in the corner, then Fn, Start, Alt
-        return Row{Mod("Ctrl", 1.4f, "ctrl"), Mod("Fn", 1.1f, "fn"), Mod("Start", 1.2f, "start"), Mod("Alt", 1.0f, "alt-mod"),
-                   Space(4.9f)} + arrows;
-    return Row{Mod(".?123", 1.4f, "p123"), Mod("Fn", 1.0f, "fn"), Mod("Ctrl", 1.1f, "ctrl"), Mod("Start", 1.2f, "start"),
-               Mod("Alt", 1.0f, "alt-mod"), Space(4.9f)} + arrows;
+        return Concat(Row{Mod("Ctrl", 1.4f, "ctrl"), Mod("Fn", 1.1f, "fn"), Mod("Start", 1.2f, "start"),
+                          Mod("Alt", 1.0f, "alt-mod"), Space(4.9f)},
+                      arrows);
+    return Concat(Row{Mod(".?123", 1.4f, "p123"), Mod("Fn", 1.0f, "fn"), Mod("Ctrl", 1.1f, "ctrl"),
+                      Mod("Start", 1.2f, "start"), Mod("Alt", 1.0f, "alt-mod"), Space(4.9f)},
+                  arrows);
 }
 
 bool Data::IsIso(const Lang& lang) const { return !m_ansi.count(lang.code) && !lang.kana; }
@@ -620,10 +696,12 @@ std::vector<Row> Data::IsoRows(const Lang& lang, const std::vector<LetterRow>& r
             used.insert((*k.sym)[0]);
         }
     // Tab and Caps take up whatever is left, so the tall Enter lines up exactly on both rows
-    row3 = Row{Mod("Tab", std::max(1.0f, W - ENTER - float(row3.size())), "tab")} + row3 + Row{Enter(ENTER, true)};
-    row4 = Row{Mod("Caps", std::max(1.0f, W - ENTER - float(row4.size())), "caps")} + row4 + Row{Spacer(ENTER)};
+    row3 = Concat(Concat(Row{Mod("Tab", std::max(1.0f, W - ENTER - float(row3.size())), "tab")}, row3),
+                  Row{Enter(ENTER, true)});
+    row4 = Concat(Concat(Row{Mod("Caps", std::max(1.0f, W - ENTER - float(row4.size())), "caps")}, row4),
+                  Row{Spacer(ENTER)});
     const Row lead = !iso || used.count((*iso)[0]) ? Row{} : Syms({*iso});
-    Row row5 = Row{Mod("Shift", 1.25f, "shift")} + lead + LKeys(r[2]) + alt + extra;
+    Row row5 = Concat(Concat(Concat(Concat(Row{Mod("Shift", 1.25f, "shift")}, lead), LKeys(r[2])), alt), extra);
     const std::vector<Pair> punct = lang.punct && !lang.punct->empty() ? *lang.punct
                                     : lang.code == "en-GB" ? std::vector<Pair>{{",", "<"}, {".", ">"}, {"/", "?"}}
                                                            : std::vector<Pair>{{",", ";"}, {".", ":"}, {"-", "_"}, {"/", "?"}};
@@ -662,9 +740,9 @@ std::vector<Row> Data::LetterRowsLayout(const std::string& layout, const Lang& l
         if (lang.numrow)
             for (const Pair& p : *lang.numrow) used.insert(p[0]);
         Row row2 = LKeys(r1);
-        if (r1.size() < 11 && !used.count("'")) row2 = row2 + Syms({{"'", "\""}});
+        if (r1.size() < 11 && !used.count("'")) row2 = Concat(row2, Syms({{"'", "\""}}));
         if (row2.size() > r1.size()) used.insert("'");
-        Row tail4 = alt + extra;
+        Row tail4 = Concat(alt, extra);
         const float room = std::max({11.f, float(row2.size()), float(r2.size()) + (r2.size() <= 9 ? 1.5f + 0.5f : 1.3f)});
         std::vector<Pair> order = {{"?", "!"}, {"'", "\""}, {"-", "_"}};
         const std::string l2 = lang.code.substr(0, 2);
@@ -685,41 +763,40 @@ std::vector<Row> Data::LetterRowsLayout(const std::string& layout, const Lang& l
             sp = 6.2f;
             tab = 1.2f;
         }
-        if (!used.count(",")) bottom = bottom + Syms({{",", ";"}});
+        if (!used.count(",")) bottom = Concat(bottom, Syms({{",", ";"}}));
         bottom.push_back(Space(sp));
-        if (!used.count(".")) bottom = bottom + Syms({{".", ":"}});
+        if (!used.count(".")) bottom = Concat(bottom, Syms({{".", ":"}}));
         bottom.push_back(Mod("Tab", tab, "tab"));
-        if (lang.mini) num = (num ? *num : Digits()) + Syms(*lang.mini);
+        if (lang.mini) num = Concat(num ? *num : Digits(), Syms(*lang.mini));
         Row row3 = r2.size() <= 9 ? Row{Spacer(0.5f)} : Row{};
-        row3 = row3 + LKeys(r2) + Row{Enter(r2.size() <= 9 ? 1.5f : 1.3f)};
-        return {(num ? *num : Digits()) + Row{Icon(1, "back", "backspace")}, row2, row3,
-                Row{Mod("Shift", 1, "shift")} + LKeys(r3) + tail4, bottom};
+        row3 = Concat(Concat(row3, LKeys(r2)), Row{Enter(r2.size() <= 9 ? 1.5f : 1.3f)});
+        return {Concat(num ? *num : Digits(), Row{Icon(1, "back", "backspace")}), row2, row3,
+                Concat(Concat(Row{Mod("Shift", 1, "shift")}, LKeys(r3)), tail4), bottom};
     }
     if (IsIso(lang)) {
-        std::vector<Row> out = TopRows(num ? std::optional<std::vector<Pair>>(*lang.numrow) : std::nullopt,
-                                       lang.code != "en-GB", &lang);
+        std::vector<Row> out = TopRows(lang.numrow, lang.code != "en-GB", &lang);
         for (Row& row : IsoRows(lang, r, alt, extra)) out.push_back(row);
         out.push_back(BottomFull(bottomrow));
         return out;
     }
-    Row row3 = Row{Mod("Tab", 1.5f, "tab")} + LKeys(r1);
+    Row row3 = Concat(Row{Mod("Tab", 1.5f, "tab")}, LKeys(r1));
     const bool own = lang.punct && lang.punct->empty();  // its own punctuation among the letters
-    for (const Key& k : (own ? Row{} : Syms({{"[", "{"}, {"]", "}"}})) + Row{Sym({"\\", "|"}, 1.5f)})
+    for (const Key& k : Concat(own ? Row{} : Syms({{"[", "{"}, {"]", "}"}}), Row{Sym({"\\", "|"}, 1.5f)}))
         if (Sum(row3) + k.w <= 15.01f) row3.push_back(k);
     row3[0].w += std::max(0.0f, 15 - Sum(row3));
-    Row row4 = Row{Mod("Caps", 1.75f, "caps")} + LKeys(r2);
+    Row row4 = Concat(Row{Mod("Caps", 1.75f, "caps")}, LKeys(r2));
     for (const Key& k : Syms({{";", ":"}, {"'", "\""}})) {
         if (RowHasPair(r1, *k.sym) || RowHasPair(r3, *k.sym)) continue;  // already among the letters (Dvorak)
         if (Sum(row4) + k.w + 1.75f <= 15.01f) row4.push_back(k);
     }
     row4.push_back(Enter(std::max(1.75f, 15 - Sum(row4))));
-    Row row5 = Row{Mod("Shift", 2.25f, "shift")} + LKeys(r3) + alt + extra;
+    Row row5 = Concat(Concat(Concat(Row{Mod("Shift", 2.25f, "shift")}, LKeys(r3)), alt), extra);
     if (!own)
         for (const Key& k : Syms({{",", "<"}, {".", ">"}, {"/", "?"}}))
             if (!RowHasPair(r3, *k.sym)) row5.push_back(k);
     row5.push_back(Mod("Shift", std::max(1.25f, 15 - Sum(row5)), "shift"));
     if (row5.back().w > row5.front().w) std::swap(row5.back().w, row5.front().w);  // the left Shift gets the bigger key
-    std::vector<Row> out = TopRows(num ? std::optional<std::vector<Pair>>(*lang.numrow) : std::nullopt, false, &lang);
+    std::vector<Row> out = TopRows(lang.numrow, false, &lang);
     out.push_back(row3);
     out.push_back(row4);
     out.push_back(row5);
@@ -763,7 +840,13 @@ std::vector<Row> Data::AdvancedRows(const Lang& lang, const std::string& fmt, co
     };
     Key enter = Enter(1, true, true);
     const std::vector<Row> side = {
-        {nav("PrtSc", "prtsc"), nav("ScrLk", "scrlk"), nav("Pause", "pause"), gap(), Spacer(4)},
+        // 4.0, not 4.5: every row's main part is exactly 15.0 and every side block
+        // below is 7.5 (3 nav + 0.5 gap + a 4-column numpad), so Spacer(4.0) makes the
+        // top row 15.0 + 0.5 + 7.5 = 23.0 like all the others. With 4.5 this row was
+        // 23.5 while the rest were 23.0: the warning below fired on every launch and
+        // RowsFor's outer Fit() stretched a different flex key in every other row,
+        // leaving the nav/numpad columns half a key out of line with the F-key row.
+        {nav("PrtSc", "prtsc"), nav("ScrLk", "scrlk"), nav("Pause", "pause"), gap(), Spacer(4.0f)},
         {nav("Ins", "ins"), nav("Home", "home"), nav("PgUp", "pgup"), gap(), Mod("Num", 1, "numlock", true), insKey("/"),
          insKey("*"), insKey("-")},
         {nav("Del", "del"), nav("End", "end"), nav("PgDn", "pgdn"), gap(), np("7", "HOME", "Home"), np("8", "UP", "↑"),
@@ -775,7 +858,19 @@ std::vector<Row> Data::AdvancedRows(const Lang& lang, const std::string& fmt, co
          np(".", "DELETE", "Del"), Spacer(1)},
     };
     std::vector<Row> out;
-    for (size_t i = 0; i < main.size() && i < side.size(); i++) out.push_back(main[i] + Row{gap()} + side[i]);
+    for (size_t i = 0; i < main.size() && i < side.size(); i++)
+        out.push_back(Concat(Concat(main[i], Row{gap()}), side[i]));
+    // Every row has to come to the same width: one that does not has no flex key either (that is
+    // why it is short), so RowsFor's Fit() cannot stretch it and it renders centred instead of
+    // left-aligned with the rest. That is exactly the "changed a width, forgot a constant" class
+    // of bug this layout is exposed to, so say so instead of shipping it silently.
+    if (!out.empty()) {
+        float widest = 0;
+        for (const Row& r : out) widest = std::max(widest, Sum(r));
+        for (size_t i = 0; i < out.size(); i++)
+            if (Sum(out[i]) < widest - 1e-3f)
+                RC_LOGW("Keyboard: advanced row %zu is %.2f units wide, the widest is %.2f", i, Sum(out[i]), widest);
+    }
     return out;
 }
 
@@ -795,6 +890,12 @@ std::vector<Row> Data::EmojiRows(const std::string& layout, float U, const State
     const float w = U / cols;
     const std::set<std::string> favset(st.efav.begin(), st.efav.end());
     const int ntabs = int(m_emojiCats.size()) + 1;
+    // The data.json order is fixed: Recent, then the nine standard categories. The English names
+    // in the resource stay as data; the tooltip label is the localized strings.cpp key below.
+    static const char* kCatTipKeys[] = {
+        "kb.tip.emojiRecent", "kb.tip.emojiFaces", "kb.tip.emojiPeople", "kb.tip.emojiNature",
+        "kb.tip.emojiFood", "kb.tip.emojiTravel", "kb.tip.emojiActivities", "kb.tip.emojiObjects",
+        "kb.tip.emojiSymbols", "kb.tip.emojiFlags"};
     Row tabs;
     for (size_t i = 0; i < m_emojiCats.size(); i++) {
         Key k = K(m_emojiCats[i].icon, U / ntabs);
@@ -802,7 +903,9 @@ std::vector<Row> Data::EmojiRows(const std::string& layout, float U, const State
         k.act = "ecat:" + std::to_string(i);
         k.on = int(i) == cat;
         k.emoji = true;
-        k.tip = m_emojiCats[i].name;
+        k.tip = (i < sizeof(kCatTipKeys) / sizeof(kCatTipKeys[0]))
+                    ? Tr(kCatTipKeys[i])
+                    : m_emojiCats[i].name;
         tabs.push_back(k);
     }
     Key fav = K("⭐", U / ntabs);
@@ -810,7 +913,7 @@ std::vector<Row> Data::EmojiRows(const std::string& layout, float U, const State
     fav.act = "ecat:" + std::to_string(kFavTab);
     fav.on = cat == kFavTab;
     fav.emoji = true;
-    fav.tip = "Favorites";
+    fav.tip = Tr("kb.tip.emojiFavorites");
     tabs.insert(tabs.begin() + std::min<size_t>(1, tabs.size()), fav);
     const int tone = st.etone;
     std::vector<std::string> all;
@@ -822,7 +925,7 @@ std::vector<Row> Data::EmojiRows(const std::string& layout, float U, const State
     const int per = cols * nrows;
     const int pages = std::max(1, (int(all.size()) + per - 1) / per);
     const int pg = std::max(0, std::min(st.epage, pages - 1));
-    m_emojiPages = pages;
+    m_emojiPages.store(pages, std::memory_order_relaxed);
     std::vector<Row> grid;
     for (int r = 0; r < nrows; r++) {
         Row row;
@@ -836,12 +939,13 @@ std::vector<Row> Data::EmojiRows(const std::string& layout, float U, const State
         auto message = [&](const char* text) {
             Key k = K(text, U);
             k.bar = true;
+            k.uiFace = true;  // a translated sentence: Face::Keys has no fallback for its CJK glyphs
             k.act = "noop";
             k.fitlabel = true;
             return Row{k};
         };
-        if (row.empty() && r == 0 && cat == 0) row = message("Emoji you use show up here");
-        if (row.empty() && r == 0 && cat == kFavTab) row = message("Hold any emoji to add it to your Favorites");
+        if (row.empty() && r == 0 && cat == 0) row = message(Tr("kb.tip.emojiRecentEmpty"));
+        if (row.empty() && r == 0 && cat == kFavTab) row = message(Tr("kb.tip.emojiFavEmpty"));
         if (!row.empty() && !row[0].bar)
             while (int(row.size()) < cols) row.push_back(Spacer(w));
         grid.push_back(row.empty() ? Row{Spacer(U)} : row);
@@ -853,7 +957,7 @@ std::vector<Row> Data::EmojiRows(const std::string& layout, float U, const State
     right.off = pg >= pages - 1;
     Key hand = Mod(WithTone("✋", tone), 1.0f * s, "etone");
     hand.emoji = true;
-    hand.tip = "Skin tone";
+    hand.tip = Tr("kb.tip.emojiSkinTone");
     Row bottom = {Mod("ABC", 1.5f * s, "abc"), left,
                   Mod(std::to_string(pg + 1) + " / " + std::to_string(pages), 1.0f * s, "noop", true), right, hand,
                   Space(4.0f * s), Icon(1.5f * s, "back", "backspace")};
@@ -973,20 +1077,31 @@ std::vector<Row> Data::RowsFor(const std::string& layoutIn, const std::string& p
         rows.push_back(Digits(cw));
         rows.push_back(Ins({"#", "@", cur, "&", "*", "(", ")", "-", "_", "/"}, cw));
         rows.push_back(Ins({"!", "?", ".", ",", "'", "\"", ":", ";", "=", "+"}, cw));
-        rows.push_back(Row{Mod("#+=", 1.65f * s, "psym")} + Ins({"%", "^", "~", "`", "|", "\\", "<"}, cw) +
-                       Row{Icon(1.65f * s, "back", "backspace")});
+        rows.push_back(Concat(Concat(Row{Mod("#+=", 1.65f * s, "psym")}, Ins({"%", "^", "~", "`", "|", "\\", "<"}, cw)),
+                              Row{Icon(1.65f * s, "back", "backspace")}));
     } else {
         const std::string money = cur != "$" ? "$" : "€";
         rows.push_back(Ins({"[", "]", "{", "}", "<", ">", "^", "~", "`", "|"}, cw));
         rows.push_back(Ins({"\\", "/", "=", "+", "-", "_", "*", "&", "%", money}, cw));
         rows.push_back(Ins({"@", "#", "!", "?", ";", ":", "'", "\"", ",", "."}, cw));
-        rows.push_back(Row{Mod("123", 1.65f * s, "p123")} + Ins({"(", ")", ":)", ";)", "...", "->", ".com"}, cw) +
-                       Row{Icon(1.65f * s, "back", "backspace")});
+        rows.push_back(Concat(Concat(Row{Mod("123", 1.65f * s, "p123")},
+                                     Ins({"(", ")", ":)", ";)", "...", "->", ".com"}, cw)),
+                              Row{Icon(1.65f * s, "back", "backspace")}));
     }
     rows.push_back(bottom);
     for (Row& r : rows) Fit(r, U);
     return rows;
 }
+
+namespace {
+
+// The strings.cpp key a bar tooltip is localized under, or null for an action that has none.
+// Declared here and defined below Data::BarItems on purpose, and the same reason keeps the
+// definition out of that function: tools/test-headset-layer-contracts.py asserts which actions the
+// bar carries by looking for their literals inside it.
+const char* BarTipKey(const std::string& act);
+
+}  // namespace
 
 Row Data::BarItems(const State& st) const {
     auto b = [](const std::string& act, const std::string& icon, const std::string& tip, bool wide = false) {
@@ -1011,34 +1126,38 @@ Row Data::BarItems(const State& st) const {
     curve.off = !st.curved;
     Key panel = b("panel", "panel", "Backdrop");
     panel.off = !st.panel;
-    auto t = [](const std::string& act, const std::string& label, const std::string& tip, bool wide = true) {
-        Key k = K(label, 0.95f);
-        k.bar = true;
-        k.act = act;
-        k.tip = tip;
-        k.wide = wide;
-        k.fitlabel = true;
-        return k;
-    };
-    // (BetterFrame's voice typing button isn't here: RinCast has no voice typing)
-    // Ctrl+Alt+Del sits by itself between the layout switches and Recenter, a gap either side,
-    // so no neighbouring common key can be hit instead of it
-    Row bar{b("undo", "undo", "Undo"), b("cut", "cut", "Cut"), b("copy", "copy", "Copy"), b("paste", "paste", "Paste"),
-            b("selall", "selall", "Select all"), Spacer(0.5f),
-            t("win-v", "Win+V", "Clipboard history (Win+V)"), Spacer(0.5f),
-            minimal, full, advanced, Spacer(0.75f),
-            t("ctrl-alt-del", "Ctrl+Alt+Del", "Send Ctrl+Alt+Del"), Spacer(0.75f),
-            b("recenter", "recenter", "Recenter"), Spacer(0.5f), emoji, swipe, curve, panel, b("hide", "close", "Close keyboard")};
-    // The PC's input method leads the bar once the PC has said what it is: the mode it is in,
-    // and a tap switches it over.
-    const std::string ime = ImeBadge(st.ime);
-    if (!ime.empty()) {
-        Key badge = t("ime", ime, "Input method", false);
-        badge.on = st.ime.mode == ImeMode::Native;
-        bar.insert(bar.begin(), badge);
-    }
+    // One compact strip: the three layouts, the editing shortcuts, the four toggles and close.
+    // The old "..." drawer, the PC input-method badge, Ctrl+Alt+Del and the keyboard-recenter
+    // key are gone: the drawer hid everyday keys behind another press, the badge had no icon and
+    // only repeated its tooltip, Ctrl+Alt+Del switches Windows to a secure desktop this stream
+    // cannot show, and the keyboard is already in front of the eyes when its bar is visible.
+    // Everything that remains sits together instead of being spread out by wide spacers.
+    Row bar{minimal, full, advanced, Spacer(0.35f), b("undo", "undo", "Undo"), b("cut", "cut", "Cut"),
+            b("copy", "copy", "Copy"), b("paste", "paste", "Paste"), b("selall", "selall", "Select all"),
+            Spacer(0.35f), emoji, swipe, curve, panel, Spacer(0.35f), b("hide", "close", "Close keyboard")};
+    for (Key& k : bar)
+        if (const char* key = BarTipKey(k.act)) k.tip = Tr(key);
     return bar;
 }
+
+namespace {
+
+const char* BarTipKey(const std::string& act) {
+    // Below Data::BarItems so its literals cannot stand in for the bar's own; see the declaration.
+    static const std::map<std::string, const char*> kTipKeys{
+        {"undo", "kb.tip.undo"},           {"cut", "kb.tip.cut"},
+        {"copy", "kb.tip.copy"},           {"paste", "kb.tip.paste"},
+        {"selall", "kb.tip.selectAll"},    {"lay-minimal", "kb.tip.minimal"},
+        {"lay-full", "kb.tip.standard"},   {"lay-advanced", "kb.tip.full"},
+        {"hide", "kb.tip.hide"},           {"emoji", "kb.tip.emoji"},
+        {"swipe", "kb.tip.swipe"},         {"curve", "kb.tip.curved"},
+        {"panel", "kb.tip.backdrop"},
+    };
+    const auto it = kTipKeys.find(act);
+    return it == kTipKeys.end() ? nullptr : it->second;
+}
+
+}  // namespace
 
 }  // namespace rv::kb
 

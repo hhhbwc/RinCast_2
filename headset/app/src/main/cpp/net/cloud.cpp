@@ -2,8 +2,10 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <memory>
 
 #include "../platform/jni_bridge.h"
+#include "rc/crypto.h"
 #include "rc/platform.h"
 
 namespace rv {
@@ -61,6 +63,29 @@ json JsonArr(const json& obj, const char* key) {
     return (it != obj.end() && it->is_array()) ? *it : json::array();
 }
 
+void WipeString(std::string& s) {
+    if (!s.empty()) {
+        rc::crypto::Wipe(s.data(), s.size());
+        s.clear();
+    }
+}
+
+void WipeJsonStringField(json& obj, const char* key) {
+    if (!obj.is_object()) return;
+    auto it = obj.find(key);
+    if (it != obj.end() && it->is_string()) {
+        if (auto* s = it->get_ptr<std::string*>()) WipeString(*s);
+    }
+}
+
+template <class Fn>
+struct ScopeGuard {
+    Fn fn;
+    ~ScopeGuard() { fn(); }
+};
+template <class Fn>
+ScopeGuard(Fn) -> ScopeGuard<Fn>;
+
 }  // namespace
 
 void Cloud::Start(const std::string& serverUrl, const std::string& refreshToken, const std::string& userName,
@@ -89,6 +114,7 @@ void Cloud::Start(const std::string& serverUrl, const std::string& refreshToken,
         std::lock_guard lock(m_requestMutex);
         m_stopping = false;
     }
+    Platform::ResetHttpCancel();
     m_state = refreshToken.empty() ? SignInState::SignedOut : SignInState::SignedIn;
     m_running = true;
     try {
@@ -113,8 +139,29 @@ void Cloud::StopLocked() {
         m_requests.clear();
     }
     m_requestCv.notify_all();
+    Platform::CancelHttp();
     if (m_thread.joinable()) m_thread.join();
     if (m_requestThread.joinable()) m_requestThread.join();
+    std::function<void(const std::string&, const std::string&)> pendingPersist;
+    {
+        std::lock_guard lock(m_mutex);
+        const bool signedOut = m_refresh.empty() && m_state != SignInState::SignedIn;
+        if (m_pendingSignOutPersist && signedOut && m_persist) {
+            pendingPersist = m_persist;
+        }
+        m_pendingSignOutPersist = false;
+        WipeString(m_refresh);
+        WipeString(m_access);
+        WipeString(m_deviceCode);
+    }
+    // A queued sign-out disk clear can be dropped when m_requests is cleared above; flush it
+    // synchronously so a signed-out headset does not revive its token on the next launch.
+    if (pendingPersist) {
+        try {
+            pendingPersist("", "");
+        } catch (...) {
+        }
+    }
 }
 
 void Cloud::EnqueueRequest(Request request) {
@@ -124,6 +171,36 @@ void Cloud::EnqueueRequest(Request request) {
         m_requests.push_back(std::move(request));
     }
     m_requestCv.notify_one();
+}
+
+void Cloud::PersistCurrentState(bool onlyIfSignedOut) {
+    // Lock order: m_persistMutex -> m_mutex. Never nested with m_refreshMutex and never held across HTTP.
+    std::lock_guard persistLock(m_persistMutex);
+    std::string refresh, name;
+    std::function<void(const std::string&, const std::string&)> persist;
+    bool running = false;
+    {
+        std::lock_guard lock(m_mutex);
+        const bool signedOut = m_refresh.empty() && m_state != SignInState::SignedIn;
+        if (onlyIfSignedOut && !signedOut) {
+            // A fresh sign-in superseded the queued sign-out disk clear.
+            m_pendingSignOutPersist = false;
+            return;
+        }
+        if (m_state == SignInState::SignedIn) {
+            refresh = m_refresh;
+            name = m_userName;
+        }
+        persist = m_persist;
+        running = m_running;
+    }
+    if (persist && running) {
+        persist(refresh, name);
+        if (onlyIfSignedOut) {
+            std::lock_guard lock(m_mutex);
+            m_pendingSignOutPersist = false;
+        }
+    }
 }
 
 void Cloud::RequestLoop() {
@@ -190,46 +267,49 @@ void Cloud::CancelSignIn() {
 
 void Cloud::SignOut() {
     m_signInRequested = false;
-    std::unique_lock refreshLock(m_refreshMutex, std::try_to_lock);
     std::string refresh;
-    std::function<void(const std::string&, const std::string&)> persist;
+    ScopeGuard refreshGuard{[&] { WipeString(refresh); }};
+    bool queuePersist = false;
     {
         std::lock_guard lock(m_mutex);
         refresh = m_refresh;
-        persist = m_persist;
-        m_refresh.clear();
-        m_access.clear();
+        queuePersist = m_persist && m_running;
+        if (queuePersist) m_pendingSignOutPersist = true;
+        WipeString(m_refresh);
+        WipeString(m_access);
         m_accessExpiry = 0;
         m_userName.clear();
         m_pcs.clear();
-        m_deviceCode.clear();
+        WipeString(m_deviceCode);
         m_userCode.clear();
         m_verificationUrl.clear();
         m_error.clear();
         m_codeExpiry = 0;
         m_state = SignInState::SignedOut;
     }
-    if (refreshLock.owns_lock()) {
-        if (persist && m_running) persist("", "");
-        refreshLock.unlock();
-    } else if (persist && m_running) {
-        // EnsureAccess() holds m_refreshMutex across a blocking HTTP refresh; never stall the
-        // UI/render thread waiting for it. Serialize the disk clear on m_requestThread instead.
-        EnqueueRequest([this, persist] {
-            std::lock_guard deferredRefreshLock(m_refreshMutex);
-            bool stillSignedOut = false;
-            {
-                std::lock_guard lock(m_mutex);
-                stillSignedOut = m_refresh.empty() && m_state != SignInState::SignedIn;
+    if (queuePersist) {
+        // Never block the UI/render thread on disk I/O or m_persistMutex; serialize the
+        // disk clear on m_requestThread and only persist while still signed out.
+        EnqueueRequest([this] { PersistCurrentState(/*onlyIfSignedOut=*/true); });
+    }
+    if (!refresh.empty()) {
+        std::shared_ptr<std::string> tok(new std::string(std::move(refresh)), [](std::string* p) {
+            if (p) {
+                WipeString(*p);
+                delete p;
             }
-            if (stillSignedOut && m_running) persist("", "");
+        });
+        EnqueueRequest([this, tok] {
+            json body = {{"refreshToken", *tok}};
+            ScopeGuard bodyGuard{[&] { WipeJsonStringField(body, "refreshToken"); }};
+            Api("POST", "/auth/logout", body);
         });
     }
-    if (!refresh.empty()) EnqueueRequest([this, refresh] { Api("POST", "/auth/logout", json{{"refreshToken", refresh}}); });
 }
 
 json Cloud::Api(const std::string& method, const std::string& path, const json& body, int* status, int timeoutMs) {
     std::string server, access;
+    ScopeGuard accessGuard{[&] { WipeString(access); }};
     {
         std::lock_guard lock(m_mutex);
         server = m_server;
@@ -241,6 +321,9 @@ json Cloud::Api(const std::string& method, const std::string& path, const json& 
         return json::object();
     }
     std::string payload;
+    // R11 C9-01: the serialized request body can carry a refresh token or device code;
+    // wipe it once Http has returned. Same for the raw response body below.
+    ScopeGuard payloadGuard{[&] { WipeString(payload); }};
     if (!body.is_null()) {
         try {
             payload = body.dump(-1, ' ', false, json::error_handler_t::replace);
@@ -249,7 +332,8 @@ json Cloud::Api(const std::string& method, const std::string& path, const json& 
             return json::object();
         }
     }
-    const auto r = Platform::Http(method, server + "/api/v1" + path, payload, access, timeoutMs);
+    auto r = Platform::Http(method, server + "/api/v1" + path, payload, access, timeoutMs);
+    ScopeGuard bodyGuard{[&] { WipeString(r.body); }};
     if (status) *status = r.status;
     if (r.body.empty()) return json::object();
     try {
@@ -267,8 +351,11 @@ void Cloud::ClearAccess() {
 }
 
 bool Cloud::EnsureAccess(bool forceRefresh) {
-    std::lock_guard refreshLock(m_refreshMutex);
+    std::unique_lock refreshLock(m_refreshMutex);
     std::string refresh;
+    // R7 C-04 / R8 C8-02: wipe local credential copies on every exit path, the same
+    // standard as stream_client.cpp's handshake-secret guards.
+    ScopeGuard refreshGuard{[&] { WipeString(refresh); }};
     {
         std::lock_guard lock(m_mutex);
         if (!forceRefresh && !m_access.empty() && rc::NowNs() < m_accessExpiry) return true;
@@ -276,58 +363,79 @@ bool Cloud::EnsureAccess(bool forceRefresh) {
     }
     if (refresh.empty()) return false;
     int status = 0;
-    const json r = Api("POST", "/auth/refresh", json{{"refreshToken", refresh}}, &status);
+    json reqBody = {{"refreshToken", refresh}};
+    ScopeGuard reqGuard{[&] { WipeJsonStringField(reqBody, "refreshToken"); }};
+    json r = Api("POST", "/auth/refresh", reqBody, &status);
+    // R11 C9-01: wipe the token fields of the parsed response before it is destroyed.
+    ScopeGuard responseGuard{[&] {
+        WipeJsonStringField(r, "accessToken");
+        WipeJsonStringField(r, "refreshToken");
+    }};
     if (status == 401) {
-        std::function<void(const std::string&, const std::string&)> persist;
         {
             std::lock_guard lock(m_mutex);
             if (m_refresh != refresh) return false;
-            persist = m_persist;
-            m_refresh.clear();
-            m_access.clear();
+            WipeString(m_refresh);
+            WipeString(m_access);
             m_accessExpiry = 0;
             m_userName.clear();
             m_pcs.clear();
-            m_deviceCode.clear();
+            WipeString(m_deviceCode);
             m_userCode.clear();
             m_verificationUrl.clear();
             m_codeExpiry = 0;
             m_error = "Your sign-in expired. Sign in again to reach PCs on other networks.";
             if (m_state == SignInState::SignedIn) m_state = SignInState::SignedOut;
         }
-        if (persist && m_running) persist("", "");
-        if (!refresh.empty())
-            EnqueueRequest([this, refresh] { Api("POST", "/auth/logout", json{{"refreshToken", refresh}}); });
+        refreshLock.unlock();
+        // Re-check under m_persistMutex -> m_mutex that no fresh sign-in replaced the cleared
+        // token before persisting empties.
+        PersistCurrentState(/*onlyIfSignedOut=*/true);
+        if (!refresh.empty()) {
+            std::shared_ptr<std::string> tok(new std::string(std::move(refresh)), [](std::string* p) {
+                if (p) {
+                    WipeString(*p);
+                    delete p;
+                }
+            });
+            EnqueueRequest([this, tok] {
+                json body = {{"refreshToken", *tok}};
+                ScopeGuard bodyGuard{[&] { WipeJsonStringField(body, "refreshToken"); }};
+                Api("POST", "/auth/logout", body);
+            });
+        }
         return false;
     }
     if (status != 200) return false;
-    const std::string access = JsonStr(r, "accessToken");
+    std::string access = JsonStr(r, "accessToken");
+    ScopeGuard accessGuard{[&] { WipeString(access); }};
     if (access.empty()) {
         std::lock_guard lock(m_mutex);
         if (m_refresh == refresh) {
-            m_access.clear();
+            WipeString(m_access);
             m_accessExpiry = 0;
         }
         return false;
     }
-    std::string newRefresh, name;
-    std::function<void(const std::string&, const std::string&)> persist;
     {
         std::lock_guard lock(m_mutex);
         if (m_refresh != refresh || m_state != SignInState::SignedIn) return false;
+        WipeString(m_access);
         m_access = access;
-        const std::string nextRefresh = JsonStr(r, "refreshToken");
-        if (!nextRefresh.empty()) m_refresh = nextRefresh;
+        std::string nextRefresh = JsonStr(r, "refreshToken");
+        ScopeGuard nextRefreshGuard{[&] { WipeString(nextRefresh); }};
+        if (!nextRefresh.empty()) {
+            WipeString(m_refresh);
+            m_refresh = nextRefresh;
+        }
         const int64_t windowSec = ComputeCloudAccessWindowSec(JsonInt64(r, "expiresIn", 3600));
         m_accessExpiry = rc::NowNs() + windowSec * 1'000'000'000LL;
         const json user = JsonObj(r, "user");
         const std::string nextName = JsonStr(user, "name");
         if (!nextName.empty()) m_userName = nextName;
-        newRefresh = m_refresh;
-        name = m_userName;
-        persist = m_persist;
     }
-    if (persist && m_running) persist(newRefresh, name);
+    refreshLock.unlock();
+    PersistCurrentState();
     return true;
 }
 
@@ -343,10 +451,14 @@ void Cloud::Run() {
 
         if (m_signInRequested.exchange(false)) {
             int status = 0;
-            const json r = Api("POST", "/device/code",
-                               json{{"deviceId", Platform::DeviceId()}, {"deviceName", Platform::DeviceModel()},
-                                    {"model", Platform::DeviceModel()}},
-                               &status);
+            json r = Api("POST", "/device/code",
+                         json{{"deviceId", Platform::DeviceId()}, {"deviceName", Platform::DeviceModel()},
+                              {"model", Platform::DeviceModel()}},
+                         &status);
+            ScopeGuard codeGuard{[&] {
+                WipeJsonStringField(r, "deviceCode");
+                WipeJsonStringField(r, "userCode");
+            }};
             std::lock_guard lock(m_mutex);
             if (m_state != SignInState::RequestingCode) continue;
             if (status == 200) {
@@ -385,6 +497,7 @@ void Cloud::Run() {
             hasPolled = true;
             lastPoll = now;
             std::string deviceCode;
+            ScopeGuard deviceCodeGuard{[&] { WipeString(deviceCode); }};
             {
                 std::lock_guard lock(m_mutex);
                 if (m_state != SignInState::WaitingForApproval) continue;
@@ -400,10 +513,17 @@ void Cloud::Run() {
             }
             if (deviceCode.empty()) continue;
             int status = 0;
-            const json r = Api("POST", "/device/token", json{{"deviceCode", deviceCode}}, &status);
+            json tokenReq = {{"deviceCode", deviceCode}};
+            ScopeGuard tokenReqGuard{[&] { WipeJsonStringField(tokenReq, "deviceCode"); }};
+            json r = Api("POST", "/device/token", tokenReq, &status);
+            ScopeGuard tokenGuard{[&] {
+                WipeJsonStringField(r, "accessToken");
+                WipeJsonStringField(r, "refreshToken");
+            }};
             if (!m_running) break;
             if (status == 200) {
-                const std::string access = JsonStr(r, "accessToken");
+                std::string access = JsonStr(r, "accessToken");
+                ScopeGuard accessGuard{[&] { WipeString(access); }};
                 if (access.empty()) {
                     std::lock_guard lock(m_mutex);
                     if (m_deviceCode == deviceCode && m_state == SignInState::WaitingForApproval) {
@@ -415,43 +535,38 @@ void Cloud::Run() {
                     }
                     continue;
                 }
-                std::string refresh, name;
-                std::function<void(const std::string&, const std::string&)> persist;
                 bool committed = false;
                 {
-                    // Serialize device-flow token commit + persist() with SignOut()/EnsureAccess()
-                    // (lock order: m_refreshMutex before m_mutex) so a concurrent SignOut cannot
-                    // be overwritten on disk by stale credentials.
+                    // Serialize device-flow token commit with EnsureAccess() (lock order:
+                    // m_refreshMutex -> m_mutex), then release m_refreshMutex before persisting
+                    // via PersistCurrentState() (lock order: m_persistMutex -> m_mutex).
                     std::lock_guard refreshLock(m_refreshMutex);
-                    {
-                        std::lock_guard lock(m_mutex);
-                        if (m_deviceCode == deviceCode && m_state == SignInState::WaitingForApproval) {
-                            m_access = access;
-                            m_refresh = JsonStr(r, "refreshToken");
-                            const int64_t windowSec = ComputeCloudAccessWindowSec(JsonInt64(r, "expiresIn", 3600));
-                            m_accessExpiry = rc::NowNs() + windowSec * 1'000'000'000LL;
-                            const json user = JsonObj(r, "user");
-                            m_userName = JsonStr(user, "name");
-                            m_deviceCode.clear();
-                            m_userCode.clear();
-                            m_verificationUrl.clear();
-                            m_error.clear();
-                            refresh = m_refresh;
-                            name = m_userName;
-                            persist = m_persist;
-                            m_state = SignInState::SignedIn;
-                            committed = true;
-                        }
+                    std::lock_guard lock(m_mutex);
+                    if (m_deviceCode == deviceCode && m_state == SignInState::WaitingForApproval) {
+                        m_access = access;
+                        std::string nextRefresh = JsonStr(r, "refreshToken");
+                        ScopeGuard nextRefreshGuard{[&] { WipeString(nextRefresh); }};
+                        m_refresh = nextRefresh;
+                        const int64_t windowSec = ComputeCloudAccessWindowSec(JsonInt64(r, "expiresIn", 3600));
+                        m_accessExpiry = rc::NowNs() + windowSec * 1'000'000'000LL;
+                        const json user = JsonObj(r, "user");
+                        m_userName = JsonStr(user, "name");
+                        m_deviceCode.clear();
+                        m_userCode.clear();
+                        m_verificationUrl.clear();
+                        m_error.clear();
+                        m_state = SignInState::SignedIn;
+                        committed = true;
                     }
-                    if (committed && persist && m_running) persist(refresh, name);
                 }
                 if (committed) {
+                    PersistCurrentState();
                     m_refreshNow = true;
                 }
             } else if (JsonStr(r, "error") == "expired_token") {
                 std::lock_guard lock(m_mutex);
                 if (m_state == SignInState::WaitingForApproval && m_deviceCode == deviceCode) {
-                    m_deviceCode.clear();
+                    WipeString(m_deviceCode);
                     m_userCode.clear();
                     m_verificationUrl.clear();
                     m_state = SignInState::Error;
@@ -459,6 +574,15 @@ void Cloud::Run() {
                 }
             } else if (JsonStr(r, "error") == "slow_down") {
                 m_pollInterval = std::min(m_pollInterval + 1, 60);
+            } else if (status == 409 || JsonStr(r, "error") == "access_denied") {
+                std::lock_guard lock(m_mutex);
+                if (m_state == SignInState::WaitingForApproval && m_deviceCode == deviceCode) {
+                    WipeString(m_deviceCode);
+                    m_userCode.clear();
+                    m_verificationUrl.clear();
+                    m_state = SignInState::Error;
+                    m_error = JsonStr(r, "message", "Sign-in was refused. Try again.");
+                }
             }
         }
 
@@ -496,7 +620,13 @@ void Cloud::Connect(const std::string& pcId, const std::string& pcName,
         if (!m_running) return;
         int status = 0;
         json r = Api("POST", "/connect", json{{"pcId", pcId}}, &status, 20000);
+        ScopeGuard responseGuard{[&r] {
+            WipeJsonStringField(r, "connectSecret");
+            WipeJsonStringField(r, "relayToken");
+        }};
         if (status == 401 && m_running && EnsureAccess(true)) {
+            WipeJsonStringField(r, "connectSecret");
+            WipeJsonStringField(r, "relayToken");
             r = Api("POST", "/connect", json{{"pcId", pcId}}, &status, 20000);
         }
         if (!m_running) return;
@@ -507,11 +637,17 @@ void Cloud::Connect(const std::string& pcId, const std::string& pcName,
             return;
         }
         ConnectTarget t;
+        ScopeGuard targetGuard{[&t] {
+            WipeString(t.connectSecret);
+            WipeString(t.sessionToken);
+        }};
         t.name = JsonStr(r, "pcName", pcName);
         if (t.name.empty()) t.name = pcName;
         t.cloudSession = JsonStr(r, "sessionId");
         t.connectSecret = JsonStr(r, "connectSecret");
         t.sessionToken = JsonStr(r, "relayToken");
+        WipeJsonStringField(r, "connectSecret");
+        WipeJsonStringField(r, "relayToken");
         if (t.cloudSession.empty() || t.connectSecret.empty()) {
             if (done) done(false, {}, "Invalid connection response from server.");
             return;

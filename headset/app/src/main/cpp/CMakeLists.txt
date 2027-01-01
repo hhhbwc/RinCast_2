@@ -33,9 +33,22 @@ if(RINCAST_PICO_LEGACY)
   endforeach()
   message(STATUS "Neo 2: legacy PVR SDK verified (${RC_PICO_LEGACY_DIR})")
 endif()
+# rev2: STL link moved to shared/CMakeLists.txt as a full-path libc++_shared.so dep
+# rincast-core brings opus/rnnoise and (on Android) the STL as trailing link deps; the
+# order matters to lld, so any change in shared/CMakeLists.txt's link lists needs a touch
+# here to reconfigure (AGP's hash only covers this file).
 add_subdirectory(${RC_ROOT}/shared ${CMAKE_CURRENT_BINARY_DIR}/rincast-core)
 
-find_package(OpenXR REQUIRED CONFIG)
+# The OpenXR flavors take the headers from the Khronos Maven package's prefab. The neo2
+# legacy flavor has no OpenXR runtime, and its Maven dependency is scoped to the OpenXR
+# flavors (it must not package the loader .so), so there is no prefab to find there: its
+# sources still compile against the OpenXR API, so they take the repo's copy of the same
+# headers from third_party instead.
+if(RINCAST_PICO_LEGACY)
+  set(RC_OPENXR_HEADERS_DIR "${RC_ROOT}/third_party/openxr")
+else()
+  find_package(OpenXR REQUIRED CONFIG)
+endif()
 
 add_library(native_app_glue STATIC ${ANDROID_NDK}/sources/android/native_app_glue/android_native_app_glue.c)
 target_include_directories(native_app_glue PUBLIC ${ANDROID_NDK}/sources/android/native_app_glue)
@@ -100,21 +113,49 @@ target_compile_definitions(rincast PRIVATE RINCAST_VERSION_STRING="${RINCAST_VER
 if(RINCAST_PICO_LEGACY)
   target_compile_definitions(rincast PRIVATE RINCAST_PICO_LEGACY=1)
 endif()
-target_compile_options(rincast PRIVATE -Wall -Wno-unused-parameter -Wno-missing-field-initializers -fno-strict-aliasing)
+target_compile_options(rincast PRIVATE -Wall -Wno-unused-parameter -Wno-missing-field-initializers -fno-strict-aliasing -fvisibility=hidden)
 target_include_directories(rincast PRIVATE ${CMAKE_CURRENT_LIST_DIR} ${RC_ROOT}/third_party)
 # The glue's entry point must not be stripped.
-set_target_properties(rincast PROPERTIES LINK_FLAGS "-u ANativeActivity_onCreate")
+target_link_options(rincast PRIVATE
+  -Wl,-u,ANativeActivity_onCreate
+  -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/rincast.map
+  -Wl,-z,relro,-z,now
+  -Wl,-z,max-page-size=16384
+  -Wl,-z,common-page-size=16384)
 target_link_libraries(rincast PRIVATE
   rincast-core
   native_app_glue
   android log EGL GLESv3 mediandk aaudio nativewindow jnigraphics
 )
+# Belt and braces for ANDROID_STL=c++_static: the toolchain normally injects
+# -static-libstdc++ itself, and CXX_STANDARD_LIBRARIES pins the static libc++ at the very
+# end of every link command so the link survives even if that wiring is skipped. Archives
+# are order-sensitive, which is exactly why it belongs here and not in target_link_libraries.
+if(ANDROID AND ANDROID_STL STREQUAL "c++_static")
+  if(ANDROID_ABI STREQUAL "arm64-v8a")
+    set(RC_STL_TRIPLE aarch64-linux-android)
+  elseif(ANDROID_ABI STREQUAL "armeabi-v7a")
+    set(RC_STL_TRIPLE arm-linux-androideabi)
+  elseif(ANDROID_ABI STREQUAL "x86_64")
+    set(RC_STL_TRIPLE x86_64-linux-android)
+  else()
+    set(RC_STL_TRIPLE i686-linux-android)
+  endif()
+  set(RC_HOST_TAG "${CMAKE_HOST_SYSTEM_NAME}-x86_64")
+  set_property(TARGET rincast PROPERTY CXX_STANDARD_LIBRARIES
+    "${ANDROID_NDK}/toolchains/llvm/prebuilt/${RC_HOST_TAG}/sysroot/usr/lib/${RC_STL_TRIPLE}/libc++_static.a")
+endif()
+
 
 # The OpenXR loader isn't linked: the app opens one when it starts (xr/xr_loader.cpp), Khronos'
 # standard loader or, on PICO headsets from before PICO OS 5.9, PICO's own. Both go next to
 # librincast.so, so they're packaged with it. Only the headers come from the Khronos package.
-get_target_property(RC_OPENXR_LOADER OpenXR::openxr_loader IMPORTED_LOCATION)
-target_link_libraries(rincast PRIVATE OpenXR::headers)
+if(RINCAST_PICO_LEGACY)
+  target_include_directories(rincast PRIVATE "${RC_OPENXR_HEADERS_DIR}")
+else()
+  get_target_property(RC_OPENXR_LOADER OpenXR::openxr_loader IMPORTED_LOCATION)
+  target_link_libraries(rincast PRIVATE OpenXR::headers)
+endif()
 
 # PICO's OpenXR loader (only for standard/quest1 OpenXR flavors, not neo2 legacy PVR).
 if(NOT RINCAST_PICO_LEGACY)

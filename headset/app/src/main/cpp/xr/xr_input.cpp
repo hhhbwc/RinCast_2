@@ -141,20 +141,62 @@ bool IsFiniteValidPose(const XrPosef& p) {
 float FilterFallbackPinch(int hand, int finger, float raw) {
     constexpr float kAlpha = 0.5f;
     constexpr float kEngage = 0.65f;
-    constexpr float kRelease = 0.45f;
+    constexpr float kRelease = 0.30f;
     float& s = g_pinchFilter.smoothed[hand][finger];
     bool& on = g_pinchFilter.engaged[hand][finger];
     s = s + (raw - s) * kAlpha;
     if (!on && s >= kEngage) on = true;
     else if (on && s <= kRelease) on = false;
-    // Preserve analog response while preventing chatter around the click threshold.
-    if (on) return std::max(s, kEngage);
+    // Stay strictly past App::UpdateInput's 0.65 engage / 0.35 release thresholds to avoid stuck pinch.
+    if (on) return std::max(s, 0.66f);
     return std::min(s, kRelease);
 }
 
 }  // namespace
 
+void XrInput::Shutdown() {
+    if (m_instance != XR_NULL_HANDLE) {
+        PFN_xrVoidFunction fn = nullptr;
+        for (int i = 0; i < 2; i++) {
+            if (m_trackers[i] != XR_NULL_HANDLE) {
+                fn = nullptr;
+                if (XR_SUCCEEDED(xrGetInstanceProcAddr(m_instance, "xrDestroyHandTrackerEXT", &fn)) && fn) {
+                    reinterpret_cast<PFN_xrDestroyHandTrackerEXT>(fn)(m_trackers[i]);
+                }
+                m_trackers[i] = XR_NULL_HANDLE;
+            }
+            if (m_gripSpace[i] != XR_NULL_HANDLE) {
+                xrDestroySpace(m_gripSpace[i]);
+                m_gripSpace[i] = XR_NULL_HANDLE;
+            }
+            if (m_aimSpace[i] != XR_NULL_HANDLE) {
+                xrDestroySpace(m_aimSpace[i]);
+                m_aimSpace[i] = XR_NULL_HANDLE;
+            }
+        }
+        if (m_gazeSpace != XR_NULL_HANDLE) {
+            xrDestroySpace(m_gazeSpace);
+            m_gazeSpace = XR_NULL_HANDLE;
+        }
+        if (m_set != XR_NULL_HANDLE) {
+            fn = nullptr;
+            if (XR_SUCCEEDED(xrGetInstanceProcAddr(m_instance, "xrDestroyActionSet", &fn)) && fn) {
+                reinterpret_cast<PFN_xrDestroyActionSet>(fn)(m_set);
+            }
+            m_set = XR_NULL_HANDLE;
+        }
+    }
+    m_instance = XR_NULL_HANDLE;
+    m_xr = nullptr;
+    m_session = XR_NULL_HANDLE;
+    m_createTracker = nullptr;
+    m_locateJoints = nullptr;
+    m_resumeSimultaneous = nullptr;
+    m_pauseSimultaneous = nullptr;
+}
+
 bool XrInput::Init(XrContext& xr, const std::vector<ControllerProfile>& profiles) {
+    Shutdown();
 #ifdef RINCAST_PICO_LEGACY
     m_legacy = nullptr;
 #endif
@@ -180,6 +222,10 @@ bool XrInput::Init(XrContext& xr, const std::vector<ControllerProfile>& profiles
     m_handProfiles.clear();
     m_hands[0] = {};
     m_hands[1] = {};
+    m_lastGoodController[0] = {};
+    m_lastGoodController[1] = {};
+    m_haveLastGoodController[0] = false;
+    m_haveLastGoodController[1] = false;
     g_profileLog = {};
     g_frameProfileCache = {};
     g_pinchFilter = {};
@@ -193,6 +239,7 @@ bool XrInput::Init(XrContext& xr, const std::vector<ControllerProfile>& profiles
         m_xr = nullptr;
         return false;
     }
+    m_instance = inst;
     XrActionSetCreateInfo si{XR_TYPE_ACTION_SET_CREATE_INFO};
     strcpy(si.actionSetName, "rincast");
     strcpy(si.localizedActionSetName, "RinCast");
@@ -495,7 +542,42 @@ bool XrInput::Init(XrContext& xr, const std::vector<ControllerProfile>& profiles
 #ifdef RINCAST_PICO_LEGACY
 bool XrInput::Init(PicoLegacyBackend& xr, const std::vector<ControllerProfile>& profiles) {
     (void)profiles;
+    // Detach any OpenXR session/handles left over from a previous (re)initialization before rebinding.
+    Shutdown();
     m_xr = nullptr;
+    m_session = XR_NULL_HANDLE;
+    m_set = XR_NULL_HANDLE;
+    m_gazePose = XR_NULL_HANDLE;
+    m_gazeSpace = XR_NULL_HANDLE;
+    m_aimSpace[0] = m_aimSpace[1] = XR_NULL_HANDLE;
+    m_gripSpace[0] = m_gripSpace[1] = XR_NULL_HANDLE;
+    m_aimPoseActive[0] = m_aimPoseActive[1] = false;
+    m_trackers[0] = m_trackers[1] = XR_NULL_HANDLE;
+    m_createTracker = nullptr;
+    m_locateJoints = nullptr;
+    m_resumeSimultaneous = nullptr;
+    m_pauseSimultaneous = nullptr;
+    m_simultaneous = false;
+    m_simultaneousRetry = 0;
+    m_legacyPicoSkippedExtHand = false;
+    m_handRetryNs = 0;
+    m_handSwitchSession = XR_NULL_HANDLE;
+    m_controllerProfiles.clear();
+    m_handProfiles.clear();
+    m_hands[0] = {};
+    m_hands[1] = {};
+    m_lastGoodController[0] = {};
+    m_lastGoodController[1] = {};
+    m_haveLastGoodController[0] = false;
+    m_haveLastGoodController[1] = false;
+    g_profileLog = {};
+    g_frameProfileCache = {};
+    g_pinchFilter = {};
+    {
+        std::lock_guard lock(g_jointCacheMutex);
+        g_jointCache[0] = {};
+        g_jointCache[1] = {};
+    }
     m_legacy = &xr;
     RC_LOGI("Neo 2: XrInput bound to PicoLegacyBackend (CV controller bridge)");
     return true;
@@ -624,6 +706,8 @@ void XrInput::Update(XrTime time) {
         h.touchTrigger = GetBool(s, m_touchTrigger, sub);
         h.touchThumbrest = GetBool(s, m_touchThumbrest, sub);
         h.held = false;
+        h.handLost = false;
+        h.releaseController = false;
         XrInteractionProfileState profile{XR_TYPE_INTERACTION_PROFILE_STATE};
         const bool haveProfile = XR_SUCCEEDED(xrGetCurrentInteractionProfile(s, sub, &profile));
         const XrPath currentProfile = haveProfile ? profile.interactionProfile : XR_NULL_PATH;
@@ -738,6 +822,13 @@ void XrInput::Locate(XrTime time, HandInput hands[2]) {
 void XrInput::NoteHandSwitch(int hand, const HandSwitchSample& sample) {
     const HandSwitchState& state = m_handSwitch[hand];
     const char* const name = hand == 0 ? "left" : "right";
+    // The first frame of a dropout the hand rides out: said once (the hand coming back says
+    // nothing, the hold running out is "back on the controller" below).
+    if (state.inHandMode && !sample.handJointsActive && state.handLostSinceNs == sample.nowNs) {
+        constexpr HandSwitchConfig cfg{};
+        RC_LOGD("OpenXR %s hand: tracking lost, the hand stays for up to %.2f s", name,
+                double(cfg.handLostHoldNs) / 1e9);
+    }
     const HandSwitchNote note =
         DescribeHandSwitchChange(state, m_handModeLogged[hand], m_handFlapLogged[hand], sample);
     if (note.enteredHand) {
@@ -774,6 +865,8 @@ void XrInput::UpdateHandTracking(XrTime time) {
             m_handFlapLogged[i] = false;
             m_haveLastControllerPose[i] = false;
             m_lastControllerPose[i] = {};
+            m_haveLastGoodController[i] = false;
+            m_lastGoodController[i] = {};
         }
     }
     const int64_t now = rc::NowNs();
@@ -860,6 +953,17 @@ void XrInput::UpdateHandTracking(XrTime time) {
         sample.held = m_hands[i].held;
         sample.simultaneous = m_simultaneous;
 
+        // Keep the last clean controller frame (the action reads above are raw; nothing here
+        // has been suppressed yet). The policy replays it while a hand profile has no hand
+        // joints (PICO keeping hand_interaction_ext on a held controller): without this the
+        // controller would be cleared to inactive and both controllers would vanish.
+        if (!isHandProfile && (m_hands[i].active || m_hands[i].aimValid || m_hands[i].gripValid)) {
+            m_lastGoodController[i] = m_hands[i];
+            m_lastGoodController[i].isHand = false;
+            m_lastGoodController[i].handLost = false;
+            m_haveLastGoodController[i] = true;
+        }
+
         if (m_handSwitch[i].IsControllerBusy(sample)) {
             m_handSwitch[i].Evaluate(sample);  // the controller is what plays; only its fingers are wanted
             NoteHandSwitch(i, sample);
@@ -894,12 +998,39 @@ void XrInput::UpdateHandTracking(XrTime time) {
         const HandSwitchDecision decision = m_handSwitch[i].Evaluate(sample);
         NoteHandSwitch(i, sample);
         if (!decision.useHand) {
-            if (decision.suppressHandProfile) clearSuppressedHandInput(i);
-            else resetPinch(i);
+            m_hands[i].releaseController = decision.releaseController;
+            if (decision.releaseController) {
+                // Do not leave the headset's own menu ray on a stale controller pose either.
+                clearSuppressedHandInput(i);
+            } else if (decision.holdController && m_haveLastGoodController[i]) {
+                // Keep the controller alive from its last clean frame (device online, model and
+                // ray visible) and clear every action: the live actions are unreadable on this
+                // profile, and a replayed pressed trigger would stick in the game.
+                m_hands[i] = m_lastGoodController[i];
+                m_hands[i].isHand = false;
+                m_hands[i].handLost = false;
+                m_hands[i].active = true;
+                m_hands[i].trigger = 0.f;
+                m_hands[i].squeeze = 0.f;
+                m_hands[i].thumbstick = {};
+                m_hands[i].thumbstickActive = false;
+                m_hands[i].thumbstickClick = false;
+                m_hands[i].primary = m_hands[i].secondary = m_hands[i].menu = false;
+                m_hands[i].touchPrimary = m_hands[i].touchSecondary = m_hands[i].touchThumbstick = false;
+                m_hands[i].touchTrigger = m_hands[i].touchThumbrest = false;
+                resetPinch(i);
+            } else if (decision.suppressHandProfile) {
+                clearSuppressedHandInput(i);
+            } else {
+                resetPinch(i);
+            }
             continue;
         }
         HandInput& h = m_hands[i];
-        if (!isHandProfile || m_legacyPicoSkippedExtHand) {
+        // Riding out a dropout: still the hand, but nothing is known of it this frame - every
+        // pose and input below stays cleared, and the packet keeps the hand where it was last seen.
+        h.handLost = decision.handLost;
+        if (!isHandProfile || m_legacyPicoSkippedExtHand || decision.handLost) {
             h.aimValid = false;
             h.gripValid = false;
             h.gripLinearVelocity = {};
@@ -974,7 +1105,7 @@ void XrInput::UpdateHandTracking(XrTime time) {
 bool XrInput::LocateHandJoints(int hand, XrTime time, rc::Pose out[rc::kHandJointCount]) const {
     static_assert(rc::kHandJointCount == XR_HAND_JOINT_COUNT_EXT);
     if (hand < 0 || hand >= 2 || !m_xr || !m_locateJoints || !m_trackers[hand]) return false;
-    XrHandJointLocationEXT joints[XR_HAND_JOINT_COUNT_EXT];
+    XrHandJointLocationEXT joints[XR_HAND_JOINT_COUNT_EXT]{};
     bool cacheHit = false;
     bool cacheActive = false;
     {

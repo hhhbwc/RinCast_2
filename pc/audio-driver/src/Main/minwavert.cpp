@@ -271,6 +271,12 @@ Arguments:
 
         // Verify channel count is supported. This routine assumes a separate data
         // range for each supported channel count.
+        if (ClientDataRange->FormatSize < sizeof(KSDATARANGE_AUDIO) ||
+            MyDataRange->FormatSize < sizeof(KSDATARANGE_AUDIO))
+        {
+            return STATUS_NO_MATCH;
+        }
+
         if (((PKSDATARANGE_AUDIO)MyDataRange)->MaximumChannels != ((PKSDATARANGE_AUDIO)ClientDataRange)->MaximumChannels)
         {
             return STATUS_NO_MATCH;
@@ -470,9 +476,28 @@ Return Value:
     //
     if ( DataFormat->Flags & KSDATAFORMAT_ATTRIBUTES )
     {
-        // The attributes are aligned (QWORD alignment) after the data format
-        PKSMULTIPLE_ITEM attributes = (PKSMULTIPLE_ITEM) (((PBYTE)DataFormat) + ((DataFormat->FormatSize + FILE_QUAD_ALIGNMENT) & ~FILE_QUAD_ALIGNMENT));
-        ntStatus = GetAttributesFromAttributeList(attributes, attributes->Size, &signalProcessingMode);
+        // The attributes are aligned (QWORD alignment) after the data format.
+        // Validate the aligned offset in 64-bit to avoid FormatSize overflow,
+        // and reject malformed attribute headers before parsing them.
+        const ULONGLONG kMaxAlignedFormatSize = 0x7FFFFFFFULL;
+        ULONGLONG alignedFormatSize =
+            (ULONGLONG(DataFormat->FormatSize) + FILE_QUAD_ALIGNMENT) & ~ULONGLONG(FILE_QUAD_ALIGNMENT);
+        if (DataFormat->FormatSize < sizeof(KSDATAFORMAT) || alignedFormatSize > kMaxAlignedFormatSize)
+        {
+            ntStatus = STATUS_INVALID_PARAMETER;
+        }
+        else
+        {
+            PKSMULTIPLE_ITEM attributes = (PKSMULTIPLE_ITEM) (((PBYTE)DataFormat) + alignedFormatSize);
+            if (attributes->Size < sizeof(KSMULTIPLE_ITEM) || attributes->Size > kMaxAlignedFormatSize)
+            {
+                ntStatus = STATUS_INVALID_PARAMETER;
+            }
+            else
+            {
+                ntStatus = GetAttributesFromAttributeList(attributes, attributes->Size, &signalProcessingMode);
+            }
+        }
     }
 
     // Check if we have enough streams.
@@ -836,6 +861,11 @@ ULONG CMiniportWaveRT::GetPinSupportedDeviceModes(_In_ ULONG PinId, _Outptr_opt_
 #pragma code_seg()
 BOOL CMiniportWaveRT::IsSystemCapturePin(ULONG nPinId)
 {
+    if (m_DeviceFormatsAndModes == NULL || nPinId >= m_DeviceFormatsAndModesCount)
+    {
+        return FALSE;
+    }
+
     AcquireFormatsAndModesLock();
 
     PINTYPE pinType = m_DeviceFormatsAndModes[nPinId].PinType;
@@ -847,6 +877,11 @@ BOOL CMiniportWaveRT::IsSystemCapturePin(ULONG nPinId)
 #pragma code_seg()
 BOOL CMiniportWaveRT::IsSystemRenderPin(ULONG nPinId)
 {
+    if (m_DeviceFormatsAndModes == NULL || nPinId >= m_DeviceFormatsAndModesCount)
+    {
+        return FALSE;
+    }
+
     AcquireFormatsAndModesLock();
 
     PINTYPE pinType = m_DeviceFormatsAndModes[nPinId].PinType;
@@ -858,6 +893,11 @@ BOOL CMiniportWaveRT::IsSystemRenderPin(ULONG nPinId)
 #pragma code_seg()
 BOOL CMiniportWaveRT::IsBridgePin(ULONG nPinId)
 {
+    if (m_DeviceFormatsAndModes == NULL || nPinId >= m_DeviceFormatsAndModesCount)
+    {
+        return FALSE;
+    }
+
     AcquireFormatsAndModesLock();
 
     PINTYPE pinType = m_DeviceFormatsAndModes[nPinId].PinType;
@@ -867,7 +907,7 @@ BOOL CMiniportWaveRT::IsBridgePin(ULONG nPinId)
 }
 
 //=============================================================================
-#pragma code_seg("PAGE")
+#pragma code_seg()
 NTSTATUS
 CMiniportWaveRT::StreamCreated
 (
@@ -875,8 +915,6 @@ CMiniportWaveRT::StreamCreated
     _In_ PCMiniportWaveRTStream _Stream
 )
 {
-    PAGED_CODE();
-
     PCMiniportWaveRTStream * streams        = NULL;
     ULONG                    count          = 0;
     
@@ -901,6 +939,8 @@ CMiniportWaveRT::StreamCreated
     //
     if (streams != NULL)
     {
+        KIRQL oldIrql;
+        KeAcquireSpinLock(&m_SystemStreamsLock, &oldIrql);
         ULONG i = 0;
         for (; i<count; ++i)
         {
@@ -910,6 +950,7 @@ CMiniportWaveRT::StreamCreated
                 break;
             }
         }
+        KeReleaseSpinLock(&m_SystemStreamsLock, oldIrql);
         ASSERT(i != count);
     }
 
@@ -917,7 +958,7 @@ CMiniportWaveRT::StreamCreated
 }
 
 //=============================================================================
-#pragma code_seg("PAGE")
+#pragma code_seg()
 NTSTATUS
 CMiniportWaveRT::StreamClosed
 (
@@ -925,8 +966,6 @@ CMiniportWaveRT::StreamClosed
     _In_ PCMiniportWaveRTStream _Stream
 )
 {
-    PAGED_CODE();
-
     bool                      updateDrmRights = false;
     PCMiniportWaveRTStream  * streams         = NULL;
     ULONG                     count           = 0;
@@ -953,6 +992,8 @@ CMiniportWaveRT::StreamClosed
     //
     if (streams != NULL)
     {
+        KIRQL oldIrql;
+        KeAcquireSpinLock(&m_SystemStreamsLock, &oldIrql);
         ULONG i = 0;
         for (; i<count; ++i)
         {
@@ -962,6 +1003,7 @@ CMiniportWaveRT::StreamClosed
                 break;
             }
         }
+        KeReleaseSpinLock(&m_SystemStreamsLock, oldIrql);
         ASSERT(i != count);
     }
     
@@ -1065,7 +1107,16 @@ Remarks
         }
 
         // Adjust pointer and buffer size to next attribute (QWORD aligned)
+        if (attributeHeader->Size < sizeof(KSATTRIBUTE))
+        {
+            return STATUS_INVALID_PARAMETER;
+        }
         ULONG cbAttribute = ((attributeHeader->Size + FILE_QUAD_ALIGNMENT) & ~FILE_QUAD_ALIGNMENT);
+
+        if (cbAttribute < sizeof(KSATTRIBUTE) || cbAttribute > cbRemaining)
+        {
+            return STATUS_INVALID_PARAMETER;
+        }
 
         attributeHeader = (PKSATTRIBUTE) (((PBYTE)attributeHeader) + cbAttribute);
         cbRemaining -= cbAttribute;
@@ -1094,9 +1145,14 @@ CMiniportWaveRT::IsFormatSupported
 
     UNREFERENCED_PARAMETER(_bCapture);
 
-    if (_ulPin >= m_pMiniportPair->WaveDescriptor->PinCount)
+    if (_ulPin >= m_pMiniportPair->WaveDescriptor->PinCount || _pDataFormat == NULL)
     {
         return STATUS_INVALID_PARAMETER;
+    }
+
+    if (_pDataFormat->FormatSize < sizeof(KSDATAFORMAT) + sizeof(WAVEFORMATEX))
+    {
+        return STATUS_NO_MATCH;
     }
 
     cPinFormats = GetPinSupportedDeviceFormats(_ulPin, &pPinFormats);
@@ -1112,6 +1168,7 @@ CMiniportWaveRT::IsFormatSupported
 
         // WAVEFORMATEX VALIDATION
         PWAVEFORMATEX pWaveFormat = reinterpret_cast<PWAVEFORMATEX>(_pDataFormat + 1);
+        if (pWaveFormat->cbSize > _pDataFormat->FormatSize - sizeof(KSDATAFORMAT) - sizeof(WAVEFORMATEX)) { continue; }
         
         if (pWaveFormat->wFormatTag != WAVE_FORMAT_EXTENSIBLE)
         {
@@ -1128,6 +1185,7 @@ CMiniportWaveRT::IsFormatSupported
         }
 
         // WAVEFORMATEXTENSIBLE VALIDATION
+        if (_pDataFormat->FormatSize < sizeof(KSDATAFORMAT) + sizeof(WAVEFORMATEXTENSIBLE)) { continue; }
         if (pWaveFormat->cbSize < sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX)) { continue; }
 
         PWAVEFORMATEXTENSIBLE pWaveFormatExt = reinterpret_cast<PWAVEFORMATEXTENSIBLE>(pWaveFormat);
@@ -1169,6 +1227,11 @@ CMiniportWaveRT::PropertyHandlerProposedFormat
 
     // Extract property descriptor from property request instance data
     kspPin = CONTAINING_RECORD(PropertyRequest->Instance, KSP_PIN, PinId);
+
+    if (kspPin->PinId >= m_pMiniportPair->WaveDescriptor->PinCount)
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
 
     //
     // This method is valid only on streaming pins.
@@ -1269,6 +1332,10 @@ _In_  PPCEVENT_REQUEST EventRequest
             {
                 // Add pincaps format change event to support the force sample rate feature
                 case KSEVENT_PINCAPS_FORMATCHANGE:
+                    if (m_pPortEvents == NULL)
+                    {
+                        return STATUS_NOT_SUPPORTED;
+                    }
                     m_pPortEvents->AddEventToEventList(EventRequest->EventEntry);
                     break;
                 default:
@@ -1462,7 +1529,7 @@ CMiniportWaveRT::PropertyHandlerProposedFormat2
 } // PropertyHandlerProposedFormat
 
 //=============================================================================
-#pragma code_seg("PAGE")
+#pragma code_seg()
 NTSTATUS
 CMiniportWaveRT::UpdateDrmRights
 (
@@ -1473,6 +1540,7 @@ CMiniportWaveRT::UpdateDrmRights
 Routine Description:
 
   Updates the mixed DrmRights. This is done by creating an array of existing
+
   content ids and asking DrmPort to create a new contend id with a mixed
   DrmRights structure.
   The new DrmRights structure should be enforced, if everything goes well.
@@ -1485,8 +1553,6 @@ Return Value:
 
 --*/
 {
-    PAGED_CODE();
-
     DPF_ENTER(("[CMiniportWaveRT::UpdateDrmRights]"));
     
     NTSTATUS        ntStatus                = STATUS_UNSUCCESSFUL;
@@ -1504,7 +1570,7 @@ Return Value:
         return STATUS_UNSUCCESSFUL;
     }
 
-    ulContentIds = new (POOL_FLAG_NON_PAGED, MINWAVERT_POOLTAG) ULONG[m_ulMaxSystemStreams + m_ulMaxOffloadStreams];
+    ulContentIds = (ULONG*)ExAllocatePool2(POOL_FLAG_NON_PAGED, (SIZE_T)(m_ulMaxSystemStreams + m_ulMaxOffloadStreams) * sizeof(ULONG), MINWAVERT_POOLTAG);
     if (!ulContentIds)
     {
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -1513,6 +1579,8 @@ Return Value:
     //
     // Create an array of all StreamIds.
     //
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&m_SystemStreamsLock, &oldIrql);
     for (ULONG i = 0; i < m_ulMaxSystemStreams; i++)
     {
         if (m_SystemStreams[i])
@@ -1521,6 +1589,7 @@ Return Value:
             ulContentIndex++;
         }
     }
+    KeReleaseSpinLock(&m_SystemStreamsLock, oldIrql);
 
     //
     // Create the new contentId.
@@ -1546,11 +1615,22 @@ Return Value:
                 );
         }
     }
+    else
+    {
+        // No remaining streams: tear down the previously mixed content id.
+        ntStatus = STATUS_SUCCESS;
+        if (m_ulMixDrmContentId != 0)
+        {
+            m_pDrmPort->DestroyContent(m_ulMixDrmContentId);
+            m_ulMixDrmContentId = 0;
+            RtlZeroMemory(&m_MixDrmRights, sizeof(m_MixDrmRights));
+        }
+    }
 
     //
     // If successful, destroy the old ContentId and update global rights.
     //
-    if (NT_SUCCESS(ntStatus))
+    if (ulContentIndex && NT_SUCCESS(ntStatus))
     {
         m_pDrmPort->DestroyContent(m_ulMixDrmContentId);
         m_ulMixDrmContentId = ulMixDrmContentId;
@@ -1575,7 +1655,7 @@ Return Value:
     // Free allocated memory.
     //
     ASSERT(ulContentIds);
-    delete [] ulContentIds;
+    ExFreePoolWithTag(ulContentIds, MINWAVERT_POOLTAG);
     ulContentIds = NULL;
 
     return ntStatus;

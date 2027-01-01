@@ -10,6 +10,36 @@ set(WDK_ROOT "" CACHE PATH "WDK root (folder containing Include/ and Lib/)")
 set(WDK_VERSION "" CACHE STRING "WDK version folder, e.g. 10.0.28000.0 (auto-detected)")
 set(KMDF_VERSION "1.15" CACHE STRING "KMDF version to build against")
 
+# rincastaudio.rc takes its FILEVERSION/ProductVersion from pc/streamer/src/version.h,
+# the same header the streamer and setup resources use. pc/CMakeLists.txt stamps that
+# header from VERSION, but this project is configured on its own (build-all.ps1 and the
+# audio-driver CI job both run cmake -S pc/audio-driver without ever configuring pc/),
+# so it stamps the identical bytes itself and the .sys version cannot go stale when pc
+# is skipped. Keep this block in sync with the one in pc/CMakeLists.txt (audit RC-1).
+set(RINCAST_REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../..")
+get_filename_component(RINCAST_REPO_ROOT "${RINCAST_REPO_ROOT}" ABSOLUTE)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${RINCAST_REPO_ROOT}/VERSION")
+file(READ "${RINCAST_REPO_ROOT}/VERSION" RINCAST_VERSION)
+string(STRIP "${RINCAST_VERSION}" RINCAST_VERSION)
+if(NOT RINCAST_VERSION MATCHES "^([0-9]+)\\.([0-9]+)\\.([0-9]+)$")
+  message(FATAL_ERROR "VERSION must be major.minor.patch, got '${RINCAST_VERSION}'")
+endif()
+set(_rincast_version_h "#pragma once
+
+#define RINCAST_VERSION_MAJOR ${CMAKE_MATCH_1}
+#define RINCAST_VERSION_MINOR ${CMAKE_MATCH_2}
+#define RINCAST_VERSION_PATCH ${CMAKE_MATCH_3}
+#define RINCAST_VERSION_STRING \"${RINCAST_VERSION}\"
+#ifndef RINCAST_BUILD_ID
+#define RINCAST_BUILD_ID \"dev\"
+#endif
+")
+set(_rincast_version_h_path "${RINCAST_REPO_ROOT}/pc/streamer/src/version.h")
+file(READ "${_rincast_version_h_path}" _rincast_version_h_current)
+if(NOT _rincast_version_h_current STREQUAL _rincast_version_h)
+  file(WRITE "${_rincast_version_h_path}" "${_rincast_version_h}")
+endif()
+
 if(NOT WDK_ROOT)
   message(FATAL_ERROR "Set -DWDK_ROOT=... (see scripts/fetch-deps.ps1)")
 endif()

@@ -23,6 +23,30 @@ constexpr uint8_t kDirClientToServer = 0x43;  // 'C'
 constexpr uint8_t kDirServerToClient = 0x53;  // 'S'
 
 inline bool SeqLess(uint32_t a, uint32_t b) { return int32_t(a - b) < 0; }
+
+// Round 15 (P2-5 follow-up): the two PlainWipe RAII guards cover the STACK buffers, but the
+// same control plaintext also lives on the heap - in m_assembly, in the m_outOfOrder chunk
+// copies, and in the std::string handed to the control handler. clear() and the destructors
+// only release the allocation; they never touch its bytes, so IME text or a password stays
+// readable in the process heap long after the datagram was handled.
+//
+// Grow to the full capacity first: clear() alone would leave the tail of an earlier, LONGER
+// message behind (m_assembly is reused across messages and can hold up to
+// kMaxControlMessageBytes). resize(capacity()) never reallocates, it overwrites [size,
+// capacity) with zeros through a fully defined std::string API, and only then is the whole
+// buffer within [0, size()) - so crypto::Wipe can legally reach every byte.
+// crypto::Wipe is monocypher's crypto_wipe (a volatile byte store), so it cannot be elided.
+void WipeContainer(std::string& s) {
+    s.resize(s.capacity());
+    if (!s.empty()) crypto::Wipe(&s[0], s.size());
+    s.clear();
+}
+
+void WipeContainer(std::vector<uint8_t>& v) {
+    v.resize(v.capacity());
+    if (!v.empty()) crypto::Wipe(v.data(), v.size());
+    v.clear();
+}
 }  // namespace
 
 Connection::Connection(UdpSocket* socket, const NetAddress& remote, uint32_t sessionId,
@@ -52,6 +76,26 @@ Connection::~Connection() {
     crypto::Wipe(m_recvKey.data(), m_recvKey.size());
 }
 
+Connection::ControlHandler Connection::ControlHandlerCopy() const {
+    std::lock_guard lock(m_handlerMutex);
+    return m_onControl;
+}
+
+Connection::PacketHandler Connection::PacketHandlerCopy() const {
+    std::lock_guard lock(m_handlerMutex);
+    return m_onPacket;
+}
+
+void Connection::SetControlHandler(ControlHandler h) {
+    std::lock_guard lock(m_handlerMutex);
+    m_onControl = std::move(h);
+}
+
+void Connection::SetPacketHandler(PacketHandler h) {
+    std::lock_guard lock(m_handlerMutex);
+    m_onPacket = std::move(h);
+}
+
 NetAddress Connection::Remote() const {
     std::lock_guard lock(m_remoteMutex);
     return m_remote;
@@ -77,7 +121,7 @@ bool Connection::Send2(PacketType type, const void* a, size_t aSize, const void*
 
 bool Connection::SendPingTo(const NetAddress& to) {
     if (!to.valid()) return false;
-    PingPayload ping{uint64_t(NowNs()), m_pingId++};
+    PingPayload ping{uint64_t(NowNs()), m_pingId.fetch_add(1, std::memory_order_relaxed)};
     return SendRaw(PacketType::Ping, &ping, sizeof(ping), nullptr, 0, &to);
 }
 
@@ -93,6 +137,13 @@ bool Connection::SendRaw(PacketType type, const void* a, size_t aSize, const voi
     }
     uint8_t plain[kMaxDatagram];
     uint8_t datagram[kMaxDatagram];
+    // P2-5: control messages can carry IME text and other user input; do not leave the
+    // decrypted/copied plaintext on the stack after the call.
+    struct PlainWipe {
+        uint8_t* p;
+        size_t n;
+        ~PlainWipe() { crypto::Wipe(p, n); }
+    } plainWipe{plain, aSize + bSize};
     if (aSize) std::memcpy(plain, a, aSize);
     if (bSize) std::memcpy(plain + aSize, b, bSize);
 
@@ -119,6 +170,12 @@ bool Connection::SendRaw(PacketType type, const void* a, size_t aSize, const voi
 }
 
 void Connection::SendControl(const std::string& json) {
+    // P2-1: the receiver drops anything over kMaxControlMessageBytes (4 MiB); refusing it
+    // here avoids sending chunks that can only be silently discarded at the far end.
+    if (json.size() > kMaxControlMessageBytes) {
+        RC_LOGE("Control message too large: %zu bytes (> %zu)", json.size(), kMaxControlMessageBytes);
+        return;
+    }
     const size_t chunkData = MaxPayload() - sizeof(ControlChunkHeader);
     const size_t count = std::max<size_t>(1, (json.size() + chunkData - 1) / chunkData);
     if (count > 0xFFFF) {
@@ -200,8 +257,15 @@ bool Connection::HandleDatagram(const uint8_t* data, size_t size, const NetAddre
     if (header.sessionId != m_sessionId || !(header.flags & kFlagEncrypted)) return false;
 
     uint8_t plain[kMaxDatagram];
+    // P2-5: decrypted payload may contain control JSON / IME text; wipe on every exit.
+    struct PlainWipe {
+        uint8_t* p;
+        size_t n;
+        ~PlainWipe() { crypto::Wipe(p, n); }
+    } plainWipe{plain, 0};
     const size_t cipherSize = size - sizeof(header);
     if (cipherSize - kMacSize > sizeof(plain)) return false;
+    plainWipe.n = cipherSize - kMacSize;
     if (!crypto::Open(m_recvKey, header.sequence, m_recvDirection, data, sizeof(header), data + sizeof(header),
                       cipherSize, plain)) {
         std::lock_guard lock(m_statsMutex);
@@ -253,9 +317,13 @@ bool Connection::HandleDatagram(const uint8_t* data, size_t size, const NetAddre
         case PacketType::Disconnect:
             m_peerDisconnected = true;
             break;
-        default:
-            if (m_onPacket) m_onPacket(type, plain, plainSize);
+        default: {
+            // P1-2: copy under the handler lock (released before the call, so a handler
+            // may replace itself) - no data race with SetPacketHandler on another thread.
+            PacketHandler handler = PacketHandlerCopy();
+            if (handler) handler(type, plain, plainSize);
             break;
+        }
     }
     return true;
 }
@@ -264,6 +332,12 @@ void Connection::HandleControlChunk(const uint8_t* payload, size_t size) {
     if (size < sizeof(ControlChunkHeader)) return;
     ControlChunkHeader h;
     std::memcpy(&h, payload, sizeof(h));
+    // P1-4 note: a chunk whose header is invalid (chunkCount == 0 or index past the end)
+    // still advances the sequence when it is the next expected one - the peer consumed
+    // that sequence number - but it is never buffered in the reorder table, so a stream of
+    // malformed chunks cannot occupy the window. The sequence check itself lives in
+    // deliver()/the in-order advance below.
+    const bool headerValid = IsValidControlChunkHeader(h);
 
     std::vector<std::string> delivered;
     {
@@ -274,42 +348,96 @@ void Connection::HandleControlChunk(const uint8_t* payload, size_t size) {
             // A49: with chunkCount == 0 or an index past the end, chunkIndex + 1 == chunkCount
             // can never hold, so every chunk was appended and m_assembly grew forever.
             if (ch.chunkCount == 0 || ch.chunkIndex >= ch.chunkCount) return;
+            // P1-1: chunks arrive here strictly in chunkSeq order (in-order path plus the
+            // reorder buffer), so a message is assembled only from its own consecutive
+            // chunks: chunk 0 opens it (discarding any half-built one), every later chunk
+            // must carry the same messageId/chunkCount and the next expected index. A gap,
+            // a duplicate or a changed count drops the partial message instead of
+            // delivering truncated or spliced JSON.
             if (ch.chunkIndex == 0) {
-                m_assembly.clear();
+                WipeContainer(m_assembly);  // discards a half-built message: wipe, don't just clear
                 m_assemblyMessage = ch.messageId;
+                m_assemblyChunkCount = ch.chunkCount;
+                m_expectedChunkIndex = 1;
+                m_assembling = true;
+            } else if (!m_assembling || ch.messageId != m_assemblyMessage || ch.chunkCount != m_assemblyChunkCount ||
+                       ch.chunkIndex != m_expectedChunkIndex) {
+                WipeContainer(m_assembly);
+                m_assembling = false;
+                RC_LOGW("Control reassembly: chunk %u of message %u out of sequence, dropped", unsigned(ch.chunkIndex),
+                        unsigned(ch.messageId));
+                return;
             }
-            if (ch.messageId != m_assemblyMessage) return;  // should not happen with in-order delivery
             if (m_assembly.size() + (n - sizeof(ch)) > kMaxControlMessageBytes) {
                 RC_LOGW("Control message over %zu bytes: dropped and reassembly reset", kMaxControlMessageBytes);
-                m_assembly.clear();
-                m_assemblyMessage = ~0u;
+                WipeContainer(m_assembly);
+                m_assembling = false;
                 return;
             }
             m_assembly.append(reinterpret_cast<const char*>(p + sizeof(ch)), n - sizeof(ch));
+            m_expectedChunkIndex = uint16_t(ch.chunkIndex + 1);
             if (ch.chunkIndex + 1 == ch.chunkCount) {
                 delivered.push_back(std::move(m_assembly));
+                // The plaintext buffer moved into `delivered`, so wiping m_assembly here would
+                // be a no-op; it is wiped after the handler returns (see the delivery block).
                 m_assembly.clear();
-                m_assemblyMessage = ~0u;
+                m_assembling = false;
             }
         };
 
+        const uint32_t expectedBefore = m_expectedChunk;
         if (h.chunkSeq == m_expectedChunk) {
             deliver(payload, size);
             m_expectedChunk++;
             for (auto it = m_outOfOrder.find(m_expectedChunk); it != m_outOfOrder.end();
                  it = m_outOfOrder.find(m_expectedChunk)) {
                 deliver(it->second.data(), it->second.size());
+                WipeContainer(it->second);  // drained reorder slot: plaintext chunk copy
                 m_outOfOrder.erase(it);
                 m_expectedChunk++;
             }
-        } else if (SeqLess(m_expectedChunk, h.chunkSeq) && m_outOfOrder.size() < kMaxOutOfOrder) {
-            m_outOfOrder.emplace(h.chunkSeq, std::vector<uint8_t>(payload, payload + size));
+        } else {
+            // P1-4: only buffer a limited window ahead of m_expectedChunk. A sender far
+            // ahead (loss, reordering, or a crafted stream) must not be able to fill the
+            // reorder table with entries that can never be drained until the gap closes.
+            if (headerValid && SeqLess(m_expectedChunk, h.chunkSeq) && m_outOfOrder.size() < kMaxOutOfOrder) {
+                const uint32_t ahead = h.chunkSeq - m_expectedChunk;
+                if (ahead <= kMaxOutOfOrder) {
+                    m_outOfOrder.emplace(h.chunkSeq, std::vector<uint8_t>(payload, payload + size));
+                }
+            }
+        }
+        // R11 D11-02: only scan m_outOfOrder when m_expectedChunk actually advanced.
+        if (m_expectedChunk != expectedBefore) {
+            for (auto it = m_outOfOrder.begin(); it != m_outOfOrder.end();) {
+                if (SeqLess(it->first, m_expectedChunk)) {
+                    WipeContainer(it->second);  // stale/duplicate slot, never delivered
+                    it = m_outOfOrder.erase(it);
+                } else {
+                    ++it;
+                }
+            }
         }
         m_ackPending = true;
     }
     SendAck();
-    for (auto& message : delivered) {
-        if (m_onControl) m_onControl(message);
+    if (!delivered.empty()) {
+        // P1-2: one copy under the handler lock, then call outside the control lock so the
+        // handler may call back into SendControl/SetControlHandler without deadlocking.
+        ControlHandler handler = ControlHandlerCopy();
+        if (handler) {
+            for (auto& message : delivered) handler(message);
+        }
+        // Round 15 (P2-5 follow-up): wipe the delivered plaintext once every handler has
+        // returned. The contract is `const std::string&` and both production handlers parse it
+        // synchronously (pc/streamer/src/session/client_session.cpp:314 -> OnControl(text),
+        // headset/app/src/main/cpp/net/stream_client.cpp:1172), so nothing may still be reading
+        // it here. Whatever a handler copied for itself is that handler's responsibility; this
+        // closes the transport's own copy, which would otherwise sit in the process heap until
+        // the vector is freed. Done for every delivered message, including when no handler is
+        // installed (the plaintext was still assembled).
+        for (auto& message : delivered) WipeContainer(message);
+        delivered.clear();
     }
 }
 
@@ -401,7 +529,7 @@ void Connection::HandlePong(const PongPayload& pong) {
 void Connection::Tick(int64_t nowNs) {
     if (nowNs - m_lastPingNs >= kPingIntervalNs) {
         m_lastPingNs = nowNs;
-        PingPayload ping{uint64_t(nowNs), m_pingId++};
+        PingPayload ping{uint64_t(nowNs), m_pingId.fetch_add(1, std::memory_order_relaxed)};
         Send(PacketType::Ping, &ping, sizeof(ping));
     }
     // A49: one atomic snapshot each, no locked send (a lock here would nest with SendRaw).

@@ -47,10 +47,19 @@ inline int IntField(const nlohmann::json& j, const char* key, int fallback) {
     return static_cast<int>(v);
 }
 
-// A92: a 64-bit number for the control channel's nanosecond offsets. double keeps
-// only 53 bits of mantissa, but the values here are ~1e9 ns, far below that
-// limit; the range check still rejects anything that would wrap on cast.
+// A92: a 64-bit number for the control channel's nanosecond offsets. Integer JSON values are
+// taken as integers directly: a double round-trip loses bits above 2^53 and rejects the top of
+// the int64 range, where a nanosecond epoch timestamp lives. Only floating-point values go
+// through the double range check below.
 inline int64_t Int64Field(const nlohmann::json& j, const char* key, int64_t fallback) {
+    const auto it = j.find(key);
+    if (it == j.end()) return fallback;
+    if (it->is_number_unsigned()) {
+        const uint64_t u = it->get<uint64_t>();
+        return u <= uint64_t(std::numeric_limits<int64_t>::max()) ? static_cast<int64_t>(u) : fallback;
+    }
+    if (it->is_number_integer()) return it->get<int64_t>();
+    if (!it->is_number_float()) return fallback;
     const double v = NumberField(j, key, double(fallback));
     if (!(v >= -9223372036854775808.0 && v < 9223372036854775808.0)) return fallback;
     return static_cast<int64_t>(v);

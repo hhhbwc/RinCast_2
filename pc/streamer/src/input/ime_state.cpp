@@ -65,7 +65,9 @@ void ToggleForegroundIme() {
         return;
     }
     const uint32_t langId = KeyboardLangIdOf(front);
-    const std::vector<uint16_t> keys = ImeToggleKeys(KeyboardLangIdOf(front));
+    // Use the layout read once: a foreground layout switch between two queries would otherwise
+    // make the logged layout disagree with the keys actually sent.
+    const std::vector<uint16_t> keys = ImeToggleKeys(langId);
     RC_LOGI("Input method: the headset asked to switch the window in front over (layout %04X, keys %s)", langId,
             ImeToggleLabel(langId).c_str());
     for (uint16_t vk : keys) Key(vk, true);
@@ -145,7 +147,8 @@ void ImeWatcher::Run(Sink sink, std::chrono::milliseconds period) {
             if (sink) sink(state);
         }
         if (state.mode == ImeMode::Unknown) {
-            if (++blindStreak >= kBlindLogStreak) {
+            if (blindStreak < kBlindLogStreak) ++blindStreak;
+            if (blindStreak >= kBlindLogStreak) {
                 wasBlind = true;
                 const ImeBlindness why = WhyImeUnknown(state, reading);
                 const ULONGLONG now = GetTickCount64();

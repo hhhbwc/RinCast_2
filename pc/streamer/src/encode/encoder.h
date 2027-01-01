@@ -4,8 +4,10 @@
 #include <d3d11_4.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <limits>
 #include <memory>
 #include <string>
@@ -49,6 +51,10 @@ struct EncoderConfig {
     // L17 fill mode: opt-in frame-rate-rung follow-down (floor 45). Default off:
     // the frozen D-034 rate plan runs unchanged. See rc/fps_ladder.h.
     bool fillMode = false;
+    // Device tune (rc/device_tune.h): bits one frame may carry (KB) before the headset's
+    // decode leaves its per-frame budget. 0 = no cap (the behaviour before r15). Applied
+    // by the rate plan as maxBitrate <= maxFrameKb * 8 * rungFps; NVENC only.
+    uint32_t maxFrameKb = 0;
     // QP floor: -1 = take the profile's value, 0 = off, >0 = override. This is
     // what makes a still picture cheap without starving a complex one.
     int vbrMinQp = -1;
@@ -64,11 +70,141 @@ struct EncoderConfig {
     uint32_t vbrAveragePercent = 0;
 };
 
+enum class EncodePicType : uint8_t {
+    Unknown = 0,
+    IDR = 1,
+    I = 2,
+    P = 3,
+    B = 4,
+    BI = 5,
+    Skip = 6,
+};
+
+inline const char* EncodePicTypeName(uint8_t picType) {
+    switch (static_cast<EncodePicType>(picType)) {
+        case EncodePicType::IDR: return "IDR";
+        case EncodePicType::I: return "I";
+        case EncodePicType::P: return "P";
+        case EncodePicType::B: return "B";
+        case EncodePicType::BI: return "BI";
+        case EncodePicType::Skip: return "SKIP";
+        default: return "UNK";
+    }
+}
+
 struct EncodedFrame {
     std::vector<uint8_t> data;
     bool keyframe = false;
     uint64_t timestamp = 0;  // encoder-side id, for InvalidateAfter
+    // P0-5: per-stage encode timing (us) and slot/picture-type diagnostics.
+    // Default zero-initialized so non-NVENC backends (AMF/MF) require no changes.
+    uint32_t mapUs = 0;
+    uint32_t submitUs = 0;
+    uint32_t lockUs = 0;
+    uint32_t otherUs = 0;
+    uint8_t inputBufferIndex = 0;
+    uint8_t outputBufferIndex = 0;
+    uint8_t picType = 0;
 };
+
+inline uint32_t PackDiagSlotPic(uint8_t inputBufferIndex, uint8_t outputBufferIndex, uint8_t picType) {
+    return uint32_t(inputBufferIndex) | (uint32_t(outputBufferIndex) << 8) | (uint32_t(picType) << 16);
+}
+
+inline uint8_t UnpackDiagInputSlot(uint32_t packed) { return uint8_t(packed & 0xFFu); }
+inline uint8_t UnpackDiagOutputSlot(uint32_t packed) { return uint8_t((packed >> 8) & 0xFFu); }
+inline uint8_t UnpackDiagPicType(uint32_t packed) { return uint8_t((packed >> 16) & 0xFFu); }
+
+// P0-5 (§3.3): 7-frame rolling median for m_encodeAvgNs. Breakdown point is 3 frames,
+// so a 1-in-4 periodic spike (25% contamination, up to 2 spikes per 7-frame window) plus
+// an isolated huge outlier produces 0 ms steady-state bias, while genuine sustained GPU
+// overload tracks within 4 frames (~89 ms at 45 fps).
+class EncodeAvgEstimator {
+   public:
+    static constexpr size_t kWindow = 7;
+
+    int64_t Observe(int64_t encodeNs) {
+        const int64_t clamped = encodeNs > 0 ? encodeNs : 0;
+        m_samples[m_cursor] = clamped;
+        m_cursor = (m_cursor + 1) % kWindow;
+        if (m_count < kWindow) ++m_count;
+        std::array<int64_t, kWindow> sorted{};
+        for (size_t i = 0; i < m_count; ++i) sorted[i] = m_samples[i];
+        std::sort(sorted.begin(), sorted.begin() + m_count);
+        if ((m_count & 1u) != 0) {
+            m_estimateNs = sorted[m_count / 2];
+        } else {
+            const int64_t lo = sorted[m_count / 2 - 1];
+            const int64_t hi = sorted[m_count / 2];
+            m_estimateNs = lo + (hi - lo) / 2;
+        }
+        return m_estimateNs;
+    }
+
+    int64_t EstimateNs() const { return m_estimateNs; }
+
+    void Reset() {
+        m_samples.fill(0);
+        m_count = 0;
+        m_cursor = 0;
+        m_estimateNs = 0;
+    }
+
+   private:
+    std::array<int64_t, kWindow> m_samples{};
+    size_t m_count = 0;
+    size_t m_cursor = 0;
+    int64_t m_estimateNs = 0;
+};
+
+struct SlowFrameDiagSample {
+    uint32_t seq = 0;
+    double encodeMs = 0.0;
+    uint32_t mapUs = 0;
+    uint32_t submitUs = 0;
+    uint32_t lockUs = 0;
+    uint32_t otherUs = 0;
+    uint8_t inputBufferIndex = 0;
+    uint8_t outputBufferIndex = 0;
+    uint8_t picType = 0;
+};
+
+// Formats the sparse slow-frames diagnostic line: keeps the leading
+// "slow-frames seq=... enc=... ms" prefix byte-for-byte compatible and appends
+// stage breakdown + slot/picType for up to the 3 slowest frames.
+inline std::string FormatSlowFramesDiag(std::vector<SlowFrameDiagSample> frames, size_t maxFrames = 8,
+                                        size_t maxBreakdown = 3) {
+    if (frames.empty()) return {};
+    std::stable_sort(frames.begin(), frames.end(),
+                     [](const SlowFrameDiagSample& a, const SlowFrameDiagSample& b) {
+                         return a.encodeMs > b.encodeMs;
+                     });
+    if (maxFrames > 0 && frames.size() > maxFrames) frames.resize(maxFrames);
+    std::string seqs;
+    std::string encs;
+    char part[160];
+    for (const auto& f : frames) {
+        std::snprintf(part, sizeof(part), "%s%u", seqs.empty() ? "" : ",", f.seq);
+        seqs += part;
+        std::snprintf(part, sizeof(part), "%s%.1f", encs.empty() ? "" : ",", f.encodeMs);
+        encs += part;
+    }
+    std::string line = "slow-frames seq=" + seqs + " enc=" + encs + " ms";
+    const size_t detailCount = std::min(frames.size(), maxBreakdown);
+    if (detailCount > 0) {
+        line += " | top3=[";
+        for (size_t i = 0; i < detailCount; ++i) {
+            const auto& f = frames[i];
+            std::snprintf(part, sizeof(part), "%s%u:map=%u/sub=%u/lock=%u/oth=%uus in=%u out=%u pic=%s",
+                          i == 0 ? "" : "; ", f.seq, f.mapUs, f.submitUs, f.lockUs, f.otherUs,
+                          unsigned(f.inputBufferIndex), unsigned(f.outputBufferIndex),
+                          EncodePicTypeName(f.picType));
+            line += part;
+        }
+        line += "]";
+    }
+    return line;
+}
 
 // The numbers the Media Foundation backend writes into its codec API and media type
 // (mf_encoder.cpp Init). Derived here, verbatim, so the offline config sweep
@@ -145,26 +281,34 @@ inline bool ValidateAndSanitizeEncoderConfig(EncoderConfig& config) {
 }
 
 struct AmfRateParams {
-    int64_t targetBps = 0;
-    int64_t vbvBufferBytes = 0;
+    int64_t targetBps = 0;       // Average target: equals peakBps unless capped VBR + vbrAveragePercent < 100.
+    int64_t peakBps = 0;         // Hard bitrate ceiling (equals targetBps in CBR).
+    int64_t vbvBufferBytes = 0;  // Stores BITS (matches AMF VBV_BUFFER_SIZE); kept name for test compatibility.
     uint32_t frameRateNum = 0;
 };
 
 inline AmfRateParams DeriveAmfParams(const EncoderConfig& c) {
     const double safeFps = (std::isfinite(c.fps) && c.fps > 0.0f) ? double(c.fps) : 60.0;
     const uint32_t clampedKbps = std::min<uint32_t>(c.bitrateKbps, 4'000'000u);
-    const int64_t bps = int64_t(clampedKbps) * 1000LL;
+    const int64_t peakBps = int64_t(clampedKbps) * 1000LL;
+    // Capped VBR keeps the average target at the ceiling by default (vbrAveragePercent = 0
+    // resolves to the profile default of 100%, see stream_profile.h) and caps bursts at peakBps;
+    // an explicit vbrAveragePercent override lowers only the average. CBR pins both to peakBps.
+    const uint32_t avgPct = std::min<uint32_t>(
+        c.cappedVbr ? (c.vbrAveragePercent ? c.vbrAveragePercent : 100u) : 100u, 100u);
+    const int64_t bps = peakBps * int64_t(avgPct) / 100LL;
     constexpr double kMaxSafePerFrame = 2305843009213693952.0;  // 2^61, exact in double; *2 < INT64_MAX
-    const double rawPerFrame = double(bps) / safeFps;
+    // VBV headroom always follows the ceiling (peakBps), never a lowered average target.
+    const double rawPerFrame = double(peakBps) / safeFps;
     int64_t perFrame = 0;
     if (!std::isfinite(rawPerFrame) || rawPerFrame >= kMaxSafePerFrame) {
         perFrame = int64_t(kMaxSafePerFrame);
     } else if (rawPerFrame > 0.0) {
         perFrame = int64_t(rawPerFrame);
     }
-    const int64_t vbv = std::max<int64_t>(1000LL, perFrame * (c.desktop ? 2LL : 1LL));
+    const int64_t vbv = std::max<int64_t>(1000LL, perFrame + (c.desktop ? perFrame : perFrame / 2LL));
     const uint32_t rateNum = SafeFrameRateNum(safeFps);
-    return {bps, vbv, rateNum};
+    return {bps, peakBps, vbv, rateNum};
 }
 
 class VideoEncoder {
@@ -176,16 +320,28 @@ class VideoEncoder {
     virtual bool Encode(ID3D11Texture2D* input, bool forceKeyframe, EncodedFrame& out) = 0;
     virtual void SetBitrate(uint32_t kbps) = 0;
     virtual void OnOversizeKeyframe() {}
+    virtual bool LastEncodeNeededMoreInput() const { return false; }
     // Retune both the QP floor and the profile's VBV on the live session. False means
     // this backend cannot apply the profile in place; the caller keeps streaming and
     // reports the refusal. A later internal rebuild still uses the caller's live profile.
     virtual bool SetProfile(rc::StreamProfile /*profile*/) { return false; }
+    // AUTO dynamic governor (rc/stream_governor.h): retune ONLY the QP floor in place,
+    // without changing the profile rung (0 = drop the override and go back to the
+    // profile's default floor). Same transaction the profile rung uses; backends that
+    // cannot reconfigure in place return false and the caller keeps streaming.
+    virtual bool SetQpFloor(uint32_t /*qpFloor*/) { return false; }
+    // AUTO loop B: the rate gate lets the fill ladder rung go below FillFloorRung while
+    // the path is calm. Backends that ignore it (no fill ladder) return false.
+    virtual bool SetRateGate(bool /*open*/) { return false; }
     virtual bool LowerPreset() { return false; }
     virtual int Preset() const { return m_config.preset; }
     virtual const char* Name() const = 0;
     // The QP the last finished 5 s window actually ran at, -1 when unknown. Lets the
     // UI show "was the ceiling spent, and at what quality" without opening logs.
     virtual float AverageQp() const { return -1.0f; }
+    // Lock/wait duration (ms) of the last successful Encode call when the backend tracks
+    // it separately from reconfigure/register/memcpy overhead; < 0 means use wall clock.
+    virtual double LastEncodeGpuWaitMs() const { return -1.0; }
     // Loss recovery without a keyframe: marks every frame encoded after `timestamp`
     // as unusable, so the next frame only references `timestamp` or older. Returns
     // false if that isn't possible (the caller then forces a keyframe).
@@ -215,16 +371,36 @@ struct EncoderCaps {
     // busy, GPU in a VM). We still stream on Media Foundation, but the user needs to know why
     // it feels slow - this is the difference between "my PC is weak" and "my driver is old".
     bool hwFallback = false;
+    // r33 T2.4: the vendor encoder (NVIDIA/AMD) failed to open but a generic hardware MFT
+    // (Intel QSV / another vendor's Media Foundation encoder) was found. The stream still runs on
+    // hardware - distinct from hwFallback, which means no hardware encoder was found at all.
+    bool vendorFallback = false;
+    // NVENC RPI (NV_ENC_CAPS_SUPPORT_REF_PIC_INVALIDATION) is codec-GUID scoped: the HEVC and
+    // AV1 encoder GUIDs report it independently. AMF/MF stay false on both: there is no
+    // InvalidateAfter override on those backends.
+    bool hevcRpi = false;
+    bool av1Rpi = false;
 };
+
+// hwFallback means "the caller wanted a vendor hardware encoder (NVIDIA/AMD) but no usable
+// hardware encoder was found". MfProbe's FindEncoder enumerates MFT_ENUM_FLAG_HARDWARE only,
+// so a successful MF probe already means a hardware encoder is available and must not be
+// flagged as a software fallback.
+inline bool ResolveHwFallback(bool wantedHardwareVendor, bool mfHardwareEncoderFound) {
+    return wantedHardwareVendor && !mfHardwareEncoderFound;
+}
 
 // Rounds a dimension down to the nearest even pixel count (>= 2), or 0 when < 2.
 inline uint32_t AlignEvenDimension(uint32_t v) { return v >= 2u ? (v & ~1u) : 0u; }
 
 // NVENC reference-picture invalidation eligibility: disabled for H.264 (Android decoder
-// frame-number gap issues) and when multi-slice encoding is actually active (useSlices),
-// but kept enabled when slicing was suppressed (e.g., dual-NVENC splitFrame or <40 Mbps).
-inline bool NvencCanUseRefInvalidation(rc::VideoCodec codec, bool useSlices, bool driverSupportsRpi) {
-    return codec != rc::VideoCodec::H264 && !useSlices && driverSupportsRpi;
+// frame-number gap issues), when multi-slice encoding is actually active (useSlices), and in
+// dual-NVENC split-frame mode (splitFrame). Split + RPI has not been validated together on
+// real hardware (r33 T2.4, conservative): split falls back to the loss-recovery keyframe
+// path, same as multi-slice. Revisit after a real-device A/B.
+inline bool NvencCanUseRefInvalidation(rc::VideoCodec codec, bool useSlices, bool splitFrame,
+                                       bool driverSupportsRpi) {
+    return codec != rc::VideoCodec::H264 && !useSlices && !splitFrame && driverSupportsRpi;
 }
 
 struct ResolvedCodec {

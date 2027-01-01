@@ -87,29 +87,50 @@ func TestConcurrentRefreshTokenRotation(t *testing.T) {
 	const workers = 8
 	start := make(chan struct{})
 	var okCount, failCount atomic.Int32
+	tokens := make([]string, workers)
 	var wg sync.WaitGroup
-	for range workers {
+	for i := range workers {
 		wg.Add(1)
-		go func() {
+		go func(i int) {
 			defer wg.Done()
 			<-start
-			code, _, _ := e.status("POST", "/auth/refresh", "", map[string]any{"refreshToken": refresh})
+			code, body, _ := e.callRaw("POST", "/auth/refresh", "", map[string]any{"refreshToken": refresh})
 			switch code {
 			case 200:
 				okCount.Add(1)
+				if rt, ok := body["refreshToken"].(string); ok {
+					tokens[i] = rt
+				}
 			case 401:
 				failCount.Add(1)
 			default:
 				t.Errorf("unexpected status %d", code)
 			}
-		}()
+		}(i)
 	}
 	close(start)
 	wg.Wait()
 
-	if okCount.Load() != 1 || failCount.Load() != workers-1 {
-		t.Fatalf("concurrent refresh got %d ok and %d 401, want 1 ok and %d 401",
-			okCount.Load(), failCount.Load(), workers-1)
+	// P1-5: inside the grace window an already-rotated token stays redeemable, so
+	// concurrent presentations of one token (a duplicate in-flight refresh, two
+	// threads, a resumed socket) all converge on a valid successor instead of the
+	// pre-round-15 behaviour of 1 winner and 7 devices permanently signed out.
+	// None of them may be a 401.
+	if failCount.Load() != 0 {
+		t.Fatalf("grace window should let concurrent refreshes converge; got %d 401s and %d 200s", failCount.Load(), okCount.Load())
+	}
+	if int(okCount.Load()) != workers {
+		t.Fatalf("expected %d converged refreshes, got %d", workers, okCount.Load())
+	}
+	for i, rt := range tokens {
+		if rt == "" {
+			t.Fatalf("worker %d got no refresh token", i)
+		}
+	}
+	// The session is still live: a successor returned by the grace path rotates
+	// again, proving the concurrent rotations minted real tokens, not corruption.
+	if code, _, _ := e.callRaw("POST", "/auth/refresh", "", map[string]any{"refreshToken": tokens[0]}); code != 200 {
+		t.Fatalf("successor token from the grace path is not valid: status %d", code)
 	}
 }
 
@@ -119,6 +140,10 @@ func TestConcurrentRefreshAndChangePassword(t *testing.T) {
 		"email": "race-pw-refresh@example.com", "password": "hunter2hunter2", "deviceKind": "web",
 	}, 201)
 	userID := reg["user"].(map[string]any)["id"].(string)
+	hsNow := time.Now().UTC()
+	if err := e.store.AddHeadset(&Headset{ID: "hs-race", UserID: userID, Name: "HS Race", CreatedAt: hsNow, LastSeenAt: hsNow}, maxHeadsetsPerUser); err != nil {
+		t.Fatal(err)
+	}
 
 	for i := range 10 {
 		oldRefresh := fmt.Sprintf("old-refresh-%d", i)
@@ -143,7 +168,7 @@ func TestConcurrentRefreshAndChangePassword(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			_, _, rotErr = e.store.RotateRefreshToken(sha256Hex(oldRefresh), sha256Hex(newRefresh), now, time.Hour)
+			_, _, rotErr = e.store.RotateRefreshToken(sha256Hex(oldRefresh), sha256Hex(newRefresh), now, time.Hour, 0)
 		}()
 		go func() {
 			defer wg.Done()
@@ -214,5 +239,68 @@ func TestConcurrentChangePasswordCAS(t *testing.T) {
 	}
 	if okCount != 1 || conflictCount != 1 {
 		t.Fatalf("concurrent ChangePassword CAS got %d ok and %d conflict, want 1 and 1 (errs=%v)", okCount, conflictCount, errs)
+	}
+}
+
+func TestUnlinkedHeadsetConnectRejectedAndDeviceClaimsEnforced(t *testing.T) {
+	e := newEnv(t)
+	reg := e.call("POST", "/auth/register", "", map[string]any{
+		"email": "dev-scope@example.com", "password": "hunter2hunter2", "deviceKind": "web",
+	}, 201)
+	webTok := reg["accessToken"].(string)
+	userID := reg["user"].(map[string]any)["id"].(string)
+
+	pc1Tok := e.call("POST", "/auth/login", "", map[string]any{
+		"email": "dev-scope@example.com", "password": "hunter2hunter2", "deviceKind": "pc", "deviceId": "pc-1",
+	}, 200)["accessToken"].(string)
+	e.call("POST", "/pcs", pc1Tok, map[string]any{"id": "pc-1", "name": "PC 1"}, 200)
+	e.call("POST", "/pcs", webTok, map[string]any{"id": "pc-2", "name": "PC 2"}, 200)
+
+	// PC-1 cannot heartbeat or poll events for PC-2.
+	e.call("POST", "/pcs/pc-2/heartbeat", pc1Tok, map[string]any{"busy": false}, 403)
+	e.call("GET", "/pcs/pc-2/events?wait=0", pc1Tok, nil, 403)
+
+	// Headset linked, then unlinked: authed rejects subsequent calls (including connect) with 401.
+	now := time.Now().UTC()
+	if err := e.store.AddHeadset(&Headset{ID: "hs-1", UserID: userID, Name: "Quest", CreatedAt: now, LastSeenAt: now}, maxHeadsetsPerUser); err != nil {
+		t.Fatal(err)
+	}
+	hsTok := e.s.signer.Sign(Claims{
+		Subject: userID, DeviceKind: "headset", DeviceID: "hs-1", SessionID: "s-hs",
+		IssuedAt: now.Unix(), ExpiresAt: now.Add(time.Hour).Unix(),
+	})
+	e.call("DELETE", "/headsets/hs-1", webTok, nil, 200)
+	e.call("POST", "/connect", hsTok, map[string]any{"pcId": "pc-1"}, 401)
+
+	// Unlinked PC token is immediately rejected on authed routes.
+	e.call("DELETE", "/pcs/pc-1", webTok, nil, 200)
+	e.call("GET", "/pcs", pc1Tok, nil, 401)
+}
+
+func TestPartialEvictionPreservesActiveLimits(t *testing.T) {
+	l := NewRateLimiter(1, time.Minute)
+	l.buckets["victim"] = &bucket{tokens: 0, last: time.Now()}
+	for i := range maxTrackedKeys - 1 {
+		l.buckets[fmt.Sprintf("k-%d", i)] = &bucket{tokens: 1, last: time.Now().Add(time.Minute)}
+	}
+	l.Allow("incoming")
+	if _, exists := l.buckets["victim"]; exists {
+		t.Fatal("oldest bucket should have been evicted")
+	}
+	// evictLocked drops the oldest 10% (maxTrackedKeys/10) and Allow then inserts the
+	// new key, so a healthy partial eviction leaves maxTrackedKeys*9/10+1 buckets.
+	// Fail only when more than that 10% share was cleared (e.g. a full-map wipe).
+	if len(l.buckets) < maxTrackedKeys*9/10 {
+		t.Fatalf("eviction cleared too many buckets: %d", len(l.buckets))
+	}
+
+	b := NewLoginBackoff()
+	b.fails["victim"] = &loginFailures{count: 10, until: time.Now().Add(10 * time.Minute), last: time.Now()}
+	for i := range maxTrackedKeys - 1 {
+		b.fails[fmt.Sprintf("f-%d", i)] = &loginFailures{count: 1, until: time.Now().Add(time.Hour), last: time.Now()}
+	}
+	b.Fail("new@example.com", "1.2.3.4")
+	if _, exists := b.fails["victim"]; exists {
+		t.Fatal("earliest-expiring backoff entry should have been evicted")
 	}
 }

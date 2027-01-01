@@ -13,7 +13,14 @@ namespace rc {
 int64_t NowNs();
 
 inline double NsToMs(int64_t ns) { return double(ns) / 1e6; }
-inline int64_t MsToNs(double ms) { return int64_t(ms * 1e6); }
+inline int64_t MsToNs(double ms) {
+    // Conversion of NaN/Inf/out-of-range doubles to int64_t is UB: clamp instead.
+    constexpr double kMaxMs = 9223372036854.0;  // floor(INT64_MAX / 1e6)
+    if (ms != ms) return 0;                     // NaN
+    if (ms >= kMaxMs) return INT64_MAX;
+    if (ms <= -kMaxMs) return INT64_MIN;
+    return int64_t(ms * 1e6);
+}
 
 void SleepMs(int ms);
 
@@ -35,7 +42,11 @@ void Log(LogLevel level, const char* fmt, ...)
 #define RC_LOGW(...) ::rc::Log(::rc::LogLevel::Warn, __VA_ARGS__)
 #define RC_LOGE(...) ::rc::Log(::rc::LogLevel::Error, __VA_ARGS__)
 
-std::string StrFormat(const char* fmt, ...);
+std::string StrFormat(const char* fmt, ...)
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((format(printf, 1, 2)))
+#endif
+    ;
 
 std::string HexEncode(const void* data, size_t size);
 bool HexDecode(const std::string& hex, void* out, size_t size);

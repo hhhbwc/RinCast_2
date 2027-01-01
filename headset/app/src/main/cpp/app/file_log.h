@@ -25,4 +25,12 @@ std::string FileLogRunId();
 // Incremented whenever the active log file rotates to .old and a new file is opened.
 uint32_t FileLogGeneration();
 
+// PC takeover of the headset's file log ("log.control" control message, see
+// app/log_policy.h). record=false stops every line from reaching the log file
+// (logcat/stderr keep receiving them; they cost no user storage); level selects
+// file verbosity: 0=brief (Warn/Error only), 1=standard (Info+), 2=full (Debug+,
+// the default until this is called). level is clamped via rv::ClampLogLevel.
+// Safe to call from any thread; the policy takes effect on the next logged line.
+void FileLogSetPolicy(bool record, int level);
+
 }  // namespace rv

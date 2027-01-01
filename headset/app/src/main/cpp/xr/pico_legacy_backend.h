@@ -154,7 +154,17 @@ class PicoLegacyBackend : public IXrBackend {
     bool m_perfHigh = false;
     bool m_useVrRenderPoses = false;
     bool m_logoRemoved = false;
+    // Saturate the submitted-frame counter well below INT_MAX so the 75 Hz increment can
+    // never wrap (signed overflow is UB) while the platform-logo call is still pending.
+    static constexpr int kLogoSubmittedFrameCap = 1'000'000;
     int m_submittedFrames = 0;
+    // Logo removal retries: unrecoverable (class/method absent) latches m_logoGiveUp and stops
+    // retrying entirely; transient failures back off 1 s and are given up after this many tries.
+    static constexpr int kLogoMaxTransientRetries = 5;
+    static constexpr int64_t kLogoRetryBackoffNs = 1'000'000'000LL;
+    bool m_logoGiveUp = false;
+    int m_logoRetries = 0;
+    int64_t m_logoRetryAfterNs = 0;
     int m_eyeSlot = 0;
     int m_spaceGeneration = 0;
     std::string m_runtimeName = "PICO Neo 2 (legacy PVR)";

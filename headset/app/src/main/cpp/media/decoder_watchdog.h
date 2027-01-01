@@ -46,7 +46,13 @@ struct DecoderStallState {
     int64_t firstPictureNs = 0;  // first output that carried a picture (size != 0); 0 = unset
     int64_t lastReadableNs = 0;  // last Latch() call that actually got an image; 0 = none/unset
     int64_t firstFedNs = 0;      // first queueInputBuffer that succeeded; 0 = fallback to fedNs
+    int64_t firstPollNs = 0;     // first Latch() call (the consumer started asking); 0 = unset
+    int64_t unreadableSinceNs = 0;  // first picture out of the codec after the last readable one; 0 = none
 };
+
+// A pause in the codec's output longer than this restarts the NotReadable clock on the next picture:
+// pictures before an idle gap say nothing about a hand-over that broke after it.
+inline constexpr int64_t kDecoderOutputGapNs = 3'000'000'000LL;
 
 struct DecoderStallVerdict {
     DecoderStall stall = DecoderStall::None;
@@ -92,14 +98,23 @@ inline DecoderStallVerdict DecideDecoderStall(const DecoderStallState& s) {
     // while frames are still arriving, so a paused stream is not either.
     if (s.polled > 0 && s.nowNs >= s.fedNs && s.nowNs - s.fedNs <= kDecoderUnreadableNs) {
         if (s.readable == 0) {
-            const int64_t from = std::max(s.configuredNs, s.firstPictureNs);
-            if (s.nowNs - from >= kDecoderUnreadableNs) {
-                return {DecoderStall::NotReadable, s.nowNs - from};
+            // Timed from the moment the consumer started asking as well, so the first Latch()
+            // after a long non-polling stretch is not blamed for pictures that came out before it.
+            if (s.firstPollNs > 0) {
+                const int64_t from = std::max({s.configuredNs, s.firstPictureNs, s.firstPollNs});
+                if (s.nowNs - from >= kDecoderUnreadableNs) {
+                    return {DecoderStall::NotReadable, s.nowNs - from};
+                }
             }
-        } else if (s.lastReadableNs > 0) {
-            // Clamp against configuredNs/firstPictureNs so a reset or resume anchor
-            // cannot inherit a stale pre-pause timestamp.
-            const int64_t since = std::max({s.lastReadableNs, s.configuredNs, s.firstPictureNs});
+        } else if (s.lastReadableNs > 0 && s.unreadableSinceNs > 0 && s.lastProgressNs > 0 &&
+                   s.nowNs >= s.lastProgressNs && s.nowNs - s.lastProgressNs <= kDecoderUnreadableNs) {
+            // Timed from the first picture the codec produced after the last one the reader
+            // accepted, and only while the codec is still producing pictures: anchoring on
+            // lastReadableNs alone fired on the first frame after an idle gap (a static desktop or
+            // a pause longer than 3 s) before the new frame had even been decoded. The
+            // lastProgressNs guard keeps a stale anchor from firing in the gap before that first
+            // new output arrives.
+            const int64_t since = std::max({s.lastReadableNs, s.configuredNs, s.firstPictureNs, s.unreadableSinceNs});
             if (s.nowNs - since >= kDecoderUnreadableNs) {
                 return {DecoderStall::NotReadable, s.nowNs - since};
             }

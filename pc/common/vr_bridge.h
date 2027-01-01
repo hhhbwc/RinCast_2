@@ -28,7 +28,9 @@ struct BridgeNames {
     const wchar_t* trackingEvent = kTrackingEventName;
 };
 inline constexpr uint32_t kMagic = 0x42564352;  // 'RCVB'
-inline constexpr uint32_t kVersion = 5;
+// Bump whenever Shared layout changes. Streamer and SteamVR driver must be installed
+// from the same build; a version mismatch is rejected by BridgeClient::Open().
+inline constexpr uint32_t kVersion = 6;
 inline constexpr int kFrameSlots = 3;
 inline constexpr int kHapticsRing = 32;
 inline constexpr int kBodyTrackers = 10;  // rc::kBodyTrackerCount
@@ -113,6 +115,13 @@ struct HapticEvent {
     float amplitude;
 };
 
+// World-space playspace offset written by the streamer (Space Drag / Space Turn)
+// and applied by the SteamVR driver to all tracked devices.
+struct PlayspaceOffset {
+    float offset[3];  // world-space translation in meters (+X right, +Y up, -Z forward)
+    float yawRad;     // rotation around world +Y in radians (CCW viewed from +Y)
+};
+
 struct Shared {
     uint32_t magic;
     uint32_t version;
@@ -152,16 +161,22 @@ struct Shared {
     // ---- written by the producer ----
     volatile LONG renderedEyeWidth;        // what the app actually renders an eye at (SteamVR: with its
     volatile LONG renderedEyeHeight;       // resolution setting applied), 0 = no frame yet
+
+    // ---- appended in v6 (written by the streamer) ----
+    // Streamer and SteamVR driver must be installed from the same version (kVersion == 6).
+    volatile LONG64 playspaceSeqlock;      // odd while writing
+    PlayspaceOffset playspace;
 };
 
-static_assert(kVersion == 5);
+static_assert(kVersion == 6);
 static_assert(kFrameSlots == 3);
 static_assert(sizeof(DisplayConfig) == 192);
 static_assert(sizeof(FrameSlot) == 128);
 static_assert(sizeof(TrackingSnapshot) == 248);
 static_assert(sizeof(BodySnapshot) == 536);
 static_assert(sizeof(HandSnapshot) == 1624);
-static_assert(sizeof(Shared) == 5888);
+static_assert(sizeof(PlayspaceOffset) == 16);
+static_assert(sizeof(Shared) == 5912);
 static_assert(offsetof(Shared, config) == 24);
 static_assert(offsetof(Shared, textureNames) == 216);
 static_assert(offsetof(Shared, trackingSeqlock) == 632);
@@ -177,6 +192,8 @@ static_assert(offsetof(Shared, handSeqlock) == 2616);
 static_assert(offsetof(Shared, hands) == 2632);
 static_assert(offsetof(Shared, renderedEyeWidth) == 5880);
 static_assert(offsetof(Shared, renderedEyeHeight) == 5884);
+static_assert(offsetof(Shared, playspaceSeqlock) == 5888);
+static_assert(offsetof(Shared, playspace) == 5896);
 
 #pragma pack(pop)
 
@@ -251,6 +268,37 @@ inline bool ReadHand(const Shared* s, int hand, HandSnapshot& out) {
         std::memcpy(&out, const_cast<const HandSnapshot*>(&s->hands[hand]), sizeof(out));
         MemoryBarrier();
         if (ReadSeqlockAcquire(&s->handSeqlock[hand]) == before) return before != 0;
+    }
+    return false;
+}
+
+inline void WritePlayspace(Shared* s, const PlayspaceOffset& in) {
+    if (!s) return;
+    InterlockedIncrement64(&s->playspaceSeqlock);  // odd: writer active
+    MemoryBarrier();
+    s->playspace = in;
+    MemoryBarrier();
+    InterlockedIncrement64(&s->playspaceSeqlock);  // even: consistent snapshot
+}
+
+// Reads the streamer's current playspace offset. Returns true with zero offset
+// when never written yet (before == 0); returns false on torn read after retries
+// so callers can retain the previous frame's value.
+inline bool ReadPlayspace(const Shared* s, PlayspaceOffset& out) {
+    if (!s) return false;
+    for (int tries = 0; tries < 64; tries++) {
+        const LONG64 before = ReadSeqlockAcquire(&s->playspaceSeqlock);
+        if (before & 1) {
+            YieldProcessor();
+            continue;
+        }
+        if (before == 0) {
+            out = {};
+            return true;
+        }
+        std::memcpy(&out, const_cast<const PlayspaceOffset*>(&s->playspace), sizeof(out));
+        MemoryBarrier();
+        if (ReadSeqlockAcquire(&s->playspaceSeqlock) == before) return true;
     }
     return false;
 }
@@ -372,9 +420,12 @@ inline int ReclaimWritingSlots(Shared* shared) {
 // The grace-period form, for a producer that may still be running: only reclaim once its
 // heartbeat has been quiet for heartbeatStaleNs. Compare ActiveProducerLocked's window in
 // vr_bridge_host.cpp, which decides the same thing for the "who is producing" label.
+// Note (R7 A-02): producerHeartbeatNs is a plain atomic heartbeat (writers use
+// InterlockedExchange64), NOT a seqlock-protected field; ReadSeqlockAcquire here is just
+// an aligned atomic load and does not imply the odd/even double-read protocol.
 inline int ReclaimStaleWritingSlots(Shared* shared, int64_t heartbeatStaleNs) {
     if (!shared) return 0;
-    if (QpcNowNs() - shared->producerHeartbeatNs <= heartbeatStaleNs) return 0;
+    if (QpcNowNs() - ReadSeqlockAcquire(&shared->producerHeartbeatNs) <= heartbeatStaleNs) return 0;
     return ReclaimWritingSlots(shared);
 }
 
@@ -450,11 +501,12 @@ class BridgeClient {
     // already be re-handing out. False = the frame was voided, nothing was signalled.
     bool PublishSlot(int slot) {
         if (!m_shared || slot < 0 || slot >= kFrameSlots) return false;
+        const uint64_t frameIndex = m_shared->slots[slot].frameIndex;
         MemoryBarrier();
         if (InterlockedCompareExchange(&m_shared->slots[slot].state, kSlotReady, kSlotWriting) != kSlotWriting)
             return false;
         InterlockedExchange64(&m_shared->latestReadySlot,
-                              LONG64(slot) | LONG64(m_shared->slots[slot].frameIndex << 8));
+                              LONG64(slot) | LONG64(frameIndex << 8));
         SignalFrame();
         return true;
     }
@@ -494,14 +546,14 @@ class BridgeClient {
 
     void PushHaptic(uint32_t hand, float duration, float frequency, float amplitude) {
         if (!m_shared) return;
-        const LONG index = InterlockedIncrement(&m_shared->hapticsWrite) - 1;
-        HapticEvent& e = m_shared->haptics[index % kHapticsRing];
+        const uint32_t index = uint32_t(InterlockedIncrement(&m_shared->hapticsWrite)) - 1u;
+        HapticEvent& e = m_shared->haptics[index % uint32_t(kHapticsRing)];
         e.hand = hand;
         e.durationS = duration;
         e.frequency = frequency;
         e.amplitude = amplitude;
         MemoryBarrier();
-        e.sequence = uint32_t(index + 1);
+        e.sequence = index + 1u;
     }
 
    private:

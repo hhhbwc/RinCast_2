@@ -192,6 +192,20 @@ bool WriteFileAtomic(const std::filesystem::path& path, const std::string& data)
             return false;
         }
     }
+    {
+        HANDLE hFile = CreateFileW(tmp.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                   FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hFile == INVALID_HANDLE_VALUE) {
+            DeleteFileW(tmp.c_str());
+            return false;
+        }
+        const BOOL flushed = FlushFileBuffers(hFile);
+        CloseHandle(hFile);
+        if (!flushed) {
+            DeleteFileW(tmp.c_str());
+            return false;
+        }
+    }
     for (int attempt = 0; attempt < 8; ++attempt) {
         if (MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
             return true;

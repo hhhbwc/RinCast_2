@@ -147,9 +147,12 @@ public:
     }
 
     uint32_t Available() const {
-        const uint32_t w = m_write.load(std::memory_order_acquire);
+        // Read consumer first: m_read only advances toward m_write, so w - r cannot
+        // underflow even when a third thread observes the ring mid-transfer.
         const uint32_t r = m_read.load(std::memory_order_acquire);
-        return w - r;
+        const uint32_t w = m_write.load(std::memory_order_acquire);
+        const uint32_t avail = w - r;
+        return avail > kCapacity ? kCapacity : avail;
     }
 
     uint64_t OverrunCount() const {
@@ -263,7 +266,11 @@ inline AecDelayEstimate EstimateAecDelaySamples(
     const float* nearSig, const float* farSig, size_t count, size_t maxLag) {
     AecDelayEstimate best;
     if (!nearSig || !farSig || count == 0) return best;
-    const size_t clampedMaxLag = std::min(maxLag, count - 1);
+    // Require a minimum overlap: a lag of count-1 correlates a single sample with
+    // itself and always scores 1.0, hiding the real echo delay.
+    constexpr size_t kMinOverlap = 16;
+    const size_t minOverlap = std::min(count, kMinOverlap);
+    const size_t clampedMaxLag = std::min(maxLag, count - minOverlap);
     for (size_t lag = 0; lag <= clampedMaxLag; ++lag) {
         double dot = 0.0;
         double eNear = 0.0;

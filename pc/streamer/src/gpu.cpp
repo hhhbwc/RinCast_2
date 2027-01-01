@@ -217,13 +217,29 @@ V vs(uint id : SV_VertexID) {
     return o;
 }
 float4 ps(V i) : SV_Target { return tex.Sample(samp, i.uv); }
+
+// Shared HDR -> SDR roll-off, kept identical to encode/color_convert.cpp
+// ToSdrSrgb and capture/pq10_tonemap.h HdrNormalizeTonemapToSrgb. The plain
+// Reinhard 1/(1+rgb) collapsed a 1.0 SDR white to a 0.5 linear gray; this
+// knee 0.8 / 0.2 shoulder leaves values below 0.8 untouched and rolls off
+// only the highlights. `rgb` must already be normalized to the SDR white level.
+float3 ApplySdrShoulder(float3 rgb) {
+    rgb = max(rgb, 0.0);
+    rgb = min(rgb, 65504.0);
+    float3 d = max(rgb - 0.8, 0.0);
+    float3 shoulder = 0.8 + (0.2 * d) / (0.2 + d);
+    rgb = lerp(rgb, shoulder, step(0.8, rgb));
+    return rgb;
+}
+
 float4 psHdr(V i) : SV_Target {
     float4 c = tex.Sample(samp, i.uv);
-    // Normalize linear scRGB by the Windows HDR SDR white level (rot.z = 1 / sdrWhiteLevel),
-    // apply Reinhard tonemapping, then encode with the sRGB OETF.
+    // R16G16B16A16_FLOAT (scRGB FP16): normalize linear scRGB by the Windows HDR
+    // SDR white level (rot.z = 1 / sdrWhiteLevel, where 1.0 = 80 nits), apply the
+    // shared knee 0.8 shoulder roll-off, then encode with the sRGB OETF.
     float3 rgb = (isnan(c.rgb) || c.rgb <= 0.0) ? 0.0 : min(c.rgb, 65504.0);
     rgb = min(rgb * rot.z, 65504.0);
-    rgb = rgb / (1.0 + rgb);
+    rgb = ApplySdrShoulder(rgb);
     float3 lo = rgb * 12.92;
     float3 hi = 1.055 * pow(max(rgb, 1e-6), 1.0 / 2.4) - 0.055;
     rgb = lerp(lo, hi, step(0.0031308, rgb));
@@ -233,8 +249,8 @@ float4 psHdr(V i) : SV_Target {
 float4 psPq(V i) : SV_Target {
     float4 c = tex.Sample(samp, i.uv);
     // ST.2084 (PQ) BT.2020 -> linear nits -> BT.709 -> normalize by Windows HDR SDR
-    // white level (rot.z = 1 / sdrWhiteLevel, where 1.0 = 80 nits) -> Reinhard -> sRGB OETF.
-    // Keep in sync with capture/pq10_tonemap.h.
+    // white level (rot.z = 1 / sdrWhiteLevel, where 1.0 = 80 nits) -> shared knee 0.8
+    // shoulder roll-off -> sRGB OETF. Keep in sync with capture/pq10_tonemap.h.
     float3 sig = (isnan(c.rgb) || c.rgb <= 0.0) ? 0.0 : saturate(c.rgb);
     const float m1 = 0.1593017578125;
     const float m2 = 78.84375;
@@ -250,7 +266,7 @@ float4 psPq(V i) : SV_Target {
         -0.1245505 * nits.r + 1.1328999 * nits.g - 0.0083494 * nits.b,
         -0.0181508 * nits.r - 0.1005789 * nits.g + 1.1187297 * nits.b);
     rgb = (isnan(rgb) || isinf(rgb) || rgb <= 0.0) ? 0.0 : min(rgb * (rot.z / 80.0), 65504.0);
-    rgb = rgb / (1.0 + rgb);
+    rgb = ApplySdrShoulder(rgb);
     float3 lo = rgb * 12.92;
     float3 hi = 1.055 * pow(max(rgb, 1e-6), 1.0 / 2.4) - 0.055;
     rgb = lerp(lo, hi, step(0.0031308, rgb));

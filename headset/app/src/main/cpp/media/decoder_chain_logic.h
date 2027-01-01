@@ -139,5 +139,20 @@ inline const char* NextFallbackCodecName(int codecEnumValue) {
     }
 }
 
+struct FallbackCodecTarget {
+    const char* codec = nullptr;
+    bool tenBit = false;
+};
+
+// r17 (codec, tenBit) fallback ladder: tries HEVC 8-bit before dropping all the way to H.264.
+// AV1 (2, t) -> HEVC (t); HEVC (1, true) -> HEVC (false); HEVC (1, false) -> H264 (false); H264 -> none.
+inline FallbackCodecTarget NextFallbackCodec(int codecEnumValue, bool tenBit) {
+    switch (codecEnumValue) {
+        case 2: return {"hevc", tenBit};
+        case 1: return tenBit ? FallbackCodecTarget{"hevc", false} : FallbackCodecTarget{"h264", false};
+        default: return {nullptr, false};
+    }
+}
+
 }  // namespace rv
 

@@ -4,6 +4,14 @@
 const app = document.getElementById("app");
 const nav = document.getElementById("nav");
 
+// Both tokens live in localStorage, so any script that ever ran on this origin
+// could read them (P2-17). That risk is held down, not eliminated, by the strict
+// non-inline CSP the server sends (default-src 'none'; script-src 'self') and by
+// server-side refresh-token reuse detection: a stolen token that gets replayed
+// after its grace window revokes its whole session family. Moving the refresh
+// token to an HttpOnly cookie would remove the localStorage exposure but would
+// introduce CSRF surface (there are no cookies anywhere today) and change the auth
+// mechanism the PC and headset clients share, so it needs coordinated client work.
 const session = {
   get access() { return localStorage.getItem("rc.access"); },
   get refresh() { return localStorage.getItem("rc.refresh"); },
@@ -18,6 +26,39 @@ const session = {
   get signedIn() { return !!this.refresh; },
 };
 
+let refreshPromise = null;
+
+async function refreshSession() {
+  if (refreshPromise) return refreshPromise;
+  refreshPromise = (async () => {
+    const refreshToken = session.refresh;
+    if (!refreshToken) return false;
+    const r = await fetch("/api/v1/auth/refresh", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ refreshToken }),
+    });
+    if (!r.ok) {
+      // Protect a stale failure: if the session was cleared or replaced while this
+      // request was in flight (sign-out, sign-in again), don't wipe the newer session.
+      if (session.refresh === refreshToken) {
+        session.clear();
+        go("/login");
+      }
+      return false;
+    }
+    const tokens = await r.json();
+    // A late refresh response must not revive a session that was signed out or
+    // replaced while the request was in flight.
+    if (session.refresh !== refreshToken) return false;
+    session.set(tokens);
+    return true;
+  })().finally(() => {
+    refreshPromise = null;
+  });
+  return refreshPromise;
+}
+
 async function api(path, { method = "GET", body, auth = true } = {}) {
   const doFetch = () => fetch(`/api/v1${path}`, {
     method,
@@ -31,17 +72,10 @@ async function api(path, { method = "GET", body, auth = true } = {}) {
   try {
     res = await doFetch();
     if (res.status === 401 && auth && session.refresh) {
-      const r = await fetch("/api/v1/auth/refresh", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ refreshToken: session.refresh }),
-      });
-      if (r.ok) {
-        session.set(await r.json());
+      const ok = await refreshSession();
+      if (ok) {
         res = await doFetch();
       } else {
-        session.clear();
-        go("/login");
         throw new Error("You've been signed out. Sign in again.");
       }
     }
@@ -60,10 +94,37 @@ const h = (html) => {
   return t.content;
 };
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+// Operator-configured links go straight into href. Keep only absolute http(s) URLs (R11 D11-01),
+// so misconfigured non-http(s) URL schemes never become clickable links.
+const safeHref = (u) => {
+  try {
+    const raw = String(u ?? "").trim();
+    if (!/^https?:\/\//i.test(raw)) return "";
+    const x = new URL(raw);
+    return x.protocol === "http:" || x.protocol === "https:" ? x.href : "";
+  } catch { return ""; }
+};
 
 function setPage(title, content) {
   document.title = title ? `${title} - RinCast` : "RinCast";
   app.replaceChildren(content);
+}
+
+function safeNextPath(raw) {
+  if (typeof raw !== "string") return "/account";
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("/") || trimmed.startsWith("//") || trimmed.includes("\\") || /[\x00-\x1f\x7f]/.test(trimmed)) {
+    return "/account";
+  }
+  if (/^[a-zA-Z][a-zA-Z\d+\-.]*:/.test(trimmed)) {
+    return "/account";
+  }
+  try {
+    if (new URL(trimmed, location.origin).origin !== location.origin) return "/account";
+  } catch {
+    return "/account";
+  }
+  return trimmed;
 }
 
 function go(path) {
@@ -115,8 +176,9 @@ function renderNav() {
 
 // Details that arrive after the page may have rendered.
 function fillOperatorDetails() {
+  const download = safeHref(info.downloadUrl);
   document.querySelectorAll("[data-download]").forEach((el) => {
-    if (info.downloadUrl) el.replaceChildren(h(`<a href="${esc(info.downloadUrl)}">the RinCast releases page</a>`));
+    if (download) el.replaceChildren(h(`<a href="${esc(download)}">the RinCast releases page</a>`));
   });
   document.querySelectorAll("[data-reset-help]").forEach((el) => {
     el.textContent = info.contact ? `Forgot your password? Ask the server's operator: ${info.contact}.` : "Forgot your password? Whoever runs this server can reset it.";
@@ -132,9 +194,10 @@ async function loadInfo() {
     info = await r.json();
     document.documentElement.dataset.signups = info.allowSignups === false ? "closed" : "open";
     const foot = document.getElementById("foot");
-    if (info.privacyUrl) foot.append(h(`<a href="${esc(info.privacyUrl)}">Privacy</a>`));
-    if (info.imprintUrl) foot.append(h(`<a href="${esc(info.imprintUrl)}">Legal notice</a>`));
-    if (info.downloadUrl) foot.append(h(`<a href="${esc(info.downloadUrl)}">Download RinCast</a>`));
+    const privacy = safeHref(info.privacyUrl), imprint = safeHref(info.imprintUrl), download = safeHref(info.downloadUrl);
+    if (privacy) foot.append(h(`<a href="${esc(privacy)}">Privacy</a>`));
+    if (imprint) foot.append(h(`<a href="${esc(imprint)}">Legal notice</a>`));
+    if (download) foot.append(h(`<a href="${esc(download)}">Download RinCast</a>`));
     fillOperatorDetails();
   } catch {}
 }
@@ -183,7 +246,7 @@ function formPage({ title, sub, fields, submit, alt, className = "narrow", onSub
 }
 
 function loginPage() {
-  const next = new URLSearchParams(location.search).get("next") || "/account";
+  const next = safeNextPath(new URLSearchParams(location.search).get("next"));
   formPage({
     title: "Sign in",
     sub: "Reach your PCs from any network. On your own network, RinCast works without an account.",
@@ -191,7 +254,7 @@ function loginPage() {
       <label for="email" data-name="Email">Email</label><input id="email" name="email" type="email" autocomplete="email" required>
       <label for="password" data-name="Password">Password</label><input id="password" name="password" type="password" autocomplete="current-password" required>`,
     submit: "Sign in",
-    alt: `New to RinCast? <a href="/register${location.search}" data-link>Create an account</a>.
+    alt: `New to RinCast? <a href="/register${esc(location.search)}" data-link>Create an account</a>.
           <br><span data-reset-help>Forgot your password? Whoever runs this server can reset it.</span>`,
     onSubmit: async (v) => {
       session.set(await api("/auth/login", { method: "POST", body: { ...v, deviceKind: "web" }, auth: false }));
@@ -210,7 +273,7 @@ function registerPage() {
       </div>`));
     return;
   }
-  const next = new URLSearchParams(location.search).get("next") || "/account";
+  const next = safeNextPath(new URLSearchParams(location.search).get("next"));
   formPage({
     title: "Create an account",
     sub: "One account for your PCs and headsets. There's no email to confirm, so remember your password.",
@@ -220,7 +283,7 @@ function registerPage() {
       <label for="password" data-name="Password">Password</label><input id="password" name="password" type="password" autocomplete="new-password" minlength="8" required aria-describedby="pwHint">
       <div class="field-hint" id="pwHint">At least 8 characters.</div>`,
     submit: "Create account",
-    alt: `Already have an account? <a href="/login${location.search}" data-link>Sign in</a>.`,
+    alt: `Already have an account? <a href="/login${esc(location.search)}" data-link>Sign in</a>.`,
     onSubmit: async (v) => {
       session.set(await api("/auth/register", { method: "POST", body: { ...v, deviceKind: "web" }, auth: false }));
       go(next);
@@ -243,7 +306,12 @@ function linkPage() {
     onSubmit: async (v) => {
       const found = await api(`/device/lookup?code=${encodeURIComponent(v.code)}`);
       const name = found.deviceName || "this headset";
-      if (!(await confirmAction(`Link ${name}?`, "It can then connect to the PCs on your account. Only link a headset that's yours.", "Link headset"))) return;
+      const model = found.model ? ` (${found.model})` : "";
+      // The code may have arrived pre-filled from a link someone else sent, so this
+      // confirmation is the phishing backstop: it names exactly what is about to be
+      // bound and the user must actively choose "Link headset" — nothing auto-approves.
+      const warning = `You are linking "${name}${model}" to your account. It will then be able to connect to every PC here. Only continue if this is a headset you are holding right now. If someone sent you this link, they may be trying to reach your PCs.`;
+      if (!(await confirmAction(`Link ${name}${model}?`, warning, "Link headset"))) return;
       await api("/device/approve", { method: "POST", body: { userCode: v.code } });
       setPage("Headset linked", h(`
         <div class="narrow">
@@ -319,8 +387,8 @@ async function accountPage() {
       document.getElementById("pageError").textContent = e.message;
     }
   }));
-  wire("[data-pc]", "PC", "Headsets can't reach it over the internet until you sign in on it again.", (b) => `/pcs/${b.dataset.pc}`);
-  wire("[data-hs]", "Headset", "It's signed out and has to link again to reach your PCs.", (b) => `/headsets/${b.dataset.hs}`);
+  wire("[data-pc]", "PC", "Headsets can't reach it over the internet until you sign in on it again.", (b) => `/pcs/${encodeURIComponent(b.dataset.pc)}`);
+  wire("[data-hs]", "Headset", "It's signed out and has to link again to reach your PCs.", (b) => `/headsets/${encodeURIComponent(b.dataset.hs)}`);
 }
 
 async function settingsPage() {
@@ -390,7 +458,9 @@ async function settingsPage() {
       a.href = url;
       a.download = "rincast-account.json";
       a.click();
-      URL.revokeObjectURL(url);
+      // Some browsers fetch the blob asynchronously after click(); revoking immediately
+      // can truncate the download. Give the fetch a moment before releasing the URL.
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch (e) {
       err.textContent = e.message;
     }

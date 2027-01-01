@@ -21,6 +21,8 @@ type Hub struct {
 	presence    map[string]*Presence   // by PC id
 	sessions    map[string]*ConnectSession
 	tokenKey    []byte
+	done        chan struct{} // closed by Close so parked long-pollers wake on shutdown (P2-6)
+	closeOnce   sync.Once
 }
 
 type DeviceCode struct {
@@ -29,6 +31,7 @@ type DeviceCode struct {
 	DeviceID       string
 	DeviceName     string
 	Model          string
+	SourceIP       string // rate-limit key of the requester, for the per-source cap (P2-3)
 	ExpiresAt      time.Time
 	ApprovedUserID string
 	Consumed       bool
@@ -49,6 +52,9 @@ type Presence struct {
 	events     []PCEvent
 	notify     chan struct{}
 	dropped    bool
+	// lastPersisted throttles how often a heartbeat writes LastSeenAt to disk, so
+	// the hot path doesn't fsync under deviceMu on every beat (P1-7).
+	lastPersisted time.Time
 }
 
 // EventWaiter holds a captured Presence reference created by PrepareWait so
@@ -79,6 +85,11 @@ const (
 
 	maxDeviceCodes = 10000
 	maxSessions    = 10000
+
+	// maxDeviceCodesPerSource caps how many outstanding device codes one rate-limit
+	// source can hold, so a single address can't churn the map and evict other
+	// users' legitimate pending codes (P2-3).
+	maxDeviceCodesPerSource = 5
 )
 
 // presenceTTL is how long a PC counts as online after it was last heard from.
@@ -95,30 +106,45 @@ func NewHub() *Hub {
 		presence:    map[string]*Presence{},
 		sessions:    map[string]*ConnectSession{},
 		tokenKey:    key,
+		done:        make(chan struct{}),
 	}
+}
+
+// Close wakes every parked long-poll waiter so shutdown does not have to wait for
+// their deadlines to elapse (P2-6). Safe to call more than once.
+func (h *Hub) Close() {
+	h.closeOnce.Do(func() { close(h.done) })
 }
 
 // --- device codes ---
 
-func (h *Hub) NewDeviceCode(deviceID, name, model string, ttl time.Duration) *DeviceCode {
+func (h *Hub) NewDeviceCode(deviceID, name, model, sourceIP string, ttl time.Duration) *DeviceCode {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	now := time.Now()
 	if len(h.deviceCodes) >= maxDeviceCodes {
 		h.pruneDeviceCodesLocked(now)
 	}
+	// Bound how many outstanding codes one source holds before adding another, so a
+	// single address can't fill the map and start evicting legitimate pending codes
+	// belonging to everyone else (P2-3).
+	h.pruneSourceDeviceCodesLocked(sourceIP, now)
 	var userCode string
+	found := false
 	for attempts := 0; attempts < 1000; attempts++ {
 		userCode = randomUserCode()
 		if _, taken := h.userCodes[userCode]; !taken {
+			found = true
 			break
 		}
 		if attempts == 10 {
 			h.pruneExpiredDeviceCodesLocked(now)
 		}
 	}
-	if prevKey, taken := h.userCodes[userCode]; taken {
-		delete(h.deviceCodes, prevKey)
+	if !found {
+		// Fail closed instead of evicting a live flow's code (P2-3). Practically
+		// unreachable at 31^8; the caller turns nil into a 503 "try again".
+		return nil
 	}
 	dc := &DeviceCode{
 		DeviceCode: randomToken(32),
@@ -126,12 +152,53 @@ func (h *Hub) NewDeviceCode(deviceID, name, model string, ttl time.Duration) *De
 		DeviceID:   deviceID,
 		DeviceName: name,
 		Model:      model,
+		SourceIP:   sourceIP,
 		ExpiresAt:  now.Add(ttl),
 	}
 	h.deviceCodes[dc.DeviceCode] = dc
 	h.userCodes[userCode] = dc.DeviceCode
 	cp := *dc
 	return &cp
+}
+
+// pruneSourceDeviceCodesLocked retires a source's expired codes and then its
+// oldest outstanding ones until fewer than maxDeviceCodesPerSource remain, so the
+// new code stays inside the per-source cap. It only ever touches that source's own
+// entries, never another user's pending code (P2-3).
+func (h *Hub) pruneSourceDeviceCodesLocked(sourceIP string, now time.Time) {
+	if sourceIP == "" {
+		return
+	}
+	for k, dc := range h.deviceCodes {
+		if dc.SourceIP == sourceIP && (dc.Consumed || now.After(dc.ExpiresAt)) {
+			if h.userCodes[dc.UserCode] == k {
+				delete(h.userCodes, dc.UserCode)
+			}
+			delete(h.deviceCodes, k)
+		}
+	}
+	for {
+		count := 0
+		oldestKey := ""
+		var oldestExp time.Time
+		for k, dc := range h.deviceCodes {
+			if dc.SourceIP != sourceIP {
+				continue
+			}
+			count++
+			if oldestKey == "" || dc.ExpiresAt.Before(oldestExp) {
+				oldestKey = k
+				oldestExp = dc.ExpiresAt
+			}
+		}
+		if count < maxDeviceCodesPerSource || oldestKey == "" {
+			return
+		}
+		if dc := h.deviceCodes[oldestKey]; dc != nil && h.userCodes[dc.UserCode] == oldestKey {
+			delete(h.userCodes, dc.UserCode)
+		}
+		delete(h.deviceCodes, oldestKey)
+	}
 }
 
 func (h *Hub) pruneExpiredDeviceCodesLocked(now time.Time) {
@@ -249,6 +316,21 @@ func (h *Hub) SetLocalAddrs(pcID string, addrs []string) {
 	h.presenceLocked(pcID).LocalAddrs = addrs
 }
 
+// ShouldPersistLastSeen reports whether a heartbeat should write LastSeenAt to disk
+// now, throttled to at most once per interval per PC (P1-7). The caller performs
+// the actual store write after releasing deviceMu, so the fsync no longer blocks
+// every other user's connect/long-poll on the shared lock.
+func (h *Hub) ShouldPersistLastSeen(pcID string, now time.Time, interval time.Duration) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	p := h.presenceLocked(pcID)
+	if !p.lastPersisted.IsZero() && now.Sub(p.lastPersisted) < interval {
+		return false
+	}
+	p.lastPersisted = now
+	return true
+}
+
 // LocalAddrs returns the addresses a PC advertised; never nil.
 func (h *Hub) LocalAddrs(pcID string) []string {
 	h.mu.RLock()
@@ -288,6 +370,14 @@ func (h *Hub) PushEvent(pcID string, ev PCEvent) {
 // PushAndDrop atomically queues a final event (such as "unlinked") onto an
 // active presence and retires it under a single lock so no concurrent push or
 // waiter can interleave between them.
+//
+// When the PC is offline there is no presence to queue onto, so the final event
+// is dropped (P2-18). That is safe only because of an ordering guarantee that
+// lives elsewhere: the callers (handleDeletePC, handleDeleteMe) revoke the
+// device's refresh tokens in the same store transaction, and authed re-verifies
+// the device record on every request, so an offline PC that missed this event
+// gets a 401 on its next call rather than reading a 404 as "re-register". If that
+// revocation ordering ever changes, this drop becomes a live re-registration bug.
 func (h *Hub) PushAndDrop(pcID string, ev PCEvent) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -378,6 +468,10 @@ func (h *Hub) AwaitEvents(w *EventWaiter, wait time.Duration, done <-chan struct
 			h.mu.Unlock()
 			return []PCEvent{}
 		case <-done:
+			return []PCEvent{}
+		case <-h.done:
+			// Server is shutting down: stop parking so Shutdown doesn't stall on
+			// this waiter's deadline (P2-6).
 			return []PCEvent{}
 		}
 	}

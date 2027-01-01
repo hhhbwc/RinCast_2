@@ -108,13 +108,89 @@ struct VrStreamBuild {
     uint32_t h264RejectedWidth = 0;
 };
 
+// Deterministic multi-slice / RPI gate (replaces inline check; preserves maxFpsAtMaxRes == 0u guard).
+inline uint8_t ResolveEffectiveSlices(bool vrSlicedEncoding, bool rpiActive, bool allowMultiSlice,
+                                      uint32_t maxFpsAtMaxRes, uint32_t bitrateKbps, rc::VideoCodec codec) {
+    if (vrSlicedEncoding && !rpiActive && allowMultiSlice && maxFpsAtMaxRes == 0u && bitrateKbps >= 40000u)
+        return codec == rc::VideoCodec::AV1 ? 2u : 4u;
+    return 1u;
+}
+
+// P1-1: whether reference-picture invalidation (RPI) may be advertised to the encoder for this
+// session. Whitelist only: H264 never (Android decoder frame-number gap issues); the PC backend
+// must report the driver capability; the decoder stack must be Codec2 (Unknown/LegacyOmx/V4l2
+// stay off so old headsets keep the legacy multi-slice path byte-for-byte); Android SDK <= 29
+// stays off (same legacy-OMX-era cohort as allowMultiSlice). AMF/MF never report the capability,
+// so they land here as false through the encoder-caps default.
+inline bool ResolveRpiActive(const EncoderCaps& enc, const ClientCaps& dec, rc::VideoCodec codec) {
+    if (codec == rc::VideoCodec::H264) return false;
+    // RPI is reported per codec GUID: read the capability for the codec actually requested.
+    const bool codecRpi = (codec == rc::VideoCodec::AV1) ? enc.av1Rpi : enc.hevcRpi;
+    if (!codecRpi) return false;
+    if (dec.decoderStack != rc::DecoderStack::Codec2) return false;
+    if (dec.androidSdk > 0 && dec.androidSdk <= 29) return false;
+    return true;
+}
+
+// Unified 80% / 100% / 150% resolution contract (Phase 1).
+struct ResolutionPlan {
+    uint32_t renderW = 0, renderH = 0;  // s==1.0f ? P : Align(P * s, 32)
+    uint32_t encodeW = 0, encodeH = 0;  // bounded by E_cap(f) when safeEncodePxPerSec > 0
+    float autoPeriphery = 1.0f;         // 1.0f when R_eff <= E_cap (skip Squeeze)
+    float clientUpscale = 1.0f;         // 1.25f on 80% tier
+    bool pcSsaaDownsample = false;      // true on 150% tier when R_eff > E_cap (bypasses geometry foveation)
+};
+
+inline ResolutionPlan ComputeResolutionPlan(uint32_t panelW, uint32_t panelH, float scale, float fps,
+                                            uint64_t safeEncodePxPerSec, float foveaSize,
+                                            uint32_t maxFpsAtMaxRes = 0) {
+    ResolutionPlan plan{};
+    if (panelW == 0 || panelH == 0) return plan;
+    const float s = (std::isfinite(scale) && scale > 0.05f) ? scale : 1.0f;
+    const bool native = std::fabs(s - 1.0f) < 1e-4f;
+    plan.renderW = native ? panelW : Align(static_cast<uint32_t>(std::lround(double(panelW) * double(s))), 32u);
+    plan.renderH = native ? panelH : Align(static_cast<uint32_t>(std::lround(double(panelH) * double(s))), 32u);
+    plan.encodeW = plan.renderW;
+    plan.encodeH = plan.renderH;
+    if (s <= 0.85f) plan.clientUpscale = 1.25f;
+
+    const double rEff = std::sqrt(double(plan.renderW) * double(plan.renderH));
+    double eCap = 0.0;
+    if (safeEncodePxPerSec > 0 && std::isfinite(fps) && fps > 0.0f) {
+        const double rawCap = std::sqrt(double(safeEncodePxPerSec) / (2.0 * double(fps)));
+        eCap = std::max(64.0, std::floor(rawCap / 16.0) * 16.0);
+    }
+
+    if (s >= 1.20f) {
+        plan.autoPeriphery = 1.0f;
+        if (eCap > 0.0 && rEff > eCap + 1e-3) {
+            plan.pcSsaaDownsample = true;
+            const double ratio = eCap / rEff;
+            plan.encodeW = Align(static_cast<uint32_t>(std::lround(double(plan.renderW) * ratio)), 16u);
+            plan.encodeH = Align(static_cast<uint32_t>(std::lround(double(plan.renderH) * ratio)), 16u);
+        }
+    } else if (eCap > 0.0 && rEff <= eCap + 1e-3) {
+        plan.autoPeriphery = 1.0f;
+    } else if (eCap > 0.0) {
+        plan.autoPeriphery =
+            Foveator::AutoPeripheryForResolution(plan.renderW, plan.renderH, foveaSize, fps, safeEncodePxPerSec, maxFpsAtMaxRes);
+        if (plan.autoPeriphery < 0.999f) {
+            plan.encodeW = Foveator::EncodedSize(plan.renderW, foveaSize, plan.autoPeriphery);
+            plan.encodeH = Foveator::EncodedSize(plan.renderH, foveaSize, plan.autoPeriphery);
+        }
+    }
+    return plan;
+}
+
 // Moved verbatim from ClientSession::StartVr (the VrStreamConfig fill block).
 // `autoscalePct` is the L7 ladder's current Pct() (the session reads it under its
 // mutex); `match` is StartVr's own st.matchSteamVr && !slowPath.
 inline VrStreamBuild BuildVrStreamConfig(const Settings& pc, const ClientStreamSettings& st,
                                          rc::VideoCodec codec, bool slowPath, bool match, int autoscalePct,
                                          uint32_t eyeWidth, uint32_t eyeHeight, float fps,
-                                         uint32_t maxFpsAtMaxRes = 0) {
+                                         uint32_t maxFpsAtMaxRes = 0, bool externalEyesActive = false,
+                                         uint64_t safeEncodePxPerSec = 0, bool rpiActive = false,
+                                         bool allowMultiSlice = true, bool pcSsaaDownsample = false) {
     VrStreamBuild out;
     VrStreamConfig& cfg = out.cfg;
     cfg.codec = codec;
@@ -164,9 +240,8 @@ inline VrStreamBuild BuildVrStreamConfig(const Settings& pc, const ClientStreamS
     cfg.twoPass = pc.twoPassEncoding;
     // Devices with a measured OMX decode ceiling (e.g. PICO 4 / Neo 2) can corrupt top/slice
     // boundaries under multi-slice HEVC at >4K; keep single-slice there.
-    cfg.sliceCount = (pc.vrSlicedEncoding && cfg.bitrateKbps >= 40000 && maxFpsAtMaxRes == 0)
-                         ? (codec == rc::VideoCodec::AV1 ? 2 : 4)
-                         : 1;
+    cfg.sliceCount = ResolveEffectiveSlices(pc.vrSlicedEncoding, rpiActive, allowMultiSlice,
+                                            maxFpsAtMaxRes, cfg.bitrateKbps, codec);
     // A86b: CBR is a plain independent opt-in switch, never a side effect of the
     // tier auto happens to be on (that coupling oscillated - see settings.h).
     cfg.cappedVbr = !rcs::QualityProfileCbr(pc.qualityProfileCbr);
@@ -177,15 +252,17 @@ inline VrStreamBuild BuildVrStreamConfig(const Settings& pc, const ClientStreamS
     // can never undo foveation with a different density than the encoder used.
     // Start from the plain (un-foveated) base; the foveated block overrides it.
     const uint32_t fullEyeW = cfg.eyeWidth <= UINT32_MAX / 2 ? cfg.eyeWidth * 2 : UINT32_MAX;
-    uint32_t codedEyeW = rc::ScaledEncodeSize(fullEyeW, cfg.encodeScale) / 2;
+    const uint32_t stereoFullW = std::max<uint32_t>(4u, rc::ScaledEncodeSize(fullEyeW, cfg.encodeScale) & ~3u);
+    uint32_t codedEyeW = stereoFullW / 2;
     uint32_t codedEyeH = rc::ScaledEncodeSize(cfg.eyeHeight, cfg.encodeScale);
-    const bool externalEyes = pc.externalEyeTracking;
+    const bool externalEyes = pc.externalEyeTracking && externalEyesActive;
     // Task 4.2 fix: the foveation switches (headset gaze toggle / PC foveated-encoding
     // switch) are the sole masters of whether foveation is active - external eye
     // tracking only supplies the gaze coordinates (effectiveEyesTracked below). The old
     // `|| externalEyes` locked foveation on whenever a tracker was running: users could
     // turn off both foveation switches and the stream stayed foveated at 1040x1040.
-    const bool effectiveFoveate = st.gazeFoveation || pc.foveatedEncoding;
+    const bool effectiveFoveate = (st.gazeFoveation || pc.foveatedEncoding) && !pcSsaaDownsample;
+    if (pcSsaaDownsample) cfg.foveated = false;
     const bool effectiveEyesTracked = st.eyesTracked || externalEyes;
     if (effectiveFoveate) {
         const float defaultFovea = effectiveEyesTracked ? Foveator::kFoveaSize : Foveator::kFixedFoveaSize;
@@ -196,30 +273,51 @@ inline VrStreamBuild BuildVrStreamConfig(const Settings& pc, const ClientStreamS
         if (!manualFovea) cfg.foveaSize = QualityProfileFoveaFor(cfg.foveaSize);
         const float reqPeriphery =
             (std::isfinite(st.foveaPeriphery) && st.foveaPeriphery > 0.01f) ? st.foveaPeriphery : pc.foveaPeriphery;
-        const float autoPeriphery = Foveator::AutoPeriphery(cfg.foveaSize, cfg.fps, maxFpsAtMaxRes);
-        // Task 4.2c review fix: Auto solves the periphery density from the decode budget
-        // (2D area via per-axis sqrt, 0.8 headroom - AutoPeriphery). A manual slider is
-        // the user's call and is respected verbatim within [kFoveaPeripheryMin,
-        // kFoveaPeripheryMax]: the previous code lifted manual values toward 1.0 whenever
-        // the probe was generous (90 Hz decode / 72 Hz request), silently defeating
-        // foveated encoding. The buffer never drops below the center's own 1:1 share by
-        // construction (frac = foveaSize + (1-foveaSize)*periphery >= foveaSize), so the
-        // extreme-demo mode stays decode-friendly without touching the center.
-        const float chosenPeriphery =
-            (std::isfinite(reqPeriphery) && reqPeriphery > 0.05f) ? reqPeriphery : autoPeriphery;
-        // What was asked for (the manual value, or the auto solver's raw answer) before the
-        // bounds clamp below, so the start log can show a clamped request next to the actual.
+        const bool manualPeriphery = std::isfinite(reqPeriphery) && reqPeriphery > 0.05f;
+        const float autoPeriphery =
+            safeEncodePxPerSec > 0
+                ? Foveator::AutoPeripheryForResolution(cfg.eyeWidth, cfg.eyeHeight, cfg.foveaSize, cfg.fps,
+                                                       safeEncodePxPerSec, maxFpsAtMaxRes)
+                : Foveator::AutoPeriphery(cfg.foveaSize, cfg.fps, maxFpsAtMaxRes);
+        const float chosenPeriphery = manualPeriphery ? reqPeriphery : autoPeriphery;
         cfg.foveaPeripheryRequested = std::isfinite(chosenPeriphery) ? chosenPeriphery : autoPeriphery;
-        const float periphery = std::isfinite(chosenPeriphery)
-                                    ? std::clamp(chosenPeriphery, rc::bounds::kFoveaPeripheryMin,
-                                                 rc::bounds::kFoveaPeripheryMax)
-                                    : rc::bounds::kFoveaPeripheryMin;
-        cfg.encodeScale = 1.0f;
-        cfg.foveaPeriphery = periphery;
-        cfg.foveatedEyeWidth = Foveator::EncodedSize(cfg.eyeWidth, cfg.foveaSize, periphery);
-        cfg.foveatedEyeHeight = Foveator::EncodedSize(cfg.eyeHeight, cfg.foveaSize, periphery);
-        codedEyeW = cfg.foveatedEyeWidth;
-        codedEyeH = cfg.foveatedEyeHeight;
+        if (!manualPeriphery && autoPeriphery >= 0.999f) {
+            // 80% / within-budget Auto path: skip Foveator::Squeeze so 1:1 is not re-squeezed
+            // and BuildAutoTuneInput::foveaOn accurately reports false. A 1:1 no-squeeze auto
+            // tier has no geometric fovea, so the QP-delta map is dropped too: keeping it would
+            // only impose the 32x32 CTU limit / AQ6 / per-frame map upload, and this mirrors
+            // the pcSsaaDownsample bypass below.
+            cfg.foveated = false;
+            cfg.foveaPeriphery = 1.0f;
+            cfg.foveatedEyeWidth = 0;
+            cfg.foveatedEyeHeight = 0;
+        } else if (manualPeriphery && std::isfinite(chosenPeriphery) && chosenPeriphery >= 0.999f) {
+            // Manual 1:1, symmetric to the auto branch: the user picked a full (near-top)
+            // periphery, so there is no squeeze to apply. Dropping the QP-delta map flag
+            // mirrors the auto 1:1 path; foveatedSqueeze / foveatedQp split stays r34.
+            cfg.foveated = false;
+            cfg.foveaPeriphery = 1.0f;
+            cfg.foveatedEyeWidth = 0;
+            cfg.foveatedEyeHeight = 0;
+        } else {
+            const float periphery = std::isfinite(chosenPeriphery)
+                                        ? std::clamp(chosenPeriphery, rc::bounds::kFoveaPeripheryMin,
+                                                     rc::bounds::kFoveaPeripheryMax)
+                                        : rc::bounds::kFoveaPeripheryMin;
+            // P1-2 known limitation: while geometric foveation squeeze is active,
+            // encodeScale stays locked to 1.0. Foveator::EncodedSize and the headset's
+            // foveated projection/reprojection assume the squeezed eye buffer is never
+            // additionally scaled; lifting the lock needs a cross-end projection change
+            // and real-device A/B verification, not a config-only edit.
+            // TODO(P1-2): derive foveated viewport matrices for encodeScale != 1.0 across
+            // both ends and re-enable user encodeScalePct in geometric foveation mode.
+            cfg.encodeScale = 1.0f;
+            cfg.foveaPeriphery = periphery;
+            cfg.foveatedEyeWidth = Foveator::EncodedSize(cfg.eyeWidth, cfg.foveaSize, periphery);
+            cfg.foveatedEyeHeight = Foveator::EncodedSize(cfg.eyeHeight, cfg.foveaSize, periphery);
+            codedEyeW = cfg.foveatedEyeWidth;
+            codedEyeH = cfg.foveatedEyeHeight;
+        }
     }
     // (a scaled frame cannot carry foveation: the sizes above already hold the plain
     // scaled size and foveatedEyeWidth/Height stay 0 - vr_stream.cpp's else branch.
@@ -245,15 +343,21 @@ inline VrStreamBuild BuildVrStreamConfig(const Settings& pc, const ClientStreamS
 inline VrStreamBuild BuildVrStreamConfigGuarded(const Settings& pc, const ClientStreamSettings& st,
                                                 rc::VideoCodec codec, bool slowPath, bool match, int autoscalePct,
                                                 uint32_t eyeWidth, uint32_t eyeHeight, float fps,
-                                                const EncoderCaps& enc, const ClientCaps& dec) {
+                                                const EncoderCaps& enc, const ClientCaps& dec,
+                                                bool externalEyesActive = false,
+                                                uint64_t safeEncodePxPerSec = 0) {
+    const bool allowMultiSlice =
+        dec.decoderStack != rc::DecoderStack::LegacyOmx && !(dec.androidSdk > 0 && dec.androidSdk <= 29);
+    const bool rpiActive = ResolveRpiActive(enc, dec, codec);
     VrStreamBuild out = BuildVrStreamConfig(pc, st, codec, slowPath, match, autoscalePct, eyeWidth, eyeHeight, fps,
-                                            dec.maxFpsAtMaxRes);
+                                            dec.maxFpsAtMaxRes, externalEyesActive, safeEncodePxPerSec, rpiActive, allowMultiSlice);
     if (out.cfg.codec == rc::VideoCodec::HEVC && (!enc.hevc10 || !dec.hevc10)) out.cfg.tenBit = false;
     else if (out.cfg.codec == rc::VideoCodec::AV1 && (!enc.av110 || !dec.av110)) out.cfg.tenBit = false;
     const uint64_t fullWidth64 = uint64_t(out.codedEyeWidth) * 2;  // the side-by-side frame the encoder is asked for
     if (out.cfg.codec == rc::VideoCodec::H264 && fullWidth64 > 4096 && enc.hevc && dec.hevc) {
         out = BuildVrStreamConfig(pc, st, rc::VideoCodec::HEVC, slowPath, match, autoscalePct, eyeWidth, eyeHeight, fps,
-                                  dec.maxFpsAtMaxRes);
+                                  dec.maxFpsAtMaxRes, externalEyesActive, safeEncodePxPerSec,
+                                  ResolveRpiActive(enc, dec, rc::VideoCodec::HEVC), allowMultiSlice);
         if (!enc.hevc10 || !dec.hevc10) out.cfg.tenBit = false;
         out.h264WidthFallback = true;
         out.h264RejectedWidth =
@@ -350,12 +454,15 @@ inline DesktopStreamConfig BuildDesktopStreamConfig(const Settings& pc, const Cl
 //     at 1 or 2 - the climb would then step up from 0 and the cut would land on a
 //     rung the stream is not at.
 inline rc::AutoTuneInput BuildAutoTuneInput(const Settings& pc, const ClientStreamSettings& st,
-                                             const VrStreamConfig& built) {
+                                             const VrStreamConfig& built,
+                                             bool externalEyesActive = false) {
     rc::AutoTuneInput in;
     in.cbrOn = rcs::QualityProfileCbr(pc.qualityProfileCbr);
     const bool squeeze = built.foveatedEyeWidth > 0 && built.foveatedEyeHeight > 0;
     in.foveaOn = squeeze;
-    in.foveaPossible = st.gazeFoveation && !pc.externalEyeTracking;
+    // Effective eye availability is live: built-in headset eyes, or external eyes only when
+    // externalEyeTracking is allowed AND external gaze is currently live (externalEyesActive).
+    in.foveaPossible = st.gazeFoveation && (st.eyesTracked || (pc.externalEyeTracking && externalEyesActive));
     // A84b §3 above: `pc` is the EFFECTIVE snapshot (see ClientSession::RunAutoTune),
     // so this is the rung the live streams are built at - the only thing auto may move.
     in.profileId = pc.streamProfile;

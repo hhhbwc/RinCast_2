@@ -43,6 +43,34 @@
 #include <thread>
 #include <vector>
 
+// ---------------------------------------------------------------------------
+// ROUND15 seam, part 1 of 2: parse net/stream_server.h with `private` mapped to
+// `public` so the nonce test below can drive StreamServer::HandleHello (the
+// Hello nonce-length rejection) directly. It has to happen HERE: the project
+// includes below pull stream_server.h in cleanly (stream/stream_config.h ->
+// session/client_session.h -> net/stream_server.h), and #pragma once would skip
+// any later hacked include. stream_server.h's own include closure is parsed
+// cleanly first, so the access hack applies to stream_server.h alone - no STL,
+// no nlohmann::json and no other project header is ever parsed with `private`
+// redefined. No other TU of this binary sees StreamServer, so there is no
+// layout/ODR hazard inside this executable; the production TU itself plus its
+// link-only stubs follow at the end of the include block (part 2 of 2).
+#include <condition_variable>
+#include <deque>
+#include <exception>
+#include <functional>
+#include <shared_mutex>
+#include <utility>
+
+#include "rc/crypto.h"
+#include "rc/socket.h"
+#include "util.h"
+#include "net/teardown_queue.h"
+
+#define private public
+#include "net/stream_server.h"
+#undef private
+
 #include "encode/color_convert.h"
 #include "encode/encode_time_budget.h"
 #include "encode/encoder.h"
@@ -59,7 +87,9 @@
 #include "vr/steamvr.h"
 #include "vr/face_share.h"
 #include "vr/osc_eye_receiver.h"
+#include "osc_eye_hotplug_tests.h"
 #include "gpu.h"
+#include "https_url.h"
 #include "nlohmann/json.hpp"
 #include "rc/audio_codec.h"
 #include "rc/connection.h"
@@ -81,7 +111,9 @@
 #include "stream/vr_diag_math.h"
 #include "stream/vr_device_gate.h"
 #include "util.h"
+#include "util_log_filter.h"  // the three log-detail tiers behind Settings::logLevel
 #include "vr/vr_bridge_host.h"
+#include "vr/playspace_hotkey.h"
 #include "vr_bridge.h"
 #include "layer_reproj.h"
 #include "driver_timing.h"
@@ -90,6 +122,50 @@
 #include "stream/desktop_stream.h"
 
 using Microsoft::WRL::ComPtr;
+
+// ---------------------------------------------------------------------------
+// ROUND15 seam, part 2 of 2 (the access seam sits at the top of this file,
+// before the first project include): the Hello nonce-length rejection lives in
+// StreamServer's private HandleHello (pc/streamer/src/net/stream_server.cpp), a
+// TU this target does not compile. To make the test below exercise the real
+// production line - and fail when anyone loosens the 64-byte bound - that TU is
+// compiled into this binary here, with link-only stubs for the symbols it
+// references whose .cpp files belong to the streamer executable alone (App,
+// ClientSession, ImeWatcher::Stop). None of the stub bodies ever runs in these
+// tests: HandleHello is driven directly on a never-started server, whose socket
+// is unbound (SendTo on it simply returns false), and every path the tests take
+// returns before a session or an App call.
+#include "net/stream_server.cpp"  // NOLINT: the real production TU, see the note above
+
+namespace rcs {
+
+// Link-only stubs (see the ROUND15 seam note above). The nonce tests never
+// reach any of these bodies; they only satisfy the linker for the parts of
+// stream_server.cpp that this target does not build.
+App& App::Get() {
+    // Never constructed, never destroyed, never dereferenced by these tests.
+    alignas(App) static unsigned char storage[sizeof(App)];
+    return reinterpret_cast<App&>(storage);
+}
+std::string App::Version() const { return "0.0.0-streamer-tests"; }
+void App::OnSessionStarted(ClientSession*) {}
+void App::OnSessionEnded(ClientSession*, const std::string&) {}
+
+ClientSession::ClientSession(std::unique_ptr<rc::Connection>, const HelloInfo&, std::string,
+                             std::vector<uint8_t>, bool, bool, std::shared_ptr<rc::UdpSocket>) {}
+ClientSession::~ClientSession() {}
+void ClientSession::Start() {}
+void ClientSession::Close(const std::string&) {}
+void ClientSession::HandleDatagram(const uint8_t*, size_t, const rc::NetAddress&) {}
+void ClientSession::Tick(int64_t) {}
+
+// ~ImeWatcher (inline in input/ime_state.h) calls Stop(); ime_state.cpp is not
+// in this target. Only reached through ~ClientSession, which never runs here.
+namespace input {
+void ImeWatcher::Stop() {}
+}  // namespace input
+
+}  // namespace rcs
 
 namespace {
 
@@ -362,6 +438,194 @@ void TestHmdLogTextHelpers() {
         CHECK(!rc::SanitizeHmdLogRunId(run));
     }
     std::printf("hmd log text: ASCII/UTF-8 cleaning, boundary, run-id sanitize ok\n");
+}
+
+// The PC's three log-detail tiers (Settings::logLevel) and the filter the headset-log
+// relay runs through. Pure functions in util_log_filter.h - no log file, no session and
+// no settings store, which is the reason the tier logic lives in a header instead of
+// inside FileLogSink where nothing offline can reach it.
+void TestLogVerbosityFilter() {
+    using namespace rcs::logfilter;
+    // The tiers and their thresholds. An out-of-range value clamps instead of falling
+    // through to a threshold nobody chose.
+    CHECK(ClampDetail(-1) == kDetailMinimal && ClampDetail(1) == kDetailStandard &&
+          ClampDetail(7) == kDetailFull);
+    CHECK(Threshold(-5) == rc::LogLevel::Warn);
+    CHECK(Threshold(kDetailMinimal) == rc::LogLevel::Warn);
+    CHECK(Threshold(kDetailStandard) == rc::LogLevel::Info);
+    CHECK(Threshold(kDetailFull) == rc::LogLevel::Debug);
+    CHECK(Threshold(9) == rc::LogLevel::Debug);
+
+    // ---- the PC's own lines ---------------------------------------------------
+    // Minimal keeps warnings and errors and drops the per-second telemetry...
+    CHECK(KeepsOwnLine(kDetailMinimal, rc::LogLevel::Error, "VR bridge failed to start"));
+    CHECK(KeepsOwnLine(kDetailMinimal, rc::LogLevel::Warn, "Failed to roll back a setting"));
+    CHECK(!KeepsOwnLine(kDetailMinimal, rc::LogLevel::Info, "rc diag 1s: game 90/s enc 90/s"));
+    CHECK(!KeepsOwnLine(kDetailMinimal, rc::LogLevel::Debug, "Stream 0 throughput: 12.3 Mbps"));
+    // ...but the skeleton of a session survives it, matched by prefix.
+    for (const char* milestone : {"RinCast Streamer 2.3.0 (abc1234) starting on Windows 11",
+                                  "RinCast Streamer stopped",
+                                  "Stream server listening on UDP 9119",
+                                  "VR bridge ready on RinCastVRBridge.v1",
+                                  "GPU: NVIDIA GeForce RTX 4090 (vendor=0x10DE, luid=0)",
+                                  "Headset PICO 4 (PICOA8110) connected from 192.168.1.20",
+                                  "Headset initial settings: codec=hevc tenBit=0",
+                                  "Session with PICO 4 closed (disconnected_by_pc)",
+                                  "Input route for this headset: desktop input allowed",
+                                  "Capturing DISPLAY1 (2560x1440)",
+                                  "Desktop monitor 0 (DISPLAY1): 2560x1440 rot=0",
+                                  "Desktop: stopped 1 monitor stream(s)",
+                                  "Streaming audio from RinCast Speaker (pinned=1)",
+                                  "Audio: restored the Windows default devices",
+                                  "VR stream: device tune pico4 (balanced): maxFrameKb 900",
+                                  "VR encoder active: backend=nvenc codec=hevc",
+                                  "VR state: idle -> running (raw=running, producer=steamvr)",
+                                  "VR: first frame from SteamVR (2416x2416, format 10)",
+                                  "VR: frames are reaching the headset",
+                                  "NVENC P4 2416x2416 @90 fps, ceiling 100000 kbps",
+                                  "AMF h264 1920x1080 @60 fps, 40000 kbps",
+                                  "MediaFoundation hevc 1920x1080 @60 fps, 40000 kbps",
+                                  "SteamVR: starting with RinCast's driver forced",
+                                  "Launching Half-Life: Alyx",
+                                  "PC setting changed: logLevel = 1 -> 0",
+                                  "Settings batch: rebuilt vr=1 desktop=1"})
+        CHECK(KeepsOwnLine(kDetailMinimal, rc::LogLevel::Info, milestone));
+    // A prefix has to anchor at the start of the line, and the whitelist only ever
+    // rescues Info: a Debug line that happens to begin with one is still Debug.
+    CHECK(!KeepsOwnLine(kDetailMinimal, rc::LogLevel::Info, "slow-frames seq=1 RinCast Streamer"));
+    CHECK(!KeepsOwnLine(kDetailMinimal, rc::LogLevel::Debug, "RinCast Streamer starting"));
+    // Standard needs no whitelist - everything from Info up passes - and Full keeps the
+    // Debug telemetry the other two tiers drop.
+    CHECK(KeepsOwnLine(kDetailStandard, rc::LogLevel::Info, "rc diag 1s: game 90/s enc 90/s"));
+    CHECK(!KeepsOwnLine(kDetailStandard, rc::LogLevel::Debug, "rc diag 1s lost: drops 0"));
+    CHECK(KeepsOwnLine(kDetailFull, rc::LogLevel::Debug, "rc diag 1s lost: drops 0"));
+    CHECK(KeepsOwnLine(kDetailFull, rc::LogLevel::Debug, "anything at all"));
+
+    // ---- the relayed headset log (rc::msg::kHmdLog) ---------------------------
+    const std::string d = "[2026-12-28 01:02:03.456] [D] rc vr rx 1s: 12.3 Mbps in\n";
+    const std::string i = "[2026-12-28 01:02:03.457] [I] VR state sync: idle -> running\n";
+    const std::string w = "[2026-12-28 01:02:03.458] [W] Tier 2 failed, falling back\n";
+    const std::string e = "[2026-12-28 01:02:03.459] [E] decoder rejected the frame\n";
+    const std::string banner = "=== RinCast headset log started 2026-12-28 01:02:03.400 ===\n";
+    const std::string cut = "[... truncated earlier 4096 bytes of previous headset log ...]\n";
+    CHECK(HmdLineTag(d) == 'D' && HmdLineTag(i) == 'I' && HmdLineTag(w) == 'W' && HmdLineTag(e) == 'E');
+    // No stamp, no tag: the run banners and an unstamped line are kept by every tier.
+    CHECK(HmdLineTag(banner) == 0 && HmdLineTag(cut) == 0 && HmdLineTag("a bare trace line\n") == 0);
+    CHECK(IsHmdRunEvidence(banner) && IsHmdRunEvidence(cut) && !IsHmdRunEvidence(d));
+    // A message that itself contains "] [D] " is not a Debug line: the tag is the SECOND
+    // bracketed token of the line, never a later one.
+    CHECK(HmdLineTag("[2026-12-28 01:02:03.460] [I] quoted \"] [D] \" inside\n") == 'I');
+
+    std::string carry;
+    // Full keeps every byte and never holds a tail back.
+    CHECK(FilterHmdLogChunk(d + i + w + e, kDetailFull, carry, false) == d + i + w + e);
+    CHECK(carry.empty());
+    carry.clear();
+    CHECK(FilterHmdLogChunk(d + i + w + e, kDetailStandard, carry, false) == i + w + e);
+    CHECK(carry.empty());
+    carry.clear();
+    CHECK(FilterHmdLogChunk(d + i + w + e, kDetailMinimal, carry, false) == w + e);
+    CHECK(carry.empty());
+    // The run banners and an unstamped line survive even Minimal: they say whether the
+    // run is whole, which is the point of relaying the headset's log at all.
+    carry.clear();
+    CHECK(FilterHmdLogChunk(banner + d + cut + i + w, kDetailMinimal, carry, false) == banner + cut + w);
+    CHECK(carry.empty());
+    carry.clear();
+    CHECK(FilterHmdLogChunk("a stack trace line with no stamp\n" + d, kDetailMinimal, carry, false) ==
+          "a stack trace line with no stamp\n");
+
+    // The headset cuts its chunks on a UTF-8 CHARACTER boundary (rc::HmdLogBoundary),
+    // not on a newline, so a line routinely arrives in two pieces. Judging the second
+    // piece on its own would read it as unstamped and keep it - this split is exactly
+    // that case, cut between the '[' and the 'I' of the level tag.
+    const std::string tailPiece = "I] VR state sync: idle -> running\n";
+    CHECK(HmdLineTag(tailPiece) == 0);
+    CHECK(HmdLineKept(tailPiece, kDetailMinimal));  // what a filter without a carry would write
+    carry.clear();
+    const std::string both = d + i;
+    const size_t split = d.size() + 27;  // inside i, between its '[' and its 'I'
+    CHECK(i.substr(27) == tailPiece);
+    // First piece: the Debug line is judged and dropped, the unfinished Info line is held.
+    CHECK(FilterHmdLogChunk(both.substr(0, split), kDetailMinimal, carry, false).empty());
+    CHECK(carry == i.substr(0, 27));
+    // Second piece: joined back up it IS an Info line, so Minimal drops it too.
+    CHECK(FilterHmdLogChunk(both.substr(split), kDetailMinimal, carry, false).empty());
+    CHECK(carry.empty());
+    // A Warn split the same way still reaches the file, whole and in order.
+    carry.clear();
+    CHECK(FilterHmdLogChunk(w.substr(0, 12), kDetailMinimal, carry, false).empty());
+    CHECK(carry == "[2026-12-28 ");
+    CHECK(FilterHmdLogChunk(w.substr(12), kDetailMinimal, carry, false) == w);
+    CHECK(carry.empty());
+    // A chunk with no newline at all is held whole up to kMaxHmdCarryBytes; past that
+    // bound the head is classified once and an in-band sentinel tracks keep/drop until '\n'.
+    carry.clear();
+    const std::string huge(kMaxHmdCarryBytes + 1, 'x');
+    CHECK(FilterHmdLogChunk(huge, kDetailMinimal, carry, false) == std::string(kMaxHmdCarryBytes, 'x'));
+    CHECK(carry == kCarryKeepLine);
+    CHECK(FilterHmdLogChunk("y\n", kDetailMinimal, carry, false) == "y\n");
+    CHECK(carry.empty());
+    // `last` (the message's "final") judges the tail instead of holding it, so a run
+    // that ends mid-line still writes what arrived.
+    carry.clear();
+    CHECK(FilterHmdLogChunk(w.substr(0, 20), kDetailMinimal, carry, false).empty());
+    CHECK(!carry.empty());
+    CHECK(FilterHmdLogChunk(w.substr(20), kDetailMinimal, carry, true) == w);
+    CHECK(carry.empty());
+    // Valid split Warn/Error line with NO trailing newline and last == true must be KEPT.
+    carry.clear();
+    const std::string wNoNl = "[2026-12-28 01:02:03.456] [W] trailing warning without newline";
+    CHECK(FilterHmdLogChunk(wNoNl.substr(0, 20), kDetailMinimal, carry, false).empty());
+    CHECK(FilterHmdLogChunk(wNoNl.substr(20), kDetailMinimal, carry, true) == wNoNl);
+    CHECK(carry.empty());
+    carry.clear();
+    const std::string eNoNl = "[2026-12-28 01:02:03.456] [E] trailing error without newline";
+    CHECK(FilterHmdLogChunk(eNoNl.substr(0, 15), kDetailMinimal, carry, false).empty());
+    CHECK(FilterHmdLogChunk(eNoNl.substr(15), kDetailMinimal, carry, true) == eNoNl);
+    CHECK(carry.empty());
+    // Debug overflow at Minimal emits "" across both chunks and clears carry at '\n'.
+    carry.clear();
+    const std::string dbgPrefix = "[2026-12-28 01:02:03.456] [D] ";
+    const std::string dbgTail(kMaxHmdCarryBytes, 'z');
+    CHECK(FilterHmdLogChunk(dbgPrefix + dbgTail, kDetailMinimal, carry, false).empty());
+    CHECK(carry == kCarryDropLine);
+    CHECK(FilterHmdLogChunk("tail\n", kDetailMinimal, carry, false).empty());
+    CHECK(carry.empty());
+    // Warn overflow keeps a UTF-8-safe truncated prefix (straddling 2-byte 'é' is backed up).
+    carry.clear();
+    const std::string warnPrefix = "[2026-12-28 01:02:03.456] [W] ";
+    const std::string warnPad(kMaxHmdCarryBytes - warnPrefix.size() - 1, 'w');
+    const std::string warnHuge = warnPrefix + warnPad + "\xc3\xa9" + "more";
+    const std::string warnOut = FilterHmdLogChunk(warnHuge, kDetailMinimal, carry, false);
+    CHECK(warnOut == warnPrefix + warnPad);
+    CHECK(warnOut.size() == kMaxHmdCarryBytes - 1);
+    CHECK(carry == kCarryKeepLine);
+    CHECK(FilterHmdLogChunk("tail\n", kDetailMinimal, carry, false) == "tail\n");
+    CHECK(carry.empty());
+    // Trailing remainder past kMaxHmdCarryBytes after a newline must also enforce the bound.
+    carry.clear();
+    const std::string nlOverflow = "\n" + std::string(100000, 'z');
+    const std::string nlOut = FilterHmdLogChunk(nlOverflow, kDetailMinimal, carry, false);
+    CHECK(nlOut == "\n" + std::string(kMaxHmdCarryBytes, 'z'));
+    CHECK(carry.size() <= kMaxHmdCarryBytes);
+    CHECK(carry == kCarryKeepLine);
+    CHECK(FilterHmdLogChunk("end\n", kDetailMinimal, carry, false) == "end\n");
+    CHECK(carry.empty());
+    // Keep-mode sentinel carried into a >64 KB continuation chunk with no newline: the emitted
+    // prefix stays within the per-line carry bound, UTF-8-safe, and the sentinel persists until '\n'.
+    carry.clear();
+    CHECK(FilterHmdLogChunk(warnHuge, kDetailMinimal, carry, false).size() <= kMaxHmdCarryBytes);
+    CHECK(carry == kCarryKeepLine);
+    const std::string contHead(kMaxHmdCarryBytes - 1, 'q');
+    const std::string contChunk = contHead + "\xc3\xa9" + "tail";  // 2-byte 'é' straddles the bound
+    const std::string contOut = FilterHmdLogChunk(contChunk, kDetailMinimal, carry, false);
+    CHECK(contOut.size() == kMaxHmdCarryBytes - 1);  // backed off before the lead byte of 'é'
+    CHECK(contOut == contHead);
+    CHECK(carry == kCarryKeepLine);
+    CHECK(FilterHmdLogChunk("end\n", kDetailMinimal, carry, false) == "end\n");
+    CHECK(carry.empty());
+    std::printf("log detail: tier thresholds, milestone whitelist, hmd relay filter + carry ok\n");
 }
 
 void TestPcSettingsLogPrivacyAndDiff() {
@@ -1169,6 +1433,11 @@ void TestClassifyAcquireAbandoned() {
     CHECK(firstBlocked == 0 && drops == 0);
     CHECK(!rcs::NoteVrEncoderGateTimeout(24 * kSec, firstBlocked, lastTrigger, drops, &blockedMs));
     CHECK(rcs::NoteVrEncoderGateTimeout(27 * kSec, firstBlocked, lastTrigger, drops, &blockedMs));
+    // A clock that steps backwards after a trigger must not suppress the next self-heal forever.
+    int64_t rbFirst = 10 * kSec, rbLast = 27 * kSec, rbBlockedMs = 0;
+    uint32_t rbDrops = 0;
+    CHECK(rcs::NoteVrEncoderGateTimeout(14 * kSec, rbFirst, rbLast, rbDrops, &rbBlockedMs));
+    CHECK(rbLast == 14 * kSec);
     std::printf("keyed mutex abandoned classification, reading-slot release, and gate self-heal: ok\n");
 }
 
@@ -1461,6 +1730,22 @@ void TestVrDiagMath() {
         rcs::SampleHeadMotion(motion, true, walked, stillOri, reportedLin, zero, 1'210'000'000);
     CHECK(reported.linKnown);
     CHECK(reported.linCmS > 99.f && reported.linCmS < 101.f);
+    // A tracking loss breaks the baseline: the first pose after it is not a movement measurement.
+    const float walkedFar[3] = {0.f, 1.75f, -1.20f};
+    rcs::HeadMotionSample lost =
+        rcs::SampleHeadMotion(motion, false, walkedFar, stillOri, zero, zero, 1'220'000'000);
+    CHECK(!lost.valid && !motion.havePrev);
+    rcs::HeadMotionSample afterLoss =
+        rcs::SampleHeadMotion(motion, true, walkedFar, stillOri, zero, zero, 1'230'000'000);
+    CHECK(afterLoss.valid && afterLoss.moveCm == 0.f && !afterLoss.linKnown);
+    // A NaN sample is rejected and must not poison the baseline for later frames.
+    const float nanPos[3] = {0.f, std::numeric_limits<float>::quiet_NaN(), 0.f};
+    rcs::HeadMotionSample poisonedMotion =
+        rcs::SampleHeadMotion(motion, true, nanPos, stillOri, zero, zero, 1'240'000'000);
+    CHECK(!poisonedMotion.valid && !motion.havePrev);
+    rcs::HeadMotionSample afterPoison =
+        rcs::SampleHeadMotion(motion, true, walkedFar, stillOri, zero, zero, 1'250'000'000);
+    CHECK(afterPoison.valid && afterPoison.moveCm == 0.f);
     std::printf("streamer vr_diag_math (ring wrap, 64-bit ns, bounded count, head motion): ok\n");
 }
 
@@ -3241,11 +3526,25 @@ void TestOscEyeReceiverAndSettings() {
         externalEyes.externalEyeTracking = true;
         auto externalInput = rcs::BuildAutoTuneInput(externalEyes, st, {});
         CHECK(!externalInput.foveaOn);
-        CHECK(!externalInput.foveaPossible);
+        // Track C: foveaPossible follows live effectiveEyesTracked (eyesTracked defaults true),
+        // not the static externalEyeTracking checkbox.
+        CHECK(externalInput.foveaPossible);
 
         rcs::Settings headsetEyes;
         auto headsetInput = rcs::BuildAutoTuneInput(headsetEyes, st, {});
         CHECK(headsetInput.foveaPossible);
+
+        // Live externalEyesActive 4th-arg truth table.
+        {
+            rcs::ClientStreamSettings stNoBuiltin = st;
+            stNoBuiltin.eyesTracked = false;
+            CHECK(!rcs::BuildAutoTuneInput(externalEyes, stNoBuiltin, {}, false).foveaPossible);
+            CHECK(rcs::BuildAutoTuneInput(externalEyes, stNoBuiltin, {}, true).foveaPossible);
+            CHECK(!rcs::BuildAutoTuneInput(headsetEyes, stNoBuiltin, {}, true).foveaPossible);
+            rcs::ClientStreamSettings stNoFovea = stNoBuiltin;
+            stNoFovea.gazeFoveation = false;
+            CHECK(!rcs::BuildAutoTuneInput(externalEyes, stNoFovea, {}, true).foveaPossible);
+        }
     }
 
     // 2. OSC 1.0 coordinate conversion + invertX/Y
@@ -3385,65 +3684,102 @@ void TestOscEyeReceiverAndSettings() {
             CHECK(og.gaze[0][0] > 0.05f);  // yaw adjusted to +6.0 deg -> gaze[0][0] > 0
         }
 
-        // 5. OscSubscribeScheduler state machine (fast retry, WSAECONNRESET floor, timeout, idle rebind)
+        // 5. OscSubscribeScheduler state machine (1.5s -> 2s capped backoff ladder,
+        //    3000 ms gaze timeout, WSAECONNRESET 1.5 s floor, idle ephemeral port rotation)
         {
             using rcs::OscSubscribeScheduler;
             constexpr int64_t ms = 1'000'000LL;
             constexpr int64_t sec = 1'000'000'000LL;
 
+            // Inactive resubscribe backoff ladder: 1.5s -> 2s -> 2s -> 2s (cap 2s, under the ~3s lease).
             OscSubscribeScheduler sched;
             CHECK(sched.ShouldSubscribe(10 * sec));
             sched.OnSubscribeSent(10 * sec);
-            CHECK(!sched.ShouldSubscribe(10 * sec + 199 * ms));
-            CHECK(sched.ShouldSubscribe(10 * sec + 200 * ms));
+            CHECK(!sched.ShouldSubscribe(10 * sec + 1500 * ms - 1));
+            CHECK(sched.ShouldSubscribe(10 * sec + 1500 * ms));
+            sched.OnSubscribeSent(10 * sec + 1500 * ms);
+            CHECK(!sched.ShouldSubscribe(10 * sec + 1500 * ms + 2000 * ms - 1));
+            CHECK(sched.ShouldSubscribe(10 * sec + 1500 * ms + 2000 * ms));
+            sched.OnSubscribeSent(10 * sec + 3500 * ms);
+            CHECK(!sched.ShouldSubscribe(10 * sec + 3500 * ms + 2000 * ms - 1));
+            CHECK(sched.ShouldSubscribe(10 * sec + 3500 * ms + 2000 * ms));
+            sched.OnSubscribeSent(10 * sec + 5500 * ms);
+            CHECK(!sched.ShouldSubscribe(10 * sec + 5500 * ms + 2 * sec - 1));
+            CHECK(sched.ShouldSubscribe(10 * sec + 5500 * ms + 2 * sec));
+            sched.OnSubscribeSent(10 * sec + 7500 * ms);
+            CHECK(!sched.ShouldSubscribe(10 * sec + 7500 * ms + 2 * sec - 1));  // capped at 2 s
+            CHECK(sched.ShouldSubscribe(10 * sec + 7500 * ms + 2 * sec));
 
-            // Immediate WSAECONNRESET after send must respect 200 ms floor (no busy-spin)
-            CHECK(!sched.OnConnReset(10 * sec + 1 * ms));
-            CHECK(!sched.ShouldSubscribe(10 * sec + 50 * ms));
-            CHECK(sched.ShouldSubscribe(10 * sec + 200 * ms));
+            // First valid packet activates, resets the ladder and stretches renewal to 1 s.
+            CHECK(sched.OnPacketReceived(10 * sec + 7500 * ms + 10 * ms));
+            CHECK(sched.active && sched.backoffStep == 0);
+            CHECK(!sched.OnPacketReceived(10 * sec + 7500 * ms + 26 * ms));
+            sched.OnSubscribeSent(12 * sec);
+            CHECK(!sched.ShouldSubscribe(12 * sec + 999 * ms));
+            CHECK(sched.ShouldSubscribe(13 * sec));
+            CHECK(sched.backoffStep == 0);  // active renewals do not advance the inactive ladder
+            CHECK(!sched.ShouldRebindSocket(14 * sec));
 
-            // First valid packet activates and stretches renewal to 1 s
-            sched.OnSubscribeSent(10 * sec + 200 * ms);
-            CHECK(sched.OnPacketReceived(10 * sec + 210 * ms));
-            CHECK(!sched.OnPacketReceived(10 * sec + 226 * ms));
-            CHECK(!sched.ShouldSubscribe(10 * sec + 900 * ms));
-            CHECK(sched.ShouldSubscribe(11 * sec + 200 * ms));
-            CHECK(!sched.ShouldRebindSocket(30 * sec));
-
-            // Active -> inactive timeout (> 500 ms) triggers immediate resubscribe
-            CHECK(!sched.OnTimeoutCheck(10 * sec + 726 * ms));
-            CHECK(sched.OnTimeoutCheck(10 * sec + 727 * ms));
+            // Active -> inactive timeout (strictly > kActiveTimeoutNs = 3000 ms): first retry +1.5 s.
+            const int64_t lastValid = 12 * sec + 10 * ms;
+            CHECK(!sched.OnPacketReceived(lastValid));
+            const int64_t timeoutBoundary = lastValid + OscSubscribeScheduler::kActiveTimeoutNs;
+            CHECK(!sched.OnTimeoutCheck(timeoutBoundary));
+            CHECK(sched.active);
+            CHECK(sched.OnTimeoutCheck(timeoutBoundary + 1 * ms));
             CHECK(!sched.active);
-            CHECK(sched.ShouldSubscribe(10 * sec + 727 * ms));
+            const int64_t expiredAt = timeoutBoundary + 1 * ms;
+            CHECK(!sched.ShouldSubscribe(expiredAt + 1500 * ms - 1));
+            CHECK(sched.ShouldSubscribe(expiredAt + 1500 * ms));
+            sched.OnSubscribeSent(expiredAt + 1500 * ms);
+            CHECK(!sched.ShouldSubscribe(expiredAt + 1500 * ms + 2000 * ms - 1));
+            CHECK(sched.ShouldSubscribe(expiredAt + 1500 * ms + 2000 * ms));
 
-            // WSAECONNRESET while active triggers immediate resubscribe when >= 200 ms after last send
+            // WSAECONNRESET: no retry sooner than lastSubscribe + 1.5 s (no busy-spin).
             sched.OnSubscribeSent(20 * sec);
             CHECK(sched.OnPacketReceived(20 * sec + 10 * ms));
             CHECK(sched.OnConnReset(20 * sec + 300 * ms));
             CHECK(!sched.active);
-            CHECK(sched.ShouldSubscribe(20 * sec + 300 * ms));
+            CHECK(!sched.ShouldSubscribe(20 * sec + 300 * ms));
+            CHECK(!sched.ShouldSubscribe(21 * sec + 500 * ms - 1));
+            CHECK(sched.ShouldSubscribe(21 * sec + 500 * ms));
 
-            // Prolonged idle (>= 15 s) triggers ephemeral port rebind and immediate subscribe
+            // Idle Subscribe port rotation: 60 s idle -> rebind; empty replies hold it off 60 s;
+            // two rebinds push the next window to 5 min; valid gaze resets waiting state.
             OscSubscribeScheduler idle;
             idle.OnSubscribeSent(100 * sec);
-            CHECK(!idle.ShouldRebindSocket(114 * sec + 999 * ms));
-            CHECK(idle.ShouldRebindSocket(115 * sec));
-            idle.OnSocketRebound(115 * sec);
-            CHECK(idle.ShouldSubscribe(115 * sec));
-            CHECK(!idle.ShouldRebindSocket(115 * sec));
-            CHECK(!idle.ShouldRebindSocket(129 * sec + 999 * ms));
-            CHECK(idle.ShouldRebindSocket(130 * sec));
+            CHECK(!idle.ShouldRebindSocket(100 * sec + OscSubscribeScheduler::kSocketRebindIdleNs - 1));
+            const int64_t reboundAt = 100 * sec + OscSubscribeScheduler::kSocketRebindIdleNs;
+            CHECK(idle.ShouldRebindSocket(reboundAt));
+            idle.OnSocketRebound(reboundAt);
+            CHECK(idle.ShouldSubscribe(reboundAt));
+            CHECK(!idle.ShouldRebindSocket(reboundAt));
+            CHECK(!idle.ShouldRebindSocket(reboundAt + OscSubscribeScheduler::kSocketRebindIdleNs - 1));
+            CHECK(idle.ShouldRebindSocket(reboundAt + OscSubscribeScheduler::kSocketRebindIdleNs));
 
-            // Active renewal uses 1 s interval and does not arm idle rebind; early connreset obeys 200 ms floor
-            OscSubscribeScheduler activeSched;
-            activeSched.OnSubscribeSent(50 * sec);
-            CHECK(activeSched.OnPacketReceived(50 * sec + 10 * ms));
-            activeSched.OnSubscribeSent(51 * sec);
-            CHECK(!activeSched.ShouldSubscribe(51 * sec + 999 * ms));
-            CHECK(activeSched.ShouldSubscribe(52 * sec));
-            CHECK(activeSched.OnConnReset(51 * sec + 50 * ms));
-            CHECK(!activeSched.ShouldSubscribe(51 * sec + 199 * ms));
-            CHECK(activeSched.ShouldSubscribe(51 * sec + 200 * ms));
+            OscSubscribeScheduler idleBackoff;
+            idleBackoff.OnSubscribeSent(200 * sec);
+            const int64_t emptyAt = 200 * sec + 5 * ms;
+            idleBackoff.OnEmptyPacketReceived(emptyAt);
+            CHECK(!idleBackoff.active);
+            CHECK(!idleBackoff.ShouldRebindSocket(200 * sec + OscSubscribeScheduler::kSocketRebindIdleNs));
+            CHECK(!idleBackoff.ShouldRebindSocket(emptyAt + OscSubscribeScheduler::kSocketRebindIdleNs - 1));
+            CHECK(idleBackoff.ShouldRebindSocket(emptyAt + OscSubscribeScheduler::kSocketRebindIdleNs));
+            idleBackoff.OnSocketRebound(300 * sec);
+            idleBackoff.OnSocketRebound(360 * sec);
+            CHECK(!idleBackoff.ShouldRebindSocket(360 * sec + OscSubscribeScheduler::kSocketRebindIdleNs));
+            CHECK(idleBackoff.ShouldRebindSocket(360 * sec + OscSubscribeScheduler::kMaxSocketRebindIdleNs));
+            CHECK(idleBackoff.OnPacketReceived(400 * sec));
+            CHECK(idleBackoff.waitingRebinds == 0 && idleBackoff.lastEmptyPacketNs == 0 &&
+                  idleBackoff.backoffStep == 0);
+
+            // P1-8 session pause reset: nextSubscribeNs cleared -> immediate subscribe on resume.
+            OscSubscribeScheduler paused;
+            paused.OnSubscribeSent(500 * sec);
+            paused.waitingRebinds = 2;
+            paused.ResetForSessionPause(501 * sec);
+            CHECK(paused.ShouldSubscribe(501 * sec));
+            CHECK(paused.waitingRebinds == 0 && paused.waitingSinceNs == 0 && !paused.active);
         }
 
         // Fused-only fallback when left/right valid bits are 0
@@ -3503,6 +3839,13 @@ void TestOscEyeReceiverAndSettings() {
         CHECK(updated && std::isfinite(g.gaze[0][0]) && g.gaze[0][0] > 0.2f && g.gaze[0][2] < -0.9f);
     }
     std::printf("streamer OSC eye receiver (OSC 1.0, #bundle, blink hold, malformed guards, port clamp): ok\n");
+}
+
+void TestOscEyeMultiSourceHotplug() {
+    // Phase 2 Track B: multi-source Subscribe + Listen WSAPoll worker, priority arbitration,
+    // per-source parser isolation, Listen hard isolation, WSAEADDRINUSE fixed-port recovery,
+    // backoff ladder 1.5s->2s (cap 2 s), 3000 ms timeout and P1-8 session pause.
+    CHECK(rcs_osc_hotplug_test::RunAll() == 0);
 }
 
 void TestPresetLatencyBudget() {
@@ -3594,6 +3937,28 @@ void TestMfEncoderBounds() {
         amfIn.bitrateKbps = 0u;
         const rcs::AmfRateParams ap = rcs::DeriveAmfParams(amfIn);
         CHECK(ap.frameRateNum == 60000u && ap.vbvBufferBytes >= 1000 && ap.targetBps == 0);
+
+        // RS-05 AMF capped VBR: peak stays the ceiling, average defaults to 100% of the
+        // ceiling, explicit vbrAveragePercent scales only targetBps (never peak or VBV),
+        // and CBR pins target == peak regardless of vbrAveragePercent.
+        rcs::EncoderConfig vbrCfg{};
+        vbrCfg.bitrateKbps = 50'000u;
+        vbrCfg.fps = 90.0f;
+        vbrCfg.cappedVbr = true;
+        const rcs::AmfRateParams vpDef = rcs::DeriveAmfParams(vbrCfg);
+        CHECK(vpDef.peakBps == 50'000'000LL && vpDef.targetBps == 50'000'000LL);
+        vbrCfg.vbrAveragePercent = 60u;
+        const rcs::AmfRateParams vpAvg = rcs::DeriveAmfParams(vbrCfg);
+        CHECK(vpAvg.peakBps == 50'000'000LL && vpAvg.targetBps == 30'000'000LL);
+        CHECK(vpAvg.vbvBufferBytes == vpDef.vbvBufferBytes);
+        vbrCfg.cappedVbr = false;
+        const rcs::AmfRateParams cpAvg = rcs::DeriveAmfParams(vbrCfg);
+        CHECK(cpAvg.targetBps == 50'000'000LL && cpAvg.peakBps == 50'000'000LL);
+        vbrCfg.cappedVbr = true;
+        vbrCfg.bitrateKbps = 99'000'000u;  // above the 4,000,000 kbps ceiling
+        vbrCfg.vbrAveragePercent = 250u;   // clamped defensively to 100%
+        const rcs::AmfRateParams vpClamp = rcs::DeriveAmfParams(vbrCfg);
+        CHECK(vpClamp.peakBps == 4'000'000'000LL && vpClamp.targetBps == 4'000'000'000LL);
 
         auto amf = rcs::CreateAmfEncoder();
         CHECK(amf != nullptr);
@@ -3741,6 +4106,61 @@ void TestInputQueueFreshness() {
     CHECK(!SasRequestFresh(1000, 3001));  // age == 2001: dropped
     CHECK(SasRequestFresh(5000, 4000));   // clock went backwards
     CHECK(!SasRequestFresh(1000, 10'000'000));
+
+    // SameReleaseInput: matches equivalent keyboard/mouse releases and distinguishes XBUTTON1/2.
+    {
+        INPUT x1{};
+        x1.type = INPUT_MOUSE;
+        x1.mi.dwFlags = MOUSEEVENTF_XUP;
+        x1.mi.mouseData = XBUTTON1;
+        INPUT x2 = x1;
+        x2.mi.mouseData = XBUTTON2;
+        CHECK(SameReleaseInput(key('A', false), key('A', false)));
+        CHECK(!SameReleaseInput(key('A', false), key('B', false)));
+        CHECK(!SameReleaseInput(key('A', true), key('A', false)));
+        CHECK(SameReleaseInput(mouseButton(MOUSEEVENTF_MIDDLEUP), mouseButton(MOUSEEVENTF_MIDDLEUP)));
+        CHECK(!SameReleaseInput(x1, x2));
+    }
+
+    // StripNonReleasesInQueue: keeps all releases in order while removing presses/moves/wheels.
+    {
+        std::deque<QueuedInputBatch> q;
+        q.push_back(QueuedInputBatch{{key('A', true), mouseButton(MOUSEEVENTF_LEFTDOWN)}, 1000});
+        q.push_back(QueuedInputBatch{{key('A', true), key('A', false), mouseButton(MOUSEEVENTF_MOVE)}, 1001});
+        q.push_back(QueuedInputBatch{{mouseButton(MOUSEEVENTF_MIDDLEUP)}, 1002});
+        const size_t stripped = StripNonReleasesInQueue(q);
+        CHECK(stripped == 4);
+        CHECK(q.size() == 2);
+        CHECK(q[0].inputs.size() == 1 && IsReleaseInput(q[0].inputs[0]) && q[0].inputs[0].type == INPUT_KEYBOARD);
+        CHECK(q[1].inputs.size() == 1 && (q[1].inputs[0].mi.dwFlags & MOUSEEVENTF_MIDDLEUP) != 0);
+    }
+
+    // StripMatchingQueuedDowns: removes only matching DOWN events so local UP beats async reconnect.
+    {
+        INPUT x1Down{};
+        x1Down.type = INPUT_MOUSE;
+        x1Down.mi.dwFlags = MOUSEEVENTF_XDOWN;
+        x1Down.mi.mouseData = XBUTTON1;
+        INPUT x2Down = x1Down;
+        x2Down.mi.mouseData = XBUTTON2;
+        INPUT x1Up{};
+        x1Up.type = INPUT_MOUSE;
+        x1Up.mi.dwFlags = MOUSEEVENTF_XUP;
+        x1Up.mi.mouseData = XBUTTON1;
+
+        std::deque<QueuedInputBatch> q;
+        q.push_back(QueuedInputBatch{{key('A', true), key('B', true), mouseButton(MOUSEEVENTF_MIDDLEDOWN)}, 1000});
+        q.push_back(QueuedInputBatch{{x1Down, x2Down}, 1001});
+        CHECK(StripMatchingQueuedDowns(q, key('A', false)) == 1);
+        CHECK(q[0].inputs.size() == 2);
+        CHECK(StripMatchingQueuedDowns(q, mouseButton(MOUSEEVENTF_MIDDLEUP)) == 1);
+        CHECK(q[0].inputs.size() == 1 && q[0].inputs[0].ki.wVk == 'B');
+        CHECK(StripMatchingQueuedDowns(q, x1Up) == 1);
+        CHECK(q[1].inputs.size() == 1 && q[1].inputs[0].mi.mouseData == XBUTTON2);
+        // Non-release input must be ignored cleanly.
+        CHECK(StripMatchingQueuedDowns(q, key('B', true)) == 0);
+        CHECK(q[0].inputs.size() == 1);
+    }
     std::printf("streamer input queue freshness (P1-2): stale batches, releases, SAS age ok\n");
 }
 
@@ -3800,6 +4220,12 @@ void TestPortMapperParsingGuards() {
     // Relative, root-relative, and absolute UPnP controlURLs.
     CHECK(rcs::ResolveUpnpControlUrl(descUrl, "/ctl/IPConn") == base + "/ctl/IPConn");
     CHECK(rcs::ResolveUpnpControlUrl(descUrl, "ctl/IPConn") == base + "/ctl/IPConn");
+    // RFC 3986 5.2.3/5.2.4: relative control paths resolve inside the description's directory.
+    CHECK(rcs::ResolveUpnpControlUrl(base + "/igd/rootDesc.xml", "ctl/IPConn") == base + "/igd/ctl/IPConn");
+    CHECK(rcs::ResolveUpnpControlUrl(base + "/igd/rootDesc.xml?x=1", "ctl/IPConn") == base + "/igd/ctl/IPConn");
+    CHECK(rcs::ResolveUpnpControlUrl(base + "/igd/desc/rootDesc.xml", "../ctl/IPConn") == base + "/igd/ctl/IPConn");
+    CHECK(rcs::ResolveUpnpControlUrl(base + "/igd/rootDesc.xml", "./ctl/IPConn") == base + "/igd/ctl/IPConn");
+    CHECK(rcs::ResolveUpnpControlUrl(base + "/rootDesc.xml", "//evil/ctl").empty());
     const std::string absHttps = std::string("https") + "://router.invalid/ctl";
     CHECK(rcs::ResolveUpnpControlUrl(descUrl, " " + absHttps + " ") == absHttps);
 
@@ -4281,6 +4707,13 @@ void TestStreamerSettingsAndAtomicWriteHardening() {
         CHECK(s.cloudUrl == "https://rincast.com");
         CHECK(s.codec == "auto");
         CHECK(s.openxrRuntime == "steamvr");
+        {
+            // Both noise keys present: the canonical strength wins and the legacy level follows it.
+            rcs::Settings noise;
+            noise.FromJson({{"micNoiseStrength", 0.9f}, {"micNoiseSuppression", 0}});
+            CHECK(std::fabs(noise.micNoiseStrength - 0.9f) < 1e-4f);
+            CHECK(noise.micNoiseSuppression == rc::bounds::NoiseStrengthToLegacyLevel(0.9f));
+        }
 
         // Pre-existing NaN in float field must be normalized on sanitize/reload pass.
         s.externalEyeOffsetX = std::numeric_limits<float>::quiet_NaN();
@@ -4513,6 +4946,7 @@ void TestNamedPipeRestartRotationStress() {
                 serverReceived.fetch_add(1, std::memory_order_relaxed);
             }
             serverOk.store(serverReceived.load() == 100, std::memory_order_relaxed);
+            if (serverOk.load()) FlushFileBuffers(serverPipe);
             DisconnectNamedPipe(serverPipe);
             CloseHandle(serverPipe);
         });
@@ -4615,6 +5049,7 @@ void TestExtremeGpuNvencAndLeakSoak() {
                         if (!WriteFile(sp, &msg, sizeof(msg), &wr, nullptr) || wr != sizeof(msg)) break;
                     }
                 }
+                FlushFileBuffers(sp);
                 DisconnectNamedPipe(sp);
                 CloseHandle(sp);
             });
@@ -4884,9 +5319,13 @@ void TestCrossGpuEncoderDisplayCompatibility() {
             const uint8_t b3 = row[3 * 4];
             ctx->Unmap(staging.Get(), 0);
             CHECK(b0 == 0);
-            CHECK(b1 > 150 && b1 < 210);
-            CHECK(b2 > b1 && b2 < 245);
-            CHECK(b3 > b2 && b3 < 255);
+            // Knee 0.8 / 0.2 shoulder (gpu.cpp ApplySdrShoulder, pq10_tonemap.h HdrNormalizeTonemapToSrgb):
+            // scRGB 1.0 -> 0.9 linear -> sRGB ~0.9547 (byte 243); 3.0 -> 0.9833 -> byte 253; 12.5 -> 0.9966 -> byte 255.
+            // Regression note: the old Reinhard 1/(1+x) crushed the 1.0 SDR white to 0.5 linear (~byte 187).
+            const int expB1 = 243, expB2 = 253, expB3 = 255;
+            CHECK(std::abs(b1 - expB1) <= 2);
+            CHECK(std::abs(b2 - expB2) <= 2 && b2 > b1);
+            CHECK(b3 == expB3 && b3 >= b2);
         }
 
         // ColorConverter HDR float -> NV12 + 1366x768 odd-half-width conversion
@@ -4912,8 +5351,10 @@ void TestCrossGpuEncoderDisplayCompatibility() {
         const auto zeroOut = rcs::Pq10ToSdrSrgb({0.0f, 0.0f, 0.0f}, 1.0f);
         CHECK(zeroOut.r == 0.0f && zeroOut.g == 0.0f && zeroOut.b == 0.0f);
 
-        // Windows SDR white levels 80 / 200 / 240 nits (1.0 / 2.5 / 3.0x) all map to Reinhard(1.0)=0.5 -> sRGB ~0.7354.
-        const float whiteSrgb = 1.055f * std::pow(0.5f, 1.0f / 2.4f) - 0.055f;
+        // Windows SDR white levels 80 / 200 / 240 nits (1.0 / 2.5 / 3.0x) all normalize to 1.0.
+        // Knee 0.8 / 0.2 shoulder rolls 1.0 off to 0.9 linear (NOT the old Reinhard 0.5); OETF(0.9) ~= 0.9547 (byte 243).
+        const float shoulderWhite = 0.9f;  // ApplySdrShoulder(1.0): d=0.2 -> 0.8 + 0.2*0.2/(0.2+0.2) = 0.9
+        const float whiteSrgb = 1.055f * std::pow(shoulderWhite, 1.0f / 2.4f) - 0.055f;
         struct WhiteCase {
             float nits;
             float mult;
@@ -4930,7 +5371,9 @@ void TestCrossGpuEncoderDisplayCompatibility() {
         // BT.2020 pure red at 240 nits boosts R via 2020->709 matrix and clamps negative G/B to 0.
         const float pq240 = rcs::Pq10NitsToPq(240.0f);
         const auto red2020 = rcs::Pq10ToSdrSrgb({pq240, 0.0f, 0.0f}, 3.0f);
-        CHECK(red2020.r > whiteSrgb + 0.05f && red2020.g == 0.0f && red2020.b == 0.0f);
+        // Under the shoulder roll-off the BT.2020 red lands ~0.9832 (byte 251), still above the neutral
+        // 240-nit white (~0.9547); G/B stay clamped to 0.
+        CHECK(red2020.r > whiteSrgb && red2020.r > 0.97f && red2020.g == 0.0f && red2020.b == 0.0f);
 
         // 1000 / 4000 / 10000 nits remain strictly monotonic and finite below 1.0.
         const float pq1k = rcs::Pq10NitsToPq(1000.0f);
@@ -5036,7 +5479,9 @@ void TestCrossGpuEncoderDisplayCompatibility() {
                     CHECK(row[0 * 4 + 2] == 0);
                     CHECK(row[1 * 4 + 2] < row[2 * 4 + 2] && row[2 * 4 + 2] < row[3 * 4 + 2] &&
                           row[3 * 4 + 2] < row[4 * 4 + 2]);
-                    CHECK(row[5 * 4 + 2] > row[2 * 4 + 2] + 10 && row[5 * 4 + 1] == 0 && row[5 * 4 + 0] == 0);
+                    // Shoulder roll-off leaves the BT.2020 red ~8 bytes above the neutral 240-nit white (251 vs 243);
+                    // the +4 margin keeps a real-boost check while allowing the shader readback ±1 tolerance.
+                    CHECK(row[5 * 4 + 2] > row[2 * 4 + 2] + 4 && row[5 * 4 + 1] == 0 && row[5 * 4 + 0] == 0);
                 }
                 ctx->Unmap(pqStage.Get(), 0);
             }
@@ -5431,6 +5876,9 @@ void TestAudioLevelMeter() {
                                        std::numeric_limits<float>::quiet_NaN());
     CHECK(std::isfinite(poisoned) && poisoned == 1.f);
     CHECK(std::isfinite(needle.Step(0.5f, std::numeric_limits<float>::quiet_NaN())));
+    // A peak above full scale reads as full, never above the top of the meter.
+    MeterNeedle overloaded;
+    CHECK(overloaded.Step(1.5f, kStepNs) == 1.f);
 
     // The ten-second line's level: the loudest sample of a block and how many were at full scale.
     {
@@ -5793,12 +6241,260 @@ void TestDesktopRebuildBackoff() {
     std::printf("desktop rebuild backoff (200..2000 capped, monotonic): ok\n");
 }
 
+// ROUND15: StreamServer::HandleHello must drop a Hello whose clientNonce fails
+// rc::SessionNonceSafe or exceeds 64 bytes BEFORE any per-device state exists
+// (stream_server.cpp: `clientNonce.size() > 64`), while a nonce exactly at the
+// bound goes through the normal pending-approval path. This branch had zero
+// coverage before (round13c audit). The server runs unstarted: HandleHello is
+// called directly with a loopback peer, the socket is never bound (SendTo on it
+// returns false), no thread starts and no datagram reaches any real port.
+void TestHelloNonceLengthRejection() {
+    rcs::SettingsStore::Get().Update([](rcs::Settings& s) {
+        s.requireApproval = true;  // every Hello must land in pending approval
+        s.trustedDevices.clear();  // nothing pre-trusted
+    });
+    rcs::StreamServer server;
+    int approvals = 0;
+    server.SetApprovalCallback([&approvals](const rcs::HelloInfo&) { ++approvals; });
+
+    // A Hello only reaches the approval bookkeeping when it proves an identity:
+    // MayBindApproval refuses an empty deviceKey. So every packet carries a real
+    // Ed25519 signature over exactly the nonce it ships.
+    const rc::crypto::IdentitySeed seed = rc::crypto::NewIdentitySeed();
+    const rc::crypto::Key identity = rc::crypto::IdentityPublicKey(seed);
+    const rc::crypto::KeyPair connection = rc::crypto::KeyPair::Generate();
+    const rc::NetAddress from{0x7F000001u, 40000};  // 127.0.0.1, host byte order
+    constexpr int64_t kWindowNs = 60'000'000'000LL;
+
+    auto sendHello = [&](const std::string& nonce, const std::string& deviceId) {
+        const rc::crypto::Signature sig = rc::crypto::SignConnection(seed, connection.publicKey, nonce);
+        rc::HandshakePacket hello;
+        hello.type = rc::PacketType::Hello;
+        hello.publicKey = connection.publicKey;
+        const rcs::json j{
+            {"deviceId", deviceId},
+            {"deviceName", "Nonce Test Headset"},
+            {"model", "test"},
+            {"appVersion", "1.0"},
+            {"nonce", nonce},
+            {"deviceKey", rc::HexEncode(identity.data(), identity.size())},
+            {"deviceSig", rc::HexEncode(sig.data(), sig.size())},
+        };
+        hello.json = j.dump();
+        const std::vector<uint8_t> bytes = rc::BuildHandshake(hello);
+        server.HandleHello(bytes.data(), bytes.size(), from);
+    };
+
+    // 1) size() == 64: exactly at the bound -> accepted, parked as pending approval.
+    sendHello(std::string(64, 'a'), "nonce-dev-64");
+    CHECK(approvals == 1);
+    CHECK(server.StillAsking("nonce-dev-64", kWindowNs));
+
+    // 2) size() == 65: one byte over -> rejected before any device state exists.
+    sendHello(std::string(65, 'b'), "nonce-dev-65");
+    CHECK(approvals == 1);
+    CHECK(!server.StillAsking("nonce-dev-65", kWindowNs));
+
+    // 3) Far over the bound: 129 (also past SessionNonceSafe's own 128-byte cap),
+    //    1024, and 4096 (beyond even the 2048-byte datagram ReceiveLoop could
+    //    ever deliver) -> all rejected, no crash, no out-of-bounds read.
+    sendHello(std::string(129, 'c'), "nonce-dev-129");
+    CHECK(approvals == 1);
+    CHECK(!server.StillAsking("nonce-dev-129", kWindowNs));
+    sendHello(std::string(1024, 'd'), "nonce-dev-1024");
+    CHECK(approvals == 1);
+    CHECK(!server.StillAsking("nonce-dev-1024", kWindowNs));
+    sendHello(std::string(4096, 'e'), "nonce-dev-4096");
+    CHECK(approvals == 1);
+    CHECK(!server.StillAsking("nonce-dev-4096", kWindowNs));
+
+    // 4) size() == 0: an empty nonce passes SessionNonceSafe and the 64-byte
+    //    bound, so the current behaviour accepts it. Pinned here so any change
+    //    to that is a deliberate decision, not a silent drift.
+    sendHello(std::string(), "nonce-dev-0");
+    CHECK(approvals == 2);
+    CHECK(server.StillAsking("nonce-dev-0", kWindowNs));
+
+    // None of the paths above may leave a session behind.
+    CHECK(server.ActiveSession() == nullptr);
+    std::printf("hello nonce length rejection (64 accepted, 65/129/1024/4096 dropped, "
+                "0 accepted, no session): ok\n");
+}
+
+// Space Drag / Space Turn: playspace offset math, seqlock fallback, and the
+// offline hotkey state machine (no Win32 hook thread involved).
+void TestPlayspaceOffsetMathAndHotkeyState() {
+    const float pivot[3] = {0.f, 0.f, 0.f};
+
+    // 1. Zero offset is an exact no-op passthrough.
+    {
+        rcvr::BridgePose pose{};
+        pose.position[0] = 0.1f; pose.position[1] = 0.2f; pose.position[2] = -0.3f;
+        pose.orientation[3] = 1.0f;
+        pose.linearVelocity[0] = 0.5f; pose.linearVelocity[2] = -0.2f;
+        rcvr::PlayspaceOffset zero{};
+        rcvr::ApplyPlayspaceOffset(pose, pivot, zero);
+        CHECK(std::fabs(pose.position[0] - 0.1f) < 1e-5f);
+        CHECK(std::fabs(pose.position[1] - 0.2f) < 1e-5f);
+        CHECK(std::fabs(pose.position[2] + 0.3f) < 1e-5f);
+        CHECK(std::fabs(pose.linearVelocity[0] - 0.5f) < 1e-5f);
+        CHECK(std::fabs(pose.linearVelocity[2] + 0.2f) < 1e-5f);
+    }
+
+    // 2. 90° yaw rotates local forward/velocity to world space; inverse restores local space.
+    {
+        rcvr::PlayspaceOffset ps{};
+        ps.yawRad = rcvr::kPlayspacePi / 2.0f;
+        rcvr::BridgePose pose{};
+        pose.position[2] = -0.5f;          // local forward (-Z)
+        pose.orientation[3] = 1.0f;
+        pose.linearVelocity[2] = -0.2f;
+        rcvr::ApplyPlayspaceOffset(pose, pivot, ps);
+        CHECK(std::fabs(pose.position[0] + 0.5f) < 1e-4f);  // R_y(90°) * (0,0,-1) -> (-1,0,0)
+        CHECK(std::fabs(pose.position[2]) < 1e-4f);
+        CHECK(std::fabs(pose.linearVelocity[0] + 0.2f) < 1e-4f);
+        CHECK(std::fabs(pose.linearVelocity[2]) < 1e-4f);
+        // World yaw quaternion q_yaw(90°) = (0, sin(45°), 0, cos(45°)).
+        CHECK(std::fabs(pose.orientation[1] - 0.7071068f) < 1e-4f);
+        CHECK(std::fabs(pose.orientation[3] - 0.7071068f) < 1e-4f);
+        rcvr::RemovePlayspaceOffset(pose, pivot, ps);
+        CHECK(std::fabs(pose.position[2] + 0.5f) < 1e-4f);
+        CHECK(std::fabs(pose.position[0]) < 1e-4f);
+        CHECK(std::fabs(pose.orientation[1]) < 1e-4f);
+        CHECK(std::fabs(pose.orientation[3] - 1.0f) < 1e-4f);
+    }
+
+    // 3. Combined offset + yaw: movement speed can be zeroed; inverse restores local pose.
+    {
+        rcvr::PlayspaceOffset ps{};
+        ps.offset[0] = 1.0f; ps.offset[1] = 0.2f; ps.offset[2] = -0.5f;
+        ps.yawRad = rcvr::kPlayspacePi / 4.0f;
+        rcvr::BridgePose pose{};
+        pose.position[0] = 0.2f; pose.position[1] = 0.1f; pose.position[2] = -0.4f;
+        pose.orientation[3] = 1.0f;
+        pose.linearVelocity[0] = 0.3f; pose.angularVelocity[1] = 0.1f;
+        rcvr::ApplyPlayspaceOffset(pose, pivot, ps, true /*zeroVelocity*/);
+        CHECK(std::fabs(pose.linearVelocity[0]) < 1e-6f);
+        CHECK(std::fabs(pose.linearVelocity[1]) < 1e-6f);
+        CHECK(std::fabs(pose.linearVelocity[2]) < 1e-6f);
+        CHECK(std::fabs(pose.angularVelocity[0]) < 1e-6f);
+        CHECK(std::fabs(pose.angularVelocity[1]) < 1e-6f);
+        CHECK(std::fabs(pose.angularVelocity[2]) < 1e-6f);
+        rcvr::RemovePlayspaceOffset(pose, pivot, ps);
+        CHECK(std::fabs(pose.position[0] - 0.2f) < 1e-4f);
+        CHECK(std::fabs(pose.position[1] - 0.1f) < 1e-4f);
+        CHECK(std::fabs(pose.position[2] + 0.4f) < 1e-4f);
+        CHECK(std::fabs(pose.orientation[3] - 1.0f) < 1e-4f);
+    }
+
+    // 4. Latch: failed read keeps the previous frame; offline streamer resets to zero.
+    {
+        rcvr::PlayspaceLatch latch{};
+        rcvr::PlayspaceOffset prev{};
+        prev.offset[0] = 0.7f;
+        latch.current = prev;
+        rcvr::PlayspaceOffset kept = latch.Update(true, false, rcvr::PlayspaceOffset{});
+        CHECK(std::fabs(kept.offset[0] - 0.7f) < 1e-5f);
+        rcvr::PlayspaceOffset offline = latch.Update(false, true, prev);
+        CHECK(rcvr::IsZeroPlayspaceOffset(offline));
+    }
+
+    // 5. Seqlock: consistent snapshot readable; torn (odd seqlock) read rejected.
+    {
+        rcvr::Shared shm{};
+        rcvr::PlayspaceOffset want{};
+        want.offset[0] = 1.25f;
+        want.yawRad = 0.3f;
+        rcvr::WritePlayspace(&shm, want);
+        rcvr::PlayspaceOffset got{};
+        CHECK(rcvr::ReadPlayspace(&shm, got));
+        CHECK(rcvr::PlayspaceOffsetNearEqual(want, got, 1e-3f));
+        shm.playspaceSeqlock = 1;  // torn: writer active, reader must retry and reject
+        rcvr::PlayspaceOffset torn{};
+        CHECK(!rcvr::ReadPlayspace(&shm, torn));
+    }
+
+    // 6. Hotkey state machine: modifier gate, swallow rules, focus/loss and timeout.
+    {
+        rcs::PlayspaceHotkeyConfig cfg{};
+        cfg.enabled = true;
+        cfg.moveSpeedMps = 1.0f;
+        cfg.turnSpeedDegPerSec = 90.0f;
+        rcs::PlayspaceHotkeyState state;
+        state.Configure(cfg);
+        const int64_t t0 = rcvr::QpcNowNs();
+
+        // Modifier not held: action key passes straight through.
+        CHECK(!state.OnKeyEvent('W', true, t0));
+        // Hold Ctrl+Alt, then action key-down is swallowed.
+        CHECK(!state.OnKeyEvent(rcs::PlayspaceHotkeyState::kVkControl, true, t0));
+        CHECK(!state.OnKeyEvent(rcs::PlayspaceHotkeyState::kVkMenu, true, t0));
+        CHECK(state.OnKeyEvent('W', true, t0));
+        const rcs::PlayspaceDelta d1 = state.Tick(t0 + 16'000'000LL, 0.f);
+        CHECK(d1.dz < 0.f);  // forward
+
+        // Releasing the modifier clears actions; next tick produces no delta.
+        CHECK(!state.OnKeyEvent(rcs::PlayspaceHotkeyState::kVkControl, false, t0));
+        const rcs::PlayspaceDelta d2 = state.Tick(t0 + 32'000'000LL, 0.f);
+        CHECK(!d2.NonZero());
+
+        // Stale-key timeout (>2 s with no new key event) auto-stops the action.
+        CHECK(!state.OnKeyEvent(rcs::PlayspaceHotkeyState::kVkControl, true, t0));
+        CHECK(!state.OnKeyEvent(rcs::PlayspaceHotkeyState::kVkMenu, true, t0));
+        CHECK(state.OnKeyEvent('D', true, t0));
+        const rcs::PlayspaceDelta d3 = state.Tick(t0 + 3'000'000'000LL, 0.f);
+        CHECK(!d3.NonZero());
+
+        // Disabled: never swallow any key.
+        rcs::PlayspaceHotkeyState off;
+        rcs::PlayspaceHotkeyConfig offCfg{};
+        offCfg.enabled = false;
+        off.Configure(offCfg);
+        CHECK(!off.OnKeyEvent('W', true, t0));
+        CHECK(!off.OnKeyEvent('W', false, t0));
+    }
+
+    // 7. Clamp: sanitize bounds absurd translations, AddPlayspaceDelta stays
+    //    bounded under extreme/NaN/Inf deltas, and Reset still zeroes instantly.
+    {
+        rcvr::PlayspaceOffset huge{};
+        huge.offset[0] = 1e30f;
+        huge.offset[1] = -std::numeric_limits<float>::infinity();
+        huge.offset[2] = std::numeric_limits<float>::quiet_NaN();
+        huge.yawRad = 1000.f;
+        const rcvr::PlayspaceOffset clean = rcvr::SanitizePlayspaceOffset(huge);
+        CHECK(clean.offset[0] == rcvr::kPlayspaceMaxOffsetM);   // finite huge -> clamped
+        CHECK(clean.offset[1] == 0.f);                          // -inf -> zeroed
+        CHECK(clean.offset[2] == 0.f);                          // NaN -> zeroed
+        CHECK(std::fabs(clean.yawRad) <= rcvr::kPlayspacePi);
+
+        rcs::VrBridgeHost host;  // unstarted: keeps in-memory state, no shared write
+        for (int i = 0; i < 4000; i++) host.AddPlayspaceDelta(0.f, 0.f, -1.f, 0.f);
+        CHECK(host.GetPlayspaceOffset().offset[2] == -rcvr::kPlayspaceMaxOffsetM);
+        host.AddPlayspaceDelta(std::numeric_limits<float>::quiet_NaN(),
+                               std::numeric_limits<float>::infinity(),
+                               0.f, 1e9f);
+        CHECK(std::isfinite(host.GetPlayspaceOffset().offset[1]));
+        CHECK(std::fabs(host.GetPlayspaceOffset().yawRad) <= rcvr::kPlayspacePi);
+        host.ResetPlayspaceOffset();
+        // Near-FLT_MAX accumulation saturates at the clamp bound and stays finite.
+        for (int i = 0; i < 8; i++) host.AddPlayspaceDelta(std::numeric_limits<float>::max(), 0.f, 0.f, 0.f);
+        CHECK(host.GetPlayspaceOffset().offset[0] == rcvr::kPlayspaceMaxOffsetM);
+        CHECK(std::isfinite(host.GetPlayspaceOffset().offset[0]));
+        host.ResetPlayspaceOffset();
+        CHECK(rcvr::IsZeroPlayspaceOffset(host.GetPlayspaceOffset()));
+    }
+
+    std::printf("playspace_offset_math_hotkey: ok\n");
+}
+
 int main() {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     InitIsolatedDataDir();
     TestPcSettingsAndPersistence();
     TestPcSettingsMalformedAndIsolated();
     TestHmdLogTextHelpers();
+    TestLogVerbosityFilter();
     TestPcSettingsLogPrivacyAndDiff();
     TestVrBridgeHostAndClient();
     TestVrBridgeHostHapticsRaceAndBurst();
@@ -5817,6 +6513,7 @@ int main() {
     TestSlicedEncodingConfigAndNvencIdr();
     TestPresetLatencyBudget();
     TestOscEyeReceiverAndSettings();
+    TestOscEyeMultiSourceHotplug();
     TestMfEncoderBounds();
     TestInputWheelAndFaceShareSanitize();
     TestInputQueueFreshness();
@@ -5842,6 +6539,7 @@ int main() {
     TestTeardownQueueContracts();
     TestTeardownQueueSelfStopContract();
     TestDesktopRebuildBackoff();
+    TestHelloNonceLengthRejection();
     CHECK(rc::RunAudioAecTests());
     {
         // Multi-monitor negative-coordinate virtual desktop cursor mapping & clamping
@@ -6822,6 +7520,24 @@ int main() {
         std::printf("underrun_fade: ok (cutAt=%d fadeOut=%d fadeIn=%d firstDiff=%d maxStepAtCut=%d)\n",
                     cutOn, kFadeFramesU, kFadeFramesU, firstDiff, maxStepAtCut);
     }
+
+    // https_url.h: a bare "https://" has no host and must never pass the external-link gate.
+    {
+        CHECK(!rcs::RcIsHttpsUrlWithHost(std::string("https://")));
+        CHECK(!rcs::RcIsHttpsUrlWithHost(L"https://"));
+        CHECK(!rcs::RcIsHttpsUrlWithHost(std::string("HTTPS://")));
+        CHECK(!rcs::RcIsHttpsUrlWithHost(L"HTTPS://"));
+        CHECK(!rcs::RcIsHttpsUrlWithHost(std::string("https:///path")));
+        CHECK(!rcs::RcIsHttpsUrlWithHost(L"https://?q=1"));
+        CHECK(!rcs::RcIsHttpsUrlWithHost(std::string("http://example.com")));
+        CHECK(rcs::RcIsHttpsUrlWithHost(std::string("https://example.com")));
+        CHECK(rcs::RcIsHttpsUrlWithHost(L"HTTPS://example.com/a"));
+        CHECK(rcs::RcIsInternalAppUrl(L"https://app.rincast/settings"));
+        CHECK(!rcs::RcIsInternalAppUrl(L"https://app.rincast"));
+        std::printf("https_url_boundary: ok\n");
+    }
+
+    TestPlayspaceOffsetMathAndHotkeyState();
 
     CoUninitialize();
 

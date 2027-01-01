@@ -86,4 +86,79 @@ inline bool SasRequestFresh(uint64_t requestedMs, uint64_t nowMs) {
     return age <= kStaleSasMs;
 }
 
+inline bool SameReleaseInput(const INPUT& a, const INPUT& b) {
+    if (a.type != b.type || !IsReleaseInput(a) || !IsReleaseInput(b)) return false;
+    if (a.type == INPUT_KEYBOARD) {
+        return a.ki.wVk == b.ki.wVk &&
+               (a.ki.dwFlags & (KEYEVENTF_KEYUP | KEYEVENTF_EXTENDEDKEY)) ==
+                   (b.ki.dwFlags & (KEYEVENTF_KEYUP | KEYEVENTF_EXTENDEDKEY));
+    }
+    if (a.type == INPUT_MOUSE) {
+        const DWORD mask = MOUSEEVENTF_LEFTUP | MOUSEEVENTF_RIGHTUP | MOUSEEVENTF_MIDDLEUP | MOUSEEVENTF_XUP;
+        if ((a.mi.dwFlags & mask) != (b.mi.dwFlags & mask)) return false;
+        if ((a.mi.dwFlags & MOUSEEVENTF_XUP) != 0 && a.mi.mouseData != b.mi.mouseData) return false;
+        return true;
+    }
+    return false;
+}
+
+inline bool IsMatchingDownForRelease(const INPUT& candidate, const INPUT& release) {
+    if (candidate.type != release.type || !IsReleaseInput(release) || IsReleaseInput(candidate)) return false;
+    if (release.type == INPUT_KEYBOARD) {
+        return candidate.ki.wVk == release.ki.wVk && (candidate.ki.dwFlags & KEYEVENTF_KEYUP) == 0;
+    }
+    if (release.type == INPUT_MOUSE) {
+        const DWORD rf = release.mi.dwFlags;
+        const DWORD cf = candidate.mi.dwFlags;
+        if ((rf & MOUSEEVENTF_LEFTUP) != 0) return (cf & MOUSEEVENTF_LEFTDOWN) != 0;
+        if ((rf & MOUSEEVENTF_RIGHTUP) != 0) return (cf & MOUSEEVENTF_RIGHTDOWN) != 0;
+        if ((rf & MOUSEEVENTF_MIDDLEUP) != 0) return (cf & MOUSEEVENTF_MIDDLEDOWN) != 0;
+        if ((rf & MOUSEEVENTF_XUP) != 0) {
+            return (cf & MOUSEEVENTF_XDOWN) != 0 && candidate.mi.mouseData == release.mi.mouseData;
+        }
+    }
+    return false;
+}
+
+// Removes all non-release events (presses/moves/wheels) from queued batches while keeping
+// every release event intact. Returns the number of stripped non-release events.
+inline size_t StripNonReleasesInQueue(std::deque<QueuedInputBatch>& queue) {
+    size_t stripped = 0;
+    std::deque<QueuedInputBatch> onlyReleases;
+    for (auto& qb : queue) {
+        std::vector<INPUT> kept;
+        kept.reserve(qb.inputs.size());
+        for (const INPUT& in : qb.inputs) {
+            if (IsReleaseInput(in)) kept.push_back(in);
+            else ++stripped;
+        }
+        if (!kept.empty()) {
+            onlyReleases.push_back(QueuedInputBatch{std::move(kept), qb.enqueuedMs});
+        }
+    }
+    queue.swap(onlyReleases);
+    return stripped;
+}
+
+// Removes queued DOWN events that match a release delivered locally so a subsequent pipe
+// reconnect cannot replay the older DOWN after its UP.
+inline size_t StripMatchingQueuedDowns(std::deque<QueuedInputBatch>& queue, const INPUT& release) {
+    if (!IsReleaseInput(release)) return 0;
+    size_t stripped = 0;
+    std::deque<QueuedInputBatch> updated;
+    for (auto& qb : queue) {
+        std::vector<INPUT> kept;
+        kept.reserve(qb.inputs.size());
+        for (const INPUT& in : qb.inputs) {
+            if (IsMatchingDownForRelease(in, release)) ++stripped;
+            else kept.push_back(in);
+        }
+        if (!kept.empty()) {
+            updated.push_back(QueuedInputBatch{std::move(kept), qb.enqueuedMs});
+        }
+    }
+    queue.swap(updated);
+    return stripped;
+}
+
 }  // namespace rcs::input

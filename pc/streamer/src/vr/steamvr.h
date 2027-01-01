@@ -63,6 +63,10 @@ std::vector<std::filesystem::path> SteamLibraries();
 std::optional<std::filesystem::path> SteamVrPath();
 
 bool IsRunning();
+// The compositor process (vrcompositor.exe) SteamVR renders through. vrserver/vrmonitor can
+// stay up after SteamVR's own watchdog kills the compositor; a missing compositor means no
+// frames will come even though IsRunning() still reports true.
+bool IsCompositorRunning();
 // Starts SteamVR with this streamer's driver: first among the RinCast copies registered, and
 // named in SteamVR's settings ("forcedDriver") until SteamVR closes again.
 void Launch();

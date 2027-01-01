@@ -506,8 +506,11 @@ PRELUDE = r'''
 #include <nlohmann/json.hpp>
 #include "json_field.h"
 #include "rc/auto_tune.h"
+#include "rc/device_tune.h"
 #include "rc/settings_bounds.h"
+#include "rc/stream_governor.h"
 #include "rc/stream_profile.h"
+#include "encode/encode_time_budget.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -564,6 +567,16 @@ inline double EffectiveDecodeBudgetMs(uint32_t maxFpsAtMaxRes, double nominalFps
     const double hintBudget = maxFpsAtMaxRes > 0 ? (1000.0 / double(maxFpsAtMaxRes)) * 0.8 : 0.0;
     const double fpsBudget = (std::isfinite(nominalFps) && nominalFps > 1.0) ? std::min(20.0, (1000.0 / nominalFps) * 1.15) : 20.0;
     return hintBudget > 0.0 ? std::min(hintBudget, fpsBudget) : fpsBudget;
+}
+// Mirrors rc/autoscale.h (r15): the decode budget at the DELIVERED fps; at or above
+// slowShare of nominal, or with an unknown rate, it is exactly the nominal budget.
+inline double EffectiveDecodeBudgetAtFps(uint32_t maxFpsAtMaxRes, double nominalFps, double measuredFps,
+                                         double slowShare = 0.85) {
+    const double nominal = EffectiveDecodeBudgetMs(maxFpsAtMaxRes, nominalFps);
+    if (!(std::isfinite(measuredFps) && measuredFps > 0.0 && std::isfinite(nominalFps) && nominalFps > 0.0) ||
+        measuredFps >= nominalFps * slowShare)
+        return nominal;
+    return std::max(nominal, EffectiveDecodeBudgetMs(maxFpsAtMaxRes, measuredFps));
 }
 struct L7Autoscale {
     struct Config { double decodeBudgetMs=20, droppedFps=3; int64_t overNs=0, cooldownNs=0; };
@@ -677,6 +690,10 @@ struct FakeVr {
     VideoSenderStats Stats() { return stats; }
     bool Running() { return true; }
     void ApplyProfileRung(int) {}
+    // AUTO dynamic governor (rc/stream_governor.h): mirrors the real VrStream setters.
+    void SetQpFloorOverride(uint32_t) {}
+    void SetRateGate(bool) {}
+    void SetQueueTargetOverrideMs(double) {}
     bool Paused() { return false; }
 };
 // R32 gate fix: the extracted WorkerLoop hands its own keep-alive reference to
@@ -766,6 +783,12 @@ struct ClientSession : std::enable_shared_from_this<ClientSession> {
     int64_t m_autoSignalLogNs=0;
     int64_t m_decodeBoundSinceNs=0;
     int64_t m_decodeProfileHoldUntilNs=0;
+    std::atomic<int64_t> m_lastExternalGazeNs{0};  // mirrors client_session.h (last valid external gaze)
+    std::atomic<bool> m_externalEyeAllowed{false};  // mirrors client_session.h (externalEyeTracking mirror)
+    rc::StreamGovernor m_governor;
+    uint32_t m_governorAppliedQpFloor=0;
+    bool m_governorAppliedRateGate=false;
+    double m_governorAppliedQueueMs=0.0;
     std::string m_lastAutoLogKey;
     int64_t m_lastAutoLogNs=0;
     ClientCaps m_caps;
@@ -878,7 +901,14 @@ R3_PRELUDE = r'''
 using json = nlohmann::json;
 #define RC_LOGI(...) ((void)0)
 #define RC_LOGW(...) ((void)0)
-namespace rc { inline int64_t NowNs() { return 100; } namespace msg { constexpr auto kUpdateSettings = "settings.update"; } }
+namespace rc { inline int64_t NowNs() { return 100; } namespace msg { constexpr auto kUpdateSettings = "settings.update"; } namespace crypto { inline void Wipe(void*, size_t) {} } }
+template <class Fn>
+struct ScopeGuard {
+    Fn fn;
+    ~ScopeGuard() { fn(); }
+};
+template <class Fn>
+ScopeGuard(Fn) -> ScopeGuard<Fn>;
 bool g_failHeadsetSave=false;
 int g_failHeadsetSaveOnCall=0;
 int g_headsetSaveCalls=0;
@@ -1032,12 +1062,15 @@ struct App {
     std::vector<json> m_controlQueue;
     uint64_t m_cloudConnectionGeneration=0;
     bool m_haveLast=false,m_lastIsCloud=false;
+    bool m_reconnectAutoConnecting=false;
     DiscoveredPc m_lastLan;
     CloudPc m_lastCloud;
     Mode m_mode=Mode::Home;
     float m_displayHzForPc=0;
     float m_displayOffSince=-1;
     std::string m_runtimeCodecFallback;
+    int m_runtimeTenBitFallback = -1;
+    std::map<int,int> m_failedTierFloor;
     std::mutex m_decoderMutex;
     std::map<uint8_t,int> m_decoderFailStreak;
     std::map<std::string,uint64_t> m_appliedPcRevisions;
@@ -1592,6 +1625,8 @@ struct VideoDecoder {
     int initHeight = 0;
     float initFps = 0.f;
     int initCalls = 0;
+    int minTier = 0;
+    void SetMinTier(int tier) { minTier = tier; }
     std::function<void(double)> sink;
     void SetDecodeSampleSink(std::function<void(double)> cb) { sink = std::move(cb); }
     void Init(rc::VideoCodec codec, int w, int h, float fps) {
@@ -1636,6 +1671,8 @@ struct FakeIdleTracker {
 struct App {
     int m_vrEyeWidth = 0;
     int m_vrEyeHeight = 0;
+    int m_vrCodedEyeWidth = 0;
+    int m_vrCodedEyeHeight = 0;
     rc::VideoCodec m_vrCodec = rc::VideoCodec::H264;
     struct LinkPolicy { int dirty = 0; } m_linkPolicy;
     int m_linkPolicyTicks = 0;
@@ -1645,11 +1682,13 @@ struct App {
     VideoFoveation m_vrFoveation = {};
     FakeXr m_xr;
     FakeDecSamples m_decSamples;
+    FakeDecSamples m_decSamples1s;
     FakeStreamClient m_client;
     std::mutex m_decoderMutex;
     std::map<uint8_t, std::shared_ptr<VideoDecoder>> m_decoders;
     std::map<uint8_t, int64_t> m_decoderRetryNs;
     std::map<uint8_t, int> m_decoderFailStreak;
+    std::map<int, int> m_failedTierFloor;
     std::set<uint8_t> m_refChainBroken;
     FakeScene m_scene;
     int m_createSwapchainCalls = 0;
@@ -2691,6 +2730,28 @@ try {
               "connected exhausted setSettings did not stop after exactly one error reply");
     }
     {
+        // logLevel publish path (review P2-c/P2-d): the setSettings handler publishes the
+        // PERSISTED tier through the real util_log_filter.h clamp, never the raw request.
+        auto session=std::make_shared<ClientSession>();
+        session->LoadPersistedPcOwnership();
+        UiFixture fx;
+        fx.m_server.session=session;
+        g_logLevel=logfilter::kDetailStandard;
+        fx.Handle({{"type","setSettings"},{"requestId","loglevel-0"},{"settings",{{"logLevel",0}}}});
+        check(g_logLevel==0 && SettingsStore::Get().Snapshot().logLevel==0,
+              "setSettings logLevel=0 did not publish the minimal tier to the sink");
+        fx.Handle({{"type","setSettings"},{"requestId","loglevel-7"},{"settings",{{"logLevel",7}}}});
+        check(g_logLevel==2 && SettingsStore::Get().Snapshot().logLevel==2,
+              "out-of-range logLevel=7 did not clamp to full(2) in both store and sink");
+        const int beforeBadType=g_logLevel;
+        fx.Handle({{"type","setSettings"},{"requestId","loglevel-str"},{"settings",{{"logLevel","minimal"}}}});
+        check(g_logLevel==beforeBadType && SettingsStore::Get().Snapshot().logLevel==2,
+              "a wrong-typed logLevel changed the published tier or the stored value");
+        fx.Handle({{"type","setSettings"},{"requestId","loglevel-1"},{"settings",{{"logLevel",1}}}});
+        check(g_logLevel==1 && SettingsStore::Get().Snapshot().logLevel==1,
+              "setSettings logLevel=1 did not restore the standard tier");
+    }
+    {
         ClientSession futureSequence;
         futureSequence.m_pcKeyRevisions["codec"]=7;
         json valid=ackReport({{"codec","av1"}},{{"codec",7}});
@@ -3185,6 +3246,158 @@ try {
               foveaPersistence.m_ownedSettings.at("gazeFoveation")==json(true),
               "auto-foveation could not retry after persistence recovered");
     }
+    // Track C: BuildAutoTuneInput live foveaPossible truth table (pure function).
+    {
+        Settings pc{};
+        pc.streamProfile=2;
+        pc.qualityProfileCbr=true;
+        pc.externalEyeTracking=true;
+        ClientStreamSettings st{};
+        st.gazeFoveation=true;
+        st.eyesTracked=true;
+        VrStreamConfig built{};
+        built.foveatedEyeWidth=0; built.foveatedEyeHeight=0;
+
+        const auto builtin3Arg = BuildAutoTuneInput(pc,st,built);
+        recheck(builtin3Arg.foveaPossible,
+                "BuildAutoTuneInput 3-arg default externalEyesActive=false dropped built-in eyes foveaPossible");
+        recheck(builtin3Arg.cbrOn && !builtin3Arg.foveaOn && builtin3Arg.profileId==2,
+                "BuildAutoTuneInput changed cbrOn/foveaOn/profileId in 3-arg call");
+        recheck(BuildAutoTuneInput(pc,st,built,false).foveaPossible,
+                "BuildAutoTuneInput dropped foveaPossible for eyesTracked=true + stale external (active=false)");
+
+        st.eyesTracked=false;
+        recheck(!BuildAutoTuneInput(pc,st,built,false).foveaPossible,
+                "BuildAutoTuneInput enabled foveaPossible from externalEyeTracking permission without live external gaze");
+        recheck(BuildAutoTuneInput(pc,st,built,true).foveaPossible,
+                "BuildAutoTuneInput rejected live external gaze when externalEyeTracking=true and eyesTracked=false");
+
+        pc.externalEyeTracking=false;
+        recheck(!BuildAutoTuneInput(pc,st,built,true).foveaPossible,
+                "BuildAutoTuneInput enabled foveaPossible from live external gaze when externalEyeTracking=false");
+
+        pc.externalEyeTracking=true;
+        st.gazeFoveation=false;
+        recheck(!BuildAutoTuneInput(pc,st,built,true).foveaPossible,
+                "BuildAutoTuneInput ignored gazeFoveation=false for live external gaze");
+        st.gazeFoveation=false;
+        st.eyesTracked=true;
+        recheck(!BuildAutoTuneInput(pc,st,built,false).foveaPossible,
+                "BuildAutoTuneInput ignored gazeFoveation=false for built-in eyes");
+
+        st.gazeFoveation=true; st.eyesTracked=false;
+        pc.qualityProfileCbr=false;
+        built.foveatedEyeWidth=100; built.foveatedEyeHeight=100;
+        const auto squeezed = BuildAutoTuneInput(pc,st,built,true);
+        recheck(squeezed.foveaOn && !squeezed.cbrOn && squeezed.profileId==2 && squeezed.foveaPossible,
+                "BuildAutoTuneInput foveaOn/cbrOn/profileId/foveaPossible diverged on squeezed stream");
+    }
+    // Track C: real RunAutoTune FoveaOn gated by live external gaze (m_lastExternalGazeNs).
+    const auto resetLiveFoveaStore = [](bool externalAllowed) {
+        SettingsStore::Get().Update([&](Settings& s) {
+            s.l7Autoscale=false; s.encodeScalePct=100; s.qualityProfileCbr=false;
+            s.foveatedEncoding=false; s.externalEyeTracking=externalAllowed;
+        });
+    };
+    const auto setupLiveFoveaPressure = [](ClientSession& s, bool builtinEyes) {
+        s.m_settings.gazeFoveation=true;
+        s.m_settings.eyesTracked=builtinEyes;
+        s.m_vr->config.foveatedEyeWidth=0;
+        s.m_vr->config.foveatedEyeHeight=0;
+        s.m_vr->stats.mbps=52.3;
+        s.m_vr->stats.bitrateKbps=98000;
+        s.m_vr->stats.qp=23.8;
+        s.m_vr->stats.lastFrameNs=rc::NowNs();
+        s.m_vr->stats.lastFeedbackNs=rc::NowNs();
+        rc::AutoTune::Config cfg;
+        cfg.overNs=0; cfg.cooldownNs=0;
+        s.m_autoTune.Configure(cfg);
+    };
+    {
+        resetLiveFoveaStore(true);
+        ClientSession staleExt;
+        staleExt.m_lastExternalGazeNs.store(0, std::memory_order_relaxed);
+        setupLiveFoveaPressure(staleExt, false);
+        staleExt.HandleMessage({{"type",rc::msg::kStats},{"stats",json::object()}});
+        staleExt.HandleMessage({{"type",rc::msg::kStats},{"stats",json::object()}});
+        recheck(!SettingsStore::Get().Snapshot().foveatedEncoding &&
+                staleExt.m_ownedSettings.count("gazeFoveation")==0,
+                "RunAutoTune enabled FoveaOn for eyesTracked=false with stale m_lastExternalGazeNs=0 and externalEyeTracking=true");
+        std::lock_guard lock(staleExt.m_queueMutex);
+        recheck(staleExt.m_queue.empty(),
+                "RunAutoTune queued sync/rebuild for stale external gaze with eyesTracked=false");
+    }
+    {
+        resetLiveFoveaStore(true);
+        ClientSession freshExt;
+        freshExt.m_externalEyeAllowed.store(true, std::memory_order_relaxed);
+        freshExt.m_lastExternalGazeNs.store(rc::NowNs(), std::memory_order_relaxed);
+        setupLiveFoveaPressure(freshExt, false);
+        freshExt.HandleMessage({{"type",rc::msg::kStats},{"stats",json::object()}});
+        freshExt.HandleMessage({{"type",rc::msg::kStats},{"stats",json::object()}});
+        recheck(SettingsStore::Get().Snapshot().foveatedEncoding &&
+                freshExt.m_settings.gazeFoveation &&
+                freshExt.m_ownedSettings.count("gazeFoveation")==1 &&
+                freshExt.m_ownedSettings.at("gazeFoveation")==json(true),
+                "RunAutoTune did not enable FoveaOn for fresh external gaze with eyesTracked=false");
+        std::lock_guard lock(freshExt.m_queueMutex);
+        recheck(freshExt.m_queue.size()==3 &&
+                freshExt.m_queue[0].at("type")=="_serverInfo" &&
+                freshExt.m_queue[1].at("type")=="_pushUi" &&
+                freshExt.m_queue[2].at("type")=="_profile",
+                "RunAutoTune fresh external FoveaOn did not enqueue serverInfo, UI sync and one rebuild");
+    }
+    {
+        resetLiveFoveaStore(true);
+        ClientSession expiredExt;
+        expiredExt.m_lastExternalGazeNs.store(rc::NowNs() - 2'000'000'000LL, std::memory_order_relaxed);
+        setupLiveFoveaPressure(expiredExt, false);
+        expiredExt.HandleMessage({{"type",rc::msg::kStats},{"stats",json::object()}});
+        expiredExt.HandleMessage({{"type",rc::msg::kStats},{"stats",json::object()}});
+        recheck(!SettingsStore::Get().Snapshot().foveatedEncoding &&
+                expiredExt.m_ownedSettings.count("gazeFoveation")==0,
+                "RunAutoTune enabled FoveaOn from expired (>1500 ms) external gaze with eyesTracked=false");
+        std::lock_guard lock(expiredExt.m_queueMutex);
+        recheck(expiredExt.m_queue.empty(),
+                "RunAutoTune queued sync/rebuild for expired external gaze with eyesTracked=false");
+    }
+    {
+        resetLiveFoveaStore(true);
+        ClientSession builtinEyes;
+        builtinEyes.m_lastExternalGazeNs.store(0, std::memory_order_relaxed);
+        setupLiveFoveaPressure(builtinEyes, true);
+        builtinEyes.HandleMessage({{"type",rc::msg::kStats},{"stats",json::object()}});
+        builtinEyes.HandleMessage({{"type",rc::msg::kStats},{"stats",json::object()}});
+        recheck(SettingsStore::Get().Snapshot().foveatedEncoding &&
+                builtinEyes.m_ownedSettings.count("gazeFoveation")==1 &&
+                builtinEyes.m_ownedSettings.at("gazeFoveation")==json(true),
+                "RunAutoTune suppressed built-in eyes FoveaOn when external gaze was stale and externalEyeTracking=true");
+        Settings pc = SettingsStore::Get().Snapshot();
+        ClientStreamSettings st = builtinEyes.m_settings;
+        st.eyesTracked=true;
+        VrStreamConfig unsqueezed{};
+        unsqueezed.foveatedEyeWidth=0; unsqueezed.foveatedEyeHeight=0;
+        recheck(BuildAutoTuneInput(pc,st,unsqueezed,false).foveaPossible,
+                "BuildAutoTuneInput dropped foveaPossible for eyesTracked=true + externalEyeTracking=true + externalEyesActive=false");
+    }
+    {
+        SettingsStore::Get().Update([](Settings& s) { s.externalEyeTracking=false; });
+        ClientSession eyePerm;
+        eyePerm.m_externalEyeAllowed.store(false, std::memory_order_relaxed);
+        SettingsStore::Get().Update([](Settings& s) { s.externalEyeTracking=true; });
+        eyePerm.OnSettingsChanged(json{{"externalEyeTracking",true}});
+        recheck(eyePerm.m_externalEyeAllowed.load(std::memory_order_relaxed),
+                "OnSettingsChanged(externalEyeTracking) did not mirror m_externalEyeAllowed=true");
+        SettingsStore::Get().Update([](Settings& s) { s.externalEyeTracking=false; });
+        eyePerm.OnSettingsChanged(json{{"externalEyeTracking",false}});
+        recheck(!eyePerm.m_externalEyeAllowed.load(std::memory_order_relaxed),
+                "OnSettingsChanged(externalEyeTracking) did not mirror m_externalEyeAllowed=false");
+    }
+    SettingsStore::Get().Update([](Settings& s) {
+        s.l7Autoscale=false; s.qualityProfileCbr=false; s.foveatedEncoding=false;
+        s.externalEyeTracking=false;
+    });
+    rcs::g_failSettingsWrite=false;
     if(!recheckFailures.empty()) {
         for(const auto& failure:recheckFailures) std::fprintf(stderr,"FAIL: %s\n",failure.c_str());
         return 1;
@@ -3360,7 +3573,15 @@ def main():
     assert applied_server_info.index("if (!PrepareSettingsSyncForPc(") < applied_server_info.index("m_hmdLogNextPumpNs =")
     assert 'const std::string serverId = pc.id;' in cloud_connect
     assert '[this, serverId, generation]' in cloud_connect
-    assert 'if (generation != m_cloudConnectionGeneration) return;' in cloud_connect
+    assert 'if (generation != m_cloudConnectionGeneration) {\n            wipeTarget();\n            return;\n        }' in cloud_connect
+    assert 'auto wipeTarget = [&target] {' in cloud_connect
+    assert cloud_connect.count('wipeTarget();') == 3, 'S5-05: stale-gen, !ok and queued-json exits must all wipe'
+    assert 'auto wipeLocalTarget = [&t] {' in cloud_target
+    assert cloud_target.count('wipeLocalTarget();') == 2, 'S5-05: reject path and post-Connect must both wipe'
+    assert 'ScopeGuard targetGuard{wipeTarget};' in cloud_connect, 'S5-05: RAII guard must cover exception exits in ConnectCloud callback'
+    assert 'ScopeGuard localTargetGuard{wipeLocalTarget};' in cloud_target, 'S5-05: RAII guard must cover exception exits in _cloudTarget handling'
+    assert 'desktopStreams = nullptr' not in hmd_app, 'P2-6: desktop-stream helpers must not hide a nullable default'
+    assert 'JsonString(m, "type") == "_cloudTarget"' in hmd_app, 'S5-05: queued json secret/token wipe after handle'
     assert '{"generation", generation}' in cloud_connect
     assert '{"serverId", serverId}' in cloud_connect
     connect_failed = block(hmd_app, '} else if (type == "_connectFailed") {')
@@ -3390,6 +3611,14 @@ def main():
     assert "sig.streamActive = m_vr && m_vr->Running() && !m_vr->Paused();" in auto_tune
     assert "m_autoTune.UpdateWithEvidence(sig, in, now)" in auto_tune
     assert "if (!sig.streamActive || !rc::HasFreshSignals(sig, now)) return;" in auto_tune
+    assert "m_lastExternalGazeNs.load(std::memory_order_relaxed)" in auto_tune
+    assert "1'500'000'000LL" in auto_tune
+    assert "BuildAutoTuneInput(eff, st, m_vr ? m_vr->Config() : VrStreamConfig{}, externalLive)" in auto_tune
+    assert auto_tune.count("const int64_t now = rc::NowNs();") == 1
+    assert auto_tune.index("const int64_t now = rc::NowNs();") < auto_tune.index("BuildAutoTuneInput(")
+    auto_tune_fn = block(config_header, "inline rc::AutoTuneInput BuildAutoTuneInput(")
+    assert "bool externalEyesActive = false" in auto_tune_fn
+    assert "in.foveaPossible = st.gazeFoveation && (st.eyesTracked || (pc.externalEyeTracking && externalEyesActive));" in auto_tune_fn
     apply_info = block(CPP, "bool ClientSession::ApplyClientInfo(")
     assert 'IntField(s, "streamProfile"' not in apply_info
     assert 'std::string(key) == rc::synced::kStreamProfile || !s.contains(key)' in apply_info
@@ -3460,7 +3689,7 @@ def main():
     assert "m_lastFeedbackNs.load(std::memory_order_acquire)" in stats
     vr_header = (REPO / "pc/streamer/src/stream/vr_stream.h").read_text(encoding="utf-8")
     apply_rung = block(vr_header, "void ApplyProfileRung(")
-    assert apply_rung.index("m_liveProfile.store(") < apply_rung.index("m_pendingProfile.store(")
+    assert "m_liveProfile.store(" in apply_rung
     assert "m_pendingMinQp" not in vr_header
     vr = (REPO / "pc/streamer/src/stream/vr_stream.cpp").read_text(encoding="utf-8")
     encoder_loop = block(vr, "void VrStream::RunEncoder(")
@@ -3469,6 +3698,8 @@ def main():
     assert "ec.profile = liveProfile;" in encoder_loop
     assert "ec.profile = m_config.profile" not in encoder_loop
     assert "encoder->SetProfile(liveProfile)" in encoder_loop
+    set_prof_pos = encoder_loop.index("encoder->SetProfile(liveProfile)")
+    assert "m_pendingProfile.store(int(liveProfile)" in encoder_loop[set_prof_pos:]
     sender_loop = block(vr, "void VrStream::RunSender(")
     assert "m_pendingProfile.exchange(-1" in sender_loop
     assert "m_sender.SetProfile(rc::ProfileFromId(pendingProfile))" in sender_loop
@@ -3490,7 +3721,7 @@ def main():
     assert "profile == rc::StreamProfile::Quality" in rate_plan
     assert "!m_config.desktop &&\n                                 !startup && m_config.fps > 0" in rate_plan
     assert "const bool pressure = !cadenceFill &&" in rate_plan
-    assert "fillOn && !cadenceFill, cadenceFill);" in rate_plan
+    assert "fillOn && !cadenceFill, cadenceFill, m_config.maxFrameKb);" in rate_plan
     reconfigure = block(nvenc, "void ReconfigureRate(int64_t now)")
     assert "ApplyBudget(candidateConfig, plan);" in reconfigure
     assert "rc::ClampVbvInitialDelay(candidateConfig.rcParams.vbvInitialDelay, plan.budget.vbvBufferSize)" in reconfigure
@@ -3609,6 +3840,14 @@ def main():
 std::atomic<bool> g_recordLogs{false};
 int closeStreamerLogCalls=0;
 void CloseStreamerLog() { ++closeStreamerLogCalls; }
+#include "util_log_filter.h"
+namespace logfilter = rcs::logfilter;
+std::atomic<int> g_logLevel{logfilter::kDetailStandard};
+// Bound to the REAL header (review P2-d): a drift in kDetailStandard/ClampDetail is now a
+// compile error in this harness instead of a silent mirror divergence.
+static_assert(logfilter::kDetailStandard == 1 && logfilter::ClampDetail(-1) == 0 &&
+                  logfilter::ClampDetail(7) == 2,
+              "util_log_filter tier constants drifted");
 struct UiServer {
     std::shared_ptr<ClientSession> session;
     std::shared_ptr<ClientSession> ActiveSession() { return session; }
@@ -3677,12 +3916,12 @@ struct UiFixture {
     session_started = block(app, "void App::OnSessionStarted(", "pc/streamer/src/app.cpp")
     session_writer = session_started.index("SettingsStore::Get().Update(")
     assert "if (remember && !SettingsStore::Get().Update(" in session_started
-    assert 'RC_LOGW("Failed to remember trusted device; skipping connected UI and sleep state");' in session_started
-    assert session_started.index("return;", session_started.index("RC_LOGW(\"Failed to remember trusted device")) < session_started.index("PushUi(")
+    assert 'RC_LOGW("Failed to remember trusted device; proceeding with live session UI state");' in session_started
+    assert "return;" not in session_started[session_started.index("RC_LOGW(\"Failed to remember trusted device"):session_started.index("PushUi(")]
     rollback_writer = effects.index("SettingsStore::Get().Update(")
     assert "if (!SettingsStore::Get().Update(" in effects
     assert effects.index("return", rollback_writer) < effects.index("m_cloud.Wake()")
-    assert effects.index("return", rollback_writer) < effects.index("m_oscEye.Configure(")
+    assert effects.index("return", rollback_writer) < effects.index("m_oscEye.ConfigureSources(")
     assert effects.index("return", rollback_writer) < effects.index("session->OnSettingsChanged(")
     assert 'reply({{"ok", false}, {"error", "Failed to save settings"}})' in remove_trusted
     assert remove_trusted.index('reply({{"ok", false}') < remove_trusted.index('reply({{"ok", true}}')
