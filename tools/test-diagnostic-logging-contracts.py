@@ -148,7 +148,7 @@ def check_feature_diagnostics_headset(
         and "inlineHandSwitchNoteDescribeHandSwitchChange(" in policy
         and "urun=%llulevel=%sdBFS" in au
         and "dropPkts=%lludropFrames=%llu%slevel=%sdBFS" in au
-        and "rn=%dvad=%.2frnGainDb=%.1f" in au
+        and "rn=%dvad=%.2frnGainDb=%.1fagc=%.2fagcAuto=%d" in au
         and au.count("NoteOutputLevel(stereoOut,frames);") == 2
         and au.count("PeakDbText(levelPeak,levelText,sizeof(levelText))") == 3
         and "m_diagLevelPeak.exchange(0,std::memory_order_relaxed)" in au
@@ -444,8 +444,8 @@ def main() -> int:
          headset_audio,
          lambda s: headset(keyboard, hmd_app, screens, xr_input_src, hand_switch, s, level_text)),
         ("headset:rnnoise_diag_dropped",
-         headset_audio.replace('"MicCapture 10s: ns2=%d ns2GainDb=%.1f ns2Sp=%.2f rn=%d vad=%.2f rnGainDb=%.1f",',
-                               '"MicCapture 10s: ns2=%d ns2GainDb=%.1f ns2Sp=%.2f rn=%d vad=%.2f",', 1),
+         headset_audio.replace('"MicCapture 10s: ns2=%d ns2GainDb=%.1f ns2Sp=%.2f rn=%d vad=%.2f rnGainDb=%.1f agc=%.2f agcAuto=%d",',
+                               '"MicCapture 10s: ns2=%d ns2GainDb=%.1f ns2Sp=%.2f rn=%d vad=%.2f rnGainDb=%.1f",', 1),
          headset_audio,
          lambda s: headset(keyboard, hmd_app, screens, xr_input_src, hand_switch, s, level_text)),
         ("headset:text_to_pc_logged",

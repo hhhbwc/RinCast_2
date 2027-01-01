@@ -100,6 +100,7 @@ struct HeadsetSettings {
     float micNoiseStrength = 0.50f;     // 0 .. 1 smooth noise suppression strength
     float volume = 1.0f;                // 0 .. 1.5
     float micVolume = 1.0f;             // 0 .. 3
+    bool micAutoGain = true;            // keep speech near a target level on quiet microphones
     bool micMonitor = false;            // local sidetone of processed microphone audio
     bool music = true;                  // while no PC is connected
 

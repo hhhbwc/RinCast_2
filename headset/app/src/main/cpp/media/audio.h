@@ -24,6 +24,7 @@
 
 #include "audio_level.h"
 #include "audio_recovery.h"
+#include "mic_agc_logic.h"
 #include "rc/audio_codec.h"
 #include "rc/mic_denoise.h"
 #include "rc/rnnoise_denoise.h"
@@ -330,6 +331,9 @@ class MicCapture {
                      ? std::clamp(g, rc::bounds::kMicVolumeMin, rc::bounds::kMicVolumeMax)
                      : 1.f;
     }  // microphone volume, 0 .. 3
+    // Automatic gain control: keeps speech near a target level on quiet microphones.
+    void SetAutoGain(bool on) { m_autoGain.store(on, std::memory_order_relaxed); }
+    bool AutoGain() const { return m_autoGain.load(std::memory_order_relaxed); }
     // Continuous noise suppression strength in [0.0, 1.0].
     void SetNoiseStrength(float strength) {
         const float clamped = std::isfinite(strength)
@@ -417,6 +421,8 @@ class MicCapture {
     AudioRestartBackoff m_recovery{1'000'000'000LL, 5'000'000'000LL};
     std::atomic<bool> m_muted{false};
     std::atomic<float> m_gain{1.f};
+    std::atomic<bool> m_autoGain{true};
+    rc::MicAgcState m_agc{};  // touched only by OnSamples (the capture thread)
     std::atomic<int> m_noiseSuppression{1};
     std::atomic<float> m_noiseStrength{rc::bounds::kMicNoiseStrengthDefault};
     std::atomic<AudioPlayer*> m_monitorTarget{nullptr};

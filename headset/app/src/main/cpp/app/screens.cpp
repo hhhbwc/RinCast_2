@@ -1838,6 +1838,7 @@ bool PageGeneral(Ui& ui, const Rect& body) {
         s.micMonitor = mon;
         changed = true;
     }
+    changed |= CheckRow(ui, l, "mic-agc", Tr("general.autoGain"), s.micAutoGain);
     ClosingCard(ui, l);
 
     OpeningCard(ui, l, "general-controllers", Tr("general.controllersSection"), "tune");

@@ -440,6 +440,7 @@ const Entry kEn[] = {
     {"update.available", "New version {version}"},
     {"update.open", "Open update page"},
     {"update.failed", "Can't reach update server"},
+    {"general.autoGain", "Auto gain"},
 };
 
 const Entry kZhCN[] = {
@@ -861,6 +862,7 @@ const Entry kZhCN[] = {
     {"update.available", "有新版本 {version}"},
     {"update.open", "打开更新页"},
     {"update.failed", "暂时连不上"},
+    {"general.autoGain", "自动增益"},
 };
 
 const Entry kZhTW[] = {
@@ -1282,6 +1284,7 @@ const Entry kZhTW[] = {
     {"update.available", "有新版本 {version}"},
     {"update.open", "打開更新頁"},
     {"update.failed", "暫時連不上"},
+    {"general.autoGain", "自動增益"},
 };
 
 const Entry kDe[] = {
@@ -1703,6 +1706,7 @@ const Entry kDe[] = {
     {"update.available", "Neue Version {version}"},
     {"update.open", "Update-Seite öffnen"},
     {"update.failed", "Update-Server nicht erreichbar"},
+    {"general.autoGain", "Automatische Verstärkung"},
 };
 
 const Entry kEs[] = {
@@ -2124,6 +2128,7 @@ const Entry kEs[] = {
     {"update.available", "Nueva versión {version}"},
     {"update.open", "Abrir página"},
     {"update.failed", "No se puede conectar"},
+    {"general.autoGain", "Ganancia automática"},
 };
 
 const Entry kFr[] = {
@@ -2545,6 +2550,7 @@ const Entry kFr[] = {
     {"update.available", "Nouvelle version {version}"},
     {"update.open", "Ouvrir la page"},
     {"update.failed", "Serveur indisponible"},
+    {"general.autoGain", "Gain automatique"},
 };
 
 const Entry kJa[] = {
@@ -2966,6 +2972,7 @@ const Entry kJa[] = {
     {"update.available", "新しい版 {version}"},
     {"update.open", "更新ページを開く"},
     {"update.failed", "接続できません"},
+    {"general.autoGain", "自動ゲイン"},
 };
 
 struct Lang {

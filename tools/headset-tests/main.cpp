@@ -29,6 +29,7 @@
 #include "app/background_sleep_logic.h"
 #include "app/reconnect_policy.h"
 #include "app/update_check_logic.h"
+#include "media/mic_agc_logic.h"
 #include "app/monitor_layout_logic.h"
 #include "app/settings.h"
 #include "input/desktop_mouse_logic.h"
@@ -5450,6 +5451,34 @@ void TestReconnectPolicy() {
     std::printf("reconnect_policy timing and in-flight lifecycle: ok\n");
 }
 
+void TestMicAgcContracts() {
+    using namespace rc;
+    MicAgcState st{};
+    // Disabled: gain stays exactly 1 regardless of the input level.
+    CHECK(MicAgcNext(st, 0.01f, true, false) == 1.f);
+    // Quiet speech (a 300%-slider microphone): gain climbs toward the target, never past 3.
+    st = MicAgcState{};
+    for (int i = 0; i < 500; i++) MicAgcNext(st, 0.01f, true, true);
+    CHECK(st.gain > 1.5f);
+    CHECK(st.gain <= kMicAgcMaxGain);
+    // Loud speech: the gain backs off, but never below the floor.
+    st = MicAgcState{};
+    for (int i = 0; i < 500; i++) MicAgcNext(st, 0.3f, true, true);
+    CHECK(st.gain < 0.9f);
+    CHECK(st.gain >= kMicAgcMinGain);
+    // Silence keeps the last calibration: the level must not drift while nobody talks.
+    const float calibrated = st.gain;
+    for (int i = 0; i < 500; i++) MicAgcNext(st, 0.f, false, true);
+    CHECK(st.gain == calibrated);
+    // Effective gain is the product, clamped to the user-facing 0..3 range.
+    CHECK(MicAgcEffectiveGain(1.f, 2.f) == 2.f);
+    CHECK(MicAgcEffectiveGain(3.f, 2.f) == 3.f);
+    CHECK(MicAgcEffectiveGain(1.f, 99.f) == 3.f);
+    CHECK(MicAgcEffectiveGain(0.f, 2.f) == 0.f);
+    CHECK(std::isfinite(MicAgcEffectiveGain(std::nanf(""), 2.f)));
+    std::printf("mic AGC: quiet-mic boost, loud-mic backoff, silence hold, effective clamp: ok\n");
+}
+
 void TestUpdateCheckContracts() {
     using namespace rv::update;
     CHECK(std::string(kLatestReleaseApi) == "https://api.github.com/repos/hhhbwc/RinCast_2/releases/latest");
@@ -5542,6 +5571,7 @@ int main() {
     TestDesktopResetArcSlot();
     TestReconnectPolicy();
     TestUpdateCheckContracts();
+    TestMicAgcContracts();
     if (g_failures) {
         std::printf("FAILED: %d check(s)\n", g_failures);
         return 1;

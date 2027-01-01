@@ -1126,9 +1126,10 @@ void MicCapture::MaybeLogDiag() {
             static_cast<unsigned long long>(m_diagRedundPkts), xruns, ringBuf, ringHigh, ringCap, ringHighMs,
             static_cast<unsigned long long>(dropPkts), static_cast<unsigned long long>(dropFrames), aecTok,
             PeakDbText(levelPeak, levelText, sizeof(levelText)));
-    RC_LOGI("MicCapture 10s: ns2=%d ns2GainDb=%.1f ns2Sp=%.2f rn=%d vad=%.2f rnGainDb=%.1f", int(ns2Active),
-            m_ns2.LastMeanGainDb(), m_ns2.LastSpeechProb(), int(rnActiveDiag), m_diagRnVadMax,
-            m_diagRnInSq > 1e-12 ? 10.0 * std::log10(std::max(1e-12, m_diagRnOutSq) / m_diagRnInSq) : 0.0);
+    RC_LOGI("MicCapture 10s: ns2=%d ns2GainDb=%.1f ns2Sp=%.2f rn=%d vad=%.2f rnGainDb=%.1f agc=%.2f agcAuto=%d",
+            int(ns2Active), m_ns2.LastMeanGainDb(), m_ns2.LastSpeechProb(), int(rnActiveDiag), m_diagRnVadMax,
+            m_diagRnInSq > 1e-12 ? 10.0 * std::log10(std::max(1e-12, m_diagRnOutSq) / m_diagRnInSq) : 0.0,
+            m_agc.gain, int(m_autoGain.load(std::memory_order_relaxed)));
     m_diagRnVadMax = 0.f;
     m_diagRnInSq = 0.0;
     m_diagRnOutSq = 0.0;
@@ -1452,9 +1453,19 @@ void MicCapture::OnSamples(const void* audio, int32_t frames) {
                                    : 1.f;
         if (!noiseActive) {
             // Raw passthrough: ramp user gain smoothly across the 10 ms frame with soft-limiter.
-            if (std::fabs(userGain - 1.f) > 1e-4f || std::fabs(m_smoothGain - 1.f) > 1e-4f) {
+            // AGC still measures this frame: a quiet mic needs the boost even with NS off.
+            double rmsSq = 0.0;
+            for (int i = 0; i < kFrame; i++) {
+                rmsSq += double(m_pending[pendingOff + size_t(i)]) * double(m_pending[pendingOff + size_t(i)]);
+            }
+            const float frameRms = std::sqrt(float(rmsSq / kFrame)) * (1.f / 32768.f);
+            const bool speech = frameRms > rc::kMicAgcMinSpeechRms;
+            const float agcGain = rc::MicAgcNext(m_agc, frameRms, speech,
+                                                 m_autoGain.load(std::memory_order_relaxed));
+            const float totalGain = rc::MicAgcEffectiveGain(userGain, agcGain);
+            if (std::fabs(totalGain - 1.f) > 1e-4f || std::fabs(m_smoothGain - 1.f) > 1e-4f) {
                 const float startGain = m_smoothGain;
-                const float deltaGain = userGain - startGain;
+                const float deltaGain = totalGain - startGain;
                 for (int i = 0; i < kFrame; i++) {
                     const float curGain = startGain + deltaGain * (float(i + 1) / float(kFrame));
                     const float norm = float(m_pending[pendingOff + size_t(i)]) * (1.f / 32768.f) * curGain;
@@ -1463,7 +1474,7 @@ void MicCapture::OnSamples(const void* audio, int32_t frames) {
                         int16_t(std::clamp(int(std::lrintf(limited * 32767.f)), -32768, 32767));
                 }
             }
-            m_smoothGain = userGain;
+            m_smoothGain = totalGain;
         } else {
             // 1) 80 Hz 1-pole high-pass filter removes DC offset, breath pops, and fan rumble.
             // 2) RNNoise (default, 48 kHz / 10 ms) or the old decision-directed Wiener /
@@ -1484,11 +1495,12 @@ void MicCapture::OnSamples(const void* audio, int32_t frames) {
                 preSumSq += double(y) * double(y);
             }
             const float gateRms = std::sqrt(float(preSumSq / kFrame));
+            float vad = 0.f;
             if (rnnoiseActive) {
                 // Neural suppressor (48 kHz / 10 ms, 2-frame / 20 ms latency handled inside the
                 // wrapper together with the aligned dry path). Strength blends RNNoise with the
                 // dry signal (0 = bypass, 1 = full suppression).
-                const float vad = m_rnnoise.ProcessFrame(filtered, nsStrength);
+                vad = m_rnnoise.ProcessFrame(filtered, nsStrength);
                 if (vad > m_diagRnVadMax) m_diagRnVadMax = vad;
                 double postRnSq = 0.0;
                 for (int i = 0; i < kFrame; i++) postRnSq += double(filtered[i]) * double(filtered[i]);
@@ -1529,8 +1541,17 @@ void MicCapture::OnSamples(const void* audio, int32_t frames) {
             const float smoothCoeff = opening ? 0.85f : 0.12f;  // fast attack protects plosives, smooth release
             const float nextGain = m_gateGain + (targetGate - m_gateGain) * smoothCoeff;
             const int rampSamples = opening ? 96 : kFrame;  // 2 ms attack ramp vs 10 ms release ramp
+            // AGC measures the post-suppression frame: speech frames pull the total gain
+            // toward the target level, silence leaves the last calibration untouched.
+            double postSq = 0.0;
+            for (int i = 0; i < kFrame; i++) postSq += double(filtered[i]) * double(filtered[i]);
+            const float frameRms = std::sqrt(float(postSq / kFrame));
+            const bool speech = rnnoiseActive ? vad > 0.5f : frameRms > rc::kMicAgcMinSpeechRms;
+            const float agcGain = rc::MicAgcNext(m_agc, frameRms, speech,
+                                                 m_autoGain.load(std::memory_order_relaxed));
+            const float totalGain = rc::MicAgcEffectiveGain(userGain, agcGain);
             const float startGain = m_smoothGain;
-            const float deltaGain = userGain - startGain;
+            const float deltaGain = totalGain - startGain;
             for (int i = 0; i < kFrame; i++) {
                 // Per-sample linear ramp prevents clicks while opening fast on consonant onsets.
                 const float frac = i < rampSamples ? (float(i + 1) / float(rampSamples)) : 1.f;
@@ -1542,7 +1563,7 @@ void MicCapture::OnSamples(const void* audio, int32_t frames) {
                     int16_t(std::clamp(int(std::lrintf(limited * 32767.f)), -32768, 32767));
             }
             m_gateGain = nextGain;
-            m_smoothGain = userGain;
+            m_smoothGain = totalGain;
         }
         if (AudioPlayer* mon = m_monitorTarget.load(std::memory_order_acquire)) {
             mon->PushMonitorPcm(m_pending.data() + pendingOff, size_t(kFrame));

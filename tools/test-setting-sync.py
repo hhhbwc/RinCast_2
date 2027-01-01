@@ -920,6 +920,7 @@ struct HeadsetSettings {
     int micNoiseSuppression=1;
     float micNoiseStrength=rc::bounds::kMicNoiseStrengthDefault;
     float foveaSize=0, foveaPeriphery=0, volume=1, micVolume=1;
+    bool micAutoGain=true;
     bool compatPlainOpenXr=false;
     float refreshRate=72;
     std::string settingsSyncPcId;
@@ -946,7 +947,7 @@ struct HeadsetSettings {
                 {"streamAudio",streamAudio},{"micPassthrough",micPassthrough},
                 {"micNoiseSuppression",micNoiseSuppression},
                 {"micNoiseStrength",micNoiseStrength},
-                {"micVolume",micVolume},{"micMonitor",micMonitor}};
+                {"micVolume",micVolume},{"micAutoGain",micAutoGain},{"micMonitor",micMonitor}};
     }
 };
 struct FakeAddress {
@@ -1023,6 +1024,8 @@ struct FakeMic {
     void Stop() { if (running) ++stops; running=false; monitorPlayer=nullptr; }
     bool Running() const { return running; }
     void SetGain(float v) { gain=std::clamp(v,rc::bounds::kMicVolumeMin,rc::bounds::kMicVolumeMax); }
+    bool autoGain=true;
+    void SetAutoGain(bool v) { autoGain=v; }
     void SetNoiseStrength(float s) { noiseStrength=std::clamp(s,rc::bounds::kMicNoiseStrengthMin,rc::bounds::kMicNoiseStrengthMax); noiseSuppression=rc::bounds::NoiseStrengthToLegacyLevel(noiseStrength); }
     float NoiseStrength() const { return noiseStrength; }
     void SetNoiseSuppression(int level) { noiseSuppression=std::clamp(level,0,2); noiseStrength=rc::bounds::LegacyNoiseLevelToStrength(noiseSuppression); }

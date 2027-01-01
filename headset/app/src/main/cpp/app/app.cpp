@@ -767,6 +767,7 @@ void App::ApplyAudioRuntimeFromSettings() {
     m_audio.SetMonitorEnabled(monitorActive);
     m_mic.SetNoiseStrength(m_settings.micNoiseStrength);
     m_mic.SetGain(m_settings.micVolume);
+    m_mic.SetAutoGain(m_settings.micAutoGain);
     m_mic.SetMonitorPlayer(monitorActive ? &m_audio : nullptr);
     if (m_settings.micPassthrough && connected && !m_micReleased && !m_mic.Running())
         m_mic.Start([this](const uint8_t* d, size_t n) { m_client.SendAudio(d, n); });

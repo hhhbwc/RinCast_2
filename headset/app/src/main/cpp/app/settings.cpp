@@ -81,6 +81,7 @@ json HeadsetSettings::ToJson() const {
             {"micNoiseStrength", micNoiseStrength},
             {"volume", volume},
             {"micVolume", micVolume},
+            {"micAutoGain", micAutoGain},
             {"micMonitor", micMonitor},
             {"haptics", haptics},
             {"scrollSpeed", scrollSpeed},
@@ -250,6 +251,7 @@ void HeadsetSettings::FromJson(const json& j) {
     get("micVolume", micVolume);
     if (!std::isfinite(micVolume)) micVolume = 1.0f;
     micVolume = std::clamp(micVolume, rc::bounds::kMicVolumeMin, rc::bounds::kMicVolumeMax);
+    get("micAutoGain", micAutoGain);
     get("micMonitor", micMonitor);
     get("haptics", haptics);
     get("scrollSpeed", scrollSpeed);
@@ -316,6 +318,7 @@ json HeadsetSettings::StreamSettingsJson() const {
             {"micNoiseSuppression", micNoiseSuppression},
             {"micNoiseStrength", micNoiseStrength},
             {"micVolume", micVolume},
+            {"micAutoGain", micAutoGain},
             {"micMonitor", micMonitor}};
 }
 
