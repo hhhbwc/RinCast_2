@@ -119,6 +119,9 @@ class PicoLegacyBackend : public IXrBackend {
     void SetPerformanceLevels(bool high = false);
     bool HasExtension(const char*) const { return false; }
     bool PassthroughSupported() const { return false; }
+    bool PassthroughMaskSupported() const { return false; }  // Neo 2 has no colour passthrough
+    bool UpdatePassthroughMask(const std::vector<XrVector3f>&, const std::vector<uint32_t>&, XrTime) { return false; }
+    bool PassthroughMaskActive() const { return false; }
     bool HandTracking() const { return false; }
     int EyeWidth() const { return m_eyeSlots[0][0].width > 0 ? m_eyeSlots[0][0].width : int(pico_legacy::kNeo2RecommendedEyeSize); }
     int EyeHeight() const { return m_eyeSlots[0][0].height > 0 ? m_eyeSlots[0][0].height : int(pico_legacy::kNeo2RecommendedEyeSize); }

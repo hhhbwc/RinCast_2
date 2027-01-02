@@ -17,7 +17,7 @@
 namespace rv {
 
 enum class WindowKind { Ui, Video };
-enum class HitZone { None, Content, Handle, ResizeLeft, ResizeRight, Close, Tilt };
+enum class HitZone { None, Content, Handle, ResizeLeft, ResizeRight, Close, Tilt, Pin };
 
 struct Window {
     std::string id;
@@ -34,6 +34,9 @@ struct Window {
     bool movable = true;
     bool resizable = true;
     bool showChrome = true;     // handle bar under the window
+    bool pinnable = false;
+    bool pinned = false;        // follows the desktop menu bar; still independently movable
+    bool movementAnchor = false; // the desktop menu bar
     bool layerBacked = false;   // content shown by a compositor layer (hole punched)
     bool layerOverlay = false;  // compositor overlay above the projection layer (skip eye draw & holePunch)
     bool canvasLayer = false;   // UI drawn by the app into a compositor layer of its own, not the eye images
@@ -116,7 +119,9 @@ bool PlaceUsesHeadFrame();
 class WindowManager {
    public:
     bool Init(UiRenderer* ui, SceneRenderer* scene);
-    Window* Create(const std::string& id, WindowKind kind);
+    Window* Create(const std::string& id, WindowKind kind, bool pinByDefault = false);
+    // Apply an anchor's translation and rotation without changing any relative layout.
+    void FollowAnchorMove(const Window& anchor, const Pose& before);
     Window* Find(const std::string& id);
     void Remove(const std::string& id);
     std::vector<std::unique_ptr<Window>>& All() { return m_windows; }

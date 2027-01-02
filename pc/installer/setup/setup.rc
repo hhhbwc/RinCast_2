@@ -2,7 +2,15 @@
 #include "../../streamer/src/version.h"
 
 1 ICON "../../../assets/brand/rincast.ico"
+#ifdef RC_UNINSTALLER
+1 RT_MANIFEST "uninstall.manifest"
+#define RC_FILE_DESCRIPTION "Uninstall RinCast"
+#define RC_FILE_NAME "Uninstall RinCast.exe"
+#else
 1 RT_MANIFEST "setup.manifest"
+#define RC_FILE_DESCRIPTION "RinCast Setup"
+#define RC_FILE_NAME "RinCast Setup.exe"
+#endif
 
 VS_VERSION_INFO VERSIONINFO
  FILEVERSION RINCAST_VERSION_MAJOR,RINCAST_VERSION_MINOR,RINCAST_VERSION_PATCH,0
@@ -16,11 +24,11 @@ BEGIN
         BLOCK "040904b0"
         BEGIN
             VALUE "CompanyName", "RinCast"
-            VALUE "FileDescription", "RinCast Setup"
+            VALUE "FileDescription", RC_FILE_DESCRIPTION
             VALUE "FileVersion", RINCAST_VERSION_STRING
             VALUE "ProductName", "RinCast"
             VALUE "ProductVersion", RINCAST_VERSION_STRING
-            VALUE "OriginalFilename", "RinCast Setup.exe"
+            VALUE "OriginalFilename", RC_FILE_NAME
         END
     END
     BLOCK "VarFileInfo"

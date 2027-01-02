@@ -108,6 +108,8 @@ class XrContext {
     int RecommendedHeight() const { return 2208; }
     std::vector<float> RefreshRates() const { return rates; }
     bool PassthroughSupported() const { return true; }
+    bool PassthroughMaskSupported() const { return true; }
+    const std::string& PassthroughMaskError() const { static const std::string error; return error; }
 };
 
 // The PICO family where `pico` is set (scene streaming-pico).
@@ -121,6 +123,7 @@ class Headset {
         height = pico ? 2160 : 2208;
     }
     bool BodySupported(const XrContext&) const { return true; }
+    bool ArmsSupported(const XrContext&) const { return !pico; }
     const char* BodyHint() const { return pico ? Tr("device.pico.bodyHint") : nullptr; }
     std::string BodyStatus() const { return pico ? Trf("device.pico.trackerMany", {{"n", "3"}}) : ""; }
     bool BodyExcludesFingers() const { return !pico; }

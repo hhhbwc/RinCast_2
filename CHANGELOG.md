@@ -526,3 +526,46 @@ Reports are welcome.
 - RinCast's own virtual audio driver isn't included, because Windows needs it signed by
   Microsoft. Steam's streaming devices are used instead.
 - OpenXR games run through SteamVR; RinCast's own OpenXR runtime isn't in this release.
+
+---
+
+# 官方上游 Unreleased 附录（TheReal-Flo/RinCast；macOS 适配未纳入）
+
+## Unreleased
+
+### Fixed
+
+- Passthrough hand/arm masks reserve only the required mesh capacity and update just vertices
+  when topology is unchanged. Startup failures now show the failing OpenXR call in Environment
+  settings and log its result, rather than silently falling back to virtual hands.
+
+### Added
+
+- Battery status in SteamVR for Quest and PICO headsets, with PICO controller
+  charge in 20% steps through OpenXR. Last-reported charge remains visible while
+  a connected headset sleeps. Update the APK, PC streamer and driver together.
+  Quest controller batteries are unavailable to ordinary APKs; no VrApi or ADB
+  workaround is used.
+- Pin desktop screens and floating panels to the menu bar with the push-pin beside their
+  grab handles. Pinned windows move and turn with the bar. Desktop settings can pin new
+  windows by default.
+- Optional passthrough hands over the desktop and PC games, with body-tracked arm masks on
+  Quest. Enabled under Environment; experimental geometric outlines, not camera segmentation.
+- Visible tracked hands on Quest in the home, desktop and RinCast VR overlay: uses the
+  headset runtime's hand mesh, animated by tracked fingers and sized to the user's hands.
+- Install Steam's virtual speakers and microphone from the streamer's Audio page,
+  without starting Remote Play. Only the installer requests administrator rights;
+  RinCast stays unelevated. Uses the driver packages supplied by Steam on x64 Windows.
+  The Audio page asks you to accept the Steam Subscriber Agreement first, and offers to
+  download and start Steam's installer from Valve when Steam isn't on the PC.
+- Explicit Native / Oculus Touch compatibility setting in the Streamer's SteamVR page.
+  Restart SteamVR after changing it. Native mode requires the updated headset app;
+  older headset builds and unsupported native profiles can use Touch compatibility.
+
+### Fixed
+
+- SteamVR controllers follow the interaction profiles reported by each hand instead of
+  guessing from the headset model. Pico 4 and Ultra use native models, button hints and
+  calibrated grip/aim components; Quest retains its native Touch profiles.
+- Controllers and tracked hands appear only after receiving valid live data from the
+  connected headset. Controller state is cleared on disconnect.

@@ -1,9 +1,9 @@
 // RinCast SteamVR driver.
 //
 // Exposes the streamed headset to SteamVR as an HMD ("virtual display": SteamVR
-// composites and hands us the final side-by-side backbuffer) plus two Quest
-// Touch Plus controllers that reuse SteamVR's built-in Oculus Touch input
-// profile, so games pick their native Quest bindings. Everything is exchanged
+// composites and hands us the final side-by-side backbuffer) plus two tracked
+// controllers using SteamVR's native Pico or Oculus input profiles and models.
+// Everything is exchanged
 // with the RinCast Streamer through the shared-memory VR bridge.
 #include <d3d11_1.h>
 #include <d3dcompiler.h>
@@ -26,13 +26,17 @@
 #include <utility>
 #include <vector>
 
+#include "controller_models.h"
 #include "hand_poses.h"
 #include "high_res_timer.h"
 #include "layer_reproj.h"
+#include "native_model_cache.h"
+#include "nlohmann/json.hpp"
 #include "openvr/openvr_driver.h"
 #include "playspace_math.h"
 #include "vr_bridge.h"
 #include "driver_timing.h"
+#include "rc/battery.h"
 
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "d3dcompiler.lib")
@@ -42,6 +46,46 @@
 using Microsoft::WRL::ComPtr;
 
 namespace {
+
+using namespace rincast::controllers;
+
+// Battery levels are last-reported telemetry, not a pose: shown on the device in SteamVR.
+class BatteryProperties {
+   public:
+    void Reset() { m_flags = ~0u; }
+    void Update(uint32_t id, rc::BatteryState state) {
+        if (id == vr::k_unTrackedDeviceIndexInvalid) return;
+        state = rc::SanitizeBattery(state);
+        if (m_flags == state.flags && m_level == state.level) return;
+        auto* properties = vr::VRProperties();
+        const auto container = properties->TrackedDeviceToPropertyContainer(id);
+        if (state.flags & rc::kBatteryValid) {
+            properties->SetFloatProperty(container, vr::Prop_DeviceBatteryPercentage_Float, state.level);
+            if (state.flags & rc::kBatteryChargingKnown)
+                properties->SetBoolProperty(container, vr::Prop_DeviceIsCharging_Bool, (state.flags & rc::kBatteryCharging) != 0);
+            else properties->EraseProperty(container, vr::Prop_DeviceIsCharging_Bool);
+            properties->SetBoolProperty(container, vr::Prop_DeviceProvidesBatteryStatus_Bool, true);
+        } else {
+            properties->SetBoolProperty(container, vr::Prop_DeviceProvidesBatteryStatus_Bool, false);
+            properties->EraseProperty(container, vr::Prop_DeviceBatteryPercentage_Float);
+            properties->EraseProperty(container, vr::Prop_DeviceIsCharging_Bool);
+        }
+        m_flags = state.flags;
+        m_level = state.level;
+    }
+   private:
+    uint32_t m_flags = ~0u;
+    float m_level = 0;
+};
+
+rc::BatteryState LiveBattery(const rcvr::TrackingSnapshot& tracking, int device, bool connected) {
+    const auto age = rcvr::QpcNowNs() - tracking.receivedPcNs;
+    // A sleeping headset stops tracking while its network session stays alive.
+    // Battery state is last-reported telemetry, not a pose: retain it until a
+    // new sample invalidates it or the headset/session disconnects.
+    if (!connected || tracking.receivedPcNs <= 0 || age < 0) return {};
+    return {tracking.battery[device].level, tracking.battery[device].flags};
+}
 
 void Log(const char* fmt, ...) {
     char buf[1024];
@@ -148,65 +192,8 @@ std::string DefaultChaperoneJson() {
 // ---------------------------------------------------------------------------
 // Math helpers
 // ---------------------------------------------------------------------------
-struct Quat {
-    double w, x, y, z;
-};
-Quat Mul(const Quat& a, const Quat& b) {
-    return {a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z, a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
-            a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x, a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w};
-}
-void Rotate(const Quat& q, const double v[3], double out[3]) {
-    const Quat p{0, v[0], v[1], v[2]};
-    const Quat c{q.w, -q.x, -q.y, -q.z};
-    const Quat r = Mul(Mul(q, p), c);
-    out[0] = r.x;
-    out[1] = r.y;
-    out[2] = r.z;
-}
-// Rigid transform: rotation q, then translation t.
-struct RigidPose {
-    Quat q{1, 0, 0, 0};
-    double t[3] = {0, 0, 0};
-};
-RigidPose Compose(const RigidPose& a, const RigidPose& b) {  // a * b: b expressed in a's frame
-    RigidPose r;
-    r.q = Mul(a.q, b.q);
-    Rotate(a.q, b.t, r.t);
-    for (int i = 0; i < 3; i++) r.t[i] += a.t[i];
-    return r;
-}
-RigidPose Invert(const RigidPose& p) {
-    RigidPose r;
-    r.q = {p.q.w, -p.q.x, -p.q.y, -p.q.z};
-    Rotate(r.q, p.t, r.t);
-    for (double& v : r.t) v = -v;
-    return r;
-}
-
-// OpenXR grip pose -> the device ("raw") pose SteamVR expects for this controller.
-// SteamVR's render model (resources/rendermodels/oculus_quest_plus_controller_left)
-// says where the OpenXR grip sits relative to that pose: its "openxr_grip" component,
-// 10.2 cm behind the origin and pitched 20.6 degrees (mirrored for the right hand). That
-// is what SteamVR itself reports as the grip pose to OpenXR games, so mapping the
-// headset's grip pose through it puts the controller exactly where the hand is.
-// (VDXR's calibration, used before, relates grip to Virtual Desktop's own controller
-// pose, not to SteamVR's: 5 cm and 39 degrees off.)
-RigidPose GripToOculus(int hand) {
-    RigidPose gripInDevice;
-    const double half = 20.6 * 3.14159265358979 / 360;
-    gripInDevice.q = {std::cos(half), std::sin(half), 0, 0};
-    gripInDevice.t[0] = hand == 0 ? 0.007 : -0.007;
-    gripInDevice.t[1] = -0.00182941;
-    gripInDevice.t[2] = 0.1019482;
-    return Invert(gripInDevice);  // device pose in grip space
-}
-
-Quat FromEuler(double pitchDeg, double yawDeg, double rollDeg) {
-    const double p = pitchDeg * 3.14159265358979 / 360, y = yawDeg * 3.14159265358979 / 360,
-                 r = rollDeg * 3.14159265358979 / 360;
-    const Quat qx{std::cos(p), std::sin(p), 0, 0}, qy{std::cos(y), 0, std::sin(y), 0}, qz{std::cos(r), 0, 0, std::sin(r)};
-    return Mul(Mul(qy, qx), qz);
-}
+// Quat, RigidPose, GripToDevice, FromEuler, AimInDevice and ModelNames come from
+// controller_models.h (rincast::controllers), shared with the controller tests.
 
 // One place for the scalar sanitising this driver used to hand-write six times (Controller::Update,
 // UpdateControllerSkeleton, HandDevice::Update). NaN/Inf and anything outside [lo,hi] fall back to
@@ -248,18 +235,21 @@ vr::DriverPose_t MakePose(const rcvr::BridgePose& p, bool valid, bool connected,
         pos[0] = pos[1] = pos[2] = 0.0;
         valid = false;
     }
+    double localOffset[3]{};
     if (localPos) {
-        double off[3];
-        Rotate(q, localPos, off);
-        pos[0] += off[0];
-        pos[1] += off[1];
-        pos[2] += off[2];
+        Rotate(q, localPos, localOffset);
+        pos[0] += localOffset[0];
+        pos[1] += localOffset[1];
+        pos[2] += localOffset[2];
     }
     if (localRot) q = Mul(q, *localRot);
     pose.qRotation = {q.w, q.x, q.y, q.z};
+    // A device held away from the grip turns around it: its linear velocity is the grip's plus
+    // the offset's share of the angular velocity (official main), clamped like everything else.
+    const auto velocity = OffsetLinearVelocity(p, localOffset);
     for (int i = 0; i < 3; i++) {
         pose.vecPosition[i] = pos[i];
-        pose.vecVelocity[i] = withVelocity ? ClampVelocity(p.linearVelocity[i], kMaxLinearVelocity) : 0;
+        pose.vecVelocity[i] = withVelocity ? ClampVelocity(velocity[i], kMaxLinearVelocity) : 0;
         pose.vecAngularVelocity[i] = withVelocity ? ClampVelocity(p.angularVelocity[i], kMaxAngularVelocity) : 0;
     }
     pose.poseTimeOffset = std::isfinite(timeOffset) ? timeOffset : 0.0;
@@ -313,25 +303,34 @@ vr::VRBoneTransform_t BlendBones(const vr::VRBoneTransform_t& a, const vr::VRBon
 }
 
 // ---------------------------------------------------------------------------
-// Model names
+// Local native model resources
 // ---------------------------------------------------------------------------
-// What SteamVR shows (its device list, Space Calibrator) and some games check: Meta's headsets
-// by the names Quest Link gives them, anything else by its own. (The headset sends Android's
-// model name: "Quest Pro", "Quest 3" ...)
-struct ModelNames {
-    std::string hmd;
-    const char* controllerLeft;   // render models
-    const char* controllerRight;
-};
-
-ModelNames NamesFor(const std::string& model) {
-    if (model == "Quest") return {"Oculus Quest", "oculus_quest_controller_left", "oculus_quest_controller_right"};
-    if (model == "Quest 2") return {"Oculus Quest2", "oculus_quest2_controller_left", "oculus_quest2_controller_right"};
-    if (model == "Quest Pro")
-        return {"Meta Quest Pro", "oculus_quest_plus_controller_left", "oculus_quest_plus_controller_right"};
-    if (model == "Quest 3S") return {"Oculus Quest3S", "oculus_quest_plus_controller_left", "oculus_quest_plus_controller_right"};
-    return {model.empty() || model == "Quest 3" ? "Oculus Quest3" : model, "oculus_quest_plus_controller_left",
-            "oculus_quest_plus_controller_right"};
+std::optional<std::string> PrepareNativePicoModel(int hand, const std::string& sourceModel) {
+    namespace fs = std::filesystem;
+    rcvr::TrackingSnapshot tracking{};
+    if (hand < 0 || hand > 1 || !g_shared || !g_shared->bridge.shared() || !rcvr::ReadTracking(g_shared->bridge.shared(), tracking) ||
+        !tracking.controllers[hand].aimValid)
+        return {};
+    try {
+        const auto sourceName = sourceModel.substr(sourceModel.find('}') + 1);
+        const auto resource = "{vrlink}/rendermodels/" + sourceName + "/" + sourceName + ".json";
+        char sourcePath[4096]{}, cachePath[4096]{};
+        auto* resources = vr::VRResources();
+        const auto sourceSize = resources->GetResourceFullPath(resource.c_str(), "", sourcePath, sizeof(sourcePath));
+        const auto cacheSize = resources->GetResourceFullPath("{rincast_native}/rendermodels", "", cachePath, sizeof(cachePath));
+        if (!sourceSize || sourceSize > sizeof(sourcePath) || !cacheSize || cacheSize > sizeof(cachePath) || !*sourcePath || !*cachePath) {
+            LogEvery5s("Native Pico resources unavailable; register RinCast and restart SteamVR");
+            return {};
+        }
+        const auto source = fs::path(std::u8string(reinterpret_cast<const char8_t*>(sourcePath)));
+        const auto root = fs::path(std::u8string(reinterpret_cast<const char8_t*>(cachePath)));
+        const auto name = CacheNativeModel(source, root, hand, tracking.controllers[hand]);
+        Log("Native PICO model calibrated from headset grip and aim: %s", name.c_str());
+        return "{rincast_native}" + name;
+    } catch (const std::exception& error) {
+        Log("Native PICO model preparation failed: %s", error.what());
+        return {};
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -356,24 +355,26 @@ void ToBones(const rcvr::HandSnapshot& h, vr::VRBoneTransform_t* bones) {
     bones[0] = {{0, 0, 0, 1}, {1, 0, 0, 0}};
 }
 
+// The controller's identity comes from the profile the headset reports (ModelNames, native PICO
+// models calibrated from the headset's aim, battery, aim pose); what this fork added on top is
+// the sanitising, the cached inputs with their neutral release, the transient-hand hold and the
+// streamer's playspace offset.
 class Controller : public vr::ITrackedDeviceServerDriver {
    public:
     Controller(int hand, std::string serial, ModelNames names)
         : m_hand(hand), m_serial(std::move(serial)), m_names(std::move(names)) {}
 
+    // Native PICO models are calibrated from the headset's live grip and aim before SteamVR sees
+    // the device: one that cannot be prepared keeps the controller from being added.
+    bool PrepareResources() { return !m_names.pico || ApplyNativeModel(); }
+
     vr::EVRInitError Activate(uint32_t id) override {
+        if (m_names.pico && !ApplyNativeModel()) return vr::VRInitError_Driver_Failed;
+        m_battery.Reset();
         auto* props = vr::VRProperties();
         const auto c = props->TrackedDeviceToPropertyContainer(id);
         const bool left = m_hand == 0;
-        props->SetStringProperty(c, vr::Prop_TrackingSystemName_String, "oculus");
-        props->SetStringProperty(c, vr::Prop_ManufacturerName_String, "Oculus");
-        props->SetStringProperty(c, vr::Prop_ModelNumber_String,
-                                 (m_names.hmd + (left ? " (Left Controller)" : " (Right Controller)")).c_str());
-        props->SetStringProperty(c, vr::Prop_SerialNumber_String, m_serial.c_str());
-        props->SetStringProperty(c, vr::Prop_RegisteredDeviceType_String, ("oculus/" + m_serial).c_str());
-        props->SetStringProperty(c, vr::Prop_RenderModelName_String, left ? m_names.controllerLeft : m_names.controllerRight);
-        props->SetStringProperty(c, vr::Prop_ControllerType_String, "oculus_touch");
-        props->SetStringProperty(c, vr::Prop_InputProfilePath_String, "{oculus}/input/touch_profile.json");
+        ApplyIdentity(c);
         props->SetInt32Property(c, vr::Prop_ControllerRoleHint_Int32,
                                 left ? vr::TrackedControllerRole_LeftHand : vr::TrackedControllerRole_RightHand);
         props->SetInt32Property(c, vr::Prop_DeviceClass_Int32, vr::TrackedDeviceClass_Controller);
@@ -381,21 +382,15 @@ class Controller : public vr::ITrackedDeviceServerDriver {
         props->SetBoolProperty(c, vr::Prop_DeviceProvidesBatteryStatus_Bool, false);
         // Above HandDevice (-1), so SteamVR keeps physical controllers active when both exist.
         props->SetInt32Property(c, vr::Prop_ControllerHandSelectionPriority_Int32, 1);
-        props->SetStringProperty(c, vr::Prop_NamedIconPathDeviceOff_String,
-                                 left ? "{oculus}/icons/cb_left_controller_off.png" : "{oculus}/icons/cb_right_controller_off.png");
-        props->SetStringProperty(c, vr::Prop_NamedIconPathDeviceReady_String,
-                                 left ? "{oculus}/icons/cb_left_controller_ready.png" : "{oculus}/icons/cb_right_controller_ready.png");
-        props->SetStringProperty(c, vr::Prop_NamedIconPathDeviceSearching_String,
-                                 left ? "{oculus}/icons/cb_left_controller_searching.gif" : "{oculus}/icons/cb_right_controller_searching.gif");
 
         auto* in = vr::VRDriverInput();
         auto boolean = [&](const char* path) {
-            vr::VRInputComponentHandle_t h;
+            vr::VRInputComponentHandle_t h{};
             in->CreateBooleanComponent(c, path, &h);
             return h;
         };
         auto scalar = [&](const char* path, vr::EVRScalarUnits units) {
-            vr::VRInputComponentHandle_t h;
+            vr::VRInputComponentHandle_t h{};
             in->CreateScalarComponent(c, path, &h, vr::VRScalarType_Absolute, units);
             return h;
         };
@@ -415,8 +410,13 @@ class Controller : public vr::ITrackedDeviceServerDriver {
         m_stickY = scalar("/input/joystick/y", vr::VRScalarUnits_NormalizedTwoSided);
         m_stickClick = boolean("/input/joystick/click");
         m_stickTouch = boolean("/input/joystick/touch");
-        m_thumbrest = boolean("/input/thumbrest/touch");
+        // The native PICO profile has no thumbrest; it gets the model's pose components instead.
+        if (!m_names.pico) m_thumbrest = boolean("/input/thumbrest/touch");
         in->CreateHapticComponent(c, "/output/haptic", &m_haptic);
+        if (m_names.pico) {
+            CreateNativePoseComponents(c);
+            UpdateAim(nullptr, nullptr);
+        }
         // Estimated, as Touch controllers are: the fingers come from what the buttons feel.
         // VRChat reads Partial as Index controllers (fingers curl with the grip, no fist,
         // its Touch gestures off) and only uses a skeleton itself when it's Full, which the
@@ -439,7 +439,10 @@ class Controller : public vr::ITrackedDeviceServerDriver {
         return vr::VRInitError_None;
     }
 
-    void Deactivate() override { m_id.store(vr::k_unTrackedDeviceIndexInvalid, std::memory_order_release); }
+    void Deactivate() override {
+        m_id.store(vr::k_unTrackedDeviceIndexInvalid, std::memory_order_release);
+        m_profileKey.clear();
+    }
     void EnterStandby() override {}
     void* GetComponent(const char*) override { return nullptr; }
     void DebugRequest(const char*, char* response, uint32_t size) override {
@@ -453,14 +456,56 @@ class Controller : public vr::ITrackedDeviceServerDriver {
     uint32_t Id() const { return m_id.load(std::memory_order_acquire); }
     vr::VRInputComponentHandle_t HapticHandle() const { return m_haptic; }
 
+    // The headset reported a different input profile or Touch compatibility (official main): the
+    // identity, the components and the PICO native model follow it. Runs on the tracking thread,
+    // like Update, just before it.
+    void SelectReportedProfile(const rcvr::DisplayConfig& config) {
+        if (m_id.load(std::memory_order_acquire) == vr::k_unTrackedDeviceIndexInvalid) return;
+        const std::string key = std::string(config.controllerProfiles[m_hand]) + (config.touchControllers ? ":touch" : ":native");
+        if (key == m_profileKey) return;
+        const auto names = ControllerNamesFor(config.headsetModel, config.controllerProfiles[m_hand], config.touchControllers != 0);
+        m_profileKnown = names.has_value();
+        if (!names) {
+            m_profileKey = key;
+            Log("Unsupported controller profile reported by headset: %s", config.controllerProfiles[m_hand]);
+            return;
+        }
+        m_names = *names;
+        if (m_names.pico && !ApplyNativeModel()) {
+            m_profileKnown = false;
+            return;
+        }
+        m_profileKey = key;
+        const uint32_t id = m_id.load(std::memory_order_acquire);
+        if (id == vr::k_unTrackedDeviceIndexInvalid) return;
+        auto* props = vr::VRProperties();
+        const auto c = props->TrackedDeviceToPropertyContainer(id);
+        ApplyIdentity(c);
+        auto* input = vr::VRDriverInput();
+        if (m_names.pico && !m_tipPose) {
+            CreateNativePoseComponents(c);
+        }
+        if (!m_names.pico && !m_thumbrest) input->CreateBooleanComponent(c, "/input/thumbrest/touch", &m_thumbrest);
+        if (m_tipPose) UpdateAim(nullptr, nullptr);
+        // Components may have appeared and the model's bone frame changed: push every input again
+        // and republish the skeleton with the new model's rebasing on the next Update.
+        m_inputsInitialized = false;
+        m_skelInitialized = false;
+    }
+
+    void UpdateBattery(const rcvr::TrackingSnapshot& t, bool connected) {
+        const auto flags = t.controllers[m_hand].flags;
+        m_battery.Update(m_id.load(std::memory_order_acquire), LiveBattery(t, m_hand + 1, connected && (flags & 1) && !(flags & 4)));
+    }
+
     void Update(const rcvr::TrackingSnapshot& t, const rcvr::HandSnapshot* tracked, bool headsetConnected, double timeOffset,
                 const float pivot[3], const rcvr::PlayspaceOffset& playspace, bool playspaceMoving,
                 bool holdConnectedDuringTransientHand = false) {
         const uint32_t id = m_id.load(std::memory_order_acquire);
         if (id == vr::k_unTrackedDeviceIndexInvalid) return;
         const auto& s = t.controllers[m_hand];
-        static const RigidPose toOculus[2] = {GripToOculus(0), GripToOculus(1)};
-        const RigidPose& l = toOculus[m_hand];
+        // OpenXR grip pose -> the selected SteamVR model's raw pose.
+        const RigidPose l = GripToDevice(m_hand, m_names.pico);
         // Suppress transient or skeletonless kCtrlHandTracked bursts without disconnecting
         // the physical controller (disconnecting would let SteamVR hijack bindings to rincast_hand).
         if (holdConnectedDuringTransientHand && headsetConnected) {
@@ -483,10 +528,11 @@ class Controller : public vr::ITrackedDeviceServerDriver {
         }
         // While the hand is tracked instead, the hand's own device stands in (VRChat's advice
         // for streaming drivers: one device per kind of input, switched by connected/valid).
-        const bool connected = headsetConnected && (s.flags & 1) && !(s.flags & 4);
+        // A profile the headset reported but that has no model yet is not connected either.
+        const bool connected = headsetConnected && m_profileKnown && (s.flags & 1) && !(s.flags & 4);
         const bool valid = connected && (s.flags & 2);
         if (!connected && m_hasPushedPose && !m_lastConnected) return;
-        // OpenXR grip pose -> SteamVR Oculus Touch "raw" pose.
+        // OpenXR grip pose -> SteamVR device ("raw") pose, then the streamer's playspace offset.
         rcvr::BridgePose ctrlPose = s.pose;
         rcvr::ApplyPlayspaceOffset(ctrlPose, pivot, playspace, playspaceMoving);
         const vr::DriverPose_t pose = MakePose(ctrlPose, valid, connected, timeOffset, !playspaceMoving, &l.q, l.t);
@@ -518,6 +564,7 @@ class Controller : public vr::ITrackedDeviceServerDriver {
             NeutralizeInputs();
             return;
         }
+        if (m_names.pico) UpdateAim(valid && s.aimValid ? &s : nullptr, &l);
         const uint32_t b = s.buttons;
         const bool left = m_hand == 0;
         auto bit = [&](uint32_t mask) { return (b & mask) != 0; };
@@ -539,7 +586,7 @@ class Controller : public vr::ITrackedDeviceServerDriver {
         setScalar(m_stickY, m_cachedInputs.stickY, s.thumbstick[1], -1.f, 1.f);
         setBool(m_stickClick, m_cachedInputs.stickClick, bit(1u << 6));
         setBool(m_stickTouch, m_cachedInputs.stickTouch, bit(1u << 20) || bit(1u << 6));
-        setBool(m_thumbrest, m_cachedInputs.thumbrest, bit(1u << 22));
+        if (m_thumbrest) setBool(m_thumbrest, m_cachedInputs.thumbrest, bit(1u << 22));
         m_inputsInitialized = true;
         if (tracked) UpdateTrackedSkeleton(*tracked);
         else UpdateControllerSkeleton(s);
@@ -572,6 +619,60 @@ class Controller : public vr::ITrackedDeviceServerDriver {
     }
 
    private:
+    void ApplyIdentity(vr::PropertyContainerHandle_t c) {
+        auto* props = vr::VRProperties();
+        const bool left = m_hand == 0;
+        props->SetStringProperty(c, vr::Prop_TrackingSystemName_String, m_names.pico ? "pico" : "oculus");
+        props->SetStringProperty(c, vr::Prop_ManufacturerName_String, m_names.pico ? "PICO" : "Oculus");
+        props->SetStringProperty(c, vr::Prop_ModelNumber_String,
+                                 (m_names.hmd + (left ? " (Left Controller)" : " (Right Controller)")).c_str());
+        props->SetStringProperty(c, vr::Prop_SerialNumber_String, m_serial.c_str());
+        props->SetStringProperty(c, vr::Prop_RegisteredDeviceType_String, ((m_names.pico ? "pico/" : "oculus/") + m_serial).c_str());
+        props->SetStringProperty(c, vr::Prop_RenderModelName_String, (left ? m_names.controllerLeft : m_names.controllerRight).c_str());
+        props->SetStringProperty(c, vr::Prop_ControllerType_String, m_names.pico ? "pico_controller" : "oculus_touch");
+        props->SetStringProperty(c, vr::Prop_InputProfilePath_String,
+                                 m_names.pico ? "{rincast}/input/rincast_pico_profile.json" : "{oculus}/input/touch_profile.json");
+        if (m_names.pico) {
+            const std::string icon =
+                std::string("{vrlink}/icons/") + (left ? "left_" : "right_") + (m_names.picoUltra ? "pico4u_" : "pico4_");
+            props->SetStringProperty(c, vr::Prop_NamedIconPathDeviceOff_String, (icon + "off.png").c_str());
+            props->SetStringProperty(c, vr::Prop_NamedIconPathDeviceReady_String, (icon + "ready.png").c_str());
+            props->SetStringProperty(c, vr::Prop_NamedIconPathDeviceSearching_String, (icon + "searching.gif").c_str());
+        } else {
+            props->SetStringProperty(c, vr::Prop_NamedIconPathDeviceOff_String,
+                                     left ? "{oculus}/icons/cb_left_controller_off.png" : "{oculus}/icons/cb_right_controller_off.png");
+            props->SetStringProperty(c, vr::Prop_NamedIconPathDeviceReady_String,
+                                     left ? "{oculus}/icons/cb_left_controller_ready.png" : "{oculus}/icons/cb_right_controller_ready.png");
+            props->SetStringProperty(
+                c, vr::Prop_NamedIconPathDeviceSearching_String,
+                left ? "{oculus}/icons/cb_left_controller_searching.gif" : "{oculus}/icons/cb_right_controller_searching.gif");
+        }
+    }
+
+    // A private calibrated copy of the PICO model in LocalAppData (native_model_cache.h), cached
+    // per source model; the registered name is what SteamVR then loads.
+    bool ApplyNativeModel() {
+        const auto source = m_hand == 0 ? m_names.controllerLeft : m_names.controllerRight;
+        if (!m_nativeModel.empty() && source == m_nativeModel) return true;
+        if (source != m_sourceModel) {
+            const auto prepared = PrepareNativePicoModel(m_hand, source);
+            if (!prepared) return false;
+            m_sourceModel = source;
+            m_nativeModel = *prepared;
+        }
+        m_names.controllerLeft = m_names.controllerRight = m_nativeModel;
+        return true;
+    }
+
+    void CreateNativePoseComponents(vr::PropertyContainerHandle_t container) {
+        auto* input = vr::VRDriverInput();
+        input->CreatePoseComponent(container, "/pose/tip", &m_tipPose);
+        input->CreatePoseComponent(container, "/pose/openxr_aim", &m_aimPose);
+        input->CreatePoseComponent(container, "/pose/grip", &m_gripPose);
+        input->CreatePoseComponent(container, "/pose/openxr_grip", &m_openxrGripPose);
+        input->CreatePoseComponent(container, "/pose/handgrip", &m_handgripPose);
+    }
+
     // Shared by the disconnected path and the transient hand hold: pushes every input component
     // to neutral and releases the synthetic skeleton so no button or finger pose can stay frozen
     // across a hand/controller switch or a stream stall.
@@ -605,13 +706,23 @@ class Controller : public vr::ITrackedDeviceServerDriver {
         setScalar(m_stickY, m_cachedInputs.stickY);
         setBool(m_stickClick, m_cachedInputs.stickClick);
         setBool(m_stickTouch, m_cachedInputs.stickTouch);
-        setBool(m_thumbrest, m_cachedInputs.thumbrest);
+        if (m_thumbrest) setBool(m_thumbrest, m_cachedInputs.thumbrest);
         m_inputsInitialized = true;
         UpdateControllerSkeleton({});
     }
 
     void Publish(const vr::VRBoneTransform_t* withController, const vr::VRBoneTransform_t* withoutController) {
+        if (!m_skeleton) return;
         auto* in = vr::VRDriverInput();
+        // A native PICO model's raw frame is the model's own handgrip, not Touch's: the Touch
+        // parent-child transforms have to be rebased onto it or the fingers sit off the model.
+        vr::VRBoneTransform_t nativeWith[rcvr::kHandBones], nativeWithout[rcvr::kHandBones];
+        if (m_names.pico) {
+            RebaseControllerBones(withController, nativeWith, m_hand);
+            RebaseControllerBones(withoutController, nativeWithout, m_hand);
+            withController = nativeWith;
+            withoutController = nativeWithout;
+        }
         in->UpdateSkeletonComponent(m_skeleton, vr::VRSkeletalMotionRange_WithController, withController, rcvr::kHandBones);
         in->UpdateSkeletonComponent(m_skeleton, vr::VRSkeletalMotionRange_WithoutController, withoutController, rcvr::kHandBones);
     }
@@ -686,6 +797,39 @@ class Controller : public vr::ITrackedDeviceServerDriver {
         }
     }
 
+    // The native PICO model's tip and aim: the headset's own OpenXR aim pose mapped into the
+    // model, or the stock model offsets while there is none (old headset builds, lost aim).
+    void UpdateAim(const rcvr::BridgeController* controller, const RigidPose* deviceInGrip) {
+        RigidPose tip, aim;
+        if (controller && deviceInGrip) {
+            tip = aim = AimInDevice(controller->pose, controller->aim, *deviceInGrip);
+            if (!m_receivedAim) {
+                Log("Using headset OpenXR aim pose for native PICO %s controller", m_hand == 0 ? "left" : "right");
+                m_receivedAim = true;
+            }
+        } else {
+            // Old headset builds and lost aim tracking retain the stock model offsets.
+            tip.q = FromEuler(m_names.picoUltra ? -30.382 : -37.4, m_names.picoUltra ? (m_hand == 0 ? -8 : 8) : 0, 0);
+            tip.t[0] = m_names.picoUltra ? 0 : (m_hand == 0 ? 0.016694 : -0.016694);
+            tip.t[1] = m_names.picoUltra ? -0.04 : -0.02522;
+            tip.t[2] = m_names.picoUltra ? 0.02 : 0.024687;
+            aim = tip;
+            if (!m_names.picoUltra) {
+                aim.q = FromEuler(-39.4, 0, 0);
+                aim.t[0] = m_hand == 0 ? 0.007 : -0.007;
+                aim.t[1] = -0.03894766;
+                aim.t[2] = 0.00949694;
+            }
+        }
+        const auto tipMatrix = PoseMatrix(tip), aimMatrix = PoseMatrix(aim);
+        const auto gripMatrix = PoseMatrix(Invert(GripToDevice(m_hand, m_names.pico)));
+        auto* input = vr::VRDriverInput();
+        if (m_tipPose) input->UpdatePoseComponent(m_tipPose, &tipMatrix, 0);
+        if (m_aimPose) input->UpdatePoseComponent(m_aimPose, &aimMatrix, 0);
+        for (const auto component : {m_gripPose, m_openxrGripPose, m_handgripPose})
+            if (component) input->UpdatePoseComponent(component, &gripMatrix, 0);
+    }
+
     struct CachedInputs {
         bool system = false, systemTouch = false, btn1 = false, btn1Touch = false, btn2 = false, btn2Touch = false,
              triggerClick = false, triggerTouch = false, gripClick = false, gripTouch = false, stickClick = false,
@@ -696,17 +840,23 @@ class Controller : public vr::ITrackedDeviceServerDriver {
     int m_hand;
     std::string m_serial;
     ModelNames m_names;
+    BatteryProperties m_battery;
     std::atomic<uint32_t> m_id{vr::k_unTrackedDeviceIndexInvalid};
     mutable std::mutex m_poseMutex;
     vr::DriverPose_t m_lastPose{};
     vr::VRInputComponentHandle_t m_system{}, m_systemTouch{}, m_btn1{}, m_btn1Touch{}, m_btn2{}, m_btn2Touch{},
         m_triggerClick{}, m_triggerTouch{}, m_trigger{}, m_gripClick{}, m_gripTouch{}, m_grip{}, m_stickX{},
-        m_stickY{}, m_stickClick{}, m_stickTouch{}, m_thumbrest{}, m_haptic{}, m_skeleton{};
+        m_stickY{}, m_stickClick{}, m_stickTouch{}, m_thumbrest{}, m_haptic{}, m_skeleton{}, m_tipPose{}, m_aimPose{},
+        m_gripPose{}, m_openxrGripPose{}, m_handgripPose{};
     CachedInputs m_cachedInputs{};
     rcvr::BridgePose m_lastRawPose{};
     bool m_lastValid = false;
     bool m_hasPushedPose = false, m_lastConnected = false, m_inputsInitialized = false;
     bool m_lastThumb = false, m_lastIndex = false, m_skelInitialized = false, m_skelWasTracked = false;
+    bool m_receivedAim = false;
+    bool m_profileKnown = true;
+    std::string m_profileKey;
+    std::string m_sourceModel, m_nativeModel;
     float m_thumbProgress = 0, m_indexProgress = 0, m_lastSkelTrigger = 0.f, m_lastSkelGrip = 0.f;
 };
 
@@ -1015,12 +1165,16 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
         m_cfg.refreshRate = rcvr::SanitizeRefreshRate(cfg.refreshRate, 72.f);
         m_vsyncPeriodNs = rcvr::VsyncPeriodNsFromHz(m_cfg.refreshRate, 72.f);  // ROUND18 L4 fallback
         m_vsyncEpochNs = rcvr::QpcNowNs();
+        // Touch compatibility is fixed when the HMD is created: the controller model carries it.
+        m_touchCompatibility = cfg.touchControllers != 0;
     }
 
     const std::string& Serial() const { return m_serial; }
+    bool TouchCompatibility() const { return m_touchCompatibility; }
     uint32_t Id() const { return m_id.load(std::memory_order_acquire); }
 
     vr::EVRInitError Activate(uint32_t id) override {
+        m_battery.Reset();
         auto* props = vr::VRProperties();
         const auto c = props->TrackedDeviceToPropertyContainer(id);
         props->SetStringProperty(c, vr::Prop_TrackingSystemName_String, "oculus");
@@ -1699,6 +1853,10 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
         vr::VRServerDriverHost()->TrackedDevicePoseUpdated(id, pose, sizeof(pose));
     }
 
+    void UpdateBattery(const rcvr::TrackingSnapshot& t, bool connected) {
+        m_battery.Update(m_id.load(std::memory_order_acquire), LiveBattery(t, 0, connected));
+    }
+
    private:
     // ---- device-loss detection and bounded rebuild (Round 32) ----
     // Until this existed the driver had no notion of a device going away: InitGraphics() ran
@@ -2137,6 +2295,8 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
     rcvr::DisplayConfig m_cfg;
     std::mutex m_cfgMutex;  // fov / ipd / refresh can change live (ApplyLiveConfig)
     std::string m_serial;
+    BatteryProperties m_battery;
+    bool m_touchCompatibility = false;
     std::atomic<uint32_t> m_id{vr::k_unTrackedDeviceIndexInvalid};
     mutable std::mutex m_poseMutex;
     vr::DriverPose_t m_lastPose{};
@@ -2299,12 +2459,15 @@ class Provider : public vr::IServerTrackedDeviceProvider {
         m_devicesReady.store(false, std::memory_order_release);
         m_running.store(false, std::memory_order_release);
         if (m_thread.joinable()) m_thread.join();
-        m_hmd.reset();
-        m_controllers[0].reset();
-        m_controllers[1].reset();
-        m_hands[0].reset();
-        m_hands[1].reset();
-        for (auto& t : m_trackers) t.reset();
+        {
+            std::lock_guard deviceLock(m_deviceMutex);
+            m_hmd.reset();
+            m_controllers[0].reset();
+            m_controllers[1].reset();
+            m_hands[0].reset();
+            m_hands[1].reset();
+            for (auto& t : m_trackers) t.reset();
+        }
         for (int i = 0; i < rcvr::kBodyTrackers; i++) {
             m_trackerAdded[i].store(false, std::memory_order_release);
             m_trackerWasValid[i] = false;
@@ -2314,7 +2477,6 @@ class Provider : public vr::IServerTrackedDeviceProvider {
             m_handModeActive[i] = false;
             m_handCandidateSinceNs[i] = 0;
         }
-        m_initialConfigGen.store(-1, std::memory_order_relaxed);
         m_lastAttemptNs = 0;
         delete g_shared;
         g_shared = nullptr;
@@ -2332,6 +2494,7 @@ class Provider : public vr::IServerTrackedDeviceProvider {
         while (vr::VRServerDriverHost()->PollNextEvent(&ev, sizeof(ev))) {
             if (ev.eventType == vr::VREvent_Input_HapticVibration) {
                 const auto& h = ev.data.hapticVibration;
+                std::lock_guard deviceLock(m_deviceMutex);
                 for (int i = 0; i < 2; i++) {
                     if (m_controllers[i] && h.componentHandle == m_controllers[i]->HapticHandle())
                         g_shared->bridge.PushHaptic(uint32_t(i), h.fDurationSeconds, h.fFrequency, h.fAmplitude);
@@ -2358,8 +2521,11 @@ class Provider : public vr::IServerTrackedDeviceProvider {
     }
 
    private:
+    // Adds the HMD once the streamer has a valid headset configuration, then each controller and
+    // tracked hand as a live sample for it arrives (official main): which controller model and
+    // input profile a controller gets is whatever profile the headset reports at that moment.
     void TryAddDevices() {
-        if (m_hmd) return;
+        std::lock_guard deviceLock(m_deviceMutex);
         // Retry opening the bridge at most twice a second.
         const int64_t now = rcvr::QpcNowNs();
         if (now - m_lastAttemptNs < 500'000'000LL) return;
@@ -2368,34 +2534,56 @@ class Provider : public vr::IServerTrackedDeviceProvider {
         rcvr::Shared* s = g_shared->bridge.shared();
         const LONG gen = ReadSharedLong(s->configGeneration);
         MemoryBarrier();
-        rcvr::DisplayConfig cfg = s->config;
+        rcvr::DisplayConfig config = s->config;
         MemoryBarrier();
-        cfg.headsetModel[sizeof(cfg.headsetModel) - 1] = '\0';
-        cfg.headsetSerial[sizeof(cfg.headsetSerial) - 1] = '\0';
+        config.headsetModel[sizeof(config.headsetModel) - 1] = '\0';
+        config.headsetSerial[sizeof(config.headsetSerial) - 1] = '\0';
         if (ReadSharedLong(s->configGeneration) != gen ||
-            !rcvr::IsValidLiveDisplayConfig(cfg.eyeWidth, cfg.eyeHeight, cfg.refreshRate, cfg.ipd, &cfg.fovTan[0][0])) {
+            !rcvr::IsValidLiveDisplayConfig(config.eyeWidth, config.eyeHeight, config.refreshRate, config.ipd,
+                                            &config.fovTan[0][0])) {
             return;  // never saw a valid headset configuration yet
         }
-        m_hmd = std::make_unique<Hmd>(cfg);
-        vr::VRServerDriverHost()->TrackedDeviceAdded(m_hmd->Serial().c_str(), vr::TrackedDeviceClass_HMD, m_hmd.get());
+        if (!m_hmd) {
+            m_hmd = std::make_unique<Hmd>(config);
+            vr::VRServerDriverHost()->TrackedDeviceAdded(m_hmd->Serial().c_str(), vr::TrackedDeviceClass_HMD, m_hmd.get());
+            m_devicesReady.store(true, std::memory_order_release);
+            Log("Added HMD %s, rendering %ux%u per eye @ %.0f Hz", NamesFor(config.headsetModel).hmd.c_str(), m_hmd->RenderWidth(),
+                m_hmd->RenderHeight(), config.refreshRate);
+        }
+        config.touchControllers = m_hmd->TouchCompatibility();
+        rcvr::TrackingSnapshot tracking{};
+        const bool live = s->headsetConnected != 0 && g_shared->bridge.StreamerAlive() && rcvr::ReadTracking(s, tracking);
         for (int i = 0; i < 2; i++) {
-            m_controllers[i] = std::make_unique<Controller>(i, m_hmd->Serial() + (i == 0 ? "_Controller_Left" : "_Controller_Right"),
-                                                            NamesFor(cfg.headsetModel));
-            vr::VRServerDriverHost()->TrackedDeviceAdded(
-                (m_hmd->Serial() + (i == 0 ? "_Controller_Left" : "_Controller_Right")).c_str(),
-                vr::TrackedDeviceClass_Controller, m_controllers[i].get());
+            if (!m_controllers[i] && live && HasLiveInputSample(tracking, i, false, now)) {
+                const auto names = ControllerNamesFor(config.headsetModel, config.controllerProfiles[i], config.touchControllers != 0);
+                if (names) {
+                    const auto serial = m_hmd->Serial() + (i == 0 ? "_Controller_Left" : "_Controller_Right");
+                    auto controller = std::make_unique<Controller>(i, serial, *names);
+                    if (!controller->PrepareResources()) continue;
+                    m_controllers[i] = std::move(controller);
+                    if (!vr::VRServerDriverHost()->TrackedDeviceAdded(serial.c_str(), vr::TrackedDeviceClass_Controller,
+                                                                      m_controllers[i].get())) {
+                        m_controllers[i].reset();
+                        continue;
+                    }
+                    Log("Added %s controller from headset profile %s%s", i == 0 ? "left" : "right", config.controllerProfiles[i],
+                        config.touchControllers ? " (Touch compatibility)" : "");
+                }
+            }
+            rcvr::HandSnapshot bones{};
+            if (m_hands[i] || !live || !HasLiveInputSample(tracking, i, true, now) || !rcvr::ReadHand(s, i, bones) ||
+                bones.receivedPcNs <= 0 || now < bones.receivedPcNs || now - bones.receivedPcNs >= 200'000'000LL)
+                continue;
             const std::string hand = m_hmd->Serial() + (i == 0 ? "_Hand_Left" : "_Hand_Right");
             m_hands[i] = std::make_unique<HandDevice>(i, hand);
             vr::VRServerDriverHost()->TrackedDeviceAdded(hand.c_str(), vr::TrackedDeviceClass_Controller, m_hands[i].get());
+            Log("Added tracked %s hand after receiving live tracking and skeleton", i == 0 ? "left" : "right");
         }
-        m_initialConfigGen.store(gen, std::memory_order_relaxed);
-        m_devicesReady.store(true, std::memory_order_release);
         strncpy_s(s->applicationName, "SteamVR", _TRUNCATE);
-        Log("Added HMD %s, rendering %ux%u per eye @ %.0f Hz", NamesFor(cfg.headsetModel).hmd.c_str(),
-            m_hmd->RenderWidth(), m_hmd->RenderHeight(), cfg.refreshRate);
     }
 
     void AddBodyTrackers() {
+        std::lock_guard deviceLock(m_deviceMutex);
         rcvr::Shared* s = g_shared->bridge.shared();
         rcvr::BodySnapshot b;
         if (!m_hmd || !s || !rcvr::ReadBody(s, b)) return;
@@ -2411,6 +2599,7 @@ class Provider : public vr::IServerTrackedDeviceProvider {
 
     void UpdateBodyTrackers(const rcvr::Shared* s, bool connected, const float pivot[3],
                             const rcvr::PlayspaceOffset& playspace) {
+        std::lock_guard deviceLock(m_deviceMutex);
         rcvr::BodySnapshot b;
         if (!rcvr::ReadBody(s, b)) return;
         // Turned off on the headset, or the headset left VR: the trackers go offline.
@@ -2433,6 +2622,7 @@ class Provider : public vr::IServerTrackedDeviceProvider {
         int64_t lastSampleNs = 0;
         bool stallReleased = false;
         LONG configGeneration = -1;
+        rcvr::DisplayConfig config{};  // the streamer's display/controller config, as last read
         rcvr::TrackingSnapshot previous{};
         rcvr::PlayspaceLatch playspaceLatch{};
         rcvr::PlayspaceOffset prevPlayspace{};
@@ -2443,30 +2633,36 @@ class Provider : public vr::IServerTrackedDeviceProvider {
         double poseWaitMs = 0, poseWaitMaxMs = 0;
         int poseWaits = 0, poseRepeats = 0;
         while (m_running.load(std::memory_order_acquire)) {
-            if (!m_devicesReady.load(std::memory_order_acquire) || !m_hmd || !g_shared->bridge.shared()) {
+            // The HMD is created on SteamVR's own thread (TryAddDevices); it is never replaced
+            // until Cleanup, which joins this thread first.
+            Hmd* hmd = nullptr;
+            {
+                std::lock_guard deviceLock(m_deviceMutex);
+                hmd = m_hmd.get();
+            }
+            if (!m_devicesReady.load(std::memory_order_acquire) || !hmd || !g_shared->bridge.shared()) {
                 Sleep(50);
                 continue;
-            }
-            if (configGeneration == -1) {
-                configGeneration = m_initialConfigGen.load(std::memory_order_relaxed);
             }
             rcvr::Shared* s = g_shared->bridge.shared();
             if (const LONG gen = ReadSharedLong(s->configGeneration); gen != configGeneration) {
                 MemoryBarrier();
-                rcvr::DisplayConfig cfg = s->config;
+                rcvr::DisplayConfig fresh = s->config;
                 MemoryBarrier();
-                cfg.headsetModel[sizeof(cfg.headsetModel) - 1] = '\0';
-                cfg.headsetSerial[sizeof(cfg.headsetSerial) - 1] = '\0';
+                fresh.headsetModel[sizeof(fresh.headsetModel) - 1] = '\0';
+                fresh.headsetSerial[sizeof(fresh.headsetSerial) - 1] = '\0';
                 if (ReadSharedLong(s->configGeneration) == gen &&
-                    rcvr::IsValidLiveDisplayConfig(cfg.eyeWidth, cfg.eyeHeight, cfg.refreshRate, cfg.ipd,
-                                                   &cfg.fovTan[0][0])) {
-                    if (configGeneration != -1) m_hmd->ApplyLiveConfig(cfg);
+                    rcvr::IsValidLiveDisplayConfig(fresh.eyeWidth, fresh.eyeHeight, fresh.refreshRate, fresh.ipd,
+                                                   &fresh.fovTan[0][0])) {
+                    fresh.touchControllers = hmd->TouchCompatibility();
+                    if (configGeneration != -1) hmd->ApplyLiveConfig(fresh);
+                    config = fresh;
                     configGeneration = gen;
                 }
             }
-            const int64_t period = m_hmd->VsyncPeriodNs();
+            const int64_t period = hmd->VsyncPeriodNs();
             const int64_t now = rcvr::QpcNowNs();
-            const int64_t nextVsync = m_hmd->NextVsync(now, lastVsync);
+            const int64_t nextVsync = hmd->NextVsync(now, lastVsync);
             lastVsync = nextVsync;
             // Wake ~1 ms before vsync so the pose is in place when the compositor samples it.
             const int64_t wake = nextVsync - 1'000'000;
@@ -2538,69 +2734,80 @@ class Provider : public vr::IServerTrackedDeviceProvider {
                     g_shared->latestPlayspace = playspace;
                     std::memcpy(g_shared->latestPivot, lastRawHmdPos, sizeof(g_shared->latestPivot));
                 }
-                m_hmd->Update(t, connected, clamped, lastRawHmdPos, playspace);
+                hmd->Update(t, connected, clamped, lastRawHmdPos, playspace);
                 static constexpr int64_t kHandModeEnterNs = 350'000'000LL;
                 // The headset keeps a hand the input for 0.6 s after its tracking blinks out
                 // (kCtrlHandTracked stays set, no bones come). Outlast that here, or the hand
                 // device drops for those few frames and SteamVR rebinds every app, both ways.
                 static constexpr int64_t kHandBoneHoldNs = 1'000'000'000LL;
                 const int64_t sampleNowNs = rcvr::QpcNowNs();
-                for (int i = 0; i < 2; i++) {
-                    if (!m_controllers[i]) continue;
-                    // Bones from a hand the headset still sees; otherwise the controller's own.
-                    rcvr::HandSnapshot hand;
-                    const bool handRead = rcvr::ReadHand(s, i, hand);
-                    const int64_t handAgeNs =
-                        handRead ? sampleNowNs - hand.receivedPcNs : (int64_t(1) << 62);
-                    const bool tracked = handRead && handAgeNs < 200'000'000LL;
-                    const uint32_t flags = t.controllers[i].flags;
-                    const bool rawConnected = connected && (flags & 1u) != 0;
-                    const bool rawHandFlag = rawConnected && (flags & 4u) != 0;
-                    if (rawConnected && !rawHandFlag) {
-                        m_controllerEverConnected[i] = true;
-                        m_handModeActive[i] = false;
-                        m_handCandidateSinceNs[i] = 0;
-                    } else if (rawHandFlag && tracked) {
-                        if (!m_controllerEverConnected[i]) {
-                            m_handModeActive[i] = true;
-                        } else if (!m_handModeActive[i]) {
-                            if (m_handCandidateSinceNs[i] == 0) m_handCandidateSinceNs[i] = sampleNowNs;
-                            if (sampleNowNs - m_handCandidateSinceNs[i] >= kHandModeEnterNs) {
+                {
+                    // Devices are created on SteamVR's thread (TryAddDevices); this thread only
+                    // reads the pointers, under the same mutex.
+                    std::lock_guard deviceLock(m_deviceMutex);
+                    for (int i = 0; i < 2; i++) {
+                        // Bones from a hand the headset still sees; otherwise the controller's own.
+                        rcvr::HandSnapshot hand;
+                        const bool handRead = rcvr::ReadHand(s, i, hand);
+                        const int64_t handAgeNs =
+                            handRead ? sampleNowNs - hand.receivedPcNs : (int64_t(1) << 62);
+                        const bool tracked = handRead && handAgeNs < 200'000'000LL;
+                        const uint32_t flags = t.controllers[i].flags;
+                        const bool rawConnected = connected && (flags & 1u) != 0;
+                        const bool rawHandFlag = rawConnected && (flags & 4u) != 0;
+                        if (rawConnected && !rawHandFlag) {
+                            m_controllerEverConnected[i] = true;
+                            m_handModeActive[i] = false;
+                            m_handCandidateSinceNs[i] = 0;
+                        } else if (rawHandFlag && tracked) {
+                            if (!m_controllerEverConnected[i]) {
                                 m_handModeActive[i] = true;
+                            } else if (!m_handModeActive[i]) {
+                                if (m_handCandidateSinceNs[i] == 0) m_handCandidateSinceNs[i] = sampleNowNs;
+                                if (sampleNowNs - m_handCandidateSinceNs[i] >= kHandModeEnterNs) {
+                                    m_handModeActive[i] = true;
+                                }
                             }
+                        } else if (rawHandFlag && m_handModeActive[i] && handAgeNs < kHandBoneHoldNs) {
+                            // Hand mode, and still the hand, but its bones stopped a moment ago: ride
+                            // it out. HandDevice::Update takes the boneless path (open hand, nothing
+                            // pressed) and the hand stays up in place of the controller.
+                        } else {
+                            m_handModeActive[i] = false;
+                            m_handCandidateSinceNs[i] = 0;
                         }
-                    } else if (rawHandFlag && m_handModeActive[i] && handAgeNs < kHandBoneHoldNs) {
-                        // Hand mode, and still the hand, but its bones stopped a moment ago: ride
-                        // it out. HandDevice::Update takes the boneless path (open hand, nothing
-                        // pressed) and the hand stays up in place of the controller.
-                    } else {
-                        m_handModeActive[i] = false;
-                        m_handCandidateSinceNs[i] = 0;
+                        // Hold the controller only while the hand's bones are actually flowing (the
+                        // candidate window before the hand takes over). Holding on a lingering flag
+                        // with dead bones freezes this device's skeleton and inputs indefinitely -
+                        // the stuck "chicken claw" with dead buttons.
+                        const bool holdController = rawHandFlag && tracked && !m_handModeActive[i];
+                        if (m_controllers[i]) {
+                            // The controller model and input profile follow what the headset reports.
+                            m_controllers[i]->SelectReportedProfile(config);
+                            m_controllers[i]->Update(t, tracked ? &hand : nullptr, connected, clamped, lastRawHmdPos, playspace,
+                                                     playspaceMoving, holdController);
+                        }
+                        if (m_hands[i])
+                            m_hands[i]->Update(t, tracked ? &hand : nullptr, connected, clamped, lastRawHmdPos, playspace,
+                                               m_handModeActive[i]);
                     }
-                    // Hold the controller only while the hand's bones are actually flowing (the
-                    // candidate window before the hand takes over). Holding on a lingering flag
-                    // with dead bones freezes this device's skeleton and inputs indefinitely -
-                    // the stuck "chicken claw" with dead buttons.
-                    const bool holdController = rawHandFlag && tracked && !m_handModeActive[i];
-                    m_controllers[i]->Update(t, tracked ? &hand : nullptr, connected, clamped, lastRawHmdPos, playspace,
-                                             playspaceMoving, holdController);
-                    if (m_hands[i])
-                        m_hands[i]->Update(t, tracked ? &hand : nullptr, connected, clamped, lastRawHmdPos, playspace,
-                                           m_handModeActive[i]);
                 }
             } else if (!connected && have) {
                 // Nothing is tracking while the headset is offline: push neutral poses in raw
                 // space (no playspace offset), matching ReleaseStalled's release paths.
                 const rcvr::PlayspaceOffset noPs{};
                 static const float kNoPivot[3] = {0.f, 0.f, 0.f};
-                m_hmd->Update(t, false, 0, kNoPivot, noPs);
-                for (int i = 0; i < 2; i++) {
-                    m_controllerEverConnected[i] = false;
-                    m_handModeActive[i] = false;
-                    m_handCandidateSinceNs[i] = 0;
-                    if (m_controllers[i])
-                        m_controllers[i]->Update(t, nullptr, false, 0, kNoPivot, noPs, false);
-                    if (m_hands[i]) m_hands[i]->Update(t, nullptr, false, 0, kNoPivot, noPs, false);
+                hmd->Update(t, false, 0, kNoPivot, noPs);
+                {
+                    std::lock_guard deviceLock(m_deviceMutex);
+                    for (int i = 0; i < 2; i++) {
+                        m_controllerEverConnected[i] = false;
+                        m_handModeActive[i] = false;
+                        m_handCandidateSinceNs[i] = 0;
+                        if (m_controllers[i])
+                            m_controllers[i]->Update(t, nullptr, false, 0, kNoPivot, noPs, false);
+                        if (m_hands[i]) m_hands[i]->Update(t, nullptr, false, 0, kNoPivot, noPs, false);
+                    }
                 }
             } else if (connected && lastSampleNs != 0 && !stallReleased &&
                        rcvr::QpcNowNs() - lastSampleNs > 200'000'000LL) {
@@ -2610,19 +2817,29 @@ class Provider : public vr::IServerTrackedDeviceProvider {
                 // claw" with dead buttons. Release everything once; the next good sample
                 // resumes normal updates.
                 stallReleased = true;
-                for (int i = 0; i < 2; i++) {
-                    if (m_controllers[i]) m_controllers[i]->ReleaseStalled();
-                    if (m_hands[i]) m_hands[i]->ReleaseStalled();
+                {
+                    std::lock_guard deviceLock(m_deviceMutex);
+                    for (int i = 0; i < 2; i++) {
+                        if (m_controllers[i]) m_controllers[i]->ReleaseStalled();
+                        if (m_hands[i]) m_hands[i]->ReleaseStalled();
+                    }
                 }
                 Log("Tracking stalled for %.1f s: released frozen controller inputs",
                     double(rcvr::QpcNowNs() - lastSampleNs) / 1e9);
+            }
+            // Battery levels from the headset's last report, shown on the devices in SteamVR.
+            hmd->UpdateBattery(t, have && connected);
+            {
+                std::lock_guard deviceLock(m_deviceMutex);
+                for (int hand = 0; hand < 2; ++hand)
+                    if (m_controllers[hand]) m_controllers[hand]->UpdateBattery(t, have && connected);
             }
             UpdateBodyTrackers(s, connected, lastRawHmdPos, playspace);
             // While a headset is connected but no picture reaches the streamer, say every 10 s how
             // far SteamVR got: no textures, no layers, no presents, or frames dropped on the way.
             if (connected && rcvr::QpcNowNs() - lastFrameReportNs > 10'000'000'000LL) {
                 lastFrameReportNs = rcvr::QpcNowNs();
-                const auto c = m_hmd->Counts();
+                const auto c = hmd->Counts();
                 if (lastFrameReportNs - c.lastPublishNs > 10'000'000'000LL)
                     Log("No frame for RinCast Streamer in 10 s. Since SteamVR started: %zu texture sets, %u layers, "
                         "%u presents, %u frames handed over",
@@ -2648,6 +2865,9 @@ class Provider : public vr::IServerTrackedDeviceProvider {
         }
     }
 
+    // Guards the device pointers: SteamVR's thread creates them (TryAddDevices), the tracking
+    // thread only uses them under this mutex. Never held across a sleep, so RunFrame never waits.
+    std::mutex m_deviceMutex;
     std::unique_ptr<Hmd> m_hmd;
     std::unique_ptr<Controller> m_controllers[2];
     std::unique_ptr<HandDevice> m_hands[2];
@@ -2658,7 +2878,6 @@ class Provider : public vr::IServerTrackedDeviceProvider {
     bool m_handModeActive[2]{};
     int64_t m_handCandidateSinceNs[2]{};
     std::thread m_thread;
-    std::atomic<LONG> m_initialConfigGen{-1};
     std::atomic<bool> m_devicesReady{false};
     std::atomic<bool> m_running{false};
     int64_t m_lastAttemptNs = 0;

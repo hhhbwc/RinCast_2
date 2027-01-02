@@ -39,6 +39,7 @@
     X(xrGetInstanceProperties)             \
     X(xrPollEvent)                         \
     X(xrStringToPath)                      \
+    X(xrPathToString)                      \
     X(xrGetSystem)                         \
     X(xrGetSystemProperties)               \
     X(xrEnumerateViewConfigurationViews)   \
@@ -89,6 +90,8 @@ bool Load();
 bool LoadInstance(XrInstance instance);
 // Which loader is in use, for the log.
 const char* Name();
+// The original Quest hardware, regardless of which APK flavor was installed.
+bool IsQuest1();
 
 // Multi-candidate enumeration & loading for fallback:
 size_t CandidateCount();

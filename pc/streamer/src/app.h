@@ -9,6 +9,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "net/firewall.h"
 #include "cloud/cloud_client.h"
@@ -24,6 +25,12 @@
 namespace rcs {
 
 class ClientSession;
+
+struct ScreenshotEntry {
+    std::string name;
+    std::string path;
+    int64_t when = 0;  // file-clock ticks, ordering only
+};
 
 class App {
    public:
@@ -43,6 +50,11 @@ class App {
     std::string Version() const;
     void SetSupervised(bool on) { m_supervised = on; }
     bool Supervised() const { return m_supervised; }
+
+    // Recent headset screenshots, newest first (the General page's card).
+    void ScanScreenshots();  // what's already in the folder, at startup
+    void AddScreenshot(const std::string& path);
+    json ScreenshotsJson() const;
 
     // Events from services (any thread)
     void OnSessionStarted(ClientSession* session);
@@ -69,6 +81,10 @@ class App {
     // Requests a graceful quit (elevation handoff).
     std::function<void()> QuitRequest;
 
+    // Opens the native folder picker (main.cpp owns the window). Returns the picked
+    // path, or "" when cancelled.
+    std::function<std::string(const std::string&)> FolderPicker;
+
    private:
     // Settings as the UI should show them: saved values plus the headset-owned
     // overrides actually in effect. Shared by StateJson and the setSettings reply
@@ -94,6 +110,8 @@ class App {
     void UpdateAudioMeter();
     void AudioMeterLoop();
     bool ShuttingDown();
+    mutable std::mutex m_screenshotsMutex;
+    std::vector<ScreenshotEntry> m_screenshots;
     GameLibrary m_games;
     GpuInfo m_gpu;
     EncoderCaps m_caps;
@@ -114,6 +132,7 @@ class App {
     std::mutex m_asyncMutex;
     bool m_shuttingDown = false;
     std::vector<AsyncTask> m_asyncThreads;
+    std::atomic<bool> m_installingSteamAudio{false};
     std::mutex m_eventMutex;
     std::vector<json> m_recentEvents;
     std::set<std::string> m_noRemember;  // approved once without "remember"

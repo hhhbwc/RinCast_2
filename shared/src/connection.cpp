@@ -169,6 +169,11 @@ bool Connection::SendRaw(PacketType type, const void* a, size_t aSize, const voi
     return ok;
 }
 
+size_t Connection::SendQueueChunks() const {
+    std::lock_guard lock(m_controlMutex);
+    return m_sendQueue.size();
+}
+
 void Connection::SendControl(const std::string& json) {
     // P2-1: the receiver drops anything over kMaxControlMessageBytes (4 MiB); refusing it
     // here avoids sending chunks that can only be silently discarded at the far end.
@@ -188,6 +193,13 @@ void Connection::SendControl(const std::string& json) {
     std::vector<std::vector<uint8_t>> toSend;
     {
         std::lock_guard lock(m_controlMutex);
+        // Last-resort cap: a stalled link plus repeated screenshot bursts would
+        // otherwise grow the queue without bound (each screenshot is ~6000 chunks).
+        if (m_sendQueue.size() > 32768) {
+            RC_LOGW("Control: %u chunks still queued, dropping a %zu-byte message",
+                    unsigned(m_sendQueue.size()), json.size());
+            return;
+        }
         const uint32_t messageId = m_nextMessageId++;
         for (size_t i = 0; i < count; i++) {
             PendingChunk chunk;

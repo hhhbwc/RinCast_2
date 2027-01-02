@@ -8,29 +8,64 @@
 // the streamer creates and names; producers open them by name, render both
 // eyes side by side, and mark the slot ready. Small scalar state uses a
 // seqlock so neither side ever blocks the other.
+//
+// On Linux the producer is the RinCast Monado runtime (docs/LINUX.md): the same layout in POSIX
+// shared memory, futex counters for the two events, and the frames as DMA-BUF images (passed
+// over a Unix socket, not named in here).
 #pragma once
-
-#include <windows.h>
 
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 
+#include "win_compat.h"
+
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/mman.h>
+#ifdef __linux__
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#endif
+#include <time.h>
+#include <unistd.h>
+
+#include <climits>
+
+// win_compat.h leaves these to <windows.h>; our fork's seqlock helpers and the producer's
+// wait loop use them on every platform.
+inline void SwitchToThread() { sched_yield(); }
+inline LONG64 InterlockedCompareExchange64(volatile LONG64* p, LONG64 exchange, LONG64 comparand) {
+    __atomic_compare_exchange_n(p, &comparand, exchange, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    return comparand;
+}
+#endif
+
 namespace rcvr {
 
+#ifdef _WIN32
 inline constexpr wchar_t kSharedMemoryName[] = L"Local\\RinCastVRBridge.v1";
 inline constexpr wchar_t kFrameReadyEventName[] = L"Local\\RinCastVRFrameReady.v1";
 inline constexpr wchar_t kTrackingEventName[] = L"Local\\RinCastVRTracking.v1";
 
+// Names the streamer hands a producer that is pointed at another bridge instance (tests, a
+// second runtime). The defaults are the names every installed producer opens.
 struct BridgeNames {
     const wchar_t* sharedMemory = kSharedMemoryName;
     const wchar_t* frameReady = kFrameReadyEventName;
     const wchar_t* trackingEvent = kTrackingEventName;
 };
+#else
+inline constexpr char kSharedMemoryName[] = "/rincast-vr-bridge.v1";
+
+// Unused on POSIX: the bridge always opens kSharedMemoryName.
+struct BridgeNames {};
+#endif
 inline constexpr uint32_t kMagic = 0x42564352;  // 'RCVB'
 // Bump whenever Shared layout changes. Streamer and SteamVR driver must be installed
 // from the same build; a version mismatch is rejected by BridgeClient::Open().
-inline constexpr uint32_t kVersion = 6;
+// v9 = official main 2f7f39b; +1 = our fork extensions (playspace appended at 10).
+inline constexpr uint32_t kVersion = 10;
 inline constexpr int kFrameSlots = 3;
 inline constexpr int kHapticsRing = 32;
 inline constexpr int kBodyTrackers = 10;  // rc::kBodyTrackerCount
@@ -56,6 +91,13 @@ struct BridgeController {
     float grip;
     float thumbstick[2];
     BridgePose pose;    // grip pose
+    uint32_t aimValid;
+    BridgePose aim;  // OpenXR aim pose, predicted at the same time as grip
+};
+
+struct BridgeBattery {
+    float level;
+    uint32_t flags;  // rc::BatteryFlags
 };
 
 struct TrackingSnapshot {
@@ -67,6 +109,7 @@ struct TrackingSnapshot {
     uint32_t reserved;
     BridgePose hmd;
     BridgeController controllers[2];
+    BridgeBattery battery[3];  // headset, left, right
 };
 
 struct BodySnapshot {
@@ -94,6 +137,8 @@ struct DisplayConfig {
     // matching SteamVR's resolution, the stream follows what it renders instead. 0 = eyeWidth.
     uint32_t renderEyeWidth;
     uint32_t renderEyeHeight;
+    uint32_t touchControllers;        // 0 = native headset controllers, 1 = Oculus Touch compatibility
+    char controllerProfiles[2][256];  // active OpenXR interaction profiles reported by the headset
 };
 
 struct FrameSlot {
@@ -130,6 +175,7 @@ struct Shared {
     volatile LONG64 streamerHeartbeatNs;   // QPC ns, updated ~10 Hz
     volatile LONG headsetConnected;        // a headset is connected and in (or entering) VR mode
     volatile LONG configGeneration;        // bumped whenever config / textures change
+    volatile LONG64 configSeqlock;         // protects the full display/controller config
     DisplayConfig config;
     wchar_t textureNames[kFrameSlots][64];
     uint32_t textureWidth;                 // = 2 * eyeWidth
@@ -162,42 +208,74 @@ struct Shared {
     volatile LONG renderedEyeWidth;        // what the app actually renders an eye at (SteamVR: with its
     volatile LONG renderedEyeHeight;       // resolution setting applied), 0 = no frame yet
 
-    // ---- appended in v6 (written by the streamer) ----
-    // Streamer and SteamVR driver must be installed from the same version (kVersion == 6).
+    // ---- appended in v10 (our fork, written by the streamer) ----
+    // v10 = official main 2f7f39b (v9) + our fork extensions. Kept ahead of the Linux-only
+    // event counters below so sizeof(Shared) and every offset above stay identical on all
+    // platforms the bridge builds for.
     volatile LONG64 playspaceSeqlock;      // odd while writing
     PlayspaceOffset playspace;
+#ifndef _WIN32
+    // Linux: the events, as counters a futex waits on (see Signal / WaitSignal below).
+    volatile LONG frameSignal;             // producer increments per published frame
+    volatile LONG trackingSignal;          // streamer increments per tracking sample
+#endif
 };
 
-static_assert(kVersion == 6);
+static_assert(kVersion == 10);
 static_assert(kFrameSlots == 3);
-static_assert(sizeof(DisplayConfig) == 192);
+static_assert(sizeof(BridgeController) == 132);
+static_assert(sizeof(TrackingSnapshot) == 384);
+static_assert(sizeof(DisplayConfig) == 708);
 static_assert(sizeof(FrameSlot) == 128);
-static_assert(sizeof(TrackingSnapshot) == 248);
 static_assert(sizeof(BodySnapshot) == 536);
 static_assert(sizeof(HandSnapshot) == 1624);
 static_assert(sizeof(PlayspaceOffset) == 16);
-static_assert(sizeof(Shared) == 5912);
-static_assert(offsetof(Shared, config) == 24);
-static_assert(offsetof(Shared, textureNames) == 216);
-static_assert(offsetof(Shared, trackingSeqlock) == 632);
-static_assert(offsetof(Shared, tracking) == 640);
-static_assert(offsetof(Shared, latestReadySlot) == 904);
-static_assert(offsetof(Shared, slots) == 912);
-static_assert(offsetof(Shared, applicationName) == 1296);
-static_assert(offsetof(Shared, hapticsWrite) == 1424);
-static_assert(offsetof(Shared, haptics) == 1428);
-static_assert(offsetof(Shared, bodySeqlock) == 2072);
-static_assert(offsetof(Shared, body) == 2080);
-static_assert(offsetof(Shared, handSeqlock) == 2616);
-static_assert(offsetof(Shared, hands) == 2632);
-static_assert(offsetof(Shared, renderedEyeWidth) == 5880);
-static_assert(offsetof(Shared, renderedEyeHeight) == 5884);
-static_assert(offsetof(Shared, playspaceSeqlock) == 5888);
-static_assert(offsetof(Shared, playspace) == 5896);
+static_assert(sizeof(Shared) == 6568);
+static_assert(offsetof(Shared, config) == 32);
+static_assert(offsetof(Shared, textureNames) == 740);
+static_assert(offsetof(Shared, trackingSeqlock) == 1152);
+static_assert(offsetof(Shared, tracking) == 1160);
+static_assert(offsetof(Shared, latestReadySlot) == 1560);
+static_assert(offsetof(Shared, slots) == 1568);
+static_assert(offsetof(Shared, applicationName) == 1952);
+static_assert(offsetof(Shared, hapticsWrite) == 2080);
+static_assert(offsetof(Shared, haptics) == 2084);
+static_assert(offsetof(Shared, bodySeqlock) == 2728);
+static_assert(offsetof(Shared, body) == 2736);
+static_assert(offsetof(Shared, handSeqlock) == 3272);
+static_assert(offsetof(Shared, hands) == 3288);
+static_assert(offsetof(Shared, renderedEyeWidth) == 6536);
+static_assert(offsetof(Shared, renderedEyeHeight) == 6540);
+static_assert(offsetof(Shared, playspaceSeqlock) == 6544);
+static_assert(offsetof(Shared, playspace) == 6552);
 
 #pragma pack(pop)
 
 // ---------------------------------------------------------------------------
+
+// Writers are serialized by VrBridgeHost's mutex.
+inline void WriteDisplayConfig(Shared* s, const DisplayConfig& config) {
+    InterlockedIncrement64(&s->configSeqlock);
+    MemoryBarrier();
+    std::memcpy(&s->config, &config, sizeof(config));
+    MemoryBarrier();
+    InterlockedIncrement64(&s->configSeqlock);
+}
+
+inline bool ReadDisplayConfig(const Shared* s, DisplayConfig& config) {
+    for (int attempt = 0; attempt < 64; ++attempt) {
+        const LONG64 before = s->configSeqlock;
+        if (before & 1) {
+            YieldProcessor();
+            continue;
+        }
+        MemoryBarrier();
+        std::memcpy(&config, &s->config, sizeof(config));
+        MemoryBarrier();
+        if (before == s->configSeqlock) return true;
+    }
+    return false;
+}
 
 inline void WriteTracking(Shared* s, const TrackingSnapshot& snap) {
     InterlockedIncrement64(&s->trackingSeqlock);  // -> odd
@@ -303,6 +381,53 @@ inline bool ReadPlayspace(const Shared* s, PlayspaceOffset& out) {
     return false;
 }
 
+#ifdef _WIN32
+inline int64_t QpcNowNs() {
+    static const int64_t freq = [] {
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        return int64_t(f.QuadPart);
+    }();
+    LARGE_INTEGER c;
+    QueryPerformanceCounter(&c);
+    return (c.QuadPart / freq) * 1000000000LL + (c.QuadPart % freq) * 1000000000LL / freq;
+}
+#else
+// CLOCK_MONOTONIC, as rc::NowNs on Linux: both sides of the bridge and the streamer agree.
+inline int64_t QpcNowNs() {
+    timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return int64_t(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
+}
+
+#ifdef __linux__
+// The bridge's events: a counter bumped and woken, waited on with a futex (shared between
+// processes, so not FUTEX_PRIVATE).
+inline void Signal(volatile LONG* counter) {
+    __atomic_add_fetch(counter, 1, __ATOMIC_SEQ_CST);
+    syscall(SYS_futex, const_cast<LONG*>(counter), FUTEX_WAKE, INT_MAX, nullptr, nullptr, 0);
+}
+// Waits until the counter moves on from `seen` or the timeout passes; returns the new value.
+inline LONG WaitSignal(volatile LONG* counter, LONG seen, DWORD timeoutMs) {
+    const LONG now = __atomic_load_n(counter, __ATOMIC_SEQ_CST);
+    if (now != seen) return now;
+    timespec ts{time_t(timeoutMs / 1000), long(timeoutMs % 1000) * 1000000L};
+    syscall(SYS_futex, const_cast<LONG*>(counter), FUTEX_WAIT, seen, &ts, nullptr, 0);
+    return __atomic_load_n(counter, __ATOMIC_SEQ_CST);
+}
+#else
+// Without a futex (macOS, where no VR producer runs yet): the counter alone, polled.
+inline void Signal(volatile LONG* counter) { __atomic_add_fetch(counter, 1, __ATOMIC_SEQ_CST); }
+inline LONG WaitSignal(volatile LONG* counter, LONG seen, DWORD timeoutMs) {
+    const int64_t end = QpcNowNs() + int64_t(timeoutMs) * 1000000;
+    LONG now;
+    while ((now = __atomic_load_n(counter, __ATOMIC_SEQ_CST)) == seen && QpcNowNs() < end) usleep(1000);
+    return now;
+}
+#endif
+#endif
+
+#ifdef _WIN32
 // What a keyed-mutex acquire actually did. IDXGIKeyedMutex::AcquireSync reports the wait
 // result *as a win32 wait code in an HRESULT*, and WAIT_TIMEOUT (0x102) / WAIT_ABANDONED
 // (0x80) both have SEVERITY_SUCCESS, so `FAILED(hr)` cannot tell the outcomes apart and
@@ -346,17 +471,6 @@ inline KeyedAcquire ClassifyAcquire(HRESULT hr, HRESULT* outHr = nullptr) {
     }
 }
 
-inline int64_t QpcNowNs() {
-    static const int64_t freq = [] {
-        LARGE_INTEGER f;
-        QueryPerformanceFrequency(&f);
-        return int64_t(f.QuadPart);
-    }();
-    LARGE_INTEGER c;
-    QueryPerformanceCounter(&c);
-    return (c.QuadPart / freq) * 1000000000LL + (c.QuadPart % freq) * 1000000000LL / freq;
-}
-
 // Keyed-mutex acquire that also accepts ownership inherited from a crashed
 // process (WAIT_ABANDONED and its WRITE/EXECUTE variants), which otherwise
 // wedges the texture forever. Every state it reports as Acquired must be
@@ -392,6 +506,7 @@ inline bool AcquireKeyed(KeyedMutex* mutex, DWORD timeoutMs) {
     }
     return got == KeyedAcquire::Acquired;
 }
+#endif
 
 // The reader finished with a slot. Only clear it if this reader still owns it:
 // a texture rebuild or a newer producer may already have moved the slot on.
@@ -435,6 +550,7 @@ class BridgeClient {
    public:
     ~BridgeClient() { Close(); }
 
+#ifdef _WIN32
     bool Open(const BridgeNames& names = {}) {
         if (m_shared) return true;
         m_mapping = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, names.sharedMemory);
@@ -472,6 +588,43 @@ class BridgeClient {
     void WaitTracking(DWORD timeoutMs) {
         if (m_trackingEvent) WaitForSingleObject(m_trackingEvent, timeoutMs);
     }
+#else
+    bool Open() {
+        if (m_shared) return true;
+        const int fd = shm_open(kSharedMemoryName, O_RDWR, 0);
+        if (fd < 0) return false;
+        void* p = mmap(nullptr, sizeof(Shared), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        close(fd);
+        if (p == MAP_FAILED) return false;
+        m_shared = static_cast<Shared*>(p);
+        if (m_shared->magic != kMagic || m_shared->version != kVersion) {
+            Close();
+            return false;
+        }
+        m_trackingSeen = m_shared->trackingSignal;
+        return true;
+    }
+
+    void Close() {
+        if (m_shared) munmap(m_shared, sizeof(Shared));
+        m_shared = nullptr;
+    }
+
+    Shared* shared() const { return m_shared; }
+
+    bool StreamerAlive() const {
+        return m_shared && QpcNowNs() - m_shared->streamerHeartbeatNs < 2'000'000'000LL;
+    }
+
+    void SignalFrame() {
+        if (m_shared) Signal(&m_shared->frameSignal);
+    }
+
+    // Waits for a new tracking sample (or timeout).
+    void WaitTracking(DWORD timeoutMs) {
+        if (m_shared) m_trackingSeen = WaitSignal(&m_shared->trackingSignal, m_trackingSeen, timeoutMs);
+    }
+#endif
 
     // Claims a slot for writing: a free one, or the oldest ready one the
     // streamer hasn't picked up yet (newest frame wins). Returns -1 if all busy.
@@ -536,8 +689,15 @@ class BridgeClient {
             const int64_t waited = QpcNowNs() - start;
             if (waited > timeoutNs) return false;
             // Usually it's taken right away: spin briefly before giving up the CPU.
-            if (waited < 500'000) YieldProcessor();
-            else Sleep(1);
+            if (waited < 500'000) {
+                YieldProcessor();
+            } else {
+#ifdef _WIN32
+                Sleep(1);
+#else
+                usleep(1000);
+#endif
+            }
         }
         return true;
     }
@@ -557,9 +717,13 @@ class BridgeClient {
     }
 
    private:
+#ifdef _WIN32
     HANDLE m_mapping = nullptr;
     HANDLE m_frameReady = nullptr;
     HANDLE m_trackingEvent = nullptr;
+#else
+    LONG m_trackingSeen = 0;
+#endif
     Shared* m_shared = nullptr;
 };
 

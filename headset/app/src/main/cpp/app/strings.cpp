@@ -22,6 +22,8 @@ struct Entry {
 
 // ---------------------------------------------------------------- English (source of truth)
 const Entry kEn[] = {
+    {"desktop.pinDefault", "Pin windows by default"},
+    {"desktop.pinDefaultHint", "New screens and panels follow the menu bar. Use the pin beside a window's handle to change it."},
     {"nav.pcs", "PCs"},
     {"nav.games", "Games"},
     {"nav.vrQuality", "VR quality"},
@@ -60,6 +62,8 @@ const Entry kEn[] = {
     {"net.slowSuffix", ", slow"},
     {"stat.network", "Network"},
     {"stat.decoding", "Decoding"},
+    {"stat.pcEncode", "PC encode"},
+    {"stat.framesLost", "Frames lost"},
     {"stat.video", "Video"},
     {"stat.latency", "Latency"},
     {"stat.latency.total", "Total latency"},
@@ -196,6 +200,7 @@ const Entry kEn[] = {
     {"vr.foveationSection", "Foveated encoding"},
     {"vr.foveaSize", "Fovea size"},
     {"vr.foveaPeriphery", "Periphery density"},
+
     {"device.faceHint", "For avatars, through VRCFaceTracking on the PC"},
     {"device.quest.settings", "Quest settings"},
     {"device.pico.settings", "PICO's settings"},
@@ -255,7 +260,12 @@ const Entry kEn[] = {
     {"kbd.soundDeep", "Original"},
     {"kbd.soundLight", "Light"},
     {"kbd.reset", "Reset its size and place"},
+
     {"env.brightness", "Background brightness"},
+    {"env.passthroughHands", "Passthrough hands"},
+    {"env.passthroughHandsHint", "See your real hands over the desktop and games. Experimental; edges may include some of the room."},
+    {"env.passthroughArms", "Include arms"},
+    {"env.passthroughArmsHint", "Uses body tracking permission. Approximate outlines may reveal the room around your sleeves. Disables real fingers on controllers."},
     {"env.space-violet", "Violet Nebula"},
     {"env.space-blue", "Blue Nebula"},
     {"env.space-cyan", "Cyan Nebula"},
@@ -281,6 +291,9 @@ const Entry kEn[] = {
     {"general.controllersSection", "Controllers"},
     {"general.haptics", "Haptic feedback"},
     {"general.scrollSpeed", "Scroll speed"},
+    {"general.screenshots", "Screenshots"},
+    {"general.autoSaveToPc", "Save headset screenshots to the PC"},
+    {"general.autoSaveToPcHint", "New screenshots are sent to the folder set on the PC"},
     {"general.connectingSection", "Connecting"},
     {"general.autoConnect", "Auto connect"},
     {"general.autoConnectHint", "To the last PC, when RinCast opens"},
@@ -342,6 +355,7 @@ const Entry kEn[] = {
     {"dock.stopSteamvr", "Close SteamVR"},
     {"dock.keyboard", "Keyboard"},
     {"dock.menu", "Menu"},
+
     {"a11y.backspace", "Backspace"},
     {"a11y.left", "Left"},
     {"a11y.up", "Up"},
@@ -363,6 +377,7 @@ const Entry kEn[] = {
     {"stage.compositor", "Compositor"},
     {"notice.menuHint", "Hold the left menu button to open the quick bar."},
     {"notice.desktopHint", "Hold the right stick to recenter the picture on your view. Hold the left menu button for the quick bar."},
+
     {"notice.disconnected", "Disconnected"},
     {"notice.cantShow", "Your PC is sending the game, but this headset can't show it. Try H.264 or a lower VR quality in Settings."},
     {"notice.vrError", "VR couldn't start on your PC. Check that SteamVR opens there."},
@@ -382,6 +397,8 @@ const Entry kEn[] = {
     {"notice.pcRefused", "The PC refused the connection."},
     {"notice.connectionLost", "Connection lost."},
     {"notice.networkUnavailable", "Network unavailable"},
+    {"notice.storage", "Headset screenshots can't be read. Open Settings and allow RinCast file access."},
+
     {"launch.takeTime", "This can take a minute."},
     {"vrOverlay.hidePerf", "Hide performance"},
     {"vrOverlay.showPerf", "Show performance"},
@@ -444,6 +461,8 @@ const Entry kEn[] = {
 };
 
 const Entry kZhCN[] = {
+    {"desktop.pinDefault", "默认固定窗口"},
+    {"desktop.pinDefaultHint", "新屏幕和面板跟随菜单栏。点窗口手柄旁的图钉可单独更改。"},
     {"nav.pcs", "电脑"},
     {"nav.games", "游戏"},
     {"nav.vrQuality", "VR 画质"},
@@ -482,6 +501,8 @@ const Entry kZhCN[] = {
     {"net.slowSuffix", "，较慢"},
     {"stat.network", "网络"},
     {"stat.decoding", "解码"},
+    {"stat.pcEncode", "PC 编码"},
+    {"stat.framesLost", "丢帧"},
     {"stat.video", "视频"},
     {"stat.latency", "延迟"},
     {"stat.latency.total", "总延迟"},
@@ -619,6 +640,7 @@ const Entry kZhCN[] = {
     {"vr.foveaSize", "清晰区大小"},
     {"vr.foveaPeriphery", "外围清晰度"},
     {"device.faceHint", "供虚拟形象使用，需在电脑上安装 VRCFaceTracking"},
+
     {"device.quest.settings", "Quest 设置"},
     {"device.pico.settings", "PICO 设置"},
     {"device.htc.settings", "VIVE 设置"},
@@ -677,7 +699,12 @@ const Entry kZhCN[] = {
     {"kbd.soundDeep", "原版"},
     {"kbd.soundLight", "轻柔"},
     {"kbd.reset", "重置大小和位置"},
+
     {"env.brightness", "背景亮度"},
+    {"env.passthroughHands", "透视双手"},
+    {"env.passthroughHandsHint", "在桌面和游戏中看到自己的真实双手。实验功能，边缘可能带入部分房间画面。"},
+    {"env.passthroughArms", "包含手臂"},
+    {"env.passthroughArmsHint", "需要身体追踪权限。大致轮廓可能露出袖口周围的房间画面，并会关闭手柄的真实手指显示。"},
     {"env.space-violet", "紫色星云"},
     {"env.space-blue", "蓝色星云"},
     {"env.space-cyan", "青色星云"},
@@ -703,6 +730,9 @@ const Entry kZhCN[] = {
     {"general.controllersSection", "手柄"},
     {"general.haptics", "触觉反馈"},
     {"general.scrollSpeed", "滚动速度"},
+    {"general.screenshots", "截图"},
+    {"general.autoSaveToPc", "头显截图自动存到电脑"},
+    {"general.autoSaveToPcHint", "新的截图会发送到 PC 设置的文件夹"},
     {"general.connectingSection", "连接"},
     {"general.autoConnect", "自动连接"},
     {"general.autoConnectHint", "打开 RinCast 时连接到上次使用的电脑"},
@@ -764,6 +794,7 @@ const Entry kZhCN[] = {
     {"dock.stopSteamvr", "关闭 SteamVR"},
     {"dock.keyboard", "键盘"},
     {"dock.menu", "菜单"},
+
     {"a11y.backspace", "退格"},
     {"a11y.left", "左"},
     {"a11y.up", "上"},
@@ -804,6 +835,8 @@ const Entry kZhCN[] = {
     {"notice.pcRefused", "电脑未允许连接。"},
     {"notice.connectionLost", "连接已断开。"},
     {"notice.networkUnavailable", "网络不可用"},
+    {"notice.storage", "无法读取头显截图。请打开设置,允许 RinCast 访问文件。"},
+
     {"launch.takeTime", "这可能需要一分钟。"},
     {"vrOverlay.hidePerf", "隐藏性能数据"},
     {"vrOverlay.showPerf", "显示性能数据"},
@@ -866,6 +899,8 @@ const Entry kZhCN[] = {
 };
 
 const Entry kZhTW[] = {
+    {"desktop.pinDefault", "預設釘住視窗"},
+    {"desktop.pinDefaultHint", "新螢幕與面板會跟著功能表列。點視窗握把旁的圖釘可單獨更改。"},
     {"nav.pcs", "電腦"},
     {"nav.games", "遊戲"},
     {"nav.vrQuality", "VR 畫質"},
@@ -904,6 +939,8 @@ const Entry kZhTW[] = {
     {"net.slowSuffix", "，較慢"},
     {"stat.network", "網路"},
     {"stat.decoding", "解碼"},
+    {"stat.pcEncode", "PC 編碼"},
+    {"stat.framesLost", "丟幀"},
     {"stat.video", "影片"},
     {"stat.latency", "延遲"},
     {"stat.latency.total", "總延遲"},
@@ -1040,6 +1077,7 @@ const Entry kZhTW[] = {
     {"vr.foveationSection", "注視點編碼"},
     {"vr.foveaSize", "清晰區大小"},
     {"vr.foveaPeriphery", "外圍清晰度"},
+
     {"device.faceHint", "供虛擬人偶使用，需在電腦上安裝 VRCFaceTracking"},
     {"device.quest.settings", "Quest 設定"},
     {"device.pico.settings", "PICO 設定"},
@@ -1099,7 +1137,12 @@ const Entry kZhTW[] = {
     {"kbd.soundDeep", "原版"},
     {"kbd.soundLight", "輕柔"},
     {"kbd.reset", "重設大小和位置"},
+
     {"env.brightness", "背景亮度"},
+    {"env.passthroughHands", "透視雙手"},
+    {"env.passthroughHandsHint", "在桌面與遊戲中看到自己的真實雙手。實驗功能，邊緣可能帶入部分房間畫面。"},
+    {"env.passthroughArms", "包含手臂"},
+    {"env.passthroughArmsHint", "需要身體追蹤權限。大概輪廓可能露出袖口周圍的房間畫面，並會關閉控制器上的真實手指顯示。"},
     {"env.space-violet", "紫色星雲"},
     {"env.space-blue", "藍色星雲"},
     {"env.space-cyan", "青色星雲"},
@@ -1125,6 +1168,9 @@ const Entry kZhTW[] = {
     {"general.controllersSection", "手把"},
     {"general.haptics", "觸覺回饋"},
     {"general.scrollSpeed", "捲動速度"},
+    {"general.screenshots", "截圖"},
+    {"general.autoSaveToPc", "頭戴裝置截圖自動存到電腦"},
+    {"general.autoSaveToPcHint", "新的截圖會傳送到 PC 設定的資料夾"},
     {"general.connectingSection", "連線"},
     {"general.autoConnect", "自動連線"},
     {"general.autoConnectHint", "開啟 RinCast 時連線到上次使用的電腦"},
@@ -1186,6 +1232,7 @@ const Entry kZhTW[] = {
     {"dock.stopSteamvr", "關閉 SteamVR"},
     {"dock.keyboard", "鍵盤"},
     {"dock.menu", "選單"},
+
     {"a11y.backspace", "退格"},
     {"a11y.left", "左"},
     {"a11y.up", "上"},
@@ -1207,6 +1254,7 @@ const Entry kZhTW[] = {
     {"stage.compositor", "合成顯示"},
     {"notice.menuHint", "長按左側選單鍵，開啟快捷欄。"},
     {"notice.desktopHint", "長按右搖桿，把畫面置中到目前視野。長按左側選單鍵，開啟快捷欄。"},
+
     {"notice.disconnected", "已中斷"},
     {"notice.cantShow", "電腦已傳送遊戲畫面，但頭戴裝置無法顯示。請嘗試 H.264 或在設定中調低 VR 畫質。"},
     {"notice.vrError", "電腦上的 VR 無法啟動，請確認 SteamVR 能正常開啟。"},
@@ -1226,6 +1274,8 @@ const Entry kZhTW[] = {
     {"notice.pcRefused", "電腦未允許連線。"},
     {"notice.connectionLost", "連線已中斷。"},
     {"notice.networkUnavailable", "網路無法使用"},
+    {"notice.storage", "無法讀取頭顯截圖。請開啟設定,允許 RinCast 存取檔案。"},
+
     {"launch.takeTime", "這可能需要一分鐘。"},
     {"vrOverlay.hidePerf", "隱藏效能資訊"},
     {"vrOverlay.showPerf", "顯示效能資訊"},
@@ -1288,6 +1338,8 @@ const Entry kZhTW[] = {
 };
 
 const Entry kDe[] = {
+    {"desktop.pinDefault", "Fenster standardmäßig anheften"},
+    {"desktop.pinDefaultHint", "Neue Bildschirme und Panels folgen der Menüleiste. Mit dem Stift neben dem Fenstergriff lässt sich das ändern."},
     {"nav.pcs", "PCs"},
     {"nav.games", "Spiele"},
     {"nav.vrQuality", "VR-Qualität"},
@@ -1326,6 +1378,8 @@ const Entry kDe[] = {
     {"net.slowSuffix", ", langsam"},
     {"stat.network", "Netzwerk"},
     {"stat.decoding", "Dekodierung"},
+    {"stat.pcEncode", "PC-Kodierung"},
+    {"stat.framesLost", "Verlorene Frames"},
     {"stat.video", "Video"},
     {"stat.latency", "Latenz"},
     {"stat.latency.total", "Gesamtlatenz"},
@@ -1462,6 +1516,7 @@ const Entry kDe[] = {
     {"vr.foveationSection", "Foveated Encoding"},
     {"vr.foveaSize", "Fovea-Größe"},
     {"vr.foveaPeriphery", "Randdichte"},
+
     {"device.faceHint", "Für Avatare, über VRCFaceTracking am PC"},
     {"device.quest.settings", "Quest-Einstellungen"},
     {"device.pico.settings", "PICOs Einstellungen"},
@@ -1521,7 +1576,12 @@ const Entry kDe[] = {
     {"kbd.soundDeep", "Original"},
     {"kbd.soundLight", "Leicht"},
     {"kbd.reset", "Größe und Platz zurücksetzen"},
+
     {"env.brightness", "Helligkeit des Hintergrunds"},
+    {"env.passthroughHands", "Hände durchlassen"},
+    {"env.passthroughHandsHint", "Sieh deine echten Hände über Desktop und Spielen. Experimentell; am Rand kann etwas vom Raum erscheinen."},
+    {"env.passthroughArms", "Arme einschließen"},
+    {"env.passthroughArmsHint", "Benötigt die Berechtigung für Körpertracking. Ungefähre Umrisse können den Raum um die Ärmel zeigen. Deaktiviert echte Finger an den Controllern."},
     {"env.space-violet", "Violetter Nebel"},
     {"env.space-blue", "Blauer Nebel"},
     {"env.space-cyan", "Türkiser Nebel"},
@@ -1547,6 +1607,9 @@ const Entry kDe[] = {
     {"general.controllersSection", "Controller"},
     {"general.haptics", "Haptisches Feedback"},
     {"general.scrollSpeed", "Scroll-Geschwindigkeit"},
+    {"general.screenshots", "Screenshots"},
+    {"general.autoSaveToPc", "Headset-Screenshots automatisch auf dem PC speichern"},
+    {"general.autoSaveToPcHint", "Neue Aufnahmen landen im Ordner, der auf dem PC eingestellt ist"},
     {"general.connectingSection", "Verbinden"},
     {"general.autoConnect", "Automatisch verbinden"},
     {"general.autoConnectHint", "Zum letzten PC, wenn RinCast öffnet"},
@@ -1608,6 +1671,7 @@ const Entry kDe[] = {
     {"dock.stopSteamvr", "SteamVR beenden"},
     {"dock.keyboard", "Tastatur"},
     {"dock.menu", "Menü"},
+
     {"a11y.backspace", "Rücktaste"},
     {"a11y.left", "Links"},
     {"a11y.up", "Hoch"},
@@ -1629,6 +1693,7 @@ const Entry kDe[] = {
     {"stage.compositor", "Compositor"},
     {"notice.menuHint", "Linke Menütaste halten, um die Schnellleiste zu öffnen."},
     {"notice.desktopHint", "Halte den rechten Stick gedrückt, um das Bild im Blickfeld zu zentrieren. Halte die linke Menütaste gedrückt für die Schnellleiste."},
+
     {"notice.disconnected", "Getrennt"},
     {"notice.cantShow", "Dein PC sendet das Spiel, aber dieses Headset kann es nicht zeigen. Probier H.264 oder eine niedrigere VR-Qualität in den Einstellungen."},
     {"notice.vrError", "VR konnte auf deinem PC nicht starten. Prüfe, ob SteamVR dort aufgeht."},
@@ -1648,6 +1713,8 @@ const Entry kDe[] = {
     {"notice.pcRefused", "Der PC hat die Verbindung nicht erlaubt."},
     {"notice.connectionLost", "Verbindung verloren."},
     {"notice.networkUnavailable", "Netzwerk nicht verfügbar"},
+    {"notice.storage", "Headset-Screenshots sind nicht lesbar. Erlauben RinCast den Dateizugriff in den Einstellungen."},
+
     {"launch.takeTime", "Das kann eine Minute dauern."},
     {"vrOverlay.hidePerf", "Performance verbergen"},
     {"vrOverlay.showPerf", "Performance zeigen"},
@@ -1710,6 +1777,8 @@ const Entry kDe[] = {
 };
 
 const Entry kEs[] = {
+    {"desktop.pinDefault", "Fijar ventanas por defecto"},
+    {"desktop.pinDefaultHint", "Las pantallas y paneles nuevos siguen la barra de menú. Usa la chincheta junto al tirador de una ventana para cambiarlo."},
     {"nav.pcs", "PCs"},
     {"nav.games", "Juegos"},
     {"nav.vrQuality", "Calidad VR"},
@@ -1748,6 +1817,8 @@ const Entry kEs[] = {
     {"net.slowSuffix", ", lento"},
     {"stat.network", "Red"},
     {"stat.decoding", "Decodificación"},
+    {"stat.pcEncode", "Codificación en el PC"},
+    {"stat.framesLost", "Fotogramas perdidos"},
     {"stat.video", "Vídeo"},
     {"stat.latency", "Latencia"},
     {"stat.latency.total", "Latencia total"},
@@ -1884,6 +1955,7 @@ const Entry kEs[] = {
     {"vr.foveationSection", "Codificación foveada"},
     {"vr.foveaSize", "Tamaño foveal"},
     {"vr.foveaPeriphery", "Densidad periférica"},
+
     {"device.faceHint", "Para avatares, mediante VRCFaceTracking en el PC"},
     {"device.quest.settings", "Ajustes de Quest"},
     {"device.pico.settings", "Ajustes de PICO"},
@@ -1943,7 +2015,12 @@ const Entry kEs[] = {
     {"kbd.soundDeep", "Original"},
     {"kbd.soundLight", "Suave"},
     {"kbd.reset", "Restablecer tamaño y lugar"},
+
     {"env.brightness", "Brillo del fondo"},
+    {"env.passthroughHands", "Ver manos reales"},
+    {"env.passthroughHandsHint", "Mira tus manos reales sobre el escritorio y los juegos. Experimental; los bordes pueden incluir parte de la habitación."},
+    {"env.passthroughArms", "Incluir brazos"},
+    {"env.passthroughArmsHint", "Requiere permiso de seguimiento corporal. Los contornos aproximados pueden mostrar la habitación alrededor de las mangas. Desactiva los dedos reales en los mandos."},
     {"env.space-violet", "Nebulosa violeta"},
     {"env.space-blue", "Nebulosa azul"},
     {"env.space-cyan", "Nebulosa cian"},
@@ -1969,6 +2046,9 @@ const Entry kEs[] = {
     {"general.controllersSection", "Mandos"},
     {"general.haptics", "Respuesta háptica"},
     {"general.scrollSpeed", "Velocidad de desplazamiento"},
+    {"general.screenshots", "Capturas"},
+    {"general.autoSaveToPc", "Guardar las capturas del casco en el PC"},
+    {"general.autoSaveToPcHint", "Las capturas nuevas llegan a la carpeta configurada en el PC"},
     {"general.connectingSection", "Conexión"},
     {"general.autoConnect", "Conexión automática"},
     {"general.autoConnectHint", "Al último PC, al abrir RinCast"},
@@ -2030,6 +2110,7 @@ const Entry kEs[] = {
     {"dock.stopSteamvr", "Cerrar SteamVR"},
     {"dock.keyboard", "Teclado"},
     {"dock.menu", "Menú"},
+
     {"a11y.backspace", "Retroceso"},
     {"a11y.left", "Izquierda"},
     {"a11y.up", "Arriba"},
@@ -2051,6 +2132,7 @@ const Entry kEs[] = {
     {"stage.compositor", "Compositor"},
     {"notice.menuHint", "Mantén el menú izquierdo para abrir la barra rápida."},
     {"notice.desktopHint", "Mantén el stick derecho para centrar la imagen en tu vista. Mantén pulsado el menú izquierdo para la barra rápida."},
+
     {"notice.disconnected", "Desconectado"},
     {"notice.cantShow", "Tu PC envía el juego, pero este casco no puede mostrarlo. Prueba H.264 o una calidad VR más baja en Ajustes."},
     {"notice.vrError", "VR no pudo iniciarse en tu PC. Comprueba que SteamVR abra allí."},
@@ -2070,6 +2152,8 @@ const Entry kEs[] = {
     {"notice.pcRefused", "El PC no permitió la conexión."},
     {"notice.connectionLost", "Conexión perdida."},
     {"notice.networkUnavailable", "Red no disponible"},
+    {"notice.storage", "No se pueden leer las capturas del casco. Abre Ajustes y permite a RinCast acceder a los archivos."},
+
     {"launch.takeTime", "Esto puede tardar un minuto."},
     {"vrOverlay.hidePerf", "Ocultar rendimiento"},
     {"vrOverlay.showPerf", "Mostrar rendimiento"},
@@ -2132,6 +2216,8 @@ const Entry kEs[] = {
 };
 
 const Entry kFr[] = {
+    {"desktop.pinDefault", "Épingler les fenêtres par défaut"},
+    {"desktop.pinDefaultHint", "Les nouveaux écrans et panneaux suivent la barre de menu. Utilisez la punaise à côté de la poignée d'une fenêtre pour changer cela."},
     {"nav.pcs", "PC"},
     {"nav.games", "Jeux"},
     {"nav.vrQuality", "Qualité VR"},
@@ -2170,6 +2256,8 @@ const Entry kFr[] = {
     {"net.slowSuffix", ", lent"},
     {"stat.network", "Réseau"},
     {"stat.decoding", "Décodage"},
+    {"stat.pcEncode", "Encodage côté PC"},
+    {"stat.framesLost", "Images perdues"},
     {"stat.video", "Vidéo"},
     {"stat.latency", "Latence"},
     {"stat.latency.total", "Latence totale"},
@@ -2306,6 +2394,7 @@ const Entry kFr[] = {
     {"vr.foveationSection", "Encodage fovéal"},
     {"vr.foveaSize", "Taille fovéale"},
     {"vr.foveaPeriphery", "Densité périphérique"},
+
     {"device.faceHint", "Pour les avatars, via VRCFaceTracking sur le PC"},
     {"device.quest.settings", "Paramètres Quest"},
     {"device.pico.settings", "Paramètres PICO"},
@@ -2365,7 +2454,12 @@ const Entry kFr[] = {
     {"kbd.soundDeep", "Original"},
     {"kbd.soundLight", "Léger"},
     {"kbd.reset", "Réinitialiser la taille et la place"},
+
     {"env.brightness", "Luminosité du fond"},
+    {"env.passthroughHands", "Voir ses mains réelles"},
+    {"env.passthroughHandsHint", "Voyez vos vraies mains sur le bureau et dans les jeux. Expérimental ; les bords peuvent montrer une partie de la pièce."},
+    {"env.passthroughArms", "Inclure les bras"},
+    {"env.passthroughArmsHint", "Nécessite l'autorisation de suivi du corps. Les contours approximatifs peuvent révéler la pièce autour des manches. Désactive les vrais doigts sur les manettes."},
     {"env.space-violet", "Nébuleuse violette"},
     {"env.space-blue", "Nébuleuse bleue"},
     {"env.space-cyan", "Nébuleuse cyan"},
@@ -2391,6 +2485,9 @@ const Entry kFr[] = {
     {"general.controllersSection", "Manettes"},
     {"general.haptics", "Retour haptique"},
     {"general.scrollSpeed", "Vitesse de défilement"},
+    {"general.screenshots", "Captures"},
+    {"general.autoSaveToPc", "Enregistrer les captures du casque sur le PC"},
+    {"general.autoSaveToPcHint", "Les nouvelles captures arrivent dans le dossier réglé sur le PC"},
     {"general.connectingSection", "Connexion"},
     {"general.autoConnect", "Connexion automatique"},
     {"general.autoConnectHint", "Au dernier PC, à l'ouverture de RinCast"},
@@ -2452,6 +2549,7 @@ const Entry kFr[] = {
     {"dock.stopSteamvr", "Fermer SteamVR"},
     {"dock.keyboard", "Clavier"},
     {"dock.menu", "Menu"},
+
     {"a11y.backspace", "Retour arrière"},
     {"a11y.left", "Gauche"},
     {"a11y.up", "Haut"},
@@ -2473,6 +2571,7 @@ const Entry kFr[] = {
     {"stage.compositor", "Compositeur"},
     {"notice.menuHint", "Maintenez le menu gauche pour ouvrir la barre rapide."},
     {"notice.desktopHint", "Maintenez le stick droit pour recentrer l'image dans votre vue. Maintenez le menu gauche enfoncé pour la barre rapide."},
+
     {"notice.disconnected", "Déconnecté"},
     {"notice.cantShow", "Votre PC envoie le jeu, mais ce casque ne peut pas l'afficher. Essayez H.264 ou une qualité VR plus basse dans Paramètres."},
     {"notice.vrError", "La VR n'a pas pu démarrer sur votre PC. Vérifiez que SteamVR s'y ouvre."},
@@ -2492,6 +2591,8 @@ const Entry kFr[] = {
     {"notice.pcRefused", "Le PC n'a pas autorisé la connexion."},
     {"notice.connectionLost", "Connexion perdue."},
     {"notice.networkUnavailable", "Réseau indisponible"},
+    {"notice.storage", "Impossible de lire les captures du casque. Ouvrez les paramètres et autorisez RinCast à accéder aux fichiers."},
+
     {"launch.takeTime", "Cela peut prendre une minute."},
     {"vrOverlay.hidePerf", "Masquer les performances"},
     {"vrOverlay.showPerf", "Afficher les performances"},
@@ -2554,6 +2655,8 @@ const Entry kFr[] = {
 };
 
 const Entry kJa[] = {
+    {"desktop.pinDefault", "既定でウィンドウを固定"},
+    {"desktop.pinDefaultHint", "新しい画面とパネルはメニュー バーに追随します。ウィンドウの取っ手横のピンで個別に変更できます。"},
     {"nav.pcs", "PC"},
     {"nav.games", "ゲーム"},
     {"nav.vrQuality", "VR 画質"},
@@ -2592,6 +2695,8 @@ const Entry kJa[] = {
     {"net.slowSuffix", "、遅い"},
     {"stat.network", "ネットワーク"},
     {"stat.decoding", "デコード"},
+    {"stat.pcEncode", "PC エンコード"},
+    {"stat.framesLost", "ロストフレーム"},
     {"stat.video", "映像"},
     {"stat.latency", "レイテンシ"},
     {"stat.latency.total", "合計レイテンシ"},
@@ -2728,6 +2833,7 @@ const Entry kJa[] = {
     {"vr.foveationSection", "中心窩エンコード"},
     {"vr.foveaSize", "中心エリア幅"},
     {"vr.foveaPeriphery", "周辺解像度"},
+
     {"device.faceHint", "アバター用。PC 側の VRCFaceTracking 経由"},
     {"device.quest.settings", "Quest の設定"},
     {"device.pico.settings", "PICO の設定"},
@@ -2787,7 +2893,12 @@ const Entry kJa[] = {
     {"kbd.soundDeep", "オリジナル"},
     {"kbd.soundLight", "ライト"},
     {"kbd.reset", "サイズと場所をリセット"},
+
     {"env.brightness", "背景の明るさ"},
+    {"env.passthroughHands", "手をパススルー表示"},
+    {"env.passthroughHandsHint", "デスクトップやゲーム上に実際の手を表示します。実験機能のため、端に部屋が映り込む場合があります。"},
+    {"env.passthroughArms", "腕を含める"},
+    {"env.passthroughArmsHint", "ボディ トラッキングの権限が必要です。おおよその輪郭により袖の周りの部屋が見えることがあります。コントローラーの実際の指表示は無効になります。"},
     {"env.space-violet", "バイオレット星雲"},
     {"env.space-blue", "ブルー星雲"},
     {"env.space-cyan", "シアン星雲"},
@@ -2813,6 +2924,9 @@ const Entry kJa[] = {
     {"general.controllersSection", "コントローラー"},
     {"general.haptics", "振動フィードバック"},
     {"general.scrollSpeed", "スクロール速度"},
+    {"general.screenshots", "スクリーンショット"},
+    {"general.autoSaveToPc", "ヘッドセットのスクリーンショットを PC に自動保存"},
+    {"general.autoSaveToPcHint", "撮影するたびに PC 側で設定されたフォルダへ送られます"},
     {"general.connectingSection", "接続"},
     {"general.autoConnect", "自動接続"},
     {"general.autoConnectHint", "RinCast 起動時に前回の PC へ"},
@@ -2874,6 +2988,7 @@ const Entry kJa[] = {
     {"dock.stopSteamvr", "SteamVR を終了"},
     {"dock.keyboard", "キーボード"},
     {"dock.menu", "メニュー"},
+
     {"a11y.backspace", "バックスペース"},
     {"a11y.left", "左"},
     {"a11y.up", "上"},
@@ -2895,6 +3010,7 @@ const Entry kJa[] = {
     {"stage.compositor", "コンポジター"},
     {"notice.menuHint", "左メニューボタンを長押ししてクイックバーを開く。"},
     {"notice.desktopHint", "右スティックを長押しすると画面を現在の視界に中央配置します。左のメニューボタンを長押しするとクイックバーが開きます。"},
+
     {"notice.disconnected", "切断されました"},
     {"notice.cantShow", "PC はゲームを送信していますが、このヘッドセットでは表示できません。H.264 か設定で低い VR 画質をお試しください。"},
     {"notice.vrError", "PC で VR を開始できませんでした。SteamVR が起動するか確認してください。"},
@@ -2914,6 +3030,8 @@ const Entry kJa[] = {
     {"notice.pcRefused", "PC は接続を許可しませんでした。"},
     {"notice.connectionLost", "接続が切断されました。"},
     {"notice.networkUnavailable", "ネットワークを利用できません"},
+    {"notice.storage", "ヘッドセットのスクリーンショットを読み取れません。設定で RinCast のファイルアクセスを許可してください。"},
+
     {"launch.takeTime", "これには 1 分ほどかかることがあります。"},
     {"vrOverlay.hidePerf", "パフォーマンスを隠す"},
     {"vrOverlay.showPerf", "パフォーマンスを表示"},

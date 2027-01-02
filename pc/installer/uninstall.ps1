@@ -363,6 +363,9 @@ if ($isAdmin) {
 $steam = (Get-ItemProperty 'HKCU:\Software\Valve\Steam' -ErrorAction SilentlyContinue).SteamPath
 $vrpathreg = if ($steam) { Join-Path $steam 'steamapps\common\SteamVR\bin\win64\vrpathreg.exe' }
 $vrDriverDir = Join-Path $installDir 'driver\rincast'
+# The native PICO controller resource-only driver is registered from the desktop user's
+# LocalAppData (docs/ARCHITECTURE.md), so it has to be unregistered too.
+$vrNativeDriverDir = Join-Path $env:LOCALAPPDATA 'RinCast\native-controller-resources'
 $vrUnregistered = $false
 if ($vrpathreg -and (Test-Path -LiteralPath $vrpathreg)) {
     if ($isAdmin -and -not (Test-AdminOnlyPathAcl $vrpathreg)) {
@@ -372,6 +375,11 @@ if ($vrpathreg -and (Test-Path -LiteralPath $vrpathreg)) {
         & $vrpathreg removedriver $vrDriverDir | Out-Null
         if ($LASTEXITCODE -eq 0) { $vrUnregistered = $true }
         else { Write-Warning "vrpathreg removedriver exited with code $LASTEXITCODE" }
+        if (Test-Path -LiteralPath $vrNativeDriverDir) {
+            $global:LASTEXITCODE = 0
+            & $vrpathreg removedriver $vrNativeDriverDir | Out-Null
+            if ($LASTEXITCODE -ne 0) { Write-Warning "vrpathreg removedriver exited with code $LASTEXITCODE (native controller resources)" }
+        }
     }
 }
 if (-not $vrUnregistered -and -not [string]::IsNullOrWhiteSpace($installDir)) {
@@ -385,9 +393,11 @@ if (-not $vrUnregistered -and -not [string]::IsNullOrWhiteSpace($installDir)) {
                     ((Get-Item -LiteralPath $vrJsonPath -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0) {
                     $vrCfg = Get-Content -LiteralPath $vrJsonPath -Raw -Encoding UTF8 | ConvertFrom-Json
                     if ($vrCfg -and $vrCfg.external_drivers) {
-                        $targetNorm = [System.IO.Path]::GetFullPath($vrDriverDir).TrimEnd('\')
+                        $targetNorms = @($vrDriverDir, $vrNativeDriverDir | ForEach-Object {
+                            try { [System.IO.Path]::GetFullPath($_).TrimEnd('\') } catch { $null }
+                        } | Where-Object { $_ })
                         $filtered = @($vrCfg.external_drivers | Where-Object {
-                            try { ([System.IO.Path]::GetFullPath($_).TrimEnd('\')) -ine $targetNorm } catch { $true }
+                            try { $targetNorms -notcontains ([System.IO.Path]::GetFullPath($_).TrimEnd('\')) } catch { $true }
                         })
                         if ($filtered.Count -ne @($vrCfg.external_drivers).Count) {
                             $vrCfg.external_drivers = $filtered

@@ -34,8 +34,21 @@ jobs:
         run: cmake -S pc -B build\pc -G "Visual Studio 17 2022" -A x64 -DRINCAST_CORE_TESTS=ON
       - name: Build
         run: cmake --build build\pc --config Release --parallel
+      - name: Steam audio installer tests
+        run: python scripts/test-steam-audio-install.py
       - name: Core tests
         run: build\pc\bin\Release\rincast-core-tests.exe
+      - name: Controller tests
+        run: build\pc\bin\Release\rincast-controller-tests.exe
+      - name: Controller resource checks
+        run: python scripts/validate-controller-resources.py
+      - name: Headset passthrough geometry tests
+        run: |
+          cmake -S headset/tests -B build/headset-tests -G "Visual Studio 17 2022" -A x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build/headset-tests --config Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ctest --test-dir build/headset-tests -C Release --output-on-failure
       # R7 E-02: the source-pattern contract gates and the CPU-only test binaries must
       # run in CI too, or their assertions rot silently between local gate runs.
       # The two GPU-bound binaries (streamer-tests, vr-motion-test) stay local-only:
@@ -168,6 +181,27 @@ jobs:
         run: |
           chmod +x gradlew
           ./gradlew assembleStandardDebug assembleQuest1Debug assembleNeo2Debug --console=plain
+
+  linux:
+    name: Linux streamer (shared layer)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      # The session, server, settings and account code the Windows streamer shares with Linux,
+      # built with the Linux platform parts (docs/LINUX.md): a change that only compiles on
+      # Windows fails here, not later on someone's Linux PC.
+      - name: Install the build tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake ninja-build pkg-config libcurl4-openssl-dev
+      - name: Build
+        run: |
+          cmake -S pc/linux -B build/linux -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/linux
 
   osv-scan:
     name: OSV scanner (server Go module)

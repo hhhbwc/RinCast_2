@@ -27,9 +27,11 @@ fetch("/api/v1/info")
       foot.append(a);
     };
     const privacy = safeHref(info.privacyUrl);
+    const terms = safeHref(info.termsUrl);
     const imprint = safeHref(info.imprintUrl);
     const download = safeHref(info.downloadUrl);
     if (privacy) link("Privacy", privacy);
+    if (terms) link("Terms", terms);
     if (imprint) link("Legal notice", imprint);
     if (download) {
       document.getElementById("notYet").hidden = true;

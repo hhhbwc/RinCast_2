@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <iterator>
 #include <limits>
@@ -14,11 +15,33 @@
 
 namespace rcs {
 
+std::string HeadsetName(const std::string& model) {
+    if (model.empty()) return {};
+    // PICO sells under model codes; these are the ones their own manuals and certificates use.
+    static const struct {
+        const char* code;
+        const char* name;
+    } kModels[] = {
+        {"A8110", "PICO 4"},        // PICO 4, 4 Pro and 4 Enterprise
+        {"A9210", "PICO 4 Ultra"},  // also sold as PICO 4S in some markets
+        {"A7H10", "PICO Neo 3"},
+        {"A7Q10", "PICO G3"},
+    };
+    for (const auto& m : kModels)
+        if (model == m.code) return m.name;
+    if (model.rfind("A8", 0) == 0 || model.rfind("A9", 0) == 0 || model.rfind("A7", 0) == 0) return "PICO " + model;
+    return model;
+}
+
+std::string DefaultScreenshotDir() { return (PicturesDir() / "RinCast").string(); }
+
 json Settings::ToJson(bool forUi) const {
     json devices = json::array();
-    for (const auto& d : trustedDevices)
-        devices.push_back({{"id", d.id}, {"name", d.name}, {"model", d.model}, {"firstSeen", d.firstSeen},
+    for (const auto& d : trustedDevices) {
+        const std::string shown = HeadsetName(d.model).empty() ? d.name : HeadsetName(d.model);
+        devices.push_back({{"id", d.id}, {"name", shown}, {"model", d.model}, {"firstSeen", d.firstSeen},
                            {"lastSeen", d.lastSeen}, {"publicKey", d.publicKey}});
+    }
     json sources = json::array();
     for (const auto& s : oscEyeSources)
         sources.push_back({{"kind", s.kind}, {"address", s.address}, {"port", s.port},
@@ -89,7 +112,9 @@ json Settings::ToJson(bool forUi) const {
         {"playspaceModifier", playspaceModifier},
         {"playspaceMoveSpeed", playspaceMoveSpeed},
         {"playspaceTurnSpeed", playspaceTurnSpeed},
+        {"controllerMode", controllerMode},
         {"cloudUrl", cloudUrl},
+        {"screenshotDir", screenshotDir},
         {"allowRemote", allowRemote},
         {"cloudUserName", cloudUserName},
         {"cloudEmail", cloudEmail},
@@ -403,7 +428,10 @@ void Settings::FromJson(const json& j) {
     }
     get("foveaSize", foveaSize);
     get("foveaPeriphery", foveaPeriphery);
+    get("controllerMode", controllerMode);
+    if (controllerMode != "native" && controllerMode != "touch") controllerMode = "native";
     get("cloudUrl", cloudUrl);
+    get("screenshotDir", screenshotDir);
     get("allowRemote", allowRemote);
     get("cloudRefreshTokenProtected", cloudRefreshTokenProtected);
     get("cloudUserName", cloudUserName);
@@ -604,6 +632,9 @@ void Settings::FromJson(const json& j) {
             cloudUrl = "https://rincast.com";
         }
     }
+    // An empty folder used to mean "the default" quietly. Say the default instead, so
+    // what the UI shows and where screenshots land can never disagree.
+    if (screenshotDir.empty()) screenshotDir = DefaultScreenshotDir();
 }
 
 void MarkPcOwnedSyncedSettings(Settings& settings, const json& changed) {

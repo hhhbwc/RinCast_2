@@ -1,11 +1,15 @@
-// RinCast's setup and uninstaller: one small program.
+// RinCast's setup and uninstaller: two small programs from this one file.
 //
 //   RinCast-<version>-Setup.exe            installs, with a window (or --quiet without one)
-//   Uninstall RinCast.exe [--quiet]        removes it again (Apps > Installed apps runs this)
 //   RinCast Setup.exe --pack <dir> <out>   build step: this program plus the files of <dir>
+//   Uninstall RinCast.exe [--quiet]        removes it again (Apps > Installed apps runs this);
+//                                          built with RC_UNINSTALLER
 //
-// The files travel appended to the program. The steps themselves are install.ps1 and
-// uninstall.ps1 from the package, run hidden: the same ones a manual install uses.
+// The setup's files travel appended to it, and its steps are install.ps1 from the package, run
+// hidden: the same one a manual install uses. The uninstaller build carries no payload; it runs
+// uninstall.ps1 from the installed folder (the same step a manual uninstall uses, so the service
+// removal, settings and the checks below stay in one place), after checking the installer marker
+// and the admin-only ACL of the folder and the script.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -750,6 +754,7 @@ void OpenOrWakeStreamerSync(const std::wstring& exePath) {
     if (SUCCEEDED(hr)) CoUninitialize();
 }
 
+#ifndef RC_UNINSTALLER
 // ---- the payload: files appended to this program ----------------------------------------
 // [file]... then [u64 start][u32 count][magic]. Each file: u32 path length, UTF-8 path with
 // '/', u64 size, bytes.
@@ -888,6 +893,8 @@ bool Extract(const fs::path& to) {
     }
     return true;
 }
+
+#endif  // RC_UNINSTALLER
 
 // ---- running the steps ------------------------------------------------------------------
 
@@ -1247,6 +1254,7 @@ void SweepStaleStaging() {
     }
 }
 
+#ifndef RC_UNINSTALLER
 int Install(const Options& o, const Progress& p, std::wstring& error, std::wstring& log) {
     const UiStrings& ui = S();
     if (!IsSafeInstallDirArg(o.dir)) {
@@ -1280,6 +1288,8 @@ int Install(const Options& o, const Progress& p, std::wstring& error, std::wstri
     return code;
 }
 
+#endif  // RC_UNINSTALLER
+
 int Uninstall(const Options& o, const Progress& p, std::wstring& error, std::wstring& log) {
     const UiStrings& ui = S();
     if (!IsSafeInstallDirArg(o.dir)) {
@@ -1303,6 +1313,15 @@ int Uninstall(const Options& o, const Progress& p, std::wstring& error, std::wst
     const int code = RunScript(script, o.keepSettings ? L"-KeepSettings" : L"", p, error, log);
     if (code != 0 && error.empty()) error = ReplaceAll(ui.msgStopped, L"{code}", std::to_wstring(code));
     return code;
+}
+
+// What this program does: install, or for the uninstaller, remove.
+int Work(const Options& o, const Progress& p, std::wstring& error, std::wstring& log) {
+#ifdef RC_UNINSTALLER
+    return Uninstall(o, p, error, log);
+#else
+    return Install(o, p, error, log);
+#endif
 }
 
 // ---- the window ---------------------------------------------------------------------------
@@ -1835,15 +1854,14 @@ void StartWork() {
     InvalidateRect(g.hwnd, nullptr, FALSE);
     HWND hwnd = g.hwnd;
     const Options o = g.options;
-    const Mode mode = g.mode;
-    g.worker = std::thread([hwnd, o, mode] {
+    g.worker = std::thread([hwnd, o] {
         CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
         Progress p;
         p.step = [hwnd](const std::wstring& s) { PostMessageW(hwnd, WM_STEP, 0, LPARAM(new std::wstring(s))); };
         p.warning = [hwnd](const std::wstring& s) { PostMessageW(hwnd, WM_WARN, 0, LPARAM(new std::wstring(s))); };
         auto* error = new std::wstring;
         auto* log = new std::wstring;
-        const int code = mode == Mode::Install ? Install(o, p, *error, *log) : Uninstall(o, p, *error, *log);
+        const int code = Work(o, p, *error, *log);
         PostMessageW(hwnd, WM_FINISHED, WPARAM(code), LPARAM(new std::pair<std::wstring, std::wstring>(*error, *log)));
         delete error;
         delete log;
@@ -2058,8 +2076,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         return it != args.end() && it + 1 != args.end() ? *(it + 1) : std::wstring();
     };
 
+#ifndef RC_UNINSTALLER
     if (args.size() == 3 && args[0] == L"--pack") return Pack(args[1], args[2]) ? 0 : 1;
     if (args.size() == 2 && args[0] == L"--extract") return HasPayload() && Extract(args[1]) ? 0 : 1;
+#endif
     if (args.size() == 3 && args[0] == L"--render") return Render(args[1], args[2]) ? 0 : 1;
 
     // Interactive install/uninstall needs administrator rights for Program Files and RinCastService.
@@ -2103,12 +2123,17 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
 
     const bool quiet = has(L"--quiet");
     const fs::path self = SelfPath();
+#ifdef RC_UNINSTALLER
+    // This build has no payload: it only removes an install.
+    g.mode = Mode::Uninstall;
+#else
     g.mode = has(L"--uninstall") || (!HasPayload() && self.filename().wstring().rfind(L"Uninstall", 0) == 0) ? Mode::Uninstall
                                                                                                             : Mode::Install;
     if (g.mode == Mode::Install && !HasPayload()) {
         MessageBoxW(nullptr, S().msgMissingPayload, S().windowInstall, MB_ICONERROR);
         return 1;
     }
+#endif
     g.installedVersion = RegString(L"DisplayVersion");
     const std::wstring hklmInstalledAt = RegStringIn(HKEY_LOCAL_MACHINE, L"InstallLocation");
     const std::wstring installedAt = !hklmInstalledAt.empty() ? hklmInstalledAt : RegStringIn(HKEY_CURRENT_USER, L"InstallLocation");
@@ -2184,7 +2209,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     if (quiet) {
         Progress p{[](const std::wstring&) {}, [](const std::wstring&) {}};
         std::wstring error, log;
-        return g.mode == Mode::Install ? Install(g.options, p, error, log) : Uninstall(g.options, p, error, log);
+        return Work(g.options, p, error, log);
     }
     return RunWindow(inst);
 }

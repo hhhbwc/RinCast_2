@@ -76,6 +76,9 @@ static std::atomic<int64_t> g_launchNs{0};
 
 void Launch() {
     g_launchNs = rc::NowNs();
+    // Register the resource-only driver (native controller models) before SteamVR scans
+    // resource roots; same setting as the driver registration below.
+    if (SettingsStore::Get().Snapshot().autoRegisterSteamVrDriver) RegisterDriver();
     ForceRinCastDriver();
     ShellExecuteW(nullptr, L"open", L"steam://rungameid/250820", nullptr, nullptr, SW_SHOWNORMAL);
 }
@@ -128,26 +131,27 @@ static fs::path OpenVrPathsFile() {
     return fs::path(buf) / "openvr" / "openvrpaths.vrpath";
 }
 
-bool IsDriverRegistered() {
+static bool IsDriverPathRegistered(const fs::path& wanted) {
     const fs::path pathsFile = OpenVrPathsFile();
     if (pathsFile.empty()) return false;
     std::vector<uint8_t> bytes;
     if (!ReadFileBytes(pathsFile, bytes)) return false;
     try {
         const json j = json::parse(bytes.begin(), bytes.end());
-        const fs::path want = DriverDirectory();
         for (const std::string& d : ExtractExternalDriverPaths(j)) {
             std::error_code ec;
-            if (fs::equivalent(fs::path(Widen(d)), want, ec)) return true;
+            if (fs::equivalent(fs::path(Widen(d)), wanted, ec)) return true;
         }
     } catch (...) {
     }
     return false;
 }
 
-static bool RegisterDriverLocked() {
-    if (IsDriverRegistered()) return true;
-    const fs::path dir = DriverDirectory();
+bool IsDriverRegistered() { return IsDriverPathRegistered(DriverDirectory()); }
+
+// Adds `dir` to openvrpaths.vrpath's external_drivers. Caller holds g_forceMutex.
+static bool RegisterDriverPathLocked(const fs::path& dir) {
+    if (IsDriverPathRegistered(dir)) return true;
     std::error_code ec;
     if (!fs::exists(dir / "driver.vrdrivermanifest", ec)) {
         RC_LOGW("SteamVR driver not found at %s", Narrow(dir.wstring()).c_str());
@@ -158,7 +162,7 @@ static bool RegisterDriverLocked() {
         const fs::path vrpathreg = *svr / "bin" / "win64" / "vrpathreg.exe";
         if (fs::exists(vrpathreg, ec)) {
             RunHidden(L"\"" + vrpathreg.wstring() + L"\" adddriver \"" + dir.wstring() + L"\"");
-            if (IsDriverRegistered()) return true;
+            if (IsDriverPathRegistered(dir)) return true;
         }
     }
     // Fallback: edit openvrpaths.vrpath directly.
@@ -180,9 +184,31 @@ static bool RegisterDriverLocked() {
     return WriteFileAtomic(pathsFile, j.dump(1, '\t'));
 }
 
+static bool RegisterDriverLocked() { return RegisterDriverPathLocked(DriverDirectory()); }
+
+// The native controller models (PICO) are a resource-only SteamVR driver of their own: SteamVR
+// only loads them once this manifest is registered next to our real driver.
+static bool RegisterNativeControllerResources() {
+    const auto root = DataDir() / L"native-controller-resources";
+    std::error_code error;
+    fs::create_directories(root / L"resources" / L"rendermodels", error);
+    if (error || !WriteFileAtomic(root / L"driver.vrdrivermanifest", json{{"name", "rincast_native"},
+                                                                          {"directory", ""},
+                                                                          {"resourceOnly", true},
+                                                                          {"alwaysActivate", true},
+                                                                          {"hmd_presence", json::array()}}
+                                                                         .dump(2)))
+        return false;
+    return RegisterDriverPathLocked(root);
+}
+
 bool RegisterDriver() {
     std::lock_guard lock(g_forceMutex);
-    return RegisterDriverLocked();
+    const bool resourcesRegistered = RegisterNativeControllerResources();
+    if (!resourcesRegistered) RC_LOGW("Could not register native controller model resources");
+    const bool driverRegistered = RegisterDriverLocked();
+    if (!driverRegistered) RC_LOGW("Could not register RinCast SteamVR driver");
+    return resourcesRegistered && driverRegistered;
 }
 
 // ---- Making sure SteamVR started by RinCast runs RinCast's driver ----

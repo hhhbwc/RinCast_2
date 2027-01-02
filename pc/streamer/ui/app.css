@@ -351,6 +351,13 @@ select.select:disabled { color: var(--faint-text); border-color: var(--line-stro
 .btns { display: flex; gap: 10px; flex-wrap: wrap; }
 .spaced { margin-top: 20px; }
 .btn { font: 600 14px var(--font); color: var(--text); background: var(--control); border: 0; border-radius: var(--radius-pill); padding: 8px 20px; min-height: 40px; cursor: pointer; text-align: center; max-width: 100%; transition: background-color var(--dur-micro) var(--ease), transform var(--dur-micro) var(--ease); }
+/* Official screenshot list and folder-picker row, in our Aero Paper style. */
+.shots { list-style: none; margin: 4px 0 10px; padding: 0; }
+.shots li { display: flex; gap: 12px; padding: 8px 10px; border-radius: var(--radius-control); cursor: pointer; font-size: 14px; color: var(--muted); }
+.shots li:hover { background: var(--row-hover); color: var(--text); }
+.shots li span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.inputrow { display: flex; gap: 10px; max-width: 470px; }
+.inputrow input { flex: 1; min-width: 0; max-width: none; }
 .btn:hover { background: var(--control-hover); }
 .btn:active { background: var(--control-press); transform: scale(0.98); }
 .btn.primary { background: var(--accent); color: var(--accent-ink); }

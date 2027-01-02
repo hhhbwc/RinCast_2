@@ -481,7 +481,7 @@ void StreamServer::HandleHello(const uint8_t* data, size_t size, const rc::NetAd
     const bool sameActiveDevice = m_session && m_session->DeviceId() == info.deviceId &&
                                   (m_session->DeviceKey().empty() || m_session->DeviceKey() == info.deviceKey);
     if (m_session && !sameActiveDevice && now - m_session->LastReceiveNs() < 5'000'000'000LL) {
-        const std::string busyWith = m_session->DeviceName();
+        const std::string busyWith = m_session->DisplayName();
         lock.unlock();
         SendReject(from, "busy", "This PC is streaming to " + busyWith + ".");
         return;

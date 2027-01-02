@@ -122,6 +122,15 @@ bool Font::Load(Assets& assets) {
                 m_keysSize = m_size;
             }
         }
+        // The keyboard's face, when it's there (a missing one falls back to Medium).
+        if (assets.Read("keyboard/text.png", png) && LoadImageTexture(png, 1, false, true, m_keys)) {
+            const auto keys = nlohmann::json::parse(assets.ReadText("keyboard/text.json"));
+            m_keysSize = keys.value("size", 56.f);
+            m_ascent[2] = keys.value("ascent", m_keysSize);
+            m_descent[2] = keys.value("descent", -m_keysSize * 0.3f);
+            for (auto& [k, v] : keys["glyphs"].items())
+                m_glyphs[2][uint32_t(std::stoul(k))] = {v[0], v[1], v[2], v[3], v[4], v[5], v[6]};
+        }
         const auto icons = nlohmann::json::parse(assets.ReadText("ui/icons.json"));
         m_iconSize = icons.value("size", 64.f);
         if (!std::isfinite(m_iconSize) || m_iconSize <= 0.f) m_iconSize = 64.f;

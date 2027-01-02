@@ -44,6 +44,7 @@ the other is reachable over IPv6 as well.
 | `-admin-token` / `RINCAST_ADMIN_TOKEN` | empty | Operator token; a bearer of it sees `lockedEmails` on `/health` (P1-3) |
 | `-privacy-url` / `RINCAST_PRIVACY_URL` | | Privacy policy link for the account site's footer |
 | `-imprint-url` / `RINCAST_IMPRINT_URL` | | Legal notice link for the account site's footer |
+| `-terms-url` / `RINCAST_TERMS_URL` | | Terms of service link for the account site's footer and the sign-up form |
 | `-download-url` / `RINCAST_DOWNLOAD_URL` | | Where the website's download buttons go. A GitHub releases link (such as `https://github.com/TheReal-Flo/RinCast/releases/latest`) also adds links to the source code |
 | `-reset-password <email>` | | Set a new random password, write it to a `0600` file and exit (see below) |
 | `-reset-password-file <path>` | `<data>/reset-password.txt` | Where `-reset-password` writes the new password (P2-5) |
@@ -52,6 +53,11 @@ the other is reachable over IPv6 as well.
 | `-log-max-mb` / `RINCAST_LOG_MAX_MB` | `16` | MiB per log file before rotating (only with `-log-file`) |
 | `-log-keep` / `RINCAST_LOG_KEEP` | `3` | Rotated backups (`.1`…`.N`) to keep; `0` truncates in place |
 | `-relay-max-mb` | | Deprecated and ignored (nothing is relayed); still accepted so old service files keep working |
+
+Your own privacy policy, terms and legal notice can be built into the server: put them in
+`web/legal/` as `privacy.html`, `terms.html` and `imprint.html` (with any CSS or images they use)
+before building. They are served at `/privacy`, `/terms` and `/imprint` and linked from the website
+unless the matching `-…-url` option points elsewhere. The repository doesn't include them.
 
 ## Resetting a password
 
@@ -114,7 +120,7 @@ All endpoints are JSON under `/api/v1`.
 - `GET/PATCH /me`. Changing the password signs out every other session.
 - `DELETE /me {password}` removes the account, its tokens, PCs and headsets.
 - `GET /me/export` returns the user's stored data, without password or token hashes.
-- `GET /info` (public): server info, plus `privacyUrl` and `imprintUrl` when set.
+- `GET /info` (public): server info, plus `privacyUrl`, `termsUrl` and `imprintUrl` when set.
 - Headset sign-in (device code flow): `POST /device/code` → show `userCode`; user approves at
   `/link` (web) or in the PC streamer; headset polls `POST /device/token`.
 - PCs: `POST /pcs` (register), `POST /pcs/{id}/heartbeat`, `GET /pcs/{id}/events?wait=25` (long-poll), `GET /pcs`, `DELETE /pcs/{id}`

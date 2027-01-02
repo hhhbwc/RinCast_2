@@ -37,41 +37,6 @@ void WarnDesktopGateTimeout() {
 
 namespace rcs {
 
-DesktopStream::DesktopStream(rc::Connection* connection, uint8_t streamId, const MonitorInfo& monitor,
-                             const DesktopStreamConfig& config)
-    : m_connection(connection),
-      m_streamId(streamId),
-      m_monitor(monitor),
-      m_config(config),
-      m_sender(connection, streamId, config.codec, config.bitrateKbps, config.fecPercent, config.adaptive,
-               config.profile) {
-    m_config.width = AlignEvenDimension(m_config.width);
-    m_config.height = AlignEvenDimension(m_config.height);
-    if (config.startBitrateKbps) m_sender.StartAt(config.startBitrateKbps);
-}
-
-DesktopStream::~DesktopStream() { Stop(); }
-
-json DesktopStream::Describe() const {
-    return {{"streamId", m_streamId},
-            {"monitorId", m_monitor.id},
-            {"name", m_monitor.name},
-            {"index", m_monitor.index},
-            {"width", m_config.width},
-            {"height", m_config.height},
-            {"fps", m_config.fps},
-            {"codec", int(m_config.codec)},
-            {"primary", m_monitor.primary}};
-}
-
-bool DesktopStream::Start() {
-    if (m_thread.joinable()) return false;
-    m_failed = false;
-    m_running = true;
-    m_thread = std::thread([this] { Run(); });
-    return true;
-}
-
 void DesktopStream::Quiet() {
     m_running = false;
     m_sender.RequestStop();
@@ -89,14 +54,17 @@ void DesktopStream::Quiet() {
     }
 }
 
-void DesktopStream::Stop() {
-    Quiet();
-    if (m_thread.joinable()) m_thread.join();
-}
-
 void DesktopStream::Run() {
+    // The shared constructor (desktop_stream_common.cpp) no longer rounds the frame size, while
+    // the colour converter, encoders and frame metadata here all work on the even size.
+    m_config.width = AlignEvenDimension(m_config.width);
+    m_config.height = AlignEvenDimension(m_config.height);
     ScopedCoInit com;
     m_sender.SetPacing(m_config.pace);
+    // The shared constructor (desktop_stream_common.cpp) builds the sender with the default
+    // profile; the stream's streamProfile setting is applied here so latency / picture trade-off
+    // reaches the sender's queue guard like it does for VR.
+    m_sender.SetProfile(m_config.profile);
     struct MmcssGuard {
         HANDLE handle = nullptr;
         ~MmcssGuard() {

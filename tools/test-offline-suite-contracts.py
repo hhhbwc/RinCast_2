@@ -65,6 +65,23 @@ UNCOVERED_ALLOWLIST = {
     "streamer/src/vr/face_share.cpp": "VR bridge payload helpers, static contracts",
     "streamer/src/vr/playspace_hotkey.cpp": "header tests in streamer-tests; TU is Win32 hook glue",
     "streamer/src/vr/steamvr.cpp": "SteamVR process/file glue",
+    # Official cross-platform base (Linux/posix and shared desktop stream ctor): no Windows
+    # offline test target compiles these TUs; they are covered by the Linux build/static gates.
+    "streamer/src/audio/steam_devices.cpp": "SteamVR audio device discovery, Linux/posix glue",
+    "streamer/src/platform/linux/audio_linux.cpp": "official Linux audio backend",
+    "streamer/src/platform/linux/desktop_stream_linux.cpp": "official Linux desktop capture loop",
+    "streamer/src/platform/linux/encoder_linux.cpp": "official Linux encoder backend",
+    "streamer/src/platform/linux/gpu_linux.cpp": "official Linux GPU backend",
+    "streamer/src/platform/linux/input_linux.cpp": "official Linux input backend",
+    "streamer/src/platform/linux/monitors_linux.cpp": "official Linux monitor enumeration",
+    "streamer/src/platform/linux/util_linux.cpp": "official Linux util glue",
+    "streamer/src/platform/posix/audio_devices_none.cpp": "official posix audio stub",
+    "streamer/src/platform/posix/http_curl.cpp": "official posix HTTP backend",
+    "streamer/src/platform/posix/main_terminal.cpp": "official posix process entry point",
+    "streamer/src/platform/posix/system_posix.cpp": "official posix system glue",
+    "streamer/src/platform/posix/util_posix.cpp": "official posix util glue",
+    "streamer/src/platform/posix/vr_stream_unavailable.cpp": "official posix VR stream stub",
+    "streamer/src/stream/desktop_stream_common.cpp": "OS-independent DesktopStream ctor/Start/Stop/Describe",
 }
 
 
@@ -494,7 +511,7 @@ def main() -> int:
                                                         UNCOVERED_ALLOWLIST)))
     mutation_results.append(("stale_allowlist_entry",
                              not check_compile_coverage(CMAKE_FILES,
-                                                        [c for c in cpp_list if c != "streamer/src/main.cpp"],
+                                                        [c for c in cpp_list if c != "streamer/src/app.cpp"],
                                                         UNCOVERED_ALLOWLIST)))
     mutate(server_src.replace("    if (!s) return;\n", "    if (!s) return;\n    s->Close(reason);\n", 1),
            server_src, "sync_close_on_receive_path", lambda s: check_threading_contracts(s, session_src))

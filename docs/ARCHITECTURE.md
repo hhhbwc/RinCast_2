@@ -40,10 +40,14 @@
 - **Audio.** The **Audio devices** setting picks a virtual device set: RinCast ("RinCast Speaker" and "RinCast Microphone"), Steam ("Steam Streaming Speakers" and "Steam Streaming Microphone"), Automatic (RinCast if installed, otherwise Steam) or the default devices. While a headset is connected, the streamer can make the chosen devices the Windows defaults and restores the previous ones on disconnect. It captures the speaker (or the default device) with WASAPI loopback and encodes it with Opus at 48 kHz in 10 ms frames. Microphone audio from the headset is decoded and rendered to the virtual microphone's render side ("RinCast Microphone Feed", or the render endpoint of "Steam Streaming Microphone"), and the driver loops it into the capture endpoint that apps record from. Virtual microphones copy raw audio from their render side to their capture side without converting, so the streamer gives both sides the same default format (48 kHz stereo) when they differ. Steam's ships as stereo 48 kHz / mono 44.1 kHz, which played the voice at less than half its pitch with 400+ ms of growing delay. `tools/audio-check` lists the devices and can verify that loopback.
 
 ### SteamVR driver (`pc/driver-openvr`)
-Implements `IServerTrackedDeviceProvider` with a HMD (`IVRDisplayComponent` + `IVRDriverDirectModeComponent`) and two controllers on SteamVR's `oculus_touch` input profile.
+Implements `IServerTrackedDeviceProvider` with an HMD (`IVRDisplayComponent` + `IVRDriverDirectModeComponent`) and input devices reported by the headset.
+- **Controller identity.** The headset reports its active OpenXR interaction profile separately for each hand in `client.info` and periodic `controller.profiles` messages. Native mode selects resources from these profiles, independently of the HMD name. Quest supports Touch, Touch Pro and Touch Plus; Pico 4 and Ultra use a native `pico_controller` profile without Touch simulation. The common Touch profile does not distinguish hardware generations, so the Quest HMD name only refines its visual model. Missing or unknown profiles are not substituted; Neo3 currently needs explicit Touch compatibility mode.
+- **Registration.** A controller is added only after a live VR connection supplies a fresh, connected, valid controller pose. Tracked-hand devices additionally require fresh skeletal data. Controller identities are not restored from the display cache; disconnect invalidates cached profiles and tracking. Snapshot reads protect the full shared configuration from partial updates. The shared-memory ABI is version 6; rebuild both PC components together.
+- **Compatibility.** The Streamer's SteamVR page offers Native / Oculus Touch. The saved `controllerMode` takes effect when SteamVR restarts, keeping the HMD and controller identities consistent throughout the session. Old headset builds without profile reporting require Touch mode; native mode needs the updated headset app.
+- **Native Pico resources.** Geometry, textures and icons come from SteamVR's built-in `vrlink` resources, not PICO Connect. A local resource-only driver, `rincast_native`, holds private calibrated copies under `%LOCALAPPDATA%\RinCast\native-controller-resources`. Grip and aim components are derived from the headset data before registration. Cache entries are published only after copying completes and are keyed by calibration and source asset metadata. Valve's installed assets remain unchanged and are not redistributed in RinCast releases. The Pico profile, remapping and dashboard bindings are RinCast resources.
 - **Direct mode.** SteamVR renders each layer (the game's eyes, overlays such as the dashboard) into textures the driver creates, and submits them with the head pose each was rendered with. `Present` composites the layers side by side into a bridge slot and tags it with the tracking sample whose pose matches. The headset reprojects every frame from that pose, so it must be exact. The virtual display interface this replaced didn't say which pose a frame used, and the tag was one sample off on most frames: jitter while turning the head.
 - **Pacing.** The tracking thread hands SteamVR the newest pose 1 ms before each (virtual) vsync and then sends `VsyncEvent`; `PostPresent` blocks until the next vsync. The vsyncs fall on a grid the streamer sets (`vsyncEpochNs`), which the headset steers with `vr.phase` so frames are decoded just before its late latch instead of at a random point of its frame.
-- **Controller pose.** The headset sends the OpenXR grip pose. The driver maps it to the device pose SteamVR expects through the `openxr_grip` component of SteamVR's own render model for the controller (10.2 cm behind the device origin, pitched 20.6°), so SteamVR reports to games exactly the grip pose the headset measured.
+- **Controller pose.** Touch retains its SteamVR frame (`openxr_grip`: 10.2 cm, 20.6 degrees). Native Pico uses the model's `handgrip` frame (9.7 cm, 5.037 degrees). Its cached `grip`, `handgrip`, `openxr_grip`, `tip` and `openxr_aim` components agree with measured grip and aim, and the driver also updates the corresponding pose components. Wrist and auxiliary bones are rebased to preserve their world-space poses; linear velocity includes the angular contribution at the shifted device origin. Invalid or missing aim data does not overwrite model calibration.
 - **Controllers** are labelled with the time SteamVR predicts for (two vsyncs after the one following the pose update, plus 2 ms, measured with `pose-probe`), so SteamVR's own extrapolation cancels out and games render the headset's prediction. Labelled with the real display time, SteamVR rewound them and games drew the hands up to the stream latency behind.
 - **Haptics** are sent back through the bridge.
 
@@ -88,6 +92,22 @@ A PortCls/WaveRT kernel driver derived from Microsoft's SimpleAudioSample. It is
 - `gfx/`: procedural skies and the hyperspace tunnel. Also the 2D UI renderer (SDF text and icons, rounded rects, shadows) and the 3D scene (panels, laser pointers).
 - `ui/`: an immediate-mode widget toolkit and the 3D `WindowManager`. Windows can be moved by grabbing their handle bar, pushed and pulled with the thumbstick, and resized from the corners. They render into per-window render targets that are redrawn only when dirty.
 - `app/`: the `App` state machine (`Home → Connecting → Desktop ⇄ LaunchingVr → Vr`) and the window contents (`screens.cpp`).
+
+### Passthrough hands and arms
+
+The Environment settings can enable a projected passthrough overlay on Quest
+(`XR_FB_passthrough` + `XR_FB_triangle_mesh`). The runtime's hand mesh is skinned into
+app space; optional tapered arm capsules follow the body tracker's shoulder, elbow and
+wrist positions. The mutable mask is updated at the predicted display time and submitted
+above all video and UI layers, so it also works during PC VR without rendering an extra eye
+layer. It is a geometric approximation, not camera segmentation: sleeves and tracking/camera
+misalignment can expose some of the room at the edges. Missing tracking removes the affected
+geometry; an empty mask pauses its passthrough layer.
+
+Arm tracking uses the same Quest body tracker as the SteamVR body feature, but can run
+without a connected PC and works with the upper-body API alone. It requests body tracking
+permission when enabled and excludes simultaneous controller/finger tracking. Defaults are
+off. The capsule bounds and index offsets have host tests in `headset/tests`, run in Windows CI.
 
 ### Monitors
 Each monitor is a separate video stream. It is shown as an `XrCompositionLayerQuad` or `XrCompositionLayerCylinderKHR`, so text stays sharp, and placed under the eye buffer with a hole punched through the eye buffer. With "Sharp text" off, monitors are drawn as textured meshes instead.

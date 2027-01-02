@@ -5,6 +5,8 @@ add_executable(rincast-streamer WIN32
   src/main.cpp
   src/app.cpp
   src/net/firewall.cpp
+  src/util.cpp
+  src/util_common.cpp
   src/settings.cpp
   src/capture/remote_desktop_capture.cpp
   src/encode/encoder.cpp
@@ -14,6 +16,7 @@ add_executable(rincast-streamer WIN32
   src/encode/mf_encoder.cpp
   src/stream/video_sender.cpp
   src/stream/desktop_stream.cpp
+  src/stream/desktop_stream_common.cpp
   src/stream/vr_stream.cpp
   src/stream/foveator.cpp
   src/stream/motion_estimator.cpp
@@ -24,6 +27,7 @@ add_executable(rincast-streamer WIN32
   src/input/input_injector.cpp
   src/input/ime_state.cpp
   src/audio/audio.cpp
+  src/audio/steam_devices.cpp
   src/vr/vr_bridge_host.cpp
   src/vr/osc_eye_receiver.cpp
   src/vr/playspace_hotkey.cpp

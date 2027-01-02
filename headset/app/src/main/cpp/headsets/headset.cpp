@@ -34,8 +34,8 @@ std::string SystemProperty(const char* name) {
 std::vector<const char*> Headset::Extensions() {
     return {
         // Quest
-        "XR_FB_touch_controller_pro",
-        "XR_META_touch_controller_plus",
+        XR_FB_TOUCH_CONTROLLER_PRO_EXTENSION_NAME,
+        XR_META_TOUCH_CONTROLLER_PLUS_EXTENSION_NAME,
         XR_FB_BODY_TRACKING_EXTENSION_NAME,
         XR_META_BODY_TRACKING_FULL_BODY_EXTENSION_NAME,
         XR_META_BODY_TRACKING_FIDELITY_EXTENSION_NAME,
@@ -79,7 +79,7 @@ std::vector<ControllerProfile> Headset::Controllers() const {
         // spelling, weakest last:
         //  - the "_bd" suffix is the only such suffix in this tree's 17 profile strings and appears in
         //    no reachable registry/doc => suspect a typo, but it may be a private-loader variant, so it
-        //    stays as the second candidate ("H°ç", as the review asks);
+        //    stays as the second candidate ("Hï¿½ï¿½", as the review asks);
         //  - NVIDIA CloudXR (docs.nvidia.com/cloudxr-sdk/latest/usr_guide/cloudxr_runtime/
         //    controller_hand_tracking.html, fetched 2026-12-22) maps a PICO 4 Ultra client to
         //    "/interaction_profiles/bytedance/pico4_controller" - no Ultra-only path at all;

@@ -10,11 +10,14 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <atomic>
+#include <thread>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "../gfx/scene.h"
+#include "../gfx/hand_renderer.h"
 #include "../gfx/sky.h"
 #include "../gfx/ui_renderer.h"
 #include "../media/audio.h"
@@ -141,6 +144,8 @@ class App {
     void StopSteamVr();
     void LaunchGame(const std::string& id);
     void ExitVr(bool byUser = false);
+    void StartScreenshotWatch();
+    bool SendScreenshot(const std::string& path, const std::string& name);
     void Recenter();
     // Where the keyboard opens: in front of the eyes, and under the desktop window when it is up.
     // Returns the pose; callers write it to the keyboard window.
@@ -218,6 +223,8 @@ class App {
     const std::deque<Notice>& Notices() const { return m_notices; }
     struct Stats {
         double fps = 0, generatedFps = 0, generatedRejectedFps = 0, latencyMs = 0, decodeMs = 0, mbps = 0, rttMs = 0;
+        double targetKbps = 0, pcEncodeMs = 0;  // PC side: the bitrate it aims at, and its encode time
+        int pcFramesLost = 0;
         std::string codec;
         int width = 0, height = 0;
         double stageMs[kStageCount] = {-1, -1, -1, -1, -1, -1, -1, -1, -1};  // -1: not measured
@@ -281,6 +288,7 @@ class App {
     XrBackendType m_xr;
     XrInput m_input;
     std::unique_ptr<Headset> m_headset;
+    std::thread m_screenshotThread;  // polls the screenshots folders; joined at shutdown
     bool m_facePermissionAsked = false;
     bool m_gazePermissionAsked = false;
     void UpdateFace(const FrameState& frame);
@@ -288,6 +296,10 @@ class App {
     SkyRenderer m_sky;
     UiRenderer m_ui;
     SceneRenderer m_scene;
+    HandRenderer m_hands;
+    TrackedArm m_passthroughArms[2];
+    std::vector<XrVector3f> m_passthroughVertices;
+    std::vector<uint32_t> m_passthroughIndices;
     WindowManager m_windows;
     Discovery m_discovery;
     Cloud m_cloud;
@@ -303,7 +315,10 @@ class App {
     bool m_bgVrPaused = false;
 
     bool m_initialized = false;
-    bool m_exit = false;
+    std::atomic<bool> m_exit = false;
+    // One screenshot at a time: the PC confirms each with screenshot.saved before the next.
+    std::atomic<bool> m_shotSending = false;
+    int64_t m_shotSendingSince = 0;
     bool m_disconnectRequested = false;
     Mode m_mode = Mode::Home;
     float m_modeTime = 0;
@@ -372,6 +387,8 @@ class App {
     float m_gamesRequestedAt = -100;
     bool m_gamesAnswered = false;
     float m_noPcsSince = -1;
+    float m_storageNoticeAt = 0;      // app time to check storage once at (0/-1: done or n/a)
+    bool m_requestedStorage = false;  // asked for the storage permission this session
     float m_abHeld = 0;
     float m_gripsHeld = 0;  // both grips, for the keyboard
     float m_sticksHeld = 0; // L3 + R3, for stats overlay
@@ -498,6 +515,7 @@ class App {
     int m_vrGpuSyncMode = 0;  // 0=wait_each (default), 1=poll_only, 2=single_tail_wait
     std::string m_lastInvalidVrGpuSyncMode;
     size_t m_vrMetadataBytes = 0;
+    uint32_t m_generatedSkipped = 0;
     int64_t m_generatedLogNs = 0;
     // Zero-generation causal trace: at most 6 fixed-size samples per logging window,
     // written in place (no per-frame allocation).  Printed as one extra line only in a
@@ -640,6 +658,7 @@ class App {
         rc::TrackingPayload t{};
         rc::GazePayload gaze{};
         bool hasGaze = false;
+        rc::ControllerAimPayload aim{};  // validMask 0: none
         XrTime target = 0;
         bool relocateHead = false;
         bool relocateGrip[2] = {false, false};
@@ -690,6 +709,9 @@ class App {
     WindowHit m_hits[2];
     WindowManager::HandRay m_rays[2];
     uint32_t m_pointerSeq = 0;
+    std::mutex m_batteryMutex;  // render thread samples; tracking thread sends
+    rc::BatteryPayload m_battery{};
+    int64_t m_batteryAt = 0;
 
     // Transitions
     VrIdleExitTracker m_vrIdleTracker;

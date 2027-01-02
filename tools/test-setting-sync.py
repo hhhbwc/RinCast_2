@@ -530,6 +530,7 @@ PRELUDE = r'''
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <type_traits>
 #include <cstdlib>
@@ -537,8 +538,12 @@ PRELUDE = r'''
 using json = nlohmann::json;
 using namespace rcs;
 using namespace std::chrono_literals;
+#ifndef RC_LOGI
 #define RC_LOGI(...) ((void)0)
+#endif
+#ifndef RC_LOGW
 #define RC_LOGW(...) ((void)0)
+#endif
 int errors=0;
 void StartDeadlockWatchdog() {
     std::thread([] {
@@ -587,6 +592,15 @@ struct L7Autoscale {
     Result Update(double,double,int64_t) { Result r; r.changed=forceChange; if(forceChange) pct=85; return r; }
     int Pct() { return pct; }
 };
+// Mirrors shared/include/rc/controller_tracking.h:IsControllerProfilePath() used by
+// ClientSession::HandleHello for the controllerProfiles handshake field.
+inline bool IsControllerProfilePath(std::string_view value) {
+    if (value.empty()) return true;
+    if (value.size() >= 256 || value.find("/interaction_profiles/") != 0) return false;
+    for (unsigned char c : value)
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '/' || c == '_' || c == '-' || c == '.')) return false;
+    return true;
+}
 }
 // __SESSION_SYNCED_KEYS__
 struct ScopedCoInit {};
@@ -608,6 +622,19 @@ bool WriteFileAtomic(const std::filesystem::path& path, const std::string& text)
     return bool(out);
 }
 std::string ComputerName() { return "Fixture"; }
+// Mirrors pc/streamer/src/settings.cpp:HeadsetName() / DefaultScreenshotDir(), which
+// Settings::ToJson and ClientSession::HandleHello call for trusted devices and screenshots.
+std::string HeadsetName(const std::string& model) {
+    if (model.empty()) return {};
+    static const struct { const char* code; const char* name; } kModels[] = {
+        {"A8110", "PICO 4"}, {"A9210", "PICO 4 Ultra"}, {"A7H10", "PICO Neo 3"}, {"A7Q10", "PICO G3"},
+    };
+    for (const auto& m : kModels)
+        if (model == m.code) return m.name;
+    if (model.rfind("A8", 0) == 0 || model.rfind("A9", 0) == 0 || model.rfind("A7", 0) == 0) return "PICO " + model;
+    return model;
+}
+std::string DefaultScreenshotDir() { return (DataDir() / "RinCast").string(); }
 json PcSettingsForLog(const Settings&);
 void LogPcSettingsDiff(const json&, const json&) {}
 class SettingsStore;
@@ -1040,7 +1067,10 @@ struct FakeXr {
 };
 static FrameState g_lastFrame;
 static bool g_haveFrame=false;
-static json HelloJson(FakeXr&,FakeHeadset&,const json&,const FrameState*) { return json::object(); }
+// Official HelloJson gained XrInput& and stream settings parameters; this harness
+// only needs the shape (an empty hello packet), so accept any production argument list.
+template <class... Args>
+static json HelloJson(Args&&...) { return json::object(); }
 struct VideoDecoder {
     static int compatCalls;
     static bool compatPlain;
@@ -1057,6 +1087,7 @@ struct App {
     FakeAudio m_audio;
     FakeMic m_mic;
     FakeXr m_xr;
+    int m_input=0;  // opaque hello-packet argument for the official HelloJson signature
     std::unique_ptr<FakeHeadset> m_headset=std::make_unique<FakeHeadset>();
     UsbNetwork m_usbNetwork;
     FakeDiscovery m_discovery;

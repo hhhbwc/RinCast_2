@@ -143,7 +143,7 @@ if ($Skip -notcontains 'pc') {
     if ($OpenXR -and (Test-Path "$bin\openxr")) { $items += 'openxr' }
     foreach ($item in $items) { Copy-Replacing (Join-Path $bin $item) $stage }
     # The setup program without files in it is the uninstaller.
-    Copy-Item (Join-Path $bin 'RinCast Setup.exe') (Join-Path $stage 'Uninstall RinCast.exe') -Force
+    Copy-Item (Join-Path $bin 'Uninstall RinCast.exe') (Join-Path $stage 'Uninstall RinCast.exe') -Force
     Copy-Item "$root\pc\installer\install.ps1", "$root\pc\installer\uninstall.ps1", "$root\VERSION" $stage -Force
     Copy-Item $notices $stage -Force
     New-Item -ItemType Directory -Force "$stage\LICENSES" | Out-Null

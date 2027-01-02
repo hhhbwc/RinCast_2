@@ -22,6 +22,8 @@ struct HeadsetSettings {
     // Environment
     std::string environment = "space-violet";
     float skyBrightness = 1.0f;
+    bool passthroughHands = false;      // camera imagery over the tracked hand silhouettes
+    bool passthroughArms = false;       // extend the mask using body tracking (approximate outline)
 
     // Interface
     std::string language = "auto";      // auto | en | zh-CN | de | es | fr | ja
@@ -92,6 +94,7 @@ struct HeadsetSettings {
     bool desktopInput = true;           // send pointer and click events to PC monitors
     bool usePcKeyboard = false;         // prefer Windows touch keyboard over built-in 3D keyboard
     bool usePcKeyboardV22Migrated = true;  // V2.2: one-time migration from legacy default usePcKeyboard=true
+    bool pinWindowsByDefault = false;    // newly opened desktop screens and panels follow the dock
 
     // Audio
     bool streamAudio = true;
@@ -134,6 +137,7 @@ struct HeadsetSettings {
     std::string lastPc;
     std::string lastPcAddress;          // where it answered, for networks that drop broadcasts
     bool autoConnect = false;           // connect to lastPc as soon as it's found
+    bool autoSendScreenshots = true;    // headset screenshots land on the PC automatically
     bool autoLaunchSteamVr = false;     // start SteamVR on the PC on connecting
     bool usbCable = false;              // use a USB cable to the PC when one is plugged in
     bool compatPlainOpenXr = false;     // pure standard OpenXR simulation (bypasses vendor extensions)

@@ -64,6 +64,9 @@ add_library(rincast-capture-common STATIC
   streamer/src/capture/monitors.cpp
   streamer/src/capture/desktop_capture.cpp
   streamer/src/util.cpp
+  # Official split util.cpp's portable half (Base64*, ReadFileBytes) into util_common.cpp;
+  # util.cpp still calls it, so the library that owns util.cpp owns it too.
+  streamer/src/util_common.cpp
 )
 target_include_directories(rincast-capture-common PUBLIC
   streamer/src
@@ -99,6 +102,12 @@ if(MSVC)
   target_compile_options(rincast-setup PRIVATE $<$<CONFIG:Release>:/sdl /guard:cf>)
   target_link_options(rincast-setup PRIVATE $<$<CONFIG:Release>:/guard:cf /CETCOMPAT /HIGHENTROPYVA /DYNAMICBASE>)
 endif()
+# Its uninstaller: the same source without the payload and install steps.
+add_executable(rincast-uninstall WIN32 installer/setup/setup.cpp installer/setup/setup.rc)
+set_target_properties(rincast-uninstall PROPERTIES OUTPUT_NAME "Uninstall RinCast")
+target_compile_definitions(rincast-uninstall PRIVATE UNICODE _UNICODE RC_UNINSTALLER)
+target_link_libraries(rincast-uninstall PRIVATE advapi32 dwmapi shell32 ole32 oleaut32 crypt32)
+target_link_options(rincast-uninstall PRIVATE /MANIFEST:NO)
 
 # Developer tool: simulates a headset against a running streamer.
 add_executable(headset-sim ../tools/headset-sim/main.cpp)
@@ -128,14 +137,14 @@ target_link_libraries(rincast-input-ipc-test PRIVATE rincast-input-pipe-server a
 # Developer tool: checks the desktop capture -> YUV pipeline.
 add_executable(capture-test ../tools/capture-test/main.cpp
   streamer/src/capture/desktop_capture.cpp streamer/src/capture/monitors.cpp
-  streamer/src/encode/color_convert.cpp streamer/src/gpu.cpp streamer/src/util.cpp)
-target_include_directories(capture-test PRIVATE ../third_party)
+  streamer/src/encode/color_convert.cpp streamer/src/gpu.cpp streamer/src/util.cpp streamer/src/util_common.cpp)
+target_include_directories(capture-test PRIVATE common ../third_party)
 target_compile_definitions(capture-test PRIVATE UNICODE _UNICODE)
 target_link_libraries(capture-test PRIVATE rincast-core)
 
 # Developer tool: frame generation quality and estimator speed on this GPU.
 add_executable(motion-bench ../tools/motion-bench/main.cpp streamer/src/stream/motion_estimator.cpp)
-target_include_directories(motion-bench PRIVATE ../third_party ../shared/include)
+target_include_directories(motion-bench PRIVATE common ../third_party ../shared/include)
 target_compile_definitions(motion-bench PRIVATE UNICODE _UNICODE)
 target_link_libraries(motion-bench PRIVATE rincast-core d3d11 dxgi d3dcompiler)
 
@@ -150,8 +159,8 @@ add_executable(encode-bench ../tools/encode-bench/main.cpp
   streamer/src/capture/desktop_capture.cpp streamer/src/capture/monitors.cpp
   streamer/src/encode/color_convert.cpp streamer/src/encode/encoder.cpp streamer/src/encode/nvenc_encoder.cpp
   streamer/src/encode/amf_encoder.cpp streamer/src/encode/mf_encoder.cpp streamer/src/gpu.cpp streamer/src/util.cpp
-  streamer/src/stream/video_sender.cpp)
-target_include_directories(encode-bench PRIVATE ../third_party)
+  streamer/src/util_common.cpp streamer/src/stream/video_sender.cpp)
+target_include_directories(encode-bench PRIVATE common ../third_party)
 target_compile_definitions(encode-bench PRIVATE UNICODE _UNICODE)
 target_link_libraries(encode-bench PRIVATE rincast-core)
 
@@ -161,7 +170,7 @@ target_link_libraries(encode-bench PRIVATE rincast-core)
 add_executable(a14-matrix ../tools/a14-matrix/main.cpp
   streamer/src/encode/encoder.cpp streamer/src/encode/nvenc_encoder.cpp
   streamer/src/encode/amf_encoder.cpp streamer/src/encode/mf_encoder.cpp
-  streamer/src/gpu.cpp streamer/src/util.cpp)
+  streamer/src/gpu.cpp streamer/src/util.cpp streamer/src/util_common.cpp)
 target_include_directories(a14-matrix PRIVATE ../third_party)
 target_compile_definitions(a14-matrix PRIVATE UNICODE _UNICODE)
 target_link_libraries(a14-matrix PRIVATE rincast-core)
@@ -180,8 +189,8 @@ if(EXISTS ${CMAKE_CURRENT_LIST_DIR}/../tools/a24-replay/main.cpp)
 endif()
 
 # Developer tool: lists the virtual audio devices and how each setting resolves.
-add_executable(audio-check ../tools/audio-check/main.cpp streamer/src/audio/audio.cpp streamer/src/util.cpp)
-target_include_directories(audio-check PRIVATE streamer/src ../third_party)
+add_executable(audio-check ../tools/audio-check/main.cpp streamer/src/audio/audio.cpp streamer/src/util.cpp streamer/src/util_common.cpp)
+target_include_directories(audio-check PRIVATE common streamer/src ../third_party)
 target_compile_definitions(audio-check PRIVATE UNICODE _UNICODE)
 target_link_libraries(audio-check PRIVATE rincast-core avrt ole32)
 
@@ -207,16 +216,16 @@ target_compile_definitions(bridge-grab PRIVATE UNICODE _UNICODE)
 
 # Developer tool: tests router port mapping (PCP / NAT-PMP / UPnP) and removes it again.
 add_executable(portmap-test ../tools/portmap-test/main.cpp streamer/src/net/port_mapper.cpp
-  streamer/src/net/http.cpp streamer/src/util.cpp)
-target_include_directories(portmap-test PRIVATE streamer/src ../third_party)
+  streamer/src/net/http.cpp streamer/src/util.cpp streamer/src/util_common.cpp)
+target_include_directories(portmap-test PRIVATE common streamer/src ../third_party)
 target_compile_definitions(portmap-test PRIVATE UNICODE _UNICODE)
 target_link_libraries(portmap-test PRIVATE rincast-core winhttp iphlpapi)
 
 # Developer tool: end-to-end remote connection test (local server + streamer + the
 # headset app's real StreamClient). See docs/BUILDING.md.
 add_executable(remote-e2e ../tools/remote-e2e/main.cpp ../headset/app/src/main/cpp/net/stream_client.cpp
-  streamer/src/net/http.cpp streamer/src/util.cpp)
-target_include_directories(remote-e2e PRIVATE streamer/src ../headset/app/src/main/cpp ../third_party)
+  streamer/src/net/http.cpp streamer/src/util.cpp streamer/src/util_common.cpp)
+target_include_directories(remote-e2e PRIVATE common streamer/src ../headset/app/src/main/cpp ../third_party)
 target_compile_definitions(remote-e2e PRIVATE UNICODE _UNICODE)
 target_link_libraries(remote-e2e PRIVATE rincast-core winhttp crypt32)
 
@@ -235,6 +244,7 @@ target_link_libraries(rincast-headset-tests PRIVATE rincast-core)
 add_executable(rincast-streamer-tests ../tools/streamer-tests/main.cpp
   streamer/src/settings.cpp
   streamer/src/util.cpp
+  streamer/src/util_common.cpp
   streamer/src/vr/vr_bridge_host.cpp
   streamer/src/vr/osc_eye_receiver.cpp
   streamer/src/gpu.cpp

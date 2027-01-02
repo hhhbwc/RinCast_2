@@ -25,6 +25,8 @@ using json = nlohmann::json;
 json HeadsetSettings::ToJson() const {
     return {{"environment", environment},
             {"skyBrightness", skyBrightness},
+            {"passthroughHands", passthroughHands},
+            {"passthroughArms", passthroughArms},
             {"language", language},
             {"vrQuality", vrQuality},
             {"vrScale", vrScale},
@@ -35,6 +37,7 @@ json HeadsetSettings::ToJson() const {
             {"foveaSize", foveaSize},
             {"foveaPeriphery", foveaPeriphery},
             {"autoConnect", autoConnect},
+            {"autoSendScreenshots", autoSendScreenshots},
             {"autoLaunchSteamVr", autoLaunchSteamVr},
             {"usbCable", usbCable},
             {"compatPlainOpenXr", compatPlainOpenXr},
@@ -49,6 +52,7 @@ json HeadsetSettings::ToJson() const {
             {"desktopInput", desktopInput},
             {"usePcKeyboard", usePcKeyboard},
             {"usePcKeyboardV22Migrated", usePcKeyboardV22Migrated},
+            {"pinWindowsByDefault", pinWindowsByDefault},
             {"upscaling", upscaling},
             {"vrSharpen", vrSharpen},
             {"vrVibrance", vrVibrance},
@@ -127,6 +131,8 @@ void HeadsetSettings::FromJson(const json& j) {
     get("environment", environment);
     get("skyBrightness", skyBrightness);
     skyBrightness = std::clamp(skyBrightness, 0.3f, 1.6f);
+    get("passthroughHands", passthroughHands);
+    get("passthroughArms", passthroughArms);
     get("language", language);
     get("vrQuality", vrQuality);
     // Settings from before the resolution slider: the preset's scale.
@@ -138,6 +144,8 @@ void HeadsetSettings::FromJson(const json& j) {
     }
     get("vrScale", vrScale);
     get("vrScaleOfPanel", vrScaleOfPanel);
+    // Saved before 1.2.0: of the runtime's recommended size; App::Init converts it.
+    if (!j.contains("vrScaleOfPanel")) vrScaleOfPanel = false;
     SetVrScale(vrScale);
     get("matchSteamVr", matchSteamVr);
     get("gazeFoveation", gazeFoveation);
@@ -151,6 +159,7 @@ void HeadsetSettings::FromJson(const json& j) {
                          ? std::clamp(foveaPeriphery, rc::bounds::kFoveaPeripheryMin, rc::bounds::kFoveaPeripheryMax)
                          : 0.0f;
     get("autoConnect", autoConnect);
+    get("autoSendScreenshots", autoSendScreenshots);
     get("autoLaunchSteamVr", autoLaunchSteamVr);
     get("usbCable", usbCable);
     get("compatPlainOpenXr", compatPlainOpenXr);
@@ -170,6 +179,7 @@ void HeadsetSettings::FromJson(const json& j) {
     get("desktopInput", desktopInput);
     get("usePcKeyboard", usePcKeyboard);
     get("usePcKeyboardV22Migrated", usePcKeyboardV22Migrated);
+    get("pinWindowsByDefault", pinWindowsByDefault);
     get("upscaling", upscaling);
     get("vrSharpen", vrSharpen);
     vrSharpen = std::clamp(vrSharpen, 0.f, 1.f);

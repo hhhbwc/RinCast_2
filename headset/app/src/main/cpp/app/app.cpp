@@ -2,6 +2,10 @@
 
 #ifdef __ANDROID__
 #include <android/log.h>
+#include <dirent.h>
+#include <sys/stat.h>
+#include <chrono>
+#include <fstream>
 #include <android_native_app_glue.h>
 #include <sys/resource.h>
 #include <sys/system_properties.h>
@@ -25,6 +29,7 @@
 
 #include "../platform/jni_bridge.h"
 #include "../xr/thumbstick_deadzone.h"
+#include "../gfx/passthrough_geometry.h"
 
 #include <net/if.h>
 #include "rc/crypto.h"
@@ -238,6 +243,7 @@ void App::Init() {
     m_xr.SetCompatPlainOpenXr(m_settings.compatPlainOpenXr);
     VideoDecoder::SetCompatPlain(m_settings.compatPlainOpenXr);
     SetLanguage(m_settings.language, Platform::SystemLocale());
+    StartScreenshotWatch();
     {
         rc::crypto::IdentitySeed seed{};
         if (!rc::HexDecode(m_settings.deviceSecret, seed.data(), seed.size())) {
@@ -319,7 +325,12 @@ void App::Init() {
         m_settings.vrScaleOfPanel = true;
         SaveSettings();
     }
-    Platform::RequestPermissions(m_headset->StartupPermissions());
+    std::vector<std::string> startup = m_headset->StartupPermissions();
+    // Storage is asked for with the rest, after the first frame (see the frame loop).
+    Platform::RequestPermissions(startup);
+    // Some systems grant storage quietly (PICO), others need the user (Quest): check
+    // once the home screen is up, after the permission dialog had its chance.
+    m_storageNoticeAt = m_settings.autoSendScreenshots ? 5.f : 0.f;
     m_input.Init(m_xr, m_headset->Controllers());
     m_sky.Init(m_assets);
     m_music.Load(m_assets);
@@ -357,6 +368,7 @@ void App::Init() {
         m_xr.Shutdown();
         return;
     }
+    m_hands.Init();
     m_windows.Init(&m_ui, &m_scene);
     m_xr.SetRefreshRate(m_settings.refreshRate);
     m_discovery.Start(Platform::DeviceId(), Platform::DeviceModel());
@@ -393,6 +405,8 @@ void App::Init() {
 void App::Shutdown() {
     if (!m_initialized) return;
     m_initialized = false;
+    // Stop the screenshot poll before anything it touches goes away.
+    if (m_screenshotThread.joinable()) m_screenshotThread.join();
     {
         std::lock_guard lock(m_poseMutex);
         m_poseThreadStop = true;
@@ -458,6 +472,8 @@ void App::Shutdown() {
     for (auto& sc : m_vrEyeSwapchains) m_xr.DestroySwapchain(sc);
     m_vrSplitEyes = false;
     m_xr.DestroySwapchain(m_statsLayer);
+    m_hands.Destroy();
+    m_headset->StopBody();
     m_xr.Shutdown();
     Platform::SetStreamingLocks(false);
 }
@@ -874,7 +890,7 @@ void App::SendHello() {
     // (The display description is also sent in client.info once connected.)
 }
 
-static json HelloJson(XrBackendType& xr, const Headset& headset, const json& settings, const FrameState* frame) {
+static json HelloJson(XrBackendType& xr, const Headset& headset, const XrInput& input, const json& settings, const FrameState* frame) {
     json fov = json::array();
     float ipd = 0.063f;
     if (frame) {
@@ -909,6 +925,7 @@ static json HelloJson(XrBackendType& xr, const Headset& headset, const json& set
     return {{"deviceId", Platform::DeviceId()},
             {"deviceName", Platform::DeviceModel()},
             {"model", Platform::DeviceModel()},
+            {"controllerProfiles", {input.ControllerProfilePath(0), input.ControllerProfilePath(1)}},
             {"appVersion", kVersion},
             {"display", std::move(display)},
             {"decoders",
@@ -949,7 +966,7 @@ void App::ConnectLan(const DiscoveredPc& pc) {
     }
     RC_LOGI("Connect requested: path=%s target='%s' addr=%s",
             pc.viaUsb ? "USB" : (pc.viaVpn ? "VPN" : "LAN"), pc.name.c_str(), pc.address.ToString().c_str());
-    m_client.Connect(t, HelloJson(m_xr, *m_headset, StreamSettingsForPc(), g_haveFrame ? &g_lastFrame : nullptr));
+    m_client.Connect(t, HelloJson(m_xr, *m_headset, m_input, StreamSettingsForPc(), g_haveFrame ? &g_lastFrame : nullptr));
     EnterMode(Mode::Connecting);
 }
 
@@ -1194,6 +1211,156 @@ void App::ReleaseAllInputState(bool sendNetworkUp) {
     m_r3Held = 0.f;
     m_r3Recentered = false;
     m_keyboard.CancelAllInput();
+}
+
+void App::StartScreenshotWatch() {
+    m_screenshotThread = std::thread([this] {
+        // inotify attaches to shared storage without complaint and then never fires:
+        // the folder is a FUSE mount. Poll instead; a screenshot folder is small.
+        // Where system screenshots land: PICO uses Pictures/Screenshots, Quest puts them
+        // in Oculus/Screenshots, most other devices in DCIM/Screenshots. Watch them all.
+        const char* dirs[] = {"/storage/emulated/0/Pictures/Screenshots", "/storage/emulated/0/DCIM/Screenshots",
+                              "/storage/emulated/0/Oculus/Screenshots"};
+        auto newest = [](const char* dir, std::string& name, int64_t& mtime, bool& opened) {
+            opened = false;
+            DIR* d = opendir(dir);
+            if (!d) return false;
+            opened = true;
+            bool found = false;
+            while (dirent* e = readdir(d)) {
+                const std::string n = e->d_name;
+                const bool image = n.size() > 5 && (n.rfind(".jpeg") == n.size() - 5 ||
+                                                     n.rfind(".jpg") == n.size() - 4 ||
+                                                     n.rfind(".png") == n.size() - 4);
+                if (!image) continue;
+                struct stat st{};
+                if (fstatat(dirfd(d), e->d_name, &st, 0) != 0) continue;
+                if (!found || st.st_mtime > mtime || (st.st_mtime == mtime && n > name)) {
+                    name = n;
+                    mtime = st.st_mtime;
+                    found = true;
+                }
+            }
+            closedir(d);
+            return found;
+        };
+        // Start from what's already in the folders: a fresh app start must not replay history.
+        std::string lastName;
+        int64_t lastMtime = 0, lastSeenNs = 0;
+        for (const char* dir : dirs) {
+            std::string n;
+            int64_t t = 0;
+            bool opened = false;
+            const bool found = newest(dir, n, t, opened);
+            if (!opened) {
+                if (errno == ENOENT)
+                    RC_LOGI("Screenshot: %s doesn't exist yet", dir);
+                else
+                    RC_LOGW("Screenshot: can't open %s (errno %d) — is the storage permission granted?", dir, errno);
+            } else if (!found)
+                RC_LOGI("Screenshot: %s readable, no images in it yet", dir);
+            if (found && (lastName.empty() || t > lastMtime || (t == lastMtime && n > lastName))) {
+                lastName = std::string(dir) + "/" + n;
+                lastMtime = t;
+            }
+        }
+        RC_LOGI("Screenshot: polling %s, %s and %s", dirs[0], dirs[1], dirs[2]);
+        std::string stuckName;  // a file that keeps refusing to be read whole
+        int stuckCount = 0;
+        while (!m_exit) {
+            // Wake often enough to notice shutdown within ~100 ms.
+            for (int i = 0; i < 12 && !m_exit; i++)
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            // One at a time: wait for the PC to confirm the last one before sending the next.
+            if (m_shotSending) {
+                if (rc::NowNs() - m_shotSendingSince < 20'000'000'000LL) continue;
+                RC_LOGW("Screenshot: no confirmation after 20 s, sending the next one anyway");
+                m_shotSending = false;
+            }
+            for (const char* dir : dirs) {
+                std::string name;
+                int64_t mtime = 0;
+                bool opened = false;
+                if (!newest(dir, name, mtime, opened)) continue;
+                const std::string full = std::string(dir) + "/" + name;
+                const bool isNew = mtime > lastMtime || (mtime == lastMtime && full > lastName);
+                const bool fresh = !(full == lastName && rc::NowNs() - lastSeenNs < 2'000'000'000LL);
+                if (!isNew || !fresh) continue;
+                // Only remember the file once it has been read whole: the system capture
+                // grows it for a moment, and a tick landing inside the write must not
+                // mark the screenshot as handled before it ever went out.
+                if (SendScreenshot(full, name)) {
+                    lastName = full;
+                    lastMtime = mtime;
+                    lastSeenNs = rc::NowNs();
+                    stuckName.clear();
+                    stuckCount = 0;
+                } else if (full == stuckName && ++stuckCount > 8) {
+                    RC_LOGE("Screenshot: giving up on %s after repeated failures", name.c_str());
+                    lastName = full;
+                    lastMtime = mtime;
+                    stuckName.clear();
+                    stuckCount = 0;
+                } else {
+                    stuckName = full;
+                }
+            }
+        }
+    });
+}
+
+bool App::SendScreenshot(const std::string& path, const std::string& name) {
+    if (!m_settings.autoSendScreenshots) {
+        RC_LOGW("Screenshot: auto-send is off, not sending %s", name.c_str());
+        return true;  // a decision, not a failure: don't keep retrying
+    }
+    struct stat before{};
+    if (stat(path.c_str(), &before) != 0) {
+        RC_LOGW("Screenshot: couldn't stat %s", name.c_str());
+        return false;
+    }
+    std::ifstream f(path, std::ios::binary);
+    if (!f) {
+        RC_LOGW("Screenshot: couldn't read %s", name.c_str());
+        return false;
+    }
+    std::vector<uint8_t> data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    f.close();
+    // A file that grew (or vanished) under us was caught mid-write; the next tick sees it done.
+    struct stat after{};
+    if (stat(path.c_str(), &after) != 0 || data.size() != size_t(after.st_size) || after.st_size == 0) {
+        RC_LOGI("Screenshot: %s still being written (%zu of %lld bytes)", name.c_str(), data.size(),
+                after.st_size > 0 ? (long long)after.st_size : (long long)before.st_size);
+        return false;
+    }
+    if (m_client.SendQueueChunks() > 4096) {
+        // The link is still draining earlier screenshots: defer rather than pile on.
+        RC_LOGW("Screenshot: control queue backed up, deferring %s", name.c_str());
+        return false;
+    }
+    RC_LOGI("Screenshot: sending %s (%zu bytes)", name.c_str(), data.size());
+    m_shotSending = true;
+    m_shotSendingSince = rc::NowNs();
+    m_client.SendControl({{"type", "screenshot.begin"}, {"name", name}, {"size", data.size()}});
+    // Paced: a screenshot may take a few seconds, but must not take the control channel from
+    // the input and tracking messages that share it. The hex doubles the bytes on the wire, so
+    // 600 KB/s of picture is about 10 Mbps there.
+    constexpr double kBytesPerSecond = 600.0 * 1024.0;
+    const int64_t started = rc::NowNs();
+    size_t sent = 0;
+    for (size_t off = 0; off < data.size(); off += 262144) {
+        const size_t n = std::min<size_t>(262144, data.size() - off);
+        m_client.SendControl({{"type", "screenshot.data"}, {"data", rc::HexEncode(data.data() + off, n)}});
+        sent += n;
+        const int64_t due = started + int64_t(double(sent) / kBytesPerSecond * 1e9);
+        while (!m_exit && rc::NowNs() < due) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        if (m_exit) {
+            m_shotSending = false;
+            return false;
+        }
+    }
+    m_client.SendControl({{"type", "screenshot.end"}, {"name", name}});
+    return true;
 }
 
 void App::LaunchSteamVr() {
@@ -1992,6 +2159,8 @@ void App::RunAction(const std::string& action) {
     } else if (action == "vr.restartSteamVR") {
         m_client.SendControl({{"type", action}});
         EnterMode(Mode::LaunchingVr);
+    } else if (action == "app.storage") {
+        Platform::OpenStorageSettings();
     } else if (!action.empty()) {
         m_client.SendControl({{"type", action}});
     }
@@ -2059,13 +2228,15 @@ void App::ToggleWindow(const std::string& id, bool show) {
     Window* w = m_windows.Find(id);
     if (!w) return;
     if (show && !w->visible) {
+        const Pose before = w->pose;
         // Re-open in front of the user if it's far behind them.
         const Vec3 toWin = Normalize(w->pose.position - m_head.position);
         // Transient panels always open directly in the user's current view
         // so summoning them while reclining or lying down always puts them in front of the eyes.
         const bool transient = id == "home" || id == "keyboard" || id == "vr-overlay" ||
                                id == "notices" || id == "launch";
-        if (transient || !m_placed.count(id) || Dot(toWin, m_head.Forward()) < 0.3f) {
+        const bool followsDock = w->pinnable && w->pinned;
+        if ((transient && !followsDock) || !m_placed.count(id) || (!followsDock && Dot(toWin, m_head.Forward()) < 0.3f)) {
             if (id == "keyboard") {
                 PlaceOrRestoreKeyboard(w);
             }
@@ -2093,6 +2264,7 @@ void App::ToggleWindow(const std::string& id, bool show) {
             }
             m_placed.insert(id);
             w->appear = 1;
+            m_windows.FollowAnchorMove(*w, before);
         }
     }
     const bool wasVisible = w->visible;
@@ -2395,7 +2567,7 @@ void App::UpdateMode(float dt) {
         case Mode::Connecting:
             if (clientState == StreamClient::State::Connected) {
                 // Introduce ourselves, then show the desktop.
-                json info = HelloJson(m_xr, *m_headset, StreamSettingsForPc(), g_haveFrame ? &g_lastFrame : nullptr);
+                json info = HelloJson(m_xr, *m_headset, m_input, StreamSettingsForPc(), g_haveFrame ? &g_lastFrame : nullptr);
                 info["type"] = rc::msg::kClientInfo;
                 info["ackPcRevisions"] = m_appliedPcRevisions;
                 if (m_settingsUpdateRevision < UINT64_MAX - 1) ++m_settingsUpdateRevision;
@@ -2777,7 +2949,7 @@ void App::HandleControl(const json& m) {
             EnterMode(Mode::Home);
             return;
         }
-        m_client.Connect(t, HelloJson(m_xr, *m_headset, StreamSettingsForPc(), g_haveFrame ? &g_lastFrame : nullptr));
+        m_client.Connect(t, HelloJson(m_xr, *m_headset, m_input, StreamSettingsForPc(), g_haveFrame ? &g_lastFrame : nullptr));
         wipeLocalTarget();
     } else if (type == "_haptic") {
         const float freq = JsonFloat(m, "frequency", 0.f);
@@ -2866,6 +3038,13 @@ void App::HandleControl(const json& m) {
         }
         for (auto& old : m_games) old.image.Destroy();
         m_games = std::move(games);
+    } else if (type == "screenshot.saved") {
+        m_shotSending = false;
+        const bool ok = m.value("ok", false);
+        const std::string saved = m.value("name", "");
+        const int64_t bytes = m.value("size", int64_t(0));
+        if (ok) RC_LOGI("Screenshot: the PC saved %s (%lld bytes)", saved.c_str(), (long long)bytes);
+        else RC_LOGW("Screenshot: the PC couldn't save it");
     } else if (type == "games.image") {
         const std::string gameId = JsonString(m, "id");
         const std::string imgData = JsonString(m, "data");
@@ -3706,6 +3885,20 @@ void App::Frame() {
     const float dt = std::clamp(float(now - m_lastFrameNs) / 1e9f, 0.001f, 0.1f);
     m_lastFrameNs = now;
     m_time += dt;
+    if (!m_requestedStorage && m_time > 2.0f) {
+        // A couple of seconds in, never before the first frames: PICO answers a permission
+        // request by taking the screen over, and doing that during startup made updates look
+        // broken (a black screen was all that showed).
+        m_requestedStorage = true;
+        std::vector<std::string> ask{"android.permission.RECORD_AUDIO"};
+        if (m_settings.autoSendScreenshots) ask.push_back("android.permission.READ_EXTERNAL_STORAGE");
+        Platform::RequestPermissions(ask);
+        if (m_settings.autoSendScreenshots) m_storageNoticeAt = m_time + 5.f;
+    }
+    if (m_storageNoticeAt > 0 && m_time >= m_storageNoticeAt) {
+        m_storageNoticeAt = -1;
+        if (!Platform::ScreenshotStorageOk()) PostNotice(Tr("notice.storage"), "warning", "app.storage");
+    }
 
     FrameState frame;
     // Lighthouse trackers calibrated against the headset (Space Calibrator) need a space that
@@ -3729,13 +3922,26 @@ void App::Frame() {
     }
 
     m_input.Update(frame.predictedDisplayTime);
-    if (m_disconnectRequested) DisconnectNow();
+    if (const auto now = rc::NowNs(); now - m_batteryAt >= 1'000'000'000LL) {
+        m_batteryAt = now;
+        rc::BatteryPayload next{};
+        next.magic = rc::kBatteryMagic;
+        next.devices[0] = Platform::HeadsetBattery();
+        for (int hand = 0; hand < 2; ++hand) next.devices[hand + 1] = m_input.ControllerBattery(hand);
+        std::lock_guard batteryLock(m_batteryMutex);
+        if (std::memcmp(&next, &m_battery, sizeof(next)) != 0)
+            RC_LOGI("Battery HMD=%.3f/%u left=%.3f/%u right=%.3f/%u", next.devices[0].level, next.devices[0].flags,
+                next.devices[1].level, next.devices[1].flags, next.devices[2].level, next.devices[2].flags);
+        m_battery = next;
+    }
     ProcessNetwork();
     if (m_problem != m_spokenProblem) {
         m_spokenProblem = m_problem;
         if (m_settings.readAloud && !m_problem.empty()) Platform::Speak("Connection problem. " + m_problem);
     }
+    if (m_disconnectRequested) DisconnectNow();
     UpdateMode(dt);
+    UpdateBody(frame);
     UpdateInput(frame, dt);
     if (m_client.GetState() == StreamClient::State::Connected) {
         UpdateTracking(frame);
@@ -3764,6 +3970,20 @@ void App::Frame() {
     // Environment / passthrough.
     const Environment env = EnvironmentFromKey(m_settings.environment);
     m_xr.SetPassthrough(env == Environment::Passthrough && m_mode != Mode::Vr);
+    const bool passthroughHands = m_settings.passthroughHands && m_xr.PassthroughMaskSupported();
+    m_hands.Update(m_input, frame.predictedDisplayTime,
+                   m_mode != Mode::Vr || m_vrOverlay || passthroughHands);
+    m_passthroughVertices.clear();
+    m_passthroughIndices.clear();
+    if (passthroughHands && frame.shouldRender) {
+        m_hands.AppendPassthroughMesh(m_passthroughVertices, m_passthroughIndices);
+        for (const auto& arm : m_passthroughArms) {
+            if (!arm.valid) continue;
+            AppendArmCapsule(arm.shoulder, arm.elbow, 0.075f, 0.05f, m_passthroughVertices, m_passthroughIndices);
+            AppendArmCapsule(arm.elbow, arm.wrist, 0.05f, 0.035f, m_passthroughVertices, m_passthroughIndices);
+        }
+    }
+    m_xr.UpdatePassthroughMask(m_passthroughVertices, m_passthroughIndices, frame.predictedDisplayTime);
 
     // During a game with nothing on top, drawing an empty eye layer over the stream would
     // only cost GPU time and heat. The performance overlay alone doesn't need it either: it
@@ -4450,6 +4670,17 @@ void App::UpdateInput(const FrameState& frame, float dt) {
         if (!right.thumbstickClick) m_r3Recentered = false;
     }
     // One-handed route to the same quick bar for the right hand: hold A and B.
+
+    // Both grips held: the keyboard, without hunting for the dock's button first.
+    {
+        const HandInput& left = m_input.Hand(0);
+        const HandInput& right = m_input.Hand(1);
+        const bool both = left.active && right.active && left.squeeze > 0.7f && right.squeeze > 0.7f;
+        const float before = m_gripsHeld;
+        m_gripsHeld = both ? m_gripsHeld + dt : 0.f;
+        if (before < 0.5f && m_gripsHeld >= 0.5f && m_mode == Mode::Desktop) ToggleWindow("keyboard", !IsVisible("keyboard"));
+    }
+    // One-handed route to the same menu for the right hand: hold A and B.
     {
         const HandInput& right = m_input.Hand(1);
         const bool held = right.active && right.primary && right.secondary;
@@ -4821,10 +5052,18 @@ void App::SendPose(HeldPose& p) {
         Pose pose;
         Vec3 lin, ang;
         if (p.relocateHead && m_xr.LocateSpace(m_xr.ViewSpace(), p.target, pose, &lin, &ang)) PutHead(t, pose, lin, ang);
-        for (int h = 0; h < 2; h++)
-            if (p.relocateGrip[h] && m_input.LocateGrip(h, p.target, pose, &lin, &ang)) PutGrip(t.controllers[h], pose, lin, ang);
+        for (int h = 0; h < 2; h++) {
+            if (!p.relocateGrip[h]) continue;
+            if (m_input.LocateGrip(h, p.target, pose, &lin, &ang)) PutGrip(t.controllers[h], pose, lin, ang);
+            // The aim from the same moment as the grip, so the two stay together.
+            if ((p.aim.validMask & (1u << h)) && m_input.LocateAim(h, p.target, pose))
+                p.aim.poses[h] = {{pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w},
+                                  {pose.position.x, pose.position.y, pose.position.z}};
+        }
     }
-    m_client.SendTracking(t, p.hasGaze ? &p.gaze : nullptr);
+    rc::BatteryPayload battery{};
+    { std::lock_guard batteryLock(m_batteryMutex); battery = m_battery; }
+    m_client.SendTracking(t, p.hasGaze ? &p.gaze : nullptr, &battery, &p.aim);
     std::lock_guard lock(m_trackingSentMutex);
     m_trackingSent[t.targetDisplayTimeNs] = int64_t(t.sampleTimeNs);
     while (m_trackingSent.size() > 512) m_trackingSent.erase(m_trackingSent.begin());
@@ -4848,6 +5087,13 @@ void App::OnPoseWait(const json& m) {
 }
 
 void App::UpdateTracking(const FrameState& frame) {
+    static int64_t lastProfilesNs = 0;
+    const int64_t now = rc::NowNs();
+    if (now - lastProfilesNs > 1'000'000'000LL) {
+        lastProfilesNs = now;
+        m_client.SendControl({{"type", rc::msg::kControllerProfiles},
+                              {"controllerProfiles", {m_input.ControllerProfilePath(0), m_input.ControllerProfilePath(1)}}});
+    }
     // Predict to when the PC's frame for this pose will reach the display.
     const XrTime target = frame.predictedDisplayTime + XrTime(m_pipelineLatencyMs * 1e6);
     HeldPose held;
@@ -4867,6 +5113,17 @@ void App::UpdateTracking(const FrameState& frame) {
     for (int h = 0; h < 2; h++) {
         const HandInput& in = m_input.Hand(h);
         auto& c = t.controllers[h];
+        if (!in.active) {
+            // A controller held still goes to sleep after a while, and stops being tracked. Told
+            // so, SteamVR took it away and games lost it (out of view) until it was moved again.
+            // It stays where it was last seen instead, as it does in the headset's own home.
+            if (m_haveControllerPose[h]) {
+                c.flags = rc::kCtrlConnected | rc::kCtrlPoseValid;
+                c.pose = m_controllerPose[h];
+            }
+            continue;
+        }
+        c.flags = rc::kCtrlConnected;
         rc::Pose joints[rc::kHandJointCount];
         const auto sendBones = [&] {
             rc::HandSkeletonPayload bones{};
@@ -4933,10 +5190,12 @@ void App::UpdateTracking(const FrameState& frame) {
         } else if (predicted[h].gripValid) {
             c.flags |= rc::kCtrlPoseValid;
             PutGrip(c, predicted[h].grip, predicted[h].gripLinearVelocity, predicted[h].gripAngularVelocity);
-            m_controllerPose[h] = c.pose;
-            m_haveControllerPose[h] = true;
-            held.relocateGrip[h] = true;
-        } else if (m_haveControllerPose[h]) {
+            if (!in.isHand) {
+                m_controllerPose[h] = c.pose;
+                m_haveControllerPose[h] = true;
+                held.relocateGrip[h] = true;
+            }
+        } else if (!in.isHand && m_haveControllerPose[h]) {
             c.flags |= rc::kCtrlPoseValid;  // tracking lost for a moment: where it was last seen
             c.pose = m_controllerPose[h];
         }
@@ -4999,9 +5258,18 @@ void App::UpdateTracking(const FrameState& frame) {
         Platform::RequestPermissions(m_headset->GazePermissions());
     }
     held.hasGaze = foveate && ReadGaze(frame.predictedDisplayTime, held.gaze);
+    // Where each controller points, for the native controller profiles on the PC. Controllers
+    // only: a tracked hand's aim comes with its joints.
+    for (int h = 0; h < 2; h++) {
+        if (!m_input.Hand(h).active || !predicted[h].aimValid || !(t.controllers[h].flags & rc::kCtrlPoseValid) ||
+            (t.controllers[h].flags & rc::kCtrlHandTracked))
+            continue;
+        held.aim.validMask |= 1u << h;
+        const auto& p = predicted[h].aim;
+        held.aim.poses[h] = {{p.orientation.x, p.orientation.y, p.orientation.z, p.orientation.w}, {p.position.x, p.position.y, p.position.z}};
+    }
     // Held back only while the PC says how long poses wait there (SteamVR games); otherwise
     // sent at once, as it always was.
-    const int64_t now = rc::NowNs();
     if (!m_debugPoseHold || m_mode != Mode::Vr || now - m_poseWaitAtNs > 3'000'000'000LL) m_poseHoldNs = 0;
     const bool hold = m_poseHoldNs >= 300'000;
     held.sendAtNs = int64_t(t.sampleTimeNs) + int64_t(m_poseHoldNs);
@@ -5018,7 +5286,6 @@ void App::UpdateTracking(const FrameState& frame) {
         held.relocateHead = held.relocateGrip[0] = held.relocateGrip[1] = false;  // just located
         SendPose(held);
     }
-    UpdateBody(frame);
     UpdateFace(frame);
 }
 
@@ -5037,12 +5304,17 @@ bool App::ReadGaze(XrTime time, rc::GazePayload& out) {
 }
 
 void App::UpdateBody(const FrameState& frame) {
-    const bool body = m_settings.bodyTracking && m_mode == Mode::Vr && m_headset->BodySupported(m_xr);
+    const bool body = m_settings.bodyTracking && m_mode == Mode::Vr &&
+                      m_client.GetState() == StreamClient::State::Connected && m_headset->BodySupported(m_xr);
+    const bool arms = m_settings.passthroughHands && m_settings.passthroughArms &&
+                      m_xr.PassthroughMaskSupported() && m_headset->ArmsSupported(m_xr);
+    const bool tracking = body || arms;
+    m_passthroughArms[0] = m_passthroughArms[1] = {};
     // Stop body tracking before simultaneous tracking starts, and the other way round.
-    if (!body) m_headset->StopBody();
+    if (!tracking) m_headset->StopBody();
     m_input.SetSimultaneous(m_settings.fingersWithControllers && m_mode == Mode::Vr &&
-                            !(m_settings.bodyTracking && m_headset->BodyExcludesFingers()));
-    if (!body) return;
+                            !(tracking && m_headset->BodyExcludesFingers()));
+    if (!tracking) return;
     if (!m_bodyPermissionAsked) {
         m_bodyPermissionAsked = true;
         Platform::RequestPermissions(m_headset->BodyPermissions());
@@ -5050,7 +5322,8 @@ void App::UpdateBody(const FrameState& frame) {
     rc::BodyTrackingPayload b{};
     // For the current frame rather than the stream's prediction: body estimates are the
     // headset's own best guess already, and fail when asked far ahead.
-    if (m_headset->LocateBody(m_xr, frame.predictedDisplayTime, b)) m_client.SendBody(b);
+    if (body && m_headset->LocateBody(m_xr, frame.predictedDisplayTime, b)) m_client.SendBody(b);
+    if (arms) m_headset->LocateArms(m_xr, frame.predictedDisplayTime, m_passthroughArms);
 }
 
 void App::UpdateFace(const FrameState& frame) {
@@ -5065,6 +5338,50 @@ void App::UpdateFace(const FrameState& frame) {
     }
     rc::FaceTrackingPayload f{};
     if (m_headset->ReadFace(m_xr, frame.predictedDisplayTime, f)) m_client.SendFace(f);
+}
+
+// Whether the motion field is worth warping a picture by. A block's motion is one
+// translation, so warping only looks right when the picture mostly moves as one: a pan or a
+// translate. Judging that:
+//   - matches that jumped further than a fast pan (repeating text, fences, flat areas) are not
+//     motion: they are dropped before anything is counted.
+//   - rotation and zoom spread the vectors in every direction, so few of them stay close to
+//     the field's own mean; a pan keeps them together.
+// The counts go to the log, so a gate that skips too much can be seen for what it is.
+struct MotionGate {
+    bool worth = false;
+    int moving = 0;  // blocks with any motion left
+    int mean = 0;    // the field's mean vector, in units
+    int spread = 0;  // blocks far from that mean
+    int far = 0;     // matches dropped as too far to be motion
+};
+static MotionGate JudgeMotionField(std::vector<int8_t>& grid, int w, int h) {
+    MotionGate g;
+    if (w < 1 || h < 1 || grid.size() < size_t(w) * size_t(h) * 2) return g;
+    const auto mag = [](int v) { return v < 0 ? -v : v; };
+    constexpr int kFarUnits = 12;  // 48 px in one frame: a wrong match, not motion
+    for (size_t i = 0; i < grid.size(); i += 2) {
+        if (mag(grid[i]) > kFarUnits || mag(grid[i + 1]) > kFarUnits) {
+            g.far++;
+            grid[i] = grid[i + 1] = 0;
+        }
+    }
+    long sx = 0, sy = 0;
+    for (size_t i = 0; i < grid.size(); i += 2) {
+        if (!grid[i] && !grid[i + 1]) continue;
+        g.moving++;
+        sx += grid[i];
+        sy += grid[i + 1];
+    }
+    if (g.moving < 2) return g;
+    const int mx = int(sx / g.moving), my = int(sy / g.moving);
+    g.mean = mag(mx) + mag(my);
+    for (size_t i = 0; i < grid.size(); i += 2) {
+        if (!grid[i] && !grid[i + 1]) continue;
+        if (mag(grid[i] - mx) + mag(grid[i + 1] - my) > 2 + g.mean / 2) g.spread++;
+    }
+    g.worth = g.spread <= g.moving * 3 / 4;
+    return g;
 }
 
 void App::ReadMotion(const std::vector<uint8_t>& metadata) {
@@ -5440,6 +5757,9 @@ void App::LatchVideo(const FrameState& frame, bool late) {
     bool anyLatched = false;
     for (auto& [id, dec] : decoders) {
         if (!dec) continue;
+        // Taken early, a frame would only sit in its layer while the menus are drawn, and one
+        // decoded in that time would wait for the next display.
+        if (id == rc::kVrStreamId && !late) continue;
         DecodedFrameInfo info;
         bool latched = dec->Latch(info);
         if (!latched && id == rc::kVrStreamId && late && abLateLatchPollMs > 0.f) {
@@ -6056,6 +6376,9 @@ void App::LatchVideo(const FrameState& frame, bool late) {
         if (const auto vrIt = vr ? m_serverStats.find("vr") : m_serverStats.end(); vrIt != m_serverStats.end()) {
             m_stats.mbps = JsonDouble(*vrIt, "mbps", 0.0);
             const double targetKbps = JsonDouble(*vrIt, "bitrateKbps", 0.0);
+            m_stats.targetKbps = targetKbps;
+            m_stats.pcEncodeMs = JsonDouble(*vrIt, "encodeMs", 0.0);
+            m_stats.pcFramesLost = (*vrIt).value("framesLost", 0);
             m_vrTargetMbps = (std::isfinite(targetKbps) && targetKbps > 0.0) ? (targetKbps / 1000.0) : 0.0;
             // Gate sharpening on allocated target bitrate (not wire bytes, which drop below 35 Mbps
             // on simple scenes at QP floor and caused 299 ON/OFF snaps) with 30/38 Mbps hysteresis.
@@ -6065,16 +6388,27 @@ void App::LatchVideo(const FrameState& frame, bool late) {
                 m_vrSharpenBitrateOk = false;
             }
         } else if (const auto deskIt = m_serverStats.find("desktop"); deskIt != m_serverStats.end()) {
-            double mbps = 0;
+            double mbps = 0, target = 0, encode = 0;
+            int lost = 0;
             if (deskIt->is_array()) {
-                for (const auto& d : *deskIt) mbps += JsonDouble(d, "mbps", 0.0);
+                for (const auto& d : *deskIt) {
+                    mbps += JsonDouble(d, "mbps", 0.0);
+                    target += JsonDouble(d, "bitrateKbps", 0.0);
+                    encode = std::max(encode, JsonDouble(d, "encodeMs", 0.0));
+                    lost += d.value("framesLost", 0);
+                }
             }
             m_stats.mbps = mbps;
+            m_stats.targetKbps = target;
+            m_stats.pcEncodeMs = encode;
+            m_stats.pcFramesLost = lost;
             m_vrTargetMbps = 0.0;
             m_vrSharpenBitrateOk = true;
         } else {
             m_vrTargetMbps = 0.0;
             m_vrSharpenBitrateOk = true;
+            m_stats.targetKbps = m_stats.pcEncodeMs = 0;
+            m_stats.pcFramesLost = 0;
         }
         const char* names[] = {"H.264", "HEVC", "AV1"};
         m_stats.codec = vr ? names[int(m_vrCodec) % 3]
@@ -6467,6 +6801,7 @@ void App::RenderEyes(const FrameState& frame, float dt) {
 
         m_scene.SetViewProjection(viewProj, v.pose.position);
         m_windows.Draw(m_scene);
+        if (!m_xr.PassthroughMaskActive()) m_hands.Draw(viewProj, v.pose.position);
 
         // Lasers.
         for (int h = 0; h < 2; h++) {
@@ -6498,7 +6833,7 @@ void App::RenderEyes(const FrameState& frame, float dt) {
             const Vec3 from = r.origin + r.dir * 0.03f;
             m_scene.Beam(from, end, beamW * 2.6f, glowStart, glowEnd);
             m_scene.Beam(from, end, beamW, start, tip);
-            m_scene.ControllerOrb(m_input.Hand(h).aim, Color(1, 1, 1, 0.85f));
+            if (!m_hands.Visible(h)) m_scene.ControllerOrb(m_input.Hand(h).aim, Color(1, 1, 1, 0.85f));
             if (hit.window) {
                 // Distance-compensated reticle: roughly constant angular size, with a small flash
                 // on trigger-down so a click is visibly acknowledged even over a bright desktop.

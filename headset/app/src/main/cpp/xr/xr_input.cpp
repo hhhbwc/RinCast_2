@@ -9,6 +9,7 @@
 #include <string>
 
 #include "rc/platform.h"
+#include "rc/battery.h"
 
 namespace rv {
 
@@ -116,6 +117,7 @@ struct CachedHandJoints {
     XrSession session = XR_NULL_HANDLE;
     XrTime time = 0;
     bool active = false;
+    float scale = 1.f;
     XrHandJointLocationEXT joints[XR_HAND_JOINT_COUNT_EXT]{};
 };
 
@@ -240,6 +242,10 @@ bool XrInput::Init(XrContext& xr, const std::vector<ControllerProfile>& profiles
         return false;
     }
     m_instance = inst;
+    XrInstanceProperties runtime{XR_TYPE_INSTANCE_PROPERTIES};
+    const bool legacyQuest1 = xrloader::IsQuest1() &&
+        XR_SUCCEEDED(xrGetInstanceProperties(inst, &runtime)) && runtime.runtimeVersion != 0 &&
+        XR_VERSION_MAJOR(runtime.runtimeVersion) <= 28;
     XrActionSetCreateInfo si{XR_TYPE_ACTION_SET_CREATE_INFO};
     strcpy(si.actionSetName, "rincast");
     strcpy(si.localizedActionSetName, "RinCast");
@@ -266,6 +272,11 @@ bool XrInput::Init(XrContext& xr, const std::vector<ControllerProfile>& profiles
     m_touchTrigger = CreateAction(m_set, XR_ACTION_TYPE_BOOLEAN_INPUT, "touch_trigger", "Touch trigger", m_handPath, 2);
     m_touchThumbrest = CreateAction(m_set, XR_ACTION_TYPE_BOOLEAN_INPUT, "touch_thumbrest", "Touch thumbrest", m_handPath, 2);
     m_haptic = CreateAction(m_set, XR_ACTION_TYPE_VIBRATION_OUTPUT, "haptic", "Haptic", m_handPath, 2);
+    if (xr.HasExtension(XR_BD_CONTROLLER_INTERACTION_EXTENSION_NAME) ||
+        xr.HasExtension(XR_BD_ULTRA_CONTROLLER_INTERACTION_EXTENSION_NAME)) {
+        m_battery[0] = CreateAction(m_set, XR_ACTION_TYPE_FLOAT_INPUT, "battery_left", "Left controller battery", nullptr, 0);
+        m_battery[1] = CreateAction(m_set, XR_ACTION_TYPE_FLOAT_INPUT, "battery_right", "Right controller battery", nullptr, 0);
+    }
 
     // Eye gaze, where the runtime has it and the headset can track the eyes.
     if (xr.HasExtension(XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME)) {
@@ -286,6 +297,32 @@ bool XrInput::Init(XrContext& xr, const std::vector<ControllerProfile>& profiles
                 }
             }
         }
+    }
+
+    const auto suggestSimpleController = [&] {
+        // Hand tracking via the Khronos simple profile (aim pose + select = pinch).
+        std::vector<XrActionSuggestedBinding> hb;
+        for (const char* side : {"left", "right"}) {
+            const std::string h = std::string("/user/hand/") + side;
+            hb.push_back({m_aimPose, Path(inst, (h + "/input/aim/pose").c_str())});
+            hb.push_back({m_gripPose, Path(inst, (h + "/input/grip/pose").c_str())});
+            hb.push_back({m_trigger, Path(inst, (h + "/input/select/click").c_str())});
+        }
+        XrInteractionProfileSuggestedBinding sb{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
+        sb.interactionProfile = Path(inst, "/interaction_profiles/khr/simple_controller");
+        sb.suggestedBindings = hb.data();
+        sb.countSuggestedBindings = uint32_t(hb.size());
+        xrSuggestInteractionProfileBindings(inst, &sb);
+    };
+
+    // On older Quest firmware (v28 in my case), suggesting simple_controller last
+    // silently replaces all Touch bindings (including actions absent from the
+    // simple profile). Suggest the fallback first on this legacy runtime, leaving
+    // the full Touch mapping last. Preserve the existing suggestion order on newer
+    // firmware and other headsets.
+    if (legacyQuest1) {
+        RC_LOGI("Quest 1 legacy input");
+        suggestSimpleController();
     }
 
     // Every family's controllers have the Touch layout: A/B and X/Y, a trigger, a grip and a stick.
@@ -359,9 +396,20 @@ bool XrInput::Init(XrContext& xr, const std::vector<ControllerProfile>& profiles
         const XrPath path = Path(inst, profile.path);
         sb.interactionProfile = path;
         auto b = buildBindings(profile.touchSensors, profile.thumbrest);
+        const size_t normalBindings = b.size();
+        if (m_battery[0] && m_battery[1] && std::string(profile.path).find("/interaction_profiles/bytedance/") == 0) {
+            b.push_back({m_battery[0], Path(inst, "/user/hand/left/input/battery/value")});
+            b.push_back({m_battery[1], Path(inst, "/user/hand/right/input/battery/value")});
+        }
         sb.suggestedBindings = b.data();
         sb.countSuggestedBindings = uint32_t(b.size());
         XrResult res = xrSuggestInteractionProfileBindings(inst, &sb);
+        if (XR_FAILED(res) && b.size() != normalBindings) {
+            // Older PICO runtimes may not expose battery input. Preserve all normal controls.
+            RC_LOGI("Battery binding unavailable for %s (%d)", profile.path, int(res));
+            sb.countSuggestedBindings = uint32_t(normalBindings);
+            res = xrSuggestInteractionProfileBindings(inst, &sb);
+        }
         if (XR_FAILED(res) && profile.thumbrest) {
             b = buildBindings(profile.touchSensors, false);
             sb.suggestedBindings = b.data();
@@ -383,32 +431,36 @@ bool XrInput::Init(XrContext& xr, const std::vector<ControllerProfile>& profiles
     }
 
     // Hand tracking and universal fallback for minimal/niche OpenXR runtimes via khr/simple_controller.
-    auto buildSimpleBindings = [&](bool withMenuAndHaptic) {
-        std::vector<XrActionSuggestedBinding> hb;
-        for (const char* side : {"left", "right"}) {
-            const std::string h = std::string("/user/hand/") + side;
-            hb.push_back({m_aimPose, Path(inst, (h + "/input/aim/pose").c_str())});
-            hb.push_back({m_gripPose, Path(inst, (h + "/input/grip/pose").c_str())});
-            hb.push_back({m_trigger, Path(inst, (h + "/input/select/click").c_str())});
-            if (withMenuAndHaptic) {
-                hb.push_back({m_menu, Path(inst, (h + "/input/menu/click").c_str())});
-                hb.push_back({m_haptic, Path(inst, (h + "/output/haptic").c_str())});
-            }
-        }
-        return hb;
-    };
+    // Legacy Quest 1 firmware replaces Touch bindings if simple_controller is suggested last.
     const XrPath simplePath = Path(inst, "/interaction_profiles/khr/simple_controller");
-    g_profileLog.names[simplePath] = "/interaction_profiles/khr/simple_controller";
-    sb.interactionProfile = simplePath;
-    auto hb = buildSimpleBindings(true);
-    sb.suggestedBindings = hb.data();
-    sb.countSuggestedBindings = uint32_t(hb.size());
-    XrResult simpleRes = xrSuggestInteractionProfileBindings(inst, &sb);
-    if (XR_FAILED(simpleRes)) {
-        hb = buildSimpleBindings(false);
+    XrResult simpleRes = XR_ERROR_RUNTIME_FAILURE;
+    if (!legacyQuest1) {
+        auto buildSimpleBindings = [&](bool withMenuAndHaptic) {
+            std::vector<XrActionSuggestedBinding> hb;
+            for (const char* side : {"left", "right"}) {
+                const std::string h = std::string("/user/hand/") + side;
+                hb.push_back({m_aimPose, Path(inst, (h + "/input/aim/pose").c_str())});
+                hb.push_back({m_gripPose, Path(inst, (h + "/input/grip/pose").c_str())});
+                hb.push_back({m_trigger, Path(inst, (h + "/input/select/click").c_str())});
+                if (withMenuAndHaptic) {
+                    hb.push_back({m_menu, Path(inst, (h + "/input/menu/click").c_str())});
+                    hb.push_back({m_haptic, Path(inst, (h + "/output/haptic").c_str())});
+                }
+            }
+            return hb;
+        };
+        g_profileLog.names[simplePath] = "/interaction_profiles/khr/simple_controller";
+        sb.interactionProfile = simplePath;
+        auto hb = buildSimpleBindings(true);
         sb.suggestedBindings = hb.data();
         sb.countSuggestedBindings = uint32_t(hb.size());
         simpleRes = xrSuggestInteractionProfileBindings(inst, &sb);
+        if (XR_FAILED(simpleRes)) {
+            hb = buildSimpleBindings(false);
+            sb.suggestedBindings = hb.data();
+            sb.countSuggestedBindings = uint32_t(hb.size());
+            simpleRes = xrSuggestInteractionProfileBindings(inst, &sb);
+        }
     }
     if (XR_SUCCEEDED(simpleRes)) {
         m_controllerProfiles.push_back(simplePath);
@@ -529,6 +581,11 @@ bool XrInput::Init(XrContext& xr, const std::vector<ControllerProfile>& profiles
         PFN_xrVoidFunction f = nullptr;
         xrGetInstanceProcAddr(inst, "xrLocateHandJointsEXT", &f);
         m_locateJoints = reinterpret_cast<PFN_xrLocateHandJointsEXT>(f);
+        if (xr.HasExtension(XR_FB_HAND_TRACKING_MESH_EXTENSION_NAME)) {
+            f = nullptr;
+            xrGetInstanceProcAddr(inst, "xrGetHandMeshFB", &f);
+            m_getHandMesh = reinterpret_cast<PFN_xrGetHandMeshFB>(f);
+        }
         m_createTracker = create;
         m_session = xr.Session();
         if (!CreateHandTrackers()) RC_LOGI("Hand tracking isn't available yet (permission?); trying again");
@@ -611,6 +668,35 @@ static float GetFloat(XrSession s, XrAction a, XrPath sub) {
     return XR_SUCCEEDED(xrGetActionStateFloat(s, &gi, &st)) && st.isActive ? st.currentState : 0.f;
 }
 
+std::string XrInput::ControllerProfilePath(int hand) const {
+    if (!m_xr || hand < 0 || hand > 1) return {};
+    XrInteractionProfileState state{XR_TYPE_INTERACTION_PROFILE_STATE};
+    if (XR_FAILED(xrGetCurrentInteractionProfile(m_xr->Session(), m_handPath[hand], &state)) || !state.interactionProfile) return {};
+    char path[XR_MAX_PATH_LENGTH]{};
+    uint32_t length = 0;
+    if (XR_FAILED(xrPathToString(m_xr->Instance(), state.interactionProfile, sizeof(path), &length, path))) return {};
+    return path;
+}
+
+rc::BatteryState XrInput::ControllerBattery(int hand) const {
+    if (hand < 0 || hand > 1 || !m_battery[hand] || m_hands[hand].isHand) return {};
+    XrActionStateGetInfo info{XR_TYPE_ACTION_STATE_GET_INFO};
+    info.action = m_battery[hand];
+    XrActionStateFloat state{XR_TYPE_ACTION_STATE_FLOAT};
+    const auto result = xrGetActionStateFloat(m_xr->Session(), &info, &state);
+#ifndef NDEBUG
+    static float previous[2] = {-1, -1};
+    static int previousActive[2] = {-1, -1};
+    if (previous[hand] != state.currentState || previousActive[hand] != int(state.isActive)) {
+        previous[hand] = state.currentState;
+        previousActive[hand] = int(state.isActive);
+        RC_LOGI("OpenXR battery[%d] result=%d active=%d raw=%.3f", hand, int(result), int(state.isActive), state.currentState);
+    }
+#endif
+    if (XR_FAILED(result) || !state.isActive) return {};
+    return rc::PicoBatteryLevel(state.currentState);
+}
+
 void XrInput::Update(XrTime time) {
 #ifdef RINCAST_PICO_LEGACY
     if (m_legacy) {
@@ -674,6 +760,11 @@ void XrInput::Update(XrTime time) {
     bool haveProfiles[2] = {false, false};
     for (int i = 0; i < 2; i++) {
         HandInput& h = m_hands[i];
+        const auto profileName = ControllerProfilePath(i);
+        if (profileName != m_reportedProfiles[i]) {
+            m_reportedProfiles[i] = profileName;
+            RC_LOGI("Runtime controller profile (%s): %s", i == 0 ? "left" : "right", profileName.c_str());
+        }
         const XrPath sub = m_handPath[i];
         h.isHand = false;
         h.pinch = 0.f;
@@ -975,7 +1066,13 @@ void XrInput::UpdateHandTracking(XrTime time) {
         locs.jointCount = XR_HAND_JOINT_COUNT_EXT;
         locs.jointLocations = joints;
         XrHandTrackingAimStateFB aim{XR_TYPE_HAND_TRACKING_AIM_STATE_FB};
-        if (m_xr->HasExtension(XR_FB_HAND_TRACKING_AIM_EXTENSION_NAME)) locs.next = &aim;
+        XrHandTrackingScaleFB handScale{XR_TYPE_HAND_TRACKING_SCALE_FB};
+        if (m_xr->HasExtension(XR_FB_HAND_TRACKING_AIM_EXTENSION_NAME)) {
+            locs.next = &aim;
+            if (m_getHandMesh) aim.next = &handScale;
+        } else if (m_getHandMesh) {
+            locs.next = &handScale;
+        }
         bool jointsActive = false;
         if (m_locateJoints && m_trackers[i]) {
             const XrSpace baseSpace = m_xr->AppSpace();
@@ -991,6 +1088,7 @@ void XrInput::UpdateHandTracking(XrTime time) {
             g_jointCache[i].session = m_xr->Session();
             g_jointCache[i].time = time;
             g_jointCache[i].active = jointsActive;
+            g_jointCache[i].scale = jointsActive && m_getHandMesh ? handScale.currentOutput : 1.f;
             if (jointsActive) std::memcpy(g_jointCache[i].joints, joints, sizeof(joints));
         }
 
@@ -1102,18 +1200,24 @@ void XrInput::UpdateHandTracking(XrTime time) {
     }
 }
 
-bool XrInput::LocateHandJoints(int hand, XrTime time, rc::Pose out[rc::kHandJointCount]) const {
+bool XrInput::GetHandMesh(int hand, XrHandTrackingMeshFB& mesh) const {
+    return m_getHandMesh && m_trackers[hand] && XR_SUCCEEDED(m_getHandMesh(m_trackers[hand], &mesh));
+}
+
+bool XrInput::LocateHandJoints(int hand, XrTime time, rc::Pose out[rc::kHandJointCount], float* scale) const {
     static_assert(rc::kHandJointCount == XR_HAND_JOINT_COUNT_EXT);
     if (hand < 0 || hand >= 2 || !m_xr || !m_locateJoints || !m_trackers[hand]) return false;
     XrHandJointLocationEXT joints[XR_HAND_JOINT_COUNT_EXT]{};
     bool cacheHit = false;
     bool cacheActive = false;
+    float handScaleValue = 1.f;
     {
         std::lock_guard lock(g_jointCacheMutex);
         const CachedHandJoints& cached = g_jointCache[hand];
         if (cached.session == m_xr->Session() && cached.time == time) {
             cacheHit = true;
             cacheActive = cached.active;
+            handScaleValue = cached.scale;
             if (cacheActive) std::memcpy(joints, cached.joints, sizeof(joints));
         }
     }
@@ -1123,12 +1227,16 @@ bool XrInput::LocateHandJoints(int hand, XrTime time, rc::Pose out[rc::kHandJoin
         XrHandJointLocationsEXT locs{XR_TYPE_HAND_JOINT_LOCATIONS_EXT};
         locs.jointCount = XR_HAND_JOINT_COUNT_EXT;
         locs.jointLocations = joints;
+        XrHandTrackingScaleFB handScale{XR_TYPE_HAND_TRACKING_SCALE_FB};
+        if (m_getHandMesh) locs.next = &handScale;
         XrHandJointsLocateInfoEXT li{XR_TYPE_HAND_JOINTS_LOCATE_INFO_EXT};
         li.baseSpace = m_xr->AppSpace();
         if (li.baseSpace == XR_NULL_HANDLE) return false;
         li.time = time;
         if (XR_FAILED(m_locateJoints(m_trackers[hand], &li, &locs)) || !locs.isActive) return false;
+        if (m_getHandMesh) handScaleValue = handScale.currentOutput;
     }
+    if (scale) *scale = m_getHandMesh ? handScaleValue : 1.f;
     constexpr XrSpaceLocationFlags kValid = XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
     if ((joints[XR_HAND_JOINT_PALM_EXT].locationFlags & kValid) != kValid) return false;
     auto toRcPose = [](const XrPosef& raw) -> rc::Pose {

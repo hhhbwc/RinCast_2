@@ -85,13 +85,25 @@ bool WindowManager::Init(UiRenderer* ui, SceneRenderer* scene) {
     return true;
 }
 
-Window* WindowManager::Create(const std::string& id, WindowKind kind) {
+Window* WindowManager::Create(const std::string& id, WindowKind kind, bool pinByDefault) {
     if (Window* w = Find(id)) return w;
     auto w = std::make_unique<Window>();
     w->id = id;
     w->kind = kind;
+    w->pinnable = kind == WindowKind::Video;
+    w->pinned = pinByDefault;
     m_windows.push_back(std::move(w));
     return m_windows.back().get();
+}
+
+void WindowManager::FollowAnchorMove(const Window& anchor, const Pose& before) {
+    if (!anchor.movementAnchor) return;
+    const Pose delta = anchor.pose * before.Inverse();
+    for (auto& w : m_windows) {
+        if (w.get() == &anchor || w->removed || !w->pinnable || !w->pinned) continue;
+        // Include hidden windows so showing one again doesn't break the group layout.
+        w->pose = delta * w->pose;
+    }
 }
 
 Window* WindowManager::Find(const std::string& id) {
@@ -236,7 +248,8 @@ WindowHit WindowManager::Raycast(const Vec3& origin, const Vec3& dir) {
                 const float handleHalf = std::min(0.16f, 0.12f / std::max(w.widthM, 0.3f)) + 0.06f;
                 // Keep corner resize targets at least ~8 cm wide on smaller resizable windows without crowding the handle.
                 const float resizeSpan = std::clamp(0.08f / std::max(w.widthM, 0.35f), 0.10f, 0.20f);
-                if (w.movable && std::fabs(u - 0.5f) < handleHalf) zone = HitZone::Handle;
+                if (w.pinnable && u >= 0.73f && u <= 0.87f) zone = HitZone::Pin;
+                else if (w.movable && std::fabs(u - 0.5f) < handleHalf) zone = HitZone::Handle;
                 else if (w.resizable && u < resizeSpan) zone = HitZone::ResizeLeft;
                 else if (w.resizable && u > 1.f - resizeSpan) zone = HitZone::ResizeRight;
                 if (zone != HitZone::None) {
@@ -295,6 +308,7 @@ void WindowManager::Update(const HandRay hands[2], const Pose& head, float dt, f
             const Vec3 grab = r.origin + r.dir * m_drag.distance;
             // Windows always turn to face the head while dragged; only the keyboard's tilt
             // handle adds roll on top (the controller's own rotation does not rotate windows).
+            const Pose before = w.pose;
             const Quat rolled = Quat::AxisAngle({0, 0, 1}, w.roll);
             const Quat facing = FaceTowards(grab, head.position, &head.orientation) * rolled;
             const Vec3 target = grab + facing.Rotate(m_drag.offsetLocal);
@@ -302,6 +316,7 @@ void WindowManager::Update(const HandRay hands[2], const Pose& head, float dt, f
             w.pose.orientation =
                 Slerp(w.pose.orientation, FaceTowards(w.pose.position, head.position, &head.orientation) * rolled,
                       Clamp01(dt * 18.f));
+            FollowAnchorMove(w, before);
         } else if (m_drag.zone == HitZone::Tilt) {
             // Like a steering wheel, still facing you: the corner held follows the ray. Within 3
             // degrees of level it snaps level (the keyboard's tilt handle).
@@ -349,9 +364,16 @@ void WindowManager::Update(const HandRay hands[2], const Pose& head, float dt, f
     } else {
         for (int h = 0; h < 2; h++) {
             const WindowHit& hit = hits[h];
+            if (hit.window && hands[h].triggerPressed && hit.zone == HitZone::Pin && hit.window->pinnable) {
+                hit.window->pinned = !hit.window->pinned;
+                m_hapticPending = true;
+                m_hapticHand = h;
+                break;
+            }
             if (!hit.window || !hands[h].gripPressed) continue;
             Window& w = *hit.window;
             HitZone dragZone = hit.zone;
+            if (dragZone == HitZone::Pin) continue;  // pin is a trigger toggle, not a drag
             // A grip press on the content moves the window instead of needing its handle bar.
             // Two cases: a window that opts in (the keyboard - its grab bar is a thin strip
             // under the keys), and any controller-ray window without its own two-hand pointing.
@@ -614,6 +636,13 @@ void WindowManager::RenderChrome(Window& w, HitZone hover, bool dragging) {
         const bool rightHot = hover == HitZone::ResizeRight;
         drawCorner(true, leftHot, dragging && leftHot);
         drawCorner(false, rightHot, dragging && rightHot);
+    }
+    if (w.pinnable) {
+        const bool hot = hover == HitZone::Pin;
+        const Color pinColor = w.pinned ? theme::kAccent : chromeFill.WithAlpha(hot ? 1.f : 0.72f);
+        if (hot || w.pinned)
+            m_r->RectFill({cw * 0.73f, 4, cw * 0.14f, ch - 8.f}, theme::kAccent.WithAlpha(hot ? 0.28f : 0.18f), 8);
+        m_r->Icon("push_pin", cw * 0.8f, ch / 2.f, 34, pinColor);
     }
     m_r->End();
     glBindTexture(GL_TEXTURE_2D, w.chromeRt.color.id);

@@ -67,7 +67,7 @@ bool VrBridgeHost::Start(const rcvr::BridgeNames& names) {
         // metadata fields.
         InterlockedExchange64(&shared->streamerHeartbeatNs, 0);
         InterlockedExchange(&shared->headsetConnected, 0);
-        std::memset(&shared->config, 0, sizeof(shared->config));
+        rcvr::WriteDisplayConfig(shared, rcvr::DisplayConfig{});
         std::memset(shared->textureNames, 0, sizeof(shared->textureNames));
         shared->textureWidth = 0;
         shared->textureHeight = 0;
@@ -116,7 +116,9 @@ bool VrBridgeHost::Start(const rcvr::BridgeNames& names) {
         cleanupLocals();
         return false;
     }
-    shared->config.adapterLuid = gpu.luid;
+    rcvr::DisplayConfig initialConfig{};
+    initialConfig.adapterLuid = gpu.luid;
+    rcvr::WriteDisplayConfig(shared, initialConfig);
     InterlockedExchange64(&shared->streamerHeartbeatNs, rcvr::QpcNowNs());
     {
         std::lock_guard lock(m_mutex);
@@ -323,7 +325,8 @@ bool VrBridgeHost::Configure(const rcvr::DisplayConfig& config, bool tenBit, boo
         if (!m_shared) return false;
         m_driftNsPerS = 0;  // another session, maybe another headset: learn its drift afresh
         c.adapterLuid = m_gpu.luid;
-        const auto& old = m_shared->config;
+        c.touchControllers = SettingsStore::Get().Snapshot().controllerMode == "touch" ? 1u : 0u;
+        const rcvr::DisplayConfig old = m_shared->config;
         const DXGI_FORMAT desiredFormat = tenBit ? DXGI_FORMAT_R10G10B10A2_TYPELESS : DXGI_FORMAT_R8G8B8A8_TYPELESS;
         const bool resolutionChanged = !m_hasConfig || old.eyeWidth != c.eyeWidth || old.eyeHeight != c.eyeHeight;
         const bool formatChanged = !m_hasConfig || m_shared->textureFormat != desiredFormat;
@@ -336,8 +339,8 @@ bool VrBridgeHost::Configure(const rcvr::DisplayConfig& config, bool tenBit, boo
                                     std::memcmp(old.fovTan, c.fovTan, sizeof(c.fovTan)) != 0;
         const bool texturesRecreated = (resolutionChanged || formatChanged);
         if (texturesRecreated && !CreateTextures(c.eyeWidth * 2, c.eyeHeight, tenBit)) return false;
-        m_shared->config = c;
-        MemoryBarrier();
+        // Seqlock write: the driver and the OpenXR runtime read the config with ReadDisplayConfig.
+        rcvr::WriteDisplayConfig(m_shared, c);
         if (!m_hasConfig || displayChanged || formatChanged) {
             InterlockedIncrement(&m_shared->configGeneration);
             // A bump means every in-flight producer frame is void, and CreateTextures used to be
@@ -385,7 +388,50 @@ rcvr::DisplayConfig VrBridgeHost::LastConfig() const {
 
 void VrBridgeHost::SetHeadsetConnected(bool connected) {
     std::lock_guard lock(m_mutex);
-    if (m_shared) InterlockedExchange(&m_shared->headsetConnected, connected ? 1 : 0);
+    if (!m_shared) return;
+    InterlockedExchange(&m_shared->headsetConnected, connected ? 1 : 0);
+    if (!connected) {
+        // The next headset brings its own controller identities and tracking: nothing of the
+        // old one may linger in the bridge while nobody is connected.
+        rcvr::DisplayConfig config{};
+        rcvr::ReadDisplayConfig(m_shared, config);
+        std::memset(config.controllerProfiles, 0, sizeof(config.controllerProfiles));
+        rcvr::WriteDisplayConfig(m_shared, config);
+        rcvr::WriteTracking(m_shared, rcvr::TrackingSnapshot{});
+        for (int hand = 0; hand < 2; ++hand) rcvr::WriteHand(m_shared, hand, rcvr::HandSnapshot{});
+        rcvr::WriteBody(m_shared, rcvr::BodySnapshot{});
+    }
+}
+
+void VrBridgeHost::SetControllerProfiles(const std::string& left, const std::string& right) {
+    std::lock_guard lock(m_mutex);
+    if (!m_shared) return;
+    const std::string profiles[] = {left, right};
+    rcvr::DisplayConfig config{};
+    rcvr::ReadDisplayConfig(m_shared, config);
+    bool changed = false;
+    for (int hand = 0; hand < 2; ++hand)
+        if (profiles[hand] != config.controllerProfiles[hand]) {
+            std::snprintf(config.controllerProfiles[hand], sizeof(config.controllerProfiles[hand]), "%s", profiles[hand].c_str());
+            changed = true;
+            RC_LOGI("Headset controller profile (%s): %s", hand == 0 ? "left" : "right", profiles[hand].c_str());
+        }
+    if (changed) rcvr::WriteDisplayConfig(m_shared, config);
+}
+
+void VrBridgeHost::SetTouchControllers(bool touch) {
+    std::lock_guard lock(m_mutex);
+    if (!m_shared) return;
+    rcvr::DisplayConfig config{};
+    rcvr::ReadDisplayConfig(m_shared, config);
+    config.touchControllers = touch ? 1u : 0u;
+    rcvr::WriteDisplayConfig(m_shared, config);
+}
+
+void VrBridgeHost::PublishTracking(const rcvr::TrackingSnapshot& snapshot) {
+    // Official main's call shape carries no clock flag; the cache only gates our fork's
+    // LookupTracking, which receives the flag through the two-argument form.
+    PublishTracking(snapshot, true);
 }
 
 void VrBridgeHost::PublishTracking(const rcvr::TrackingSnapshot& snapshot, bool clockValid) {

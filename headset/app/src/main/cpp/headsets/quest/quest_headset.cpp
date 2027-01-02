@@ -48,6 +48,8 @@ class QuestHeadset : public Headset {
     bool BodySupported(const XrContext& xr) const override { return QuestBody::Supported(xr); }
     bool LocateBody(XrContext& xr, XrTime time, rc::BodyTrackingPayload& out) override { return m_body.Locate(xr, time, out); }
     void StopBody() override { m_body.Stop(); }
+    bool ArmsSupported(const XrContext& xr) const override { return xr.HasExtension(XR_FB_BODY_TRACKING_EXTENSION_NAME); }
+    bool LocateArms(XrContext& xr, XrTime time, TrackedArm (&out)[2]) override { return m_body.LocateArms(xr, time, out); }
     bool BodyExcludesFingers() const override { return true; }
     std::vector<std::string> BodyPermissions() const override { return {"com.oculus.permission.BODY_TRACKING"}; }
 

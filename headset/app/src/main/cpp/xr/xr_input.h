@@ -64,9 +64,18 @@ class XrInput {
 #endif
         return m_xr && m_gripSpace[hand] && m_xr->LocateSpace(m_gripSpace[hand], time, pose, linVel, angVel);
     }
+    // One controller's aim at `time`, from any thread, as LocateGrip.
+    bool LocateAim(int hand, XrTime time, Pose& pose) const {
+        return m_aimSpace[hand] && m_xr->LocateSpace(m_aimSpace[hand], time, pose);
+
+    }
     const HandInput& Hand(int i) const { return m_hands[i]; }
+    std::string ControllerProfilePath(int hand) const;
+    rc::BatteryState ControllerBattery(int hand) const;
     // A tracked hand's joints at `time`, in app space. False if the hand isn't tracked then.
-    bool LocateHandJoints(int hand, XrTime time, rc::Pose joints[rc::kHandJointCount]) const;
+    bool LocateHandJoints(int hand, XrTime time, rc::Pose joints[rc::kHandJointCount], float* scale = nullptr) const;
+    // Runtime-owned hand geometry, copied into caller-provided arrays (two-call size query).
+    bool GetHandMesh(int hand, XrHandTrackingMeshFB& mesh) const;
     // Tracks hands and controllers together. The Quest's runtime fails if body tracking is
     // running at the same time, so stop that first. Retries by itself while `on`.
     void SetSimultaneous(bool on);
@@ -92,6 +101,7 @@ class XrInput {
 #endif
     XrActionSet m_set = XR_NULL_HANDLE;
     XrPath m_handPath[2] = {};
+    std::string m_reportedProfiles[2];
     XrAction m_aimPose = XR_NULL_HANDLE, m_gripPose = XR_NULL_HANDLE;
     XrAction m_trigger = XR_NULL_HANDLE, m_squeeze = XR_NULL_HANDLE, m_stick = XR_NULL_HANDLE;
     XrAction m_stickClick = XR_NULL_HANDLE, m_primary = XR_NULL_HANDLE, m_secondary = XR_NULL_HANDLE,
@@ -99,6 +109,7 @@ class XrInput {
     XrAction m_touchPrimary = XR_NULL_HANDLE, m_touchSecondary = XR_NULL_HANDLE, m_touchStick = XR_NULL_HANDLE,
              m_touchTrigger = XR_NULL_HANDLE, m_touchThumbrest = XR_NULL_HANDLE;
     XrAction m_haptic = XR_NULL_HANDLE;
+    XrAction m_battery[2] = {};
     XrSpace m_aimSpace[2] = {}, m_gripSpace[2] = {};
     XrAction m_gazePose = XR_NULL_HANDLE;
     XrSpace m_gazeSpace = XR_NULL_HANDLE;
@@ -107,6 +118,7 @@ class XrInput {
     // Hand tracking (XR_EXT_hand_tracking + XR_FB_hand_tracking_aim)
     XrHandTrackerEXT m_trackers[2] = {};
     PFN_xrLocateHandJointsEXT m_locateJoints = nullptr;
+    PFN_xrGetHandMeshFB m_getHandMesh = nullptr;
     // Where hand tracking needs a permission granted while the app runs (Android XR), creating the
     // trackers fails until then: tried again once a second.
     PFN_xrCreateHandTrackerEXT m_createTracker = nullptr;

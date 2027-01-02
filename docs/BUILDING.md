@@ -7,6 +7,7 @@
 | Component | Needs |
 |---|---|
 | PC (streamer, SteamVR driver, tools) | Visual Studio 2022 with the C++ desktop workload, CMake ≥ 3.22 |
+| macOS streamer | macOS 12.3+ (13+ for system audio), Xcode Command Line Tools, CMake ≥ 3.22 |
 | Audio driver | the above plus the WDK. `scripts\fetch-deps.ps1` fetches it as a NuGet package, so no WDK install is required. |
 | Headset app | Android Studio (bundled JBR 17+), Android SDK 34, NDK 27.3.13750724, CMake 3.22.1 |
 | Server | Go ≥ 1.26 (see `server/go.mod`) |
@@ -25,6 +26,20 @@ The output goes to `build\pc\bin\Release`:
 - `driver\rincast\…`: the SteamVR driver layout
 - `rincast-audio-setup.exe`
 - the developer tools
+
+Controller regression checks (also run in CI):
+
+```powershell
+cmake -S pc -B build\pc -DRINCAST_CORE_TESTS=ON
+cmake --build build\pc --config Release
+build\pc\bin\Release\rincast-core-tests.exe
+build\pc\bin\Release\rincast-controller-tests.exe
+python scripts/validate-controller-resources.py
+```
+
+The controller tests cover profile selection, startup registration gates, grip/aim
+transforms, skeleton preservation, shared config snapshots and model-cache recovery.
+Native Pico models require SteamVR's `vrlink` resources; they do not require PICO Connect.
 
 You can run the streamer straight from that folder. It finds the driver
 relative to its own path.
@@ -113,14 +128,25 @@ RinCast's devices if they're installed, otherwise Steam's.
 | RinCast Speaker & Microphone | Only with a signed driver package (or test signing) | Yes |
 | Default devices | Always | No |
 
-**Enabling Steam's devices.** They come with Steam, not with RinCast:
-1. Install Steam and sign in.
-2. In Steam, open **Settings → Remote Play** and turn on Remote Play.
-3. Stream a game once from this PC to another device with Steam Link or Remote Play. Steam adds the devices when it first needs them.
-4. Check for **Steam Streaming Speakers** and **Steam Streaming Microphone** in Windows sound settings, including under **All sound devices**, and allow them if they're marked as not allowed. The streamer's **Audio** tab shows whether it found them.
+**Installing Steam's devices (x64 Windows).** While they're missing, the streamer's
+**Audio** page shows how to add them. They come with Steam and are covered by
+Valve's [Steam Subscriber Agreement](https://store.steampowered.com/subscriber_agreement/),
+so RinCast asks you to accept it first.
 
-Newer versions of Steam may not add the devices on every PC. If they don't
-appear, use **Default devices**: you still get PC audio, but no microphone.
+- **Steam is installed:** click **Install Steam audio devices** and accept the
+  Windows administrator prompt. Only a separate PowerShell process runs elevated;
+  RinCast stays unelevated. It installs Steam's own driver packages from
+  `%CommonProgramFiles(x86)%\Steam\drivers\Windows10\x64`, without a Remote Play
+  session. RinCast checks that both devices are available; Windows may request a
+  restart. Reconnect the headset after installation.
+- **Steam isn't installed, or its driver packages are missing:** click **Download and
+  install Steam**. RinCast downloads Steam's installer from Valve, starts it only if
+  it's signed by Valve, and leaves the rest to Steam's own setup. Afterwards, click
+  **Check again** and install the devices as above.
+
+If the devices still don't appear, check **Settings → System → Sound → All sound
+devices** and allow them if disabled. **Default devices** still provides PC
+audio without a virtual microphone.
 
 ## Headset app
 
@@ -223,11 +249,41 @@ Point the streamer's **Account → Server** setting and the headset setting
 (`cloudServer` in `settings.json`) at that URL. `server/Dockerfile` builds a
 deployable image.
 
+## macOS streamer
+
+`scripts/build-mac.sh` builds `mac/` into `build-mac/` and packs the release zip:
+
+```sh
+scripts/build-mac.sh               # build + zip
+scripts/build-mac.sh --test        # also runs the shared core tests
+```
+
+CI and the release workflow call it without `--test`: hosted runners drop IPv6
+link-local multicast, which the core tests' discovery check needs. On a normal Mac
+`--test` passes.
+
+The output is `dist/RinCast-<version>-macos-universal.zip`, holding one `RinCast/`
+folder with a universal binary (`arm64` + `x86_64`), `README.md`, `VERSION`,
+`LICENSE` and `THIRD_PARTY_NOTICES.md`. The deployment target is macOS 12.3; system
+audio capture needs macOS 13+. For a plain build without the zip, use CMake directly:
+
+```sh
+cmake -S pc/mac -B build-mac -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_OSX_ARCHITECTURES='arm64;x86_64' -DCMAKE_OSX_DEPLOYMENT_TARGET=12.3
+cmake --build build-mac --parallel
+```
+
+The binary isn't code-signed or notarised: no Apple Developer certificate is needed
+to build it. See [pc/mac/README.md](../pc/mac/README.md) for the Gatekeeper workaround and
+the Screen Recording / Accessibility consents the user grants at runtime.
+
 ## Installing on a PC
 
 `dist\RinCast-<version>-Setup.exe` is the installer most people use: the package folder packed
 into RinCast's setup program (`pc/installer/setup`), with a window for the folder and the
-options. It runs `install.ps1` hidden, and installs `Uninstall RinCast.exe` for **Installed apps**.
+options. It runs `install.ps1` hidden, and installs `Uninstall RinCast.exe` for **Installed apps**:
+a separate build of the same source (`RC_UNINSTALLER`) that does what `uninstall.ps1` does itself,
+without a payload or PowerShell.
 Both take `--quiet` for unattended use; setup also takes `--dir <folder>` and
 `--allow-public`, the uninstaller `--keep-settings`. For working on it, `--render <page>
 <file.bmp>` draws a page without running anything, and `--extract <folder>` unpacks the files.
@@ -250,11 +306,19 @@ the folder contains the `.rincast-install` marker the installer leaves there.
    can run it. It builds everything, tags the commit `v<version>` and publishes the release.
    Tick **draft** to check it on GitHub before publishing.
 
+The Windows package is built on `windows-2022` and the universal macOS zip on a `macos-15`
+runner; the macOS job passes its zip to the release job as an artifact, so both are published
+together with the APKs, the server binaries and `SHA256SUMS.txt`. The macOS build needs no
+secrets: the streamer is a command-line program whose permissions are runtime TCC grants,
+not signing entitlements. Notarising a Gatekeeper-friendly download would need a Developer ID
+certificate and `notarytool` credentials. If either build fails, no release is published.
+
 The workflow stops before building if the tag already exists, if `CHANGELOG.md` has no section
 for the version or still says "unreleased", or if the APK signing secrets are missing (unless
 **Allow a debug-signed APK** is ticked). The Android version code comes from `VERSION` too.
 
-`.github/workflows/ci.yml` builds and tests every commit on every branch and every pull request.
+`.github/workflows/ci.yml` builds and tests every commit on every branch and every pull request,
+including a macOS build and release package on a macOS runner.
 
 To build the same files locally, run `build-all.ps1 -Package`. It writes
 `RinCast-<version>-windows-x64.zip`, `RinCast-<version>.apk`, the versioned server

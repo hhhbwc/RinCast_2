@@ -209,6 +209,8 @@ const std::vector<Scene>& Scenes() {
         {"computers-take-over", "home", 0, [](App& a) { a.lan.pcs = {{"b", "Living room", "", true}}; }},
         {"high-contrast", "home", 2, [](App& a) { theme::SetHighContrast(true); a.settings.highContrast = true; }},
         {"menu-desktop", "home", 0, Live},
+        {"dock", "dock", 0, Live},
+        {"dock-hover", "dock", 0, Live, 500, 56},
         // The keyboard: BetterFrame Keyboard's layouts (compare with its own pictures)
         {"keyboard", "keyboard", 0, Live},
         {"keyboard-standard", "keyboard", 0, [](App& a) { a.kb.Conf().layout = "full"; }},

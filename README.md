@@ -26,6 +26,9 @@ through SteamVR. There's no subscription and no store purchase.
 ## Requirements
 
 - Windows 10 or 11, 64-bit, with an NVIDIA, AMD or Intel GPU that can encode video.
+- Or a Mac with macOS 12.3+ (13+ for system audio). The macOS streamer is a Terminal
+  app for desktop streaming only: there's no PC VR / SteamVR driver on macOS. See
+  [pc/mac/README.md](pc/mac/README.md).
 - [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) (already included with Windows 11 and most Windows 10 PCs).
 - **Supported Headsets**:
   - **Meta Quest**: Quest 3, Quest 3S, Quest Pro, Quest 2. Requires [developer mode](https://developers.meta.com/horizon/documentation/native/android/mobile-device-setup/) enabled. The Quest 1 needs its own build, `RinCast-<version>-quest1.apk` (untested).
@@ -46,15 +49,26 @@ through SteamVR. There's no subscription and no store purchase.
 
 > **Firewall Note**: The installer opens the firewall for Private and Domain networks. If Windows detects your network as Public, switch to Private or check "Allow headsets on Public networks" in Streamer settings.
 
+**On a Mac:** download `RinCast-<version>-macos-universal.zip` and the same headset APK,
+unzip the Mac package and run `RinCast/rincast-streamer` from Terminal, which also asks
+there to allow a new headset. There's no installer; grant Screen Recording and
+Accessibility in **System Settings > Privacy & Security** when macOS asks. The zip is unsigned and not notarised, so macOS may need
+`xattr -d com.apple.quarantine` on the binary first. Details in
+[pc/mac/README.md](pc/mac/README.md).
+
 ## Audio
 
 RinCast streams PC audio to the headset, and sends the headset microphone to the PC:
 
 | Mode | When | What you get |
 |---|---|---|
-| **Steam's streaming devices** | Default for releases | PC audio and microphone via "Steam Streaming Speakers" and "Steam Streaming Microphone". |
-| **RinCast's own driver** | Only with signed driver | Audio via "RinCast Speaker" and "RinCast Microphone". |
-| **Default devices** | No virtual devices needed | PC audio from normal playback device, without microphone. |
+| **Steam's streaming devices** | Default for releases | PC audio and the microphone, through "Steam Streaming Speakers" and "Steam Streaming Microphone". |
+| **RinCast's own driver** | Only with a signed driver package | The same, through "RinCast Speaker" and "RinCast Microphone". |
+| **Default devices** | No virtual devices needed | PC audio from your normal playback device, without a microphone. |
+
+Releases don't include the RinCast driver because Windows won't load a kernel
+driver without Microsoft's signature. Steam's devices come with Steam; see
+[how to install them](docs/BUILDING.md#audio-modes).
 
 ## Connecting with a USB cable
 

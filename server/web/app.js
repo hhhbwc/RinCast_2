@@ -180,12 +180,20 @@ function fillOperatorDetails() {
   document.querySelectorAll("[data-download]").forEach((el) => {
     if (download) el.replaceChildren(h(`<a href="${esc(download)}">the RinCast releases page</a>`));
   });
+  document.querySelectorAll("[data-legal-note]").forEach((el) => {
+    const links = [];
+    if (info.termsUrl) links.push(`the <a href="${esc(info.termsUrl)}">Terms of Service</a>`);
+    if (info.privacyUrl) links.push(`the <a href="${esc(info.privacyUrl)}">Privacy Policy</a>`);
+    el.innerHTML = info.termsUrl ? `By creating an account, you agree to ${links.join(" and ")}.`
+      : info.privacyUrl ? `How your data is handled: ${links[0]}.` : "";
+    el.hidden = !links.length;
+  });
   document.querySelectorAll("[data-reset-help]").forEach((el) => {
     el.textContent = info.contact ? `Forgot your password? Ask the server's operator: ${info.contact}.` : "Forgot your password? Whoever runs this server can reset it.";
   });
 }
 
-// Links the operator set (privacy policy, legal notice), if this server has them.
+// Links the operator set (privacy policy, terms, legal notice), if this server has them.
 let info = {};
 async function loadInfo() {
   try {
@@ -194,8 +202,10 @@ async function loadInfo() {
     info = await r.json();
     document.documentElement.dataset.signups = info.allowSignups === false ? "closed" : "open";
     const foot = document.getElementById("foot");
-    const privacy = safeHref(info.privacyUrl), imprint = safeHref(info.imprintUrl), download = safeHref(info.downloadUrl);
+    const privacy = safeHref(info.privacyUrl), terms = safeHref(info.termsUrl),
+          imprint = safeHref(info.imprintUrl), download = safeHref(info.downloadUrl);
     if (privacy) foot.append(h(`<a href="${esc(privacy)}">Privacy</a>`));
+    if (terms) foot.append(h(`<a href="${esc(terms)}">Terms</a>`));
     if (imprint) foot.append(h(`<a href="${esc(imprint)}">Legal notice</a>`));
     if (download) foot.append(h(`<a href="${esc(download)}">Download RinCast</a>`));
     fillOperatorDetails();
@@ -283,7 +293,8 @@ function registerPage() {
       <label for="password" data-name="Password">Password</label><input id="password" name="password" type="password" autocomplete="new-password" minlength="8" required aria-describedby="pwHint">
       <div class="field-hint" id="pwHint">At least 8 characters.</div>`,
     submit: "Create account",
-    alt: `Already have an account? <a href="/login${esc(location.search)}" data-link>Sign in</a>.`,
+    alt: `Already have an account? <a href="/login${esc(location.search)}" data-link>Sign in</a>.
+          <br><span data-legal-note hidden></span>`,
     onSubmit: async (v) => {
       session.set(await api("/auth/register", { method: "POST", body: { ...v, deviceKind: "web" }, auth: false }));
       go(next);

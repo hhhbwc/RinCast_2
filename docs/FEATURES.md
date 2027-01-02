@@ -11,10 +11,10 @@ RinCast covers much of the same ground as Virtual Desktop; the tables below list
 | Multiple monitors | ✅ One hardware-encoded stream per monitor. Show or hide them from the dock. |
 | Curved screens, distance | ✅ Curvature and distance sliders. Screens are drawn as cylinder or quad compositor layers. |
 | Sharp text | ✅ Screens and menus are compositor layers, with super-sampling (and sharpening for screens, `XR_FB_composition_layer_settings`). |
-| Move and resize screens | ✅ Grab the handle bar to move, push and pull with the thumbstick, drag the corners to resize. This works for every window. |
+| Move and resize screens | ✅ Grab the handle bar to move, push and pull with the thumbstick, drag the corners to resize. Pin screens and regular panels with the push-pin beside the handle to move them with the bottom menu bar; Desktop settings can pin new windows by default. |
 | Virtual keyboard | ✅ QWERTY with symbols, shift, sticky Ctrl/Alt/Win, Esc, arrow keys, Tab and Enter. Shows what you typed, hidden by default. |
 | Wake a sleeping PC display | ✅ |
-| Hand tracking | ◐ On a screen: pinch to click, pinch and move to scroll, pinch and hold to right-click. Dragging with a hand isn't possible yet. |
+| Hand tracking | ◐ On a screen: pinch to click, pinch and move to scroll, pinch and hold to right-click. Quest hands are visible as the runtime's animated hand mesh in home, desktop and the RinCast VR overlay. Environment settings optionally show real passthrough hands over desktop and games, and include body-tracked arms (approximate geometric masks, not camera segmentation; not tested on a headset yet). Dragging with a hand isn't possible yet. |
 | Desktop frame rate options | ✅ Auto, 30, 60 or 90 fps. |
 | Window/app-only streaming, cursor-follow mode | ✗ |
 
@@ -22,6 +22,7 @@ RinCast covers much of the same ground as Virtual Desktop; the tables below list
 | Feature | RinCast |
 |---|---|
 | SteamVR support | ✅ SteamVR shows the headset by its model (Quest, Quest 2, Quest Pro, Quest 3, 3S, or the headset's own name) with matching Touch controllers and haptics. |
+| Battery status in SteamVR | ◐ Quest and PICO headsets (charge and charging state); PICO controllers (20% steps). Quest controller batteries unavailable. |
 | OpenXR runtime without SteamVR | ✗ Not in this release. OpenXR games run through SteamVR. |
 | Launch SteamVR from the headset | ✅ The windows hide, the hyperspace tunnel plays, and it fades into the stream once the first frame arrives. |
 | Game library with cover art | ✅ Lists installed Steam VR games with library art. Selecting one launches it. |

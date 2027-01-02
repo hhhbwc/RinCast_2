@@ -12,6 +12,8 @@
 #include "../xr/thumbstick_deadzone.h"
 #include "media/music_tracks.h"
 #include "../platform/jni_bridge.h"
+#ifdef __ANDROID__
+#endif
 #include "app.h"
 #include "rc/platform.h"
 #include "rc/project.h"
@@ -1319,7 +1321,10 @@ bool PageVrQuality(Ui& ui, const Rect& body) {
     if (app.Input().SimultaneousSupported() &&
         CheckRow(ui, c, "fingers", Tr("vr.fingerTracking"), s.fingersWithControllers, exclusive ? Tr("vr.fingerExclusive") : "")) {
         changed = true;
-        if (s.fingersWithControllers && exclusive) s.bodyTracking = false;
+        if (s.fingersWithControllers && exclusive) {
+            s.bodyTracking = false;
+            s.passthroughArms = false;
+        }
     }
     changed |= CheckRow(ui, c, "handsgames", Tr("vr.handsInGames"), s.handsInGames);
     if (device.FaceSupported(app.Xr())) {
@@ -1497,10 +1502,10 @@ bool PageDesktop(Ui& ui, const Rect& body) {
     }
 #ifndef RINCAST_PICO_LEGACY
     c.y += 8;
-    changed |= CheckRow(ui, c, "sharp", Tr("desktop.sharpText"), s.sharpLayers);
+    changed |= CheckRow(ui, c, "sharp", Tr("desktop.sharpText"), s.sharpLayers, Tr("desktop.sharpHint"));
 #endif
     c.y += 8;
-    changed |= CheckRow(ui, c, "desktop-input", Tr("desktop.input"), s.desktopInput);
+    changed |= CheckRow(ui, c, "desktop-input", Tr("desktop.input"), s.desktopInput, Tr("desktop.inputHint"));
     ClosingCard(ui, c);
 
     changed |= KeyboardSettings(ui, l, c);
@@ -1588,6 +1593,8 @@ bool PageEnvironment(Ui& ui, const Rect& body) {
         g_envSaveDirty = false;
         app.SaveSettings();
     }
+    contentBottom = c.y + scroll;
+    ui.EndScroll();
     return changed;
 }
 
@@ -1859,6 +1866,14 @@ bool PageGeneral(Ui& ui, const Rect& body) {
         OpeningCard(ui, l, "general-tracking", Tr("vr.tracking"), "view_in_ar");
         changed |= CheckRow(ui, l, "fixed-space", Tr("vr.fixedSpace"), s.fixedPlaySpace, Tr("vr.fixedSpaceHint"));
         ClosingCard(ui, l);
+    }
+    Section(ui, l, Tr("general.screenshots"));
+    changed |= CheckRow(ui, l, "autosend", Tr("general.autoSaveToPc"), s.autoSendScreenshots, Tr("general.autoSaveToPcHint"));
+    // SteamVR's play space; on the VR quality page there's no room. (PICO always uses the
+    // stage, where its trackers are.)
+    if (!app.Device().PreferStageSpace()) {
+        Section(ui, l, Tr("vr.tracking"));
+        changed |= CheckRow(ui, l, "fixed-space", Tr("vr.fixedSpace"), s.fixedPlaySpace, Tr("vr.fixedSpaceHint"));
     }
 
     Column c{body.x + w + gap, body.y - scroll, w};
@@ -2389,6 +2404,79 @@ void BuildMain(Ui& ui, const Rect& r) {
     if (changed) app.ApplyStreamSettings();
 }
 
+// ---- Dock ---------------------------------------------------------------------
+
+void BuildDock(Ui& ui, const Rect& r) {
+    App& app = *g_app;
+    UiRenderer& R = ui.R();
+    Background(ui, r);
+    // Connection summary.
+    const auto st = app.CurrentStats();
+    const bool slow = st.latencyMs >= 80;  // the same line the PC draws
+    R.TextIn(app.Client().ServerName(), {r.x + 24, r.y + 18, 176, 36}, 21, kText, Face::SemiBold);
+    const std::string sub = st.latencyMs > 0 ? Trf("dock.latency", {{"ms", FormatMs(st.latencyMs)}}) + (slow ? Tr("net.slowSuffix") : "") : app.Client().IsVpn() ? Tr("pcDetail.vpn") : app.Client().IsRemote() ? Tr("net.overInternet") : Tr("net.connected");
+    R.TextIn(sub, {r.x + 24, r.y + 54, 176, 30}, 19, slow ? kWarn : kMuted);
+    R.RectFill({r.x + 212, r.y + 14, 2, r.h - 28}, kLine);
+
+    struct Btn {
+        const char* id;
+        const char* icon;
+        const char* label;
+    };
+    // The labels are i18n keys; "SteamVR" isn't one and Tr passes it through.
+    const Btn btns[] = {{"monitors", "desktop_windows", "nav.desktop"}, {"games", "sports_esports", "nav.games"},
+                        {"keyboard", "keyboard", "dock.keyboard"}, {"menu", "apps", "dock.menu"},
+                        {"steamvr", "rocket_launch", app.VrRunning() ? "btn.backToVr" : "dock.steamvr"}, {"recenter", "center_focus_strong", "btn.recenter"},
+                        {"disconnect", "logout", "btn.disconnect"}};
+    const float bw = 100, gap = 4;
+    float x = r.x + 224;
+    int index = 0;
+    for (const auto& b : btns) {
+        // Toggles, then one-shot actions, then the way out.
+        if (index == 4 || index == 6) {
+            R.RectFill({x + 4, r.y + 14, 2, r.h - 28}, kLine);
+            x += 14;
+        }
+        index++;
+        const Rect br{x, r.y + 8, bw, r.h - 16};
+        const std::string id = b.id;
+        const bool panel = app.IsVisible("home");
+        bool active = false;
+        if (id == "monitors") active = app.MonitorsVisible();
+        if (id == "games") active = panel && g_page == kGames;
+        if (id == "keyboard") active = app.IsVisible("keyboard");
+        if (id == "menu") active = panel;
+        // Disconnecting takes a second press within a few seconds: it ends what you're doing.
+        const bool armed = id == "disconnect" && ui.Time() - g_disconnectArmedDock < 4.f;
+        if (armed) R.RectFill(br, kDangerFill, kRadius);
+        if (ui.IconButton(b.id, br, armed ? "warning" : b.icon, active, armed ? Tr("btn.pressAgain") : Tr(b.label))) {
+            if (id == "monitors") app.ShowMonitors(!app.MonitorsVisible());
+            if (id == "games") {
+                if (panel && g_page == kGames) {
+                    app.ToggleWindow("home", false);
+                } else {
+                    ShowPage(app, kGames);
+                    app.ToggleWindow("home", true);
+                }
+            }
+            if (id == "steamvr") app.LaunchSteamVr();
+            if (id == "keyboard") app.ToggleWindow("keyboard");
+            if (id == "recenter") app.Recenter();
+            // Back to wherever you were.
+            if (id == "menu") {
+                if (!panel && g_page == kGames) app.RequestGames();
+                app.ToggleWindow("home", !panel);
+            }
+            if (id == "disconnect") {
+                if (armed) app.Disconnect();
+                else g_disconnectArmedDock = ui.Time();
+            }
+        }
+        x += bw + gap;
+    }
+}
+
+
 // ---- Stats ---------------------------------------------------------------------------
 
 // The row reports actual output in the last stats window, not the pace policy's intent.
@@ -2456,10 +2544,12 @@ void BuildStats(Ui& ui, const Rect& r) {
         std::string value;
     };
     const Item items[] = {{Tr("stat.frameGen"), frameGen},
-                          {Tr("stat.bitrate"), s.mbps > 0 ? FormatMs(s.mbps) + " Mbps" : "–"},
+                          {Tr("stat.bitrate"), s.mbps > 0 ? FormatMs(s.mbps) + " Mbps" + (s.targetKbps > 0 ? " / " + std::to_string(int(s.targetKbps)) : "") : "–"},
                           {Tr("stat.decoding"), s.decodeMs > 0 ? FormatMs(s.decodeMs) + " ms" : "–"},
+                          {Tr("stat.pcEncode"), s.pcEncodeMs > 0 ? FormatMs(s.pcEncodeMs) + " ms" : "–"},
                           {Tr("stat.network"), s.rttMs > 0 ? FormatMs(s.rttMs) + " ms" : "–"},
-                          {Tr("stat.video"), s.codec.empty() ? "–" : s.codec + " " + PixelSize(s.width, s.height)}};
+                          {Tr("stat.video"), s.codec.empty() ? "–" : s.codec + " " + PixelSize(s.width, s.height)},
+                          {Tr("stat.framesLost"), std::to_string(s.pcFramesLost)}};
     const float detailY = tileY + tileH + 10.f;
     const Rect detail{r.x + 22.f, detailY, innerW, 0.f};
     const float textW = detail.w - 28.f;
@@ -2470,9 +2560,9 @@ void BuildStats(Ui& ui, const Rect& r) {
         bool stacked;
         float labelW;
     };
-    DetailRow rows[5];
+    DetailRow rows[4];
     float detailH = 8.f;
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < 4; i++) {
         const float lw = R.Measure(items[i].label, 20, Face::Medium) + 6.f;
         const float vw = R.Measure(items[i].value, 20, Face::SemiBold);
         if (lw + vw + 8.f > textW) {
@@ -2488,7 +2578,7 @@ void BuildStats(Ui& ui, const Rect& r) {
     CardShadow(ui, detailBox, kCardRadius, 10.f);
     R.RectBorder(detailBox, kSurface, kCardRadius, kBorderSubtle, 1.5f);
     float ry = detailBox.y + 8.f;
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < 4; i++) {
         const DetailRow& row = rows[i];
         const float y = ry;
         ry += row.h;
@@ -2504,7 +2594,7 @@ void BuildStats(Ui& ui, const Rect& r) {
             R.TextIn(items[i].label, {detailBox.x + 14.f, y + 2.f, row.labelW, 28.f}, 20, kMuted, Face::Medium, Align::Left);
             R.TextIn(items[i].value, {detailBox.x + 14.f + row.labelW + 8.f, y + 2.f, valueW, 28.f}, valueSize, kText, Face::SemiBold, Align::Right);
         }
-        if (i < 4) R.RectFill({detailBox.x + 14.f, ry - 1.f, textW, 1.f}, kLine);
+        if (i < 3) R.RectFill({detailBox.x + 14.f, ry - 1.f, textW, 1.f}, kLine);
     }
 
     // The latency, stage by stage: each active stage sits on a full-width track and its share
@@ -2836,7 +2926,7 @@ void Build(App& app, WindowManager& wm) {
     g_app = &app;
     auto make = [&](const char* id, int w, int h, float widthM, bool resizable,
                     std::function<void(Ui&, const Rect&)> build) {
-        Window* win = wm.Create(id, WindowKind::Ui);
+        Window* win = wm.Create(id, WindowKind::Ui, app.Settings().pinWindowsByDefault);
         if (!win) return static_cast<Window*>(nullptr);
         win->canvasW = w;
         win->canvasH = h;

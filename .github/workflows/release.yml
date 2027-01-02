@@ -8,6 +8,8 @@ name: Release
 # Repository secrets for a signed APK: RINCAST_KEYSTORE_BASE64, RINCAST_KEYSTORE_PASSWORD,
 # RINCAST_KEY_ALIAS, RINCAST_KEY_PASSWORD (see docs/BUILDING.md). Without them the release
 # stops, unless "Allow a debug-signed APK" is ticked.
+#
+# The Windows package, APKs, server binaries and checksums are all built on the Windows runner.
 on:
   workflow_dispatch:
     inputs:

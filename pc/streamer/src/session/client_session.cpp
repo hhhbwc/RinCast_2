@@ -1,4 +1,7 @@
 #include "client_session.h"
+
+#include <filesystem>
+#include <fstream>
 #include "../vr/face_share.h"
 
 #include <algorithm>
@@ -7,7 +10,9 @@
 #include <chrono>
 #include <cstdio>  // TASK-A80 M1: snprintf for the full-precision geometry readings
 #include <cstdlib>
+#include <cctype>
 #include <cstring>
+#include <ctime>
 
 #include "../app.h"
 #include "../audio/audio.h"
@@ -17,6 +22,7 @@
 #include "../input/input_injector.h"
 #include "../json_field.h"
 #include "../settings.h"
+
 #include "../stream/desktop_stream.h"
 #include "../stream/foveator.h"
 #include "../stream/stream_config.h"  // the settings -> config builders (TASK-COMBO-SWEEP-2026-11-21)
@@ -31,8 +37,11 @@
 #include "rc/settings_bounds.h"
 #include "rc/stream_profile.h"
 #include "rc/stream_governor.h"
+#include "rc/controller_tracking.h"
+#include "rc/battery.h"
 
 namespace rcs {
+
 
 namespace {
 
@@ -298,6 +307,20 @@ std::string DiagnosisCode() {
         return "remoteDown";
     return {};
 }
+// 2026-11-11 12.34.56 - colons are not allowed in file names.
+std::string ShotStamp() {
+    const std::time_t now = std::time(nullptr);
+    std::tm t{};
+#ifdef _WIN32
+    localtime_s(&t, &now);
+#else
+    localtime_r(&now, &t);
+#endif
+    char buf[32] = {};
+    std::strftime(buf, sizeof(buf), "%Y-%m-%d %H.%M.%S", &t);
+    return buf;
+}
+
 
 }  // namespace
 
@@ -517,6 +540,7 @@ void ClientSession::Close(const std::string& reason) {
     } closeDoneGuard{this, firstClose};
     if (firstClose) {
         RC_LOGI("Session with %s closed (%s)", m_hello.deviceName.c_str(), reason.c_str());
+        ResetShot();  // don't leave half a screenshot under a .part name
         m_connection->SendDisconnect();
         if (!m_replaced.load(std::memory_order_relaxed) && reason != "server_shutdown" && reason != "destroyed") {
             // Pump the 40 ms retry window briefly so a busy queue cannot swallow all 3 initial disconnect packets.
@@ -980,6 +1004,18 @@ void ClientSession::OnPacket(rc::PacketType type, const uint8_t* payload, size_t
             if (size < sizeof(rc::TrackingPayload)) return;
             rc::TrackingPayload t;
             std::memcpy(&t, payload, sizeof(t));
+            if (!(t.flags & rc::kTrackHmdValid) || !rc::NormalizeTrackingPose(t.hmd)) {
+                t.flags &= ~rc::kTrackHmdValid;
+                t.hmd = {};
+                t.hmd.orientation[3] = 1;
+            }
+            for (auto& controller : t.controllers) {
+                if (!(controller.flags & rc::kCtrlPoseValid) || !rc::NormalizeTrackingPose(controller.pose)) {
+                    controller.flags &= ~rc::kCtrlPoseValid;
+                    controller.pose = {};
+                    controller.pose.orientation[3] = 1;
+                }
+            }
             // UDP preserves neither ordering nor freshness. Reject a late older sample before it
             // can overwrite newer poses/buttons. Zero means an older headset without timestamps;
             // each reconnect creates a new ClientSession and therefore starts this gate at zero.
@@ -1014,7 +1050,23 @@ void ClientSession::OnPacket(rc::PacketType type, const uint8_t* payload, size_t
                 std::memcpy(d.pose.position, c.pose.position, sizeof(float) * 3);
                 std::memcpy(d.pose.linearVelocity, c.linearVelocity, sizeof(float) * 3);
                 std::memcpy(d.pose.angularVelocity, c.angularVelocity, sizeof(float) * 3);
+                for (int axis = 0; axis < 3; ++axis) {
+                    if (!std::isfinite(d.pose.linearVelocity[axis])) d.pose.linearVelocity[axis] = 0;
+                    if (!std::isfinite(d.pose.angularVelocity[axis])) d.pose.angularVelocity[axis] = 0;
+                }
             }
+            rc::ControllerAimPayload aim{};
+            if (rc::ReadControllerAimExtension(payload, size, aim)) {
+                for (int h = 0; h < 2; h++) {
+                    s.controllers[h].aimValid = ((aim.validMask >> h) & 1) && (s.controllers[h].flags & 7) == 3;
+                    std::memcpy(s.controllers[h].aim.orientation, aim.poses[h].orientation, sizeof(float) * 4);
+                    std::memcpy(s.controllers[h].aim.position, aim.poses[h].position, sizeof(float) * 3);
+                }
+            }
+            rc::BatteryPayload battery{};
+            if (rc::ReadBatteryExtension(payload, size, battery))
+                for (int device = 0; device < 3; ++device)
+                    s.battery[device] = {battery.devices[device].level, battery.devices[device].flags};
             App::Get().Bridge().PublishTracking(s, clockValid);
             MeasurePoseWait(s.receivedPcNs);
             // Where the eyes look comes after the poses: feed builtin gaze into the live
@@ -1143,7 +1195,9 @@ void ClientSession::WorkerLoop() {
             }
         }
     } workerDoneGuard{this, weak_from_this().lock()};
+#ifdef _WIN32
     ScopedCoInit com;
+#endif
     // Greet: announce what this PC can do.
     SendServerInfo();
     SendMonitors();
@@ -1322,7 +1376,7 @@ void ClientSession::HandleMessage(const json& m) {
             for (auto& [id, d] : m_desktop) {
                 auto s = d->Stats();
                 desk.push_back({{"streamId", id}, {"fps", s.fps}, {"encodeMs", s.encodeMs}, {"mbps", s.mbps},
-                                {"bitrateKbps", s.bitrateKbps}});
+                                {"bitrateKbps", s.bitrateKbps}, {"framesLost", s.framesLost}});
             }
             stats["desktop"] = desk;
         }
@@ -1336,6 +1390,12 @@ void ClientSession::HandleMessage(const json& m) {
         return;
     }
     if (type == "_monitors") return SendMonitors();
+    if (type == rc::msg::kControllerProfiles) {
+        ApplyClientInfo(m);
+        const auto caps = Caps();
+        App::Get().Bridge().SetControllerProfiles(caps.controllerProfiles[0], caps.controllerProfiles[1]);
+        return;
+    }
     if (type == "_audio") return UpdateAudio();
     if (type == "_profile") return ScheduleVideoRestart(true, true);
     if (type == "_rebuild") return RestartVideoForProfile(m.value("vr", false), m.value("desktop", false));
@@ -1598,7 +1658,97 @@ void ClientSession::HandleMessage(const json& m) {
         }
         return;
     }
-    if (type == rc::msg::kStats) {
+    if (type == "screenshot.begin") {
+        ResetShot();
+        // Names come from this PC now: which headset, then when. The headset's own file name
+        // only says when the system wrote it, and says nothing about the device.
+        std::string ext = ".jpg";
+        // The name comes from the headset: keep a safe stem only, so the file cannot leave the
+        // screenshots folder (or leave it as something executable) no matter what it sends.
+        std::string name = m.value("name", "screenshot.jpg");
+        if (const size_t slash = name.find_last_of("/\\"); slash != std::string::npos) name = name.substr(slash + 1);
+        std::string stem = name;
+        if (const size_t dot = name.rfind('.'); dot != std::string::npos && dot > 0) {
+            const std::string e = name.substr(dot);
+            if (e == ".jpg" || e == ".jpeg" || e == ".png") ext = e;
+            stem = name.substr(0, dot);
+        }
+        // "PICO 4" becomes "pico4": the product name, safe in a file name.
+        std::string clean;
+        for (const char c : HeadsetName(m_hello.model))
+            if (std::isalnum(static_cast<unsigned char>(c))) clean += char(std::tolower(static_cast<unsigned char>(c)));
+        if (clean.empty()) clean = "headset";
+        m_shotName = clean + " " + ShotStamp() + ext;
+        m_shotCap = std::min<uint64_t>(m.value("size", 0), 64u << 20) + 65536;
+        namespace fs = std::filesystem;
+        std::string dir = SettingsStore::Get().Snapshot().screenshotDir;
+        if (dir.empty()) dir = DefaultScreenshotDir();
+        std::error_code ec;
+        fs::create_directories(dir, ec);
+        m_shotTemp = dir + "/." + m_shotName + ".part";
+        m_shotFile.open(m_shotTemp, std::ios::binary | std::ios::trunc);
+        if (!m_shotFile) {
+            RC_LOGE("Screenshot: couldn't write %s", m_shotTemp.c_str());
+            SendControl({{"type", "screenshot.saved"}, {"ok", false}});
+            ResetShot();
+            return;
+        }
+        m_shotActive = true;
+        RC_LOGI("Screenshot: receiving %s (%u bytes)", m_shotName.c_str(), unsigned(m.value("size", 0)));
+    } else if (type == "screenshot.data") {
+        if (!m_shotActive) return;
+        const std::string hex = m.value("data", "");
+        const size_t bytes = hex.size() / 2;
+        if (m_shotWritten + bytes > m_shotCap) {
+            RC_LOGW("Screenshot: more data than %s declared, dropping it", m_shotName.c_str());
+            m_shotFile.close();
+            std::error_code ec;
+            std::filesystem::remove(m_shotTemp, ec);
+            SendControl({{"type", "screenshot.saved"}, {"ok", false}});
+            ResetShot();
+            return;
+        }
+        std::vector<uint8_t> chunk(bytes);
+        rc::HexDecode(hex, chunk.data(), chunk.size());
+        m_shotFile.write(reinterpret_cast<const char*>(chunk.data()), std::streamsize(chunk.size()));
+        m_shotWritten += bytes;
+    } else if (type == "screenshot.end") {
+        if (!m_shotActive) return;
+        m_shotActive = false;
+        namespace fs = std::filesystem;
+        m_shotFile.close();
+        std::error_code ec;
+        if (m_shotWritten == 0 || !m_shotFile) {
+            fs::remove(m_shotTemp, ec);
+            SendControl({{"type", "screenshot.saved"}, {"ok", false}});
+            ResetShot();
+            return;
+        }
+        std::string stem = m_shotName, ext = ".jpg";
+        if (const size_t dot = stem.rfind('.'); dot != std::string::npos) {
+            ext = stem.substr(dot);
+            stem = stem.substr(0, dot);
+        }
+        const std::string dir = fs::path(m_shotTemp).parent_path().string();
+        std::string path = dir + "/" + stem + ext;
+        for (int n = 1; fs::exists(path, ec); n++) path = dir + "/" + stem + " (" + std::to_string(n) + ")" + ext;
+        fs::rename(m_shotTemp, path, ec);
+        if (ec) {
+            RC_LOGE("Screenshot: couldn't finish %s: %s", path.c_str(), ec.message().c_str());
+            fs::remove(m_shotTemp, ec);
+            SendControl({{"type", "screenshot.saved"}, {"ok", false}});
+            ResetShot();
+            return;
+        }
+        RC_LOGI("Screenshot: saved %s (%llu bytes)", path.c_str(), (unsigned long long)m_shotWritten);
+        App::Get().AddScreenshot(path);
+        SendControl({{"type", "screenshot.saved"}, {"ok", true}, {"name", fs::path(path).filename().string()},
+                     {"size", m_shotWritten}});
+        ResetShot();
+    } else if (type == "screenshot.folder") {
+        SettingsStore::Get().Update([&](Settings& st) { st.screenshotDir = m.value("path", ""); });
+        RC_LOGI("Screenshot folder: %s", m.value("path", "").c_str());
+    } else if (type == rc::msg::kStats) {
         // Snapshot before m_mutex: SettingsStore shares its mutex between Snapshot
         // and the file-writing Update; m_mutex must never wait on that disk I/O
         // (the UDP receive thread locks it for every pose/audio packet).
@@ -1656,6 +1806,20 @@ void ClientSession::CloseHmdLogs() {
             sink.file.close();
         }
     }
+}
+
+// Gives up a screenshot in progress: closes its .part file and removes it, so an aborted or
+// dropped transfer never leaves half a picture behind under a real name.
+void ClientSession::ResetShot() {
+    if (m_shotFile.is_open()) m_shotFile.close();
+    if (!m_shotTemp.empty()) {
+        std::error_code ec;
+        std::filesystem::remove(m_shotTemp, ec);
+    }
+    m_shotActive = false;
+    m_shotTemp.clear();
+    m_shotWritten = 0;
+    m_shotCap = 0;
 }
 
 // Receives chunks of a headset run's log (rc::msg::kHmdLog) and appends them to
@@ -1762,6 +1926,16 @@ bool ClientSession::ApplyClientInfo(const json& m) {
     // Everything here comes off the wire, and every read is type-checked (json_field.h). A field
     // of the wrong type used to throw type_error out of the handshake and out of the receive
     // thread, where an uncaught throw is std::terminate.
+    if (const auto profiles = m.find("controllerProfiles"); profiles != m.end()) {
+        // PICO native / Touch compatibility: two interaction profile paths, one per hand.
+        if (profiles->is_array() && profiles->size() == 2 && (*profiles)[0].is_string() && (*profiles)[1].is_string()) {
+            const auto left = (*profiles)[0].get<std::string>(), right = (*profiles)[1].get<std::string>();
+            if (rc::IsControllerProfilePath(left) && rc::IsControllerProfilePath(right)) {
+                caps.controllerProfiles[0] = left;
+                caps.controllerProfiles[1] = right;
+            }
+        }
+    }
     if (const auto display = m.find("display"); display != m.end() && display->is_object()) {
         const json& d = *display;
         const uint32_t eyeW = UIntField(d, "eyeWidth", caps.recommendedEyeWidth);
@@ -2985,6 +3159,9 @@ void ClientSession::StartVr() {
     if (fovOverscan > 1.001f || fovOverscanH > 1.001f)
         RC_LOGI("VR stream: experimental FOV overscan H=%.2fx V=%.2fx", fovOverscanH, fovOverscan);
     strncpy_s(dc.headsetModel, m_hello.model.empty() ? "Quest" : m_hello.model.c_str(), _TRUNCATE);
+    for (int hand = 0; hand < 2; ++hand)
+        std::snprintf(dc.controllerProfiles[hand], sizeof(dc.controllerProfiles[hand]), "%s",
+                      caps.controllerProfiles[hand].c_str());
     strncpy_s(dc.headsetSerial, m_hello.deviceId.c_str(), _TRUNCATE);
     dc.renderEyeWidth = renderW;
     dc.renderEyeHeight = renderH;

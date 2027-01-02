@@ -28,12 +28,16 @@
 
 namespace rcs {
 
+// Defined in settings.cpp: PICO's model codes ("A8110") read as product names ("PICO 4").
+std::string HeadsetName(const std::string& model);
+
 class DesktopStream;
 class VrStream;
 class AudioStreamer;
 class MicPlayer;
 
 struct ClientCaps {
+    std::string controllerProfiles[2];
     bool h264 = true, hevc = true, hevc10 = false, av1 = false, av110 = false;
     uint32_t maxDecodeWidth = 4096, maxDecodeHeight = 4096;
     uint32_t maxFpsAtMaxRes = 0;  // ROUND18 L3: headset's measured fps ceiling at max size, 0 = unknown
@@ -100,6 +104,11 @@ class ClientSession : public std::enable_shared_from_this<ClientSession> {
     const std::string& DeviceKey() const { return m_hello.deviceKey; }
     const std::string& DeviceName() const { return m_hello.deviceName; }
     const std::string& Model() const { return m_hello.model; }
+    // "PICO 4" instead of "A8110"; the device's own name when nothing better is known.
+    std::string DisplayName() const {
+        const std::string name = HeadsetName(m_hello.model);
+        return name.empty() ? m_hello.deviceName : name;
+    }
     const std::string& ClientPublicKeyHex() const { return m_clientPk; }
     const std::vector<uint8_t>& WelcomePacket() const { return m_welcome; }
     int64_t LastReceiveNs() const { return m_connection->LastReceiveNs(); }
@@ -363,6 +372,14 @@ class ClientSession : public std::enable_shared_from_this<ClientSession> {
     int64_t m_connectedAtNs = 0;
     json m_clientStats;
     uint32_t m_lastFramesLostSent = 0;  // sender's cumulative framesLost at the previous _tick report
+    bool m_shotActive = false;
+    std::string m_shotName;
+    // Written as the chunks arrive, not kept in memory: a screenshot can be a few megabytes,
+    // and a dropped session must not leave half a picture behind under the real name.
+    std::ofstream m_shotFile;
+    std::string m_shotTemp;
+    uint64_t m_shotCap = 0, m_shotWritten = 0;
+    void ResetShot();
     uint32_t m_lastMouseMonitor = 0;
 };
 

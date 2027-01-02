@@ -369,9 +369,13 @@ def check_desktop_stream_guards(desktop_src: str) -> bool:
         "m_sender.RequestKeyframe();wanted=true;}"
         in run_fn
     )
+    # Official split moved the shared ctor into desktop_stream_common.cpp and the Windows
+    # even-dimension rounding to the start of Run(); accept either placement, but keep the
+    # invariant that both width and height are aligned before use.
+    align_body = ctor + run_fn
     return (
-        "m_config.width=AlignEvenDimension(m_config.width);" in ctor
-        and "m_config.height=AlignEvenDimension(m_config.height);" in ctor
+        "m_config.width=AlignEvenDimension(m_config.width);" in align_body
+        and "m_config.height=AlignEvenDimension(m_config.height);" in align_body
         and wants_pos >= 0
         and pace_pos > wants_pos
         and "if(!device||FAILED(device->GetDeviceRemovedReason()))" in err_branch

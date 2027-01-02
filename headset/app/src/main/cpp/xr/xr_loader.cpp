@@ -95,12 +95,6 @@ bool Get(XrInstance instance, const char* name, T& out) {
            eq(product, "PICO G3") || eq(product, "Phoenix") || eq(product, "Phoenix Pro");
 }
 
-// Meta's loader on the Quest 1, whose Horizon OS stopped before the standard loader worked there.
-[[maybe_unused]] bool IsQuest1() {
-    return strcasecmp(Property("ro.product.manufacturer").c_str(), "oculus") == 0 &&
-           Property("ro.product.device") == "monterey";
-}
-
 std::vector<std::string> BuildCandidates() {
     std::vector<std::string> candidates;
     auto addUnique = [&](std::string path) {
@@ -161,6 +155,12 @@ void ClearInstanceFunctionsLocked() {
 }
 
 }  // namespace
+
+// Meta's loader on the Quest 1, whose Horizon OS stopped before the standard loader worked there.
+bool IsQuest1() {
+    return strcasecmp(Property("ro.product.manufacturer").c_str(), "oculus") == 0 &&
+           Property("ro.product.device") == "monterey";
+}
 
 void Unload() {
     std::lock_guard<std::recursive_mutex> lock(g_loaderMutex);

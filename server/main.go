@@ -241,6 +241,7 @@ func run() int {
 	maxUsers := flag.Int("max-users", envInt("RINCAST_MAX_USERS", 0), "maximum number of accounts (0 = no limit)")
 	privacyURL := flag.String("privacy-url", envOr("RINCAST_PRIVACY_URL", ""), "link to the privacy policy, shown on the account site")
 	imprintURL := flag.String("imprint-url", envOr("RINCAST_IMPRINT_URL", ""), "link to the legal notice, shown on the account site")
+	termsURL := flag.String("terms-url", envOr("RINCAST_TERMS_URL", ""), "link to the terms of service, shown on the account site")
 	downloadURL := flag.String("download-url", envOr("RINCAST_DOWNLOAD_URL", ""), "where to get the apps, shown on the account site")
 	contact := flag.String("contact", envOr("RINCAST_CONTACT", ""), "how to reach the operator, shown next to the password help")
 	adminToken := flag.String("admin-token", envOr("RINCAST_ADMIN_TOKEN", ""), "operator token; a bearer of it sees lockout stats on /health (empty disables)")
@@ -336,8 +337,9 @@ func run() int {
 		TrustProxy:      *trustProxy,
 		TrustProxyCIDRs: trustProxyCIDRs,
 		MaxUsers:        *maxUsers,
-		PrivacyURL:      *privacyURL,
-		ImprintURL:      *imprintURL,
+		PrivacyURL:      orLegalPage(*privacyURL, "privacy"),
+		ImprintURL:      orLegalPage(*imprintURL, "imprint"),
+		TermsURL:        orLegalPage(*termsURL, "terms"),
 		DownloadURL:     *downloadURL,
 		Contact:         *contact,
 		AdminToken:      *adminToken,

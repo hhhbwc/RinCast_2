@@ -100,6 +100,11 @@ const char* XrResultString(XrResult r) {
         case XR_ERROR_VALIDATION_FAILURE: return "XR_ERROR_VALIDATION_FAILURE";
         case XR_ERROR_GRAPHICS_DEVICE_INVALID: return "XR_ERROR_GRAPHICS_DEVICE_INVALID";
         case XR_ERROR_CALL_ORDER_INVALID: return "XR_ERROR_CALL_ORDER_INVALID";
+        case XR_ERROR_INSUFFICIENT_RESOURCES_PASSTHROUGH_FB: return "XR_ERROR_INSUFFICIENT_RESOURCES_PASSTHROUGH_FB";
+        case XR_ERROR_UNEXPECTED_STATE_PASSTHROUGH_FB: return "XR_ERROR_UNEXPECTED_STATE_PASSTHROUGH_FB";
+        case XR_ERROR_NOT_PERMITTED_PASSTHROUGH_FB: return "XR_ERROR_NOT_PERMITTED_PASSTHROUGH_FB";
+        case XR_ERROR_FEATURE_UNSUPPORTED: return "XR_ERROR_FEATURE_UNSUPPORTED";
+        case XR_ERROR_LIMIT_REACHED: return "XR_ERROR_LIMIT_REACHED";
         case XR_ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED: return "XR_ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED";
         case XR_SESSION_NOT_FOCUSED: return "XR_SESSION_NOT_FOCUSED";
         case XR_SESSION_LOSS_PENDING: return "XR_SESSION_LOSS_PENDING";
@@ -248,6 +253,8 @@ bool XrContext::CreateInstance(android_app* app, const std::vector<const char*>&
                                 XR_FB_COMPOSITION_LAYER_ALPHA_BLEND_EXTENSION_NAME,
                                 XR_EXT_HAND_TRACKING_EXTENSION_NAME,
                                 XR_FB_HAND_TRACKING_AIM_EXTENSION_NAME,
+                                XR_FB_HAND_TRACKING_MESH_EXTENSION_NAME,
+                                XR_FB_TRIANGLE_MESH_EXTENSION_NAME,
                                 XR_META_SIMULTANEOUS_HANDS_AND_CONTROLLERS_EXTENSION_NAME,
                                 XR_META_DETACHED_CONTROLLERS_EXTENSION_NAME,
                                 XR_EXT_LOCAL_FLOOR_EXTENSION_NAME,
@@ -659,6 +666,7 @@ void XrContext::Shutdown() {
         eglGetCurrentContext() != m_context) {
         eglMakeCurrent(m_display, m_surface, m_surface, m_context);
     }
+    DestroyPassthroughMask();
     for (auto& e : m_eyes) DestroySwapchain(e);
     RetryRetiredSwapchains();
     if (m_passthroughLayer) {
@@ -1248,6 +1256,7 @@ void XrContext::EndFrame(const FrameState& frame, const std::vector<const XrComp
 
         std::vector<const XrCompositionLayerBaseHeader*> layers;
         XrCompositionLayerPassthroughFB pt{XR_TYPE_COMPOSITION_LAYER_PASSTHROUGH_FB};
+        XrCompositionLayerPassthroughFB mask{XR_TYPE_COMPOSITION_LAYER_PASSTHROUGH_FB};
         if (frame.shouldRender && m_passthroughActive && m_passthroughLayer && !m_passthroughFallbackAlpha) {
             pt.layerHandle = m_passthroughLayer;
             pt.flags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
@@ -1257,6 +1266,12 @@ void XrContext::EndFrame(const FrameState& frame, const std::vector<const XrComp
             layers.insert(layers.end(), underlays.begin(), underlays.end());
             if (projectionReady) layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&proj));
             layers.insert(layers.end(), overlays.begin(), overlays.end());
+        }
+        // Official hand/arms passthrough mask: composited above the game and all UI layers.
+        if (frame.shouldRender && m_maskActive) {
+            mask.layerHandle = m_maskLayer;
+            mask.flags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+            layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&mask));
         }
         if (m_maxLayerCount > 0 && layers.size() > m_maxLayerCount) {
             static int64_t s_lastLayerWarnNs = 0;
@@ -1442,13 +1457,14 @@ void XrContext::SetPassthrough(bool enable) {
     if (enable) {
         auto start = GetProc<PFN_xrPassthroughStartFB>(m_instance, "xrPassthroughStartFB");
         auto resume = GetProc<PFN_xrPassthroughLayerResumeFB>(m_instance, "xrPassthroughLayerResumeFB");
-        startOk = start && XR_SUCCEEDED(start(m_passthrough));
+        // The mask layer owns the passthrough lifetime while it is active.
+        startOk = m_maskActive || (start && XR_SUCCEEDED(start(m_passthrough)));
         if (startOk) resumeOk = resume && XR_SUCCEEDED(resume(m_passthroughLayer));
     } else {
         auto pauseLayer = GetProc<PFN_xrPassthroughLayerPauseFB>(m_instance, "xrPassthroughLayerPauseFB");
         auto pause = GetProc<PFN_xrPassthroughPauseFB>(m_instance, "xrPassthroughPauseFB");
         pauseLayerOk = !pauseLayer || XR_SUCCEEDED(pauseLayer(m_passthroughLayer));
-        pauseOk = !pause || XR_SUCCEEDED(pause(m_passthrough));
+        pauseOk = m_maskActive || !pause || XR_SUCCEEDED(pause(m_passthrough));
     }
     const PassthroughTransition t =
         ComputePassthroughTransition(m_passthroughActive, enable, startOk, resumeOk, pauseLayerOk, pauseOk);

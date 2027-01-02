@@ -40,7 +40,11 @@ class VrBridgeHost {
     // could not be applied; needsRestart is then meaningful only on success.
     bool Configure(const rcvr::DisplayConfig& config, bool tenBit = false);
     bool Configure(const rcvr::DisplayConfig& config, bool tenBit, bool& needsRestart);
+    // Takes effect when SteamVR next creates its controller devices.
+    void SetTouchControllers(bool touch);
+    void SetControllerProfiles(const std::string& left, const std::string& right);
     void SetHeadsetConnected(bool connected);
+    void PublishTracking(const rcvr::TrackingSnapshot& snapshot);
     void PublishTracking(const rcvr::TrackingSnapshot& snapshot, bool clockValid);
     bool LookupTracking(uint64_t sequence, int64_t& targetDisplayPcNs, bool& clockValid) const;
     void PublishBody(const rcvr::BodySnapshot& snapshot);
@@ -64,10 +68,13 @@ class VrBridgeHost {
     void SetHapticHandler(HapticHandler h);
 
     rcvr::Shared* Shared() const { return m_shared; }
+#ifdef _WIN32
     HANDLE FrameEvent() const { return m_frameEvent; }
     ID3D11Device* Device() const { return m_device.Get(); }
+#endif
     UINT VendorId() const { return m_gpu.vendorId; }
     // Shared texture for a slot (same device as Device()).
+#ifdef _WIN32
     ComPtr<ID3D11Texture2D> SlotTexture(int slot) const {
         if (slot < 0 || slot >= rcvr::kFrameSlots) return nullptr;
         std::lock_guard lock(m_mutex);
@@ -81,6 +88,7 @@ class VrBridgeHost {
     // WAIT_ABANDONED left the shared surfaces inconsistent. Rebuild them and bump
     // configGeneration so the driver reopens the new names.
     bool RecreateSharedTextures();
+#endif
 
     rcvr::ProducerKind ActiveProducer() const;
     std::string ApplicationName() const;
@@ -95,16 +103,20 @@ class VrBridgeHost {
     void RecoverFromDeadProducer();
     void ClearTrackingCache();
 
+#ifdef _WIN32
     HANDLE m_mapping = nullptr;
     HANDLE m_frameEvent = nullptr;
     HANDLE m_trackingEvent = nullptr;
+#endif
     rcvr::Shared* m_shared = nullptr;
 
+#ifdef _WIN32
     ComPtr<ID3D11Device> m_device;
-    GpuInfo m_gpu;
     ComPtr<ID3D11Texture2D> m_textures[rcvr::kFrameSlots];
     HANDLE m_textureHandles[rcvr::kFrameSlots] = {};
     std::atomic<uint32_t> m_generation{0};
+#endif
+    GpuInfo m_gpu;
     bool m_hasConfig = false;
 
     std::thread m_thread;

@@ -54,6 +54,7 @@ type Config struct {
 	MaxUsers       int    // 0 means no cap
 	PrivacyURL     string // shown on the account site when set
 	ImprintURL     string
+	TermsURL       string
 	DownloadURL    string // where to get the apps
 	Contact        string // how to reach the operator, for password resets
 	AdminToken     string // when set, /health reports lockout stats to a bearer of it (P1-3)
@@ -760,6 +761,9 @@ func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.cfg.ImprintURL != "" {
 		info["imprintUrl"] = s.cfg.ImprintURL
+	}
+	if s.cfg.TermsURL != "" {
+		info["termsUrl"] = s.cfg.TermsURL
 	}
 	if s.cfg.DownloadURL != "" {
 		info["downloadUrl"] = s.cfg.DownloadURL

@@ -60,6 +60,7 @@ add_library(rincast SHARED
   app/settings.cpp
   app/strings.cpp
   gfx/gl.cpp
+  gfx/hand_renderer.cpp
   gfx/scene.cpp
   gfx/sky.cpp
   gfx/ui_renderer.cpp
@@ -73,11 +74,13 @@ add_library(rincast SHARED
   platform/jni_bridge.cpp
   ui/ui.cpp
   ui/window.cpp
+  ui/window_render.cpp
   keyboard/keyboard.cpp
   keyboard/kb_layout.cpp
   keyboard/kb_swipe.cpp
   keyboard/kb_sound.cpp
   xr/xr_context.cpp
+  xr/passthrough_mask.cpp
   xr/xr_loader.cpp
   xr/xr_input.cpp
   # Neo 2 legacy backend: compiled only in the neo2 flavor. The IXrBackend seam

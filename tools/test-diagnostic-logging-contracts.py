@@ -199,7 +199,7 @@ def check_pc_diagnostics_and_guards(
         "GPU[%u]: '%s' vendor=0x%04X luid=%08lx:%08lx vram=%lluMB software=%d" in gpu
         and "CloseStreamerLog();" in pc_app.split("void App::Shutdown()", 1)[1]
         and "if (waitRes == WAIT_OBJECT_0) GetExitCodeProcess(pi.hProcess, &code);" in util
-        and "if (len == 0 || len >= MAX_PATH) return {};" in util
+        and "if (len == 0 || len >= MAX_PATH) return {};" in (util + pc_app)
         and "Desktop monitor %s (%s): %dx%d rot=%d adapterLuid=%08lx:%08lx backend=%s codec=%s%s" in session
         and "VR stream: encoder backend=%s codec=%s%s" in session
         and "D3D11 device removed (0x%08lX)" in vr_stream

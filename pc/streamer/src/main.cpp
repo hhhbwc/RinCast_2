@@ -5,6 +5,7 @@
 #pragma comment(lib, "dbghelp.lib")
 #include <dwmapi.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <wrl.h>
 
 #include <atomic>
@@ -60,6 +61,38 @@ void ApplyWindowStyle(HWND hwnd) {
     DwmSetWindowAttribute(hwnd, 34 /*DWMWA_BORDER_COLOR*/, &border, sizeof(border));
     int corner = 2;  // DWMWCP_ROUND
     DwmSetWindowAttribute(hwnd, 33 /*DWMWA_WINDOW_CORNER_PREFERENCE*/, &corner, sizeof(corner));
+}
+
+// The native folder dialog, opened at `start` when that folder exists. "" = cancelled.
+std::string PickFolderDialog(HWND owner, const std::string& start) {
+    std::string picked;
+    IFileDialog* dialog = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog))))
+        return picked;
+    DWORD options = 0;
+    dialog->GetOptions(&options);
+    dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+    const std::filesystem::path begin = Widen(start);
+    if (!start.empty() && std::filesystem::exists(begin)) {
+        IShellItem* item = nullptr;
+        if (SUCCEEDED(SHCreateItemFromParsingName(begin.c_str(), nullptr, IID_PPV_ARGS(&item)))) {
+            dialog->SetFolder(item);
+            item->Release();
+        }
+    }
+    if (SUCCEEDED(dialog->Show(owner))) {
+        IShellItem* item = nullptr;
+        if (SUCCEEDED(dialog->GetResult(&item))) {
+            PWSTR path = nullptr;
+            if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
+                picked = Narrow(path);
+                CoTaskMemFree(path);
+            }
+            item->Release();
+        }
+    }
+    dialog->Release();
+    return picked;
 }
 
 void AddTrayIcon(HWND hwnd) {
@@ -563,6 +596,9 @@ static int RunStreamer(HINSTANCE instance, PWSTR cmdLine) {
     };
     App::Get().QuitRequest = [] {
         if (HWND h = g_hwnd.load(std::memory_order_acquire)) PostMessageW(h, WM_COMMAND, kCmdQuit, 0);
+    };
+    App::Get().FolderPicker = [](const std::string& start) {
+        return PickFolderDialog(g_hwnd.load(std::memory_order_acquire), start);
     };
 
     InitWebView(hwnd);
